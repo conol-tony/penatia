@@ -14,7 +14,7 @@ use crate::host::bindings::DevicePlugin;
 use crate::host::bindings::penatia::plugin::types::{
     Command, Effect, Error as PluginError, Event, InitResult, Observation, Outcome, PluginConfig,
 };
-use crate::host::{HostState, Pending};
+use crate::host::{HostState, Inbox, Pending};
 use crate::io::{KvStore, MemoryKv, NoSerial, SerialBackend};
 use crate::manifest::Manifest;
 
@@ -93,6 +93,7 @@ impl PluginRuntime {
             .trap_on_grow_failure(true)
             .build();
         let state = HostState {
+            inbox: config.inbox,
             instance: config.instance,
             permissions: manifest.permissions.clone(),
             limits,
@@ -146,16 +147,19 @@ pub struct HostConfig {
     pub kv: Box<dyn KvStore>,
     /// Secret slots the owner filled in.
     pub secrets: HashMap<String, String>,
+    /// Receives the events ports produce between calls. `None` drops them.
+    pub inbox: Option<Inbox>,
 }
 
 impl HostConfig {
-    /// No serial ports, a non-durable kv, no secrets.
+    /// No serial ports, a non-durable kv, no secrets, no inbox.
     pub fn new(instance: impl Into<String>) -> Self {
         Self {
             instance: instance.into(),
             serial: Box::new(NoSerial),
             kv: Box::new(MemoryKv::default()),
             secrets: HashMap::new(),
+            inbox: None,
         }
     }
 }

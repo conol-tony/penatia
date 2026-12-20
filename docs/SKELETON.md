@@ -16,7 +16,8 @@ and is typed, the thing behind it does not.
 | RFC 0003 §4 failure rules | Deadline per call (manifest, capped at 1 s); a trapped instance is never reused; a trap means no effect; `emit` never blocks (`CoalescingQueue` coalesces per series and counts drops); the audit row is written before the command exists. |
 | RFC 0001 / DR-0007 vocabulary | `CapabilityId` is a Matter cluster + attribute or `x.<vendor>.<name>`. The telemetry key is the capability *instance*, so one cluster on two endpoints is two series. |
 | DR-0003 deployment | `deploy/Dockerfile` is Debian slim with the binary as PID 1; the release workflow builds for `aarch64-unknown-linux-gnu` (glibc). |
-| DR-0004 MIT | `LICENSE`; `deny.toml` allows MIT, Apache-2.0 and BSD only, checked by `cargo deny check licenses` and a CI job. Two per-crate exceptions need the owner's ruling: `unicode-ident` (Unicode-3.0) and `foldhash` (Zlib, via Wasmtime's hashbrown). |
+| DR-0004 MIT | `LICENSE`; `deny.toml` allows MIT, Apache-2.0 and BSD only, checked by `cargo deny check licenses` and a CI job. |
+| DR-0012 licence exceptions | Two per-crate exceptions in `deny.toml`, accepted by the owner: `unicode-ident` (Unicode-3.0) and `foldhash` (Zlib, via Wasmtime's hashbrown). The serial backend is written on `rustix` because the usual crate, `serialport`, is MPL-2.0. |
 
 ## What runs and is tested
 
@@ -25,12 +26,26 @@ and is typed, the thing behind it does not.
   availability), ingest validation, the coalescing queue, day-partition
   planning, the event bus, grant evaluation, audit ordering (including "no
   audit, no action").
-* **Plugin host** (6 unit + 11 integration tests): manifest parsing, install
+* **Plugin host** (7 unit + 19 integration tests): manifest parsing, install
   checks, and — against real Wasm components in Wasmtime — an endless loop cut
   off at the deadline, unbounded allocation hitting the store limit, a port
   outside the manifest denied at call time, `kv` granted and denied, a trap
   discarding effects, one plugin failing without touching another.
-* **daikin-remote plugin** (24 native tests + 4 end-to-end): see below.
+* **Plugin runner** (`runner.rs`, in those 19): one thread per instance; a
+  queue with commands ahead of events; timers; serial input delivered as
+  events; a failed instance restarted with doubling backoff and disabled after
+  N consecutive failures; `teardown` on shutdown. Tested with a plugin that
+  panics after every start, one that never returns, and a clean stop.
+* **Serial backend** (`serial.rs`): an endpoint is a device path or
+  `tcp://host:port`. Devices are opened raw 8N1 with termios through `rustix`;
+  rates termios cannot name (the SF32 console's 1,000,000) are set with
+  `IOSSIOSPEED` on macOS and `BOTHER` on Linux. Tested against a
+  pseudo-terminal and a TCP listener, so CI needs no hardware; the Linux
+  custom-rate path has not met a real device.
+* **`penatia run`**: the runner wired into the binary — see "On the real
+  board" below.
+* **daikin-remote plugin** (24 native tests + 4 end-to-end + 1 over the TCP
+  endpoint under the runner): see below.
 * **HTTP app** (4 tests): token required, grants filter what a caller sees.
 * **Migrations**: applied to PostgreSQL 17 with `migrations/smoke_test.sql`
   (CI does the same).
@@ -91,21 +106,38 @@ Not mapped: timers, clock, `ac raw` / `ac sendraw`, `ac env offset`, auto-send,
 battery voltage and IR power state, and the heat-pump build's `auto` / `heat`
 modes (a mode the map does not know is left out, not guessed).
 
-Not verified: the plugin has only met a scripted console built from the
-firmware's source. It has not been run against a physical board.
+The board has WiFi hardware, but the firmware implements no network interface.
+A network transport is a future direction; today the only way in is the serial
+console.
+
+### On the real board
+
+Run on macOS against a T-Display-SF32 + T-SF32-Keyboard (CH343, 1,000,000
+baud) with `penatia run`:
+
+* **Read-only**: `ac json` answered on the first poll and every 10 s after;
+  the assumed AC state and the BME280 (temperature, humidity, pressure) reached
+  the core, and only changed values produced events.
+* **One set** of the cooling set-point to the value it already held: the core
+  audited the request, the plugin sent `ac temp 25.0`, got `OK | …`, sent
+  `ac send`, skipped the firmware's log lines (`FRAME …`, `ir_tx: …`, `TX ok:
+  …`), got `OK sent | …` 0.8 s later, and the read-back `ac json` showed
+  `sends` up by exactly one.
+
+Not verified: an ESP32 board (115200 baud, `OK <what> | …` replies), a set
+that changes the value, what the air conditioner itself did, behaviour when
+the board is unplugged mid-run, and anything on Linux hardware.
 
 ## Deliberately stubbed
 
-**Nothing drives a plugin in the running binary.** `PluginInstance` is the
-synchronous body of the actor: load, instantiate, call. The loop around it —
-a thread per instance, the event queue with a priority lane for commands,
-arming and firing timers, reading serial ports, restart with backoff, disable
-after N failures — is not written. The end-to-end test plays that loop by hand.
-
-* **`host.serial` has no real backend.** `NoSerial` returns `unsupported`; tests
-  use a recording port. A termios backend has to be written on `rustix` or
-  `nix`: the usual crate, `serialport`, is MPL-2.0, which the licence
-  constraint excludes.
+* **The runner is not part of `serve`.** `penatia run` drives one plugin on an
+  in-memory core for a development session. There is no installed-plugin
+  list, so `serve` starts none; the runner reports to the core through
+  `CoreSink`, but nothing expires a command the plugin accepted and never
+  answered, and a disabled plugin stays down until the process restarts.
+* **Serial**: no hot-plug handling beyond failing and restarting the instance,
+  no port discovery, no exclusive lock on the device, no TLS or authentication
+  on the `tcp://` endpoint (it is meant for a bridge on the same host).
 * **`host.net` and `host.stream`** check permissions and then return
   `unsupported`. **`host.kv`** is in memory; **`host.secrets`** is a map.
 * **No database client.** `Core` is in memory. The registry, grants, audit and
@@ -115,8 +147,8 @@ after N failures — is not written. The end-to-end test plays that loop by hand
 * **Telemetry is a shell**: samples reach `CoalescingQueue`; there is no COPY
   writer, no rollup job, no retention job. The scheduler is planning functions
   only.
-* **HTTP is read-only**: `/health` and `GET /api/v1/devices`. No write route
-  (it needs the actor loop), no TLS, no sessions or local auth (one dev token
+* **HTTP is read-only**: `/health` and `GET /api/v1/devices`. No write route,
+  no TLS, no sessions or local auth (one dev token
   from `PENATIA_DEV_TOKEN`), no SSE/WebSocket.
 * **Not started**: MCP server, MQTT, web UI, media relay (RFC 0002), relay,
   the out-of-process plugin tier, users / homes / rooms, events table,

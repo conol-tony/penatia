@@ -5,11 +5,12 @@
 //! plugin that was not granted a serial port gets `denied`, whatever it asks.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use wasmtime::StoreLimits;
 
-use crate::io::{IoError, KvStore, SerialBackend, SerialPort};
+use crate::io::{IoError, KvStore, PortInput, SerialBackend, SerialPort};
 use crate::manifest::Permissions;
 use crate::runtime::TimerRequest;
 
@@ -18,7 +19,7 @@ pub mod bindings {
     wasmtime::component::bindgen!({ path: "../../wit", world: "device-plugin" });
 }
 
-use bindings::penatia::plugin::types::{Error, ErrorCode, Observation};
+use bindings::penatia::plugin::types::{BytesIn, Error, ErrorCode, Event, Observation};
 use bindings::penatia::plugin::{clock, emit, kv, log, net, secrets, serial, stream, timer, types};
 
 /// What a call asked for that only takes effect if the call returns.
@@ -28,7 +29,12 @@ pub(crate) struct Pending {
     pub timers: Vec<TimerRequest>,
 }
 
+/// Where events produced outside a call (bytes arriving on a port) are queued
+/// for the instance. Called from reader threads.
+pub type Inbox = Arc<dyn Fn(Event) + Send + Sync>;
+
 pub struct HostState {
+    pub(crate) inbox: Option<Inbox>,
     pub(crate) instance: String,
     pub(crate) permissions: Permissions,
     pub(crate) limits: StoreLimits,
@@ -78,10 +84,25 @@ impl serial::Host for HostState {
         if !self.permissions.serial.contains(&path) {
             return Err(denied(&format!("serial:{path}")));
         }
-        let port = self.serial.open(&path, baud)?;
-        self.next_handle += 1;
-        self.ports.insert(self.next_handle, port);
-        Ok(self.next_handle)
+        let handle = self.next_handle + 1;
+        let inbox = self.inbox.clone();
+        let port = self.serial.open(
+            &path,
+            baud,
+            Box::new(move |input| {
+                let Some(inbox) = &inbox else { return };
+                inbox(match input {
+                    PortInput::Data(data) => {
+                        tracing::trace!(target: "penatia::wire", handle, rx = %data.escape_ascii());
+                        Event::SerialRx(BytesIn { handle, data })
+                    }
+                    PortInput::Closed => Event::SerialClosed(handle),
+                });
+            }),
+        )?;
+        self.next_handle = handle;
+        self.ports.insert(handle, port);
+        Ok(handle)
     }
 
     fn write(&mut self, handle: u32, data: Vec<u8>) -> Result<u32, Error> {
@@ -89,6 +110,7 @@ impl serial::Host for HostState {
             .ports
             .get_mut(&handle)
             .ok_or_else(|| error(ErrorCode::NotFound, "no such serial handle"))?;
+        tracing::trace!(target: "penatia::wire", handle, tx = %data.escape_ascii());
         let written = port.write(&data)?;
         Ok(u32::try_from(written).unwrap_or(u32::MAX))
     }

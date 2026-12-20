@@ -13,6 +13,7 @@ publish.workspace = true
 ed25519-dalek.workspace = true
 penatia-core.workspace = true
 hex.workspace = true
+rustix.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

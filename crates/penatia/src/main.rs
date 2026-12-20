@@ -3,6 +3,8 @@
 //! v0.1 skeleton. `serve` runs the HTTP application on an in-memory core with
 //! no database and no plugins loaded; the other commands inspect what ships.
 
+mod run;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -52,6 +54,8 @@ enum Command {
         #[arg(long, default_value = "127.0.0.1:8080")]
         listen: SocketAddr,
     },
+    /// Run one packaged plugin against real hardware and show what it does.
+    Run(run::RunArgs),
     /// List the embedded SQL migrations, or print one.
     Migrations {
         /// Print the SQL of this migration instead of listing.
@@ -82,11 +86,24 @@ enum PluginCommand {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+    use tracing_subscriber::layer::SubscriberExt as _;
+    use tracing_subscriber::util::SubscriberInitExt as _;
+    // PENATIA_WIRE=1 shows every byte a plugin exchanges over `host.serial`.
+    let wire = match std::env::var_os("PENATIA_WIRE") {
+        Some(_) => tracing::Level::TRACE,
+        None => tracing::Level::INFO,
+    };
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(
+            tracing_subscriber::filter::Targets::new()
+                .with_default(tracing::Level::INFO)
+                .with_target("penatia::wire", wire),
+        )
         .init();
     match Cli::parse().command {
         Command::Serve { listen } => serve(listen),
+        Command::Run(args) => run::run(args),
         Command::Migrations { print } => migrations(print.as_deref()),
         Command::Plugin {
             command:

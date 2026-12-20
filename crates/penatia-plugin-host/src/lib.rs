@@ -7,19 +7,21 @@
 //!   memory limit on every store.
 //! * [`host`] — the host imports, each checked against the manifest at call
 //!   time.
-//! * [`io`] — the backends behind the imports (serial ports, key-value store).
+//! * [`io`] — the traits behind the imports (serial ports, key-value store).
 //! * [`bridge`] — plugin declarations and effects into the core.
 //!
-//! What is here is the synchronous heart: load, instantiate, call. The actor
-//! around it — a thread per instance, the event queue, timers, restart with
-//! backoff — is not written yet.
+//! * [`serial`] — real serial ports: a local device or a TCP serial bridge.
+//! * [`runner`] — the actor around an instance: its own thread, an event
+//!   queue, timers, restart with backoff, teardown on shutdown.
 
 pub mod artifact;
 pub mod bridge;
 pub mod host;
 pub mod io;
 pub mod manifest;
+pub mod runner;
 pub mod runtime;
+pub mod serial;
 
 pub use host::bindings::penatia::plugin::types;
 pub use manifest::Manifest;

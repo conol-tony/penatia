@@ -25,7 +25,7 @@ mod guest {
         Event, Fidelity, InitResult, MatterId, Observation, Outcome, PluginConfig, Value,
         ValueType,
     };
-    use penatia::plugin::{emit, kv, serial};
+    use penatia::plugin::{emit, kv, serial, timer};
 
     const DEVICE: &str = "fixture";
     const ON_OFF: MatterId = MatterId {
@@ -46,7 +46,13 @@ mod guest {
     struct Fixture;
 
     impl Guest for Fixture {
-        fn init(_: PluginConfig) -> Result<InitResult, Error> {
+        fn init(config: PluginConfig) -> Result<InitResult, Error> {
+            // `arm = n` arms timer n, so a runner test can make the instance
+            // misbehave shortly after it starts.
+            let arm = config.settings.iter().find(|(key, _)| key == "arm");
+            if let Some(n) = arm.and_then(|(_, value)| value.parse().ok()) {
+                timer::set(n, 20, false);
+            }
             Ok(InitResult {
                 devices: vec![DeviceDecl {
                     key: DEVICE.to_owned(),

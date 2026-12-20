@@ -3,6 +3,7 @@
 //! The host owns every port and socket; a plugin only ever holds a number.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum IoError {
@@ -12,24 +13,41 @@ pub enum IoError {
     Io(String),
 }
 
-/// An open serial port. Inbound bytes do not come through here: whoever drives
-/// the instance reads the port and delivers a `serial-rx` event.
+/// What a port hands to the host as it happens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PortInput {
+    Data(Vec<u8>),
+    /// The port is gone (unplugged, peer closed). Nothing follows.
+    Closed,
+}
+
+/// Where a port delivers its input. Called from the port's reader thread; the
+/// host turns each call into a `serial-rx` / `serial-closed` event.
+pub type PortSink = Box<dyn Fn(PortInput) + Send>;
+
+/// An open serial port: the write half. Dropping it closes the port and stops
+/// its reader.
 pub trait SerialPort: Send {
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError>;
 }
 
 pub trait SerialBackend: Send {
-    /// Open `path` at `baud`, 8N1. Only called for paths the manifest grants.
-    fn open(&mut self, path: &str, baud: u32) -> Result<Box<dyn SerialPort>, IoError>;
+    /// Open `endpoint` at `baud`, 8N1, and deliver what it receives to `sink`.
+    /// Only called for endpoints the manifest grants.
+    fn open(
+        &mut self,
+        endpoint: &str,
+        baud: u32,
+        sink: PortSink,
+    ) -> Result<Box<dyn SerialPort>, IoError>;
 }
 
-/// The default backend: no real serial I/O yet. A termios backend has to be
-/// written against `rustix` or `nix`; the usual crate for this (`serialport`) is
-/// MPL-2.0, which the licence constraint rules out.
+/// A backend with no ports: every open is `unsupported`. The real one is
+/// [`crate::serial::SystemSerial`].
 pub struct NoSerial;
 
 impl SerialBackend for NoSerial {
-    fn open(&mut self, _: &str, _: u32) -> Result<Box<dyn SerialPort>, IoError> {
+    fn open(&mut self, _: &str, _: u32, _: PortSink) -> Result<Box<dyn SerialPort>, IoError> {
         Err(IoError::Unsupported)
     }
 }
@@ -42,21 +60,30 @@ pub trait KvStore: Send {
 }
 
 /// Not durable. The real store is `app.plugin_kv`; its client is not written.
-#[derive(Debug, Default)]
-pub struct MemoryKv(HashMap<String, Vec<u8>>);
+/// Clones share the same map, so the store outlives an instance restart.
+#[derive(Clone, Debug, Default)]
+pub struct MemoryKv(Arc<Mutex<HashMap<String, Vec<u8>>>>);
+
+impl MemoryKv {
+    fn map(&self) -> Result<MutexGuard<'_, HashMap<String, Vec<u8>>>, IoError> {
+        self.0
+            .lock()
+            .map_err(|_| IoError::Io("kv store poisoned".to_owned()))
+    }
+}
 
 impl KvStore for MemoryKv {
     fn get(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
-        Ok(self.0.get(key).cloned())
+        Ok(self.map()?.get(key).cloned())
     }
 
     fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), IoError> {
-        self.0.insert(key.to_owned(), value);
+        self.map()?.insert(key.to_owned(), value);
         Ok(())
     }
 
     fn delete(&mut self, key: &str) -> Result<(), IoError> {
-        self.0.remove(key);
+        self.map()?.remove(key);
         Ok(())
     }
 }

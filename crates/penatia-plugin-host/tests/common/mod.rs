@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use penatia_plugin_host::io::{IoError, SerialBackend, SerialPort};
+use penatia_plugin_host::io::{IoError, PortSink, SerialBackend, SerialPort};
 use penatia_plugin_host::{Manifest, PluginRuntime};
 use wasmtime::component::Component;
 
@@ -57,7 +57,7 @@ impl Wire {
 }
 
 impl SerialBackend for Wire {
-    fn open(&mut self, path: &str, baud: u32) -> Result<Box<dyn SerialPort>, IoError> {
+    fn open(&mut self, path: &str, baud: u32, _: PortSink) -> Result<Box<dyn SerialPort>, IoError> {
         self.opened.lock().unwrap().push((path.to_owned(), baud));
         Ok(Box::new(self.clone()))
     }
