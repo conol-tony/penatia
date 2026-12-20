@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use penatia_app_http::{App, Dispatch, Tokens};
+use penatia_app_http::{App, Dispatch, History, HistoryBucket, HistoryQuery, Tokens};
 use penatia_core::Core;
 use penatia_core::audit::{AuditError, MemoryAudit};
 use penatia_core::grants::Scope;
@@ -40,6 +40,10 @@ pub struct ServeArgs {
     /// PENATIA_TELEMETRY_DB_PASSWORD).
     #[arg(long, env = "PENATIA_CONFIG")]
     config: Option<PathBuf>,
+    /// The built web UI to serve at `/` (the directory holding index.html).
+    /// Without it only the API is served.
+    #[arg(long, env = "PENATIA_WEB_DIR")]
+    web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize, PartialEq)]
@@ -139,12 +143,12 @@ pub fn serve(args: &ServeArgs) -> Result<()> {
         .enable_all()
         .build()?;
     match &args.config {
-        None => runtime.block_on(serve_in_memory(args.listen)),
+        None => runtime.block_on(serve_in_memory(args)),
         Some(path) => {
             let text = std::fs::read_to_string(path)
                 .with_context(|| format!("reading {}", path.display()))?;
             let config = parse_config(&text)?;
-            let service = runtime.block_on(start(&config, args.listen))?;
+            let service = runtime.block_on(start(&config, args))?;
             let served = runtime.block_on(service.http);
             // Plugins stop on this thread, outside the runtime: their sinks
             // block on it for the last writes.
@@ -164,7 +168,8 @@ pub fn serve(args: &ServeArgs) -> Result<()> {
 }
 
 /// The API on an empty core: no database, no plugins.
-async fn serve_in_memory(listen: SocketAddr) -> Result<()> {
+async fn serve_in_memory(args: &ServeArgs) -> Result<()> {
+    let listen = args.listen;
     let mut core = Core::in_memory();
     let mut tokens = Tokens::new();
     match std::env::var("PENATIA_DEV_TOKEN") {
@@ -181,6 +186,8 @@ async fn serve_in_memory(listen: SocketAddr) -> Result<()> {
         core: Arc::new(Mutex::new(core)),
         tokens: Arc::new(tokens),
         dispatch: None,
+        history: None,
+        web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "HTTP API listening");
@@ -219,7 +226,58 @@ async fn connect(config: &DbConfig) -> Result<Store> {
     }
 }
 
-async fn start(config: &Config, listen: SocketAddr) -> Result<Service> {
+/// The web UI directory, if it is there to serve.
+fn web_dir(args: &ServeArgs) -> Option<PathBuf> {
+    let dir = args.web_dir.clone()?;
+    if dir.join("index.html").is_file() {
+        tracing::info!(dir = %dir.display(), "serving the web UI");
+        Some(dir)
+    } else {
+        tracing::warn!(dir = %dir.display(), "no index.html there: the web UI is not served");
+        None
+    }
+}
+
+/// Telemetry history for the API, read from the store.
+fn history(store: Store) -> History {
+    Arc::new(move |query: HistoryQuery| {
+        let store = store.clone();
+        Box::pin(async move {
+            let read = store
+                .read_series(
+                    query.device,
+                    &query.series,
+                    query.from,
+                    query.to,
+                    query.buckets,
+                )
+                .await
+                .map_err(|err| {
+                    tracing::warn!(%err, "reading telemetry");
+                    err.to_string()
+                })?;
+            Ok(read
+                .into_iter()
+                .map(|(series, buckets)| {
+                    let buckets = buckets
+                        .into_iter()
+                        .map(|bucket| HistoryBucket {
+                            index: bucket.index,
+                            samples: bucket.samples,
+                            avg: bucket.avg,
+                            min: bucket.min,
+                            max: bucket.max,
+                        })
+                        .collect();
+                    (series, buckets)
+                })
+                .collect())
+        })
+    })
+}
+
+async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
+    let listen = args.listen;
     let store = connect(&DbConfig {
         owner_url: env("PENATIA_DATABASE_URL")?,
         app_password: env("PENATIA_APP_DB_PASSWORD")?,
@@ -315,6 +373,8 @@ async fn start(config: &Config, listen: SocketAddr) -> Result<Service> {
         core: core.clone(),
         tokens: Arc::new(tokens),
         dispatch: Some(dispatcher(core.clone(), plugins.clone())),
+        history: Some(history(store.clone())),
+        web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "HTTP API listening");

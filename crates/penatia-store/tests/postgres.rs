@@ -173,11 +173,59 @@ async fn the_store_round_trips_everything_it_persists() {
     assert_eq!(store.write_samples(&[sample]).await.unwrap(), 1);
     assert_eq!(store.write_samples(&[]).await.unwrap(), 0);
 
+    // Reading back, downsampled: 60 readings a second apart in the last
+    // minute, read as 6 buckets of 10 s. Each bucket averages its own ten.
+    let start = sample.at - 120_000;
+    let minute: Vec<Sample> = (0..60)
+        .map(|i| Sample {
+            at: start + i * 1_000,
+            device: DeviceId(7),
+            series: SeriesId(22),
+            value: f64::from(i32::try_from(i).unwrap()),
+        })
+        .collect();
+    store.write_samples(&minute).await.unwrap();
+    let read = store
+        .read_series(
+            DeviceId(7),
+            &[SeriesId(21), SeriesId(22)],
+            start,
+            start + 60_000,
+            6,
+        )
+        .await
+        .unwrap();
+    // Series 21 has nothing in that minute, so only series 22 comes back.
+    assert_eq!(read.len(), 1);
+    let (series, buckets) = &read[0];
+    assert_eq!(*series, SeriesId(22));
+    assert_eq!(buckets.len(), 6);
+    for (i, bucket) in buckets.iter().enumerate() {
+        let first = f64::from(u32::try_from(i).unwrap()) * 10.0;
+        assert_eq!(bucket.index as usize, i);
+        assert_eq!(bucket.samples, 10);
+        assert!((bucket.min - first).abs() < 1e-9);
+        assert!((bucket.max - (first + 9.0)).abs() < 1e-9);
+        assert!((bucket.avg - (first + 4.5)).abs() < 1e-9);
+    }
+    // A range with no readings is empty, not an error; so is a wrong device.
+    let empty = store
+        .read_series(DeviceId(7), &[SeriesId(22)], start - 60_000, start, 6)
+        .await
+        .unwrap();
+    assert!(empty.is_empty());
+    let other = store
+        .read_series(DeviceId(8), &[SeriesId(22)], start, start + 60_000, 6)
+        .await
+        .unwrap();
+    assert!(other.is_empty());
+
     let (owner_client, connection) = tokio_postgres::connect(&owner_url, NoTls).await.unwrap();
     tokio::spawn(connection);
     let row = owner_client
         .query_one(
-            "SELECT tableoid::regclass::text, value FROM telemetry.telemetry",
+            "SELECT tableoid::regclass::text, value FROM telemetry.telemetry
+             WHERE metric_id = 21",
             &[],
         )
         .await

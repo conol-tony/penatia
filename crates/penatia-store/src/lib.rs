@@ -79,6 +79,17 @@ pub struct StoredGrant {
     pub expires_at: Option<UnixMillis>,
 }
 
+/// One time bucket of one series: the readings that fell in it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bucket {
+    /// 0-based position in the requested range.
+    pub index: u32,
+    pub samples: i64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
 /// A principal that can authenticate.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredPrincipal {
@@ -782,6 +793,70 @@ impl Store {
             )
             .await?;
         Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    /// Downsample raw telemetry: split `[from, to)` into `buckets` equal
+    /// spans and aggregate each series per span. Buckets with no reading are
+    /// absent. Read as `penatia_app`, which may only SELECT telemetry; the
+    /// day partitions are pruned by the time bounds.
+    pub async fn read_series(
+        &self,
+        device: DeviceId,
+        series: &[SeriesId],
+        from: UnixMillis,
+        to: UnixMillis,
+        buckets: u32,
+    ) -> Result<Vec<(SeriesId, Vec<Bucket>)>> {
+        if series.is_empty() || to <= from || buckets == 0 {
+            return Ok(Vec::new());
+        }
+        let metrics: Vec<i64> = series.iter().map(|s| s.0).collect();
+        #[allow(clippy::cast_precision_loss)]
+        let (from, to) = (from as f64, to as f64);
+        let rows = self
+            .app
+            .get()
+            .await?
+            .query(
+                "SELECT metric_id,
+                        width_bucket((extract(epoch FROM ts) * 1000)::float8,
+                                     $3::float8, $4::float8, $5::int4) AS bucket,
+                        count(*), avg(value), min(value), max(value)
+                 FROM telemetry.telemetry
+                 WHERE device_id = $1 AND metric_id = ANY($2)
+                   AND ts >= to_timestamp($3::float8 / 1000.0)
+                   AND ts < to_timestamp($4::float8 / 1000.0)
+                 GROUP BY metric_id, bucket ORDER BY metric_id, bucket",
+                &[
+                    &device.0,
+                    &metrics,
+                    &from,
+                    &to,
+                    &i32::try_from(buckets).map_err(corrupt)?,
+                ],
+            )
+            .await?;
+        let mut result: Vec<(SeriesId, Vec<Bucket>)> = Vec::new();
+        for row in rows {
+            let metric = SeriesId(row.get(0));
+            // width_bucket counts from 1; rounding at the upper bound can give
+            // buckets + 1.
+            let index = u32::try_from(row.get::<_, i32>(1).clamp(1, i32::MAX) - 1)
+                .map_err(corrupt)?
+                .min(buckets - 1);
+            let bucket = Bucket {
+                index,
+                samples: row.get(2),
+                avg: row.get(3),
+                min: row.get(4),
+                max: row.get(5),
+            };
+            match result.last_mut() {
+                Some((last, points)) if *last == metric => points.push(bucket),
+                _ => result.push((metric, vec![bucket])),
+            }
+        }
+        Ok(result)
     }
 
     /// One batch, one statement. (A multi-row INSERT, not COPY yet.)

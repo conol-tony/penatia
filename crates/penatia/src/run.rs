@@ -204,6 +204,8 @@ pub fn run(args: RunArgs) -> Result<()> {
             core: core.clone(),
             tokens: Arc::new(tokens),
             dispatch: None,
+            history: None,
+            web: None,
         };
         let listener = tokio.block_on(tokio::net::TcpListener::bind(listen))?;
         println!("{} http      listening on {listen}", stamp(started));

@@ -1,0 +1,88 @@
+import type { AuditRecord } from "./api";
+import { ago, dayAndTime } from "./format";
+import { describeCommand } from "./model";
+
+interface Row {
+  seq: number;
+  at: number;
+  what: string;
+  outcome: "sent" | "failed" | "waiting" | "refused";
+  note: string;
+}
+
+/** One row per request: the audit log has a record for the ask and one for how it ended. */
+function rows(records: AuditRecord[]): Row[] {
+  const outcomes = new Map<number, AuditRecord>();
+  for (const record of records) {
+    if (record.command !== null) outcomes.set(record.command, record);
+  }
+  const result: Row[] = [];
+  for (const record of records) {
+    const what = describeCommand(record.target.capability, record.detail);
+    if (record.kind === "action_requested") {
+      const end = outcomes.get(record.seq);
+      result.push({
+        seq: record.seq,
+        at: record.at,
+        what,
+        outcome: !end ? "waiting" : end.kind === "action_succeeded" ? "sent" : "failed",
+        note: !end ? "No answer from the remote" : end.kind === "action_expired" ? "Expired before delivery" : end.detail,
+      });
+    } else if (record.kind === "action_denied" || record.kind === "action_rejected") {
+      result.push({
+        seq: record.seq,
+        at: record.at,
+        what: record.kind === "action_denied" ? what : "Command",
+        outcome: "refused",
+        note: record.kind === "action_denied" ? "Not permitted" : record.detail,
+      });
+    }
+  }
+  return result.slice(0, 6);
+}
+
+const OUTCOME_LABEL: Record<Row["outcome"], string> = {
+  // "Sent", not "done": the infrared frame left the remote. Nothing more is known.
+  sent: "Sent",
+  failed: "Failed",
+  waiting: "Waiting",
+  refused: "Refused",
+};
+
+export function Activity({ records, failed, now }: { records: AuditRecord[] | undefined; failed: boolean; now: number }) {
+  const list = records ? rows(records) : [];
+  return (
+    <section className="panel activity" aria-labelledby="activity-title">
+      <header className="panel-head">
+        <div>
+          <h2 id="activity-title">Recent activity</h2>
+          <p className="quiet">Commands, from the audit log.</p>
+        </div>
+      </header>
+      {records === undefined && !failed && (
+        <div aria-hidden="true">
+          <div className="skeleton skeleton-line" />
+          <div className="skeleton skeleton-line" style={{ width: "70%" }} />
+        </div>
+      )}
+      {records === undefined && failed && <p className="quiet">The audit log could not be loaded.</p>}
+      {records !== undefined && list.length === 0 && <p className="quiet">No commands yet.</p>}
+      {list.length > 0 && (
+        <ol className="events">
+          {list.map((row) => (
+            <li key={row.seq} className="event">
+              <span className={`event-outcome event-${row.outcome}`}>{OUTCOME_LABEL[row.outcome]}</span>
+              <span className="event-what">
+                {row.what}
+                {row.note && row.outcome !== "sent" && <span className="quiet"> {row.note}</span>}
+              </span>
+              <time className="event-time figures" dateTime={new Date(row.at).toISOString()} title={dayAndTime(row.at)}>
+                {ago(row.at, now)}
+              </time>
+            </li>
+          ))}
+        </ol>
+      )}
+    </section>
+  );
+}

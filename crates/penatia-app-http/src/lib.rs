@@ -9,23 +9,32 @@
 //!   evaluates the grant and writes the audit record; only then is the command
 //!   handed to the plugin. The call waits a bounded time for the outcome.
 //! * `GET /api/v1/audit` — recent audit records for what the caller manages.
+//! * `GET /api/v1/devices/{id}/telemetry` — history, downsampled into time
+//!   buckets (see [`telemetry`]).
+//! * everything else — the web UI's static files, when a directory is
+//!   configured, with `index.html` for client-side routes.
 //!
-//! Every `/api` route needs a bearer token. There is no TLS, no sessions, and
+//! Every `/api` route needs a bearer token. The static files carry none: the
+//! browser asks the person for it. There is no TLS, no sessions, and
 //! no SSE: keep the listener on loopback or behind something that adds them.
 
 use std::collections::HashMap;
+use std::path::{Component, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use penatia_core::Core;
 use penatia_core::core::{Refusal, Ticket};
 use penatia_core::events::Event;
 use penatia_core::model::{
-    CapabilityRef, DeviceId, Principal, Privilege, UnixMillis, Value, ValueType,
+    CapabilityId, CapabilityRef, DeviceId, Principal, Privilege, SeriesId, UnixMillis, Value,
+    ValueType,
 };
 use penatia_core::registry::Device;
 use serde::Deserialize;
@@ -64,12 +73,45 @@ impl Tokens {
 /// The application never talks to a plugin itself.
 pub type Dispatch = Arc<dyn Fn(Ticket) + Send + Sync>;
 
+/// What to read from telemetry storage: `[from, to)` split into `buckets`
+/// equal spans.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryQuery {
+    pub device: DeviceId,
+    pub series: Vec<SeriesId>,
+    pub from: UnixMillis,
+    pub to: UnixMillis,
+    pub buckets: u32,
+}
+
+/// The readings of one series that fell in one bucket.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HistoryBucket {
+    /// 0-based position in the range.
+    pub index: u32,
+    pub samples: i64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+pub type HistoryResult = Result<Vec<(SeriesId, Vec<HistoryBucket>)>, String>;
+
+/// Reads history from wherever telemetry is stored. The application decides
+/// who may read which series; this only fetches.
+pub type History =
+    Arc<dyn Fn(HistoryQuery) -> Pin<Box<dyn Future<Output = HistoryResult> + Send>> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct App {
     pub core: Arc<Mutex<Core>>,
     pub tokens: Arc<Tokens>,
     /// `None`: nothing runs plugins, so commands are refused.
     pub dispatch: Option<Dispatch>,
+    /// `None`: no telemetry storage, so there is no history.
+    pub history: Option<History>,
+    /// The built web UI (`index.html` and its assets). `None`: API only.
+    pub web: Option<PathBuf>,
 }
 
 pub fn router(app: App) -> Router {
@@ -77,8 +119,10 @@ pub fn router(app: App) -> Router {
         .route("/health", get(health))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
+        .route("/api/v1/devices/{id}/telemetry", get(telemetry))
         .route("/api/v1/commands", post(command))
         .route("/api/v1/audit", get(audit))
+        .fallback(web)
         .with_state(app)
 }
 
@@ -370,6 +414,308 @@ async fn audit(
     Ok(Json(json!({ "audit": records })))
 }
 
+// ---- telemetry -------------------------------------------------------------
+
+const DEFAULT_SPAN_MS: i64 = 60 * 60 * 1000;
+const MAX_SPAN_MS: i64 = 31 * 24 * 60 * 60 * 1000;
+const DEFAULT_BUCKETS: u32 = 120;
+const MAX_BUCKETS: u32 = 500;
+/// No bucket is shorter than this: finer than the devices report.
+const MIN_BUCKET_MS: i64 = 1_000;
+
+/// The time range of a telemetry query, and how it is cut up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Window {
+    from: UnixMillis,
+    to: UnixMillis,
+    buckets: u32,
+}
+
+impl Window {
+    /// `to` defaults to now, `from` to an hour before `to`, `buckets` to 120.
+    /// `buckets` is capped at 500 and so that no bucket is under a second.
+    fn plan(
+        from: Option<UnixMillis>,
+        to: Option<UnixMillis>,
+        buckets: Option<u32>,
+        now: UnixMillis,
+    ) -> Result<Self, &'static str> {
+        let to = to.unwrap_or(now);
+        let from = from.unwrap_or(to.saturating_sub(DEFAULT_SPAN_MS));
+        let span = to.saturating_sub(from);
+        if span <= 0 {
+            return Err("`from` must be before `to`");
+        }
+        if span > MAX_SPAN_MS {
+            return Err("the range is longer than 31 days");
+        }
+        let finest = u32::try_from((span / MIN_BUCKET_MS).max(1)).unwrap_or(MAX_BUCKETS);
+        let buckets = buckets
+            .unwrap_or(DEFAULT_BUCKETS)
+            .clamp(1, MAX_BUCKETS)
+            .min(finest);
+        Ok(Self { from, to, buckets })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn bucket_ms(&self) -> f64 {
+        (self.to - self.from) as f64 / f64::from(self.buckets)
+    }
+
+    /// The middle of bucket `index`: where its point is drawn.
+    #[allow(clippy::cast_possible_truncation)]
+    fn midpoint(&self, index: u32) -> UnixMillis {
+        self.from + ((f64::from(index) + 0.5) * self.bucket_ms()).round() as i64
+    }
+}
+
+/// A point in time as RFC 3339 (`2026-12-20T10:00:00Z`) or Unix milliseconds.
+fn parse_time(text: &str) -> Option<UnixMillis> {
+    if let Ok(millis) = text.parse::<i64>() {
+        return Some(millis);
+    }
+    let parsed =
+        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
+    i64::try_from(parsed.unix_timestamp_nanos() / 1_000_000).ok()
+}
+
+#[derive(Deserialize)]
+struct TelemetryQuery {
+    /// Comma-separated capability ids. Default: every capability the caller
+    /// may view on the device.
+    capabilities: Option<String>,
+    from: Option<String>,
+    to: Option<String>,
+    buckets: Option<u32>,
+}
+
+/// `GET /api/v1/devices/{id}/telemetry?capabilities=…&from=…&to=…&buckets=…`
+///
+/// History for one device, downsampled on the server: `[from, to)` is split
+/// into `buckets` equal spans (default 120, at most 500) and each series gets
+/// at most one point per span — the average of the readings in it, with their
+/// minimum, maximum and count. A span with no reading has no point, so a gap
+/// in the data is a gap in the points. `from` / `to` are RFC 3339 or Unix
+/// milliseconds; the default is the last hour.
+///
+/// ```json
+/// { "device": 1, "from": 1797760000000, "to": 1797763600000, "bucket_ms": 30000,
+///   "series": [ { "endpoint": 2, "capability": "0x0402/0x0000", "unit": "°C",
+///                 "fidelity": "reported",
+///                 "points": [ { "t": 1797760015000, "v": 28.5, "min": 28.4, "max": 28.6, "n": 3 } ] } ] }
+/// ```
+///
+/// Only capabilities the caller holds `view` on are returned; the rest are
+/// left out without saying so.
+async fn telemetry(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<i64>,
+    Query(query): Query<TelemetryQuery>,
+) -> Result<Json<Json_>, Reply> {
+    let principal = authenticate(&app, &headers)?;
+    let bad = |message: &str| error(StatusCode::BAD_REQUEST, message);
+    let time = |text: &Option<String>, name: &str| match text {
+        None => Ok(None),
+        Some(text) => parse_time(text)
+            .map(Some)
+            .ok_or_else(|| bad(&format!("`{name}` is not RFC 3339 or Unix milliseconds"))),
+    };
+    let now = now();
+    let window = Window::plan(
+        time(&query.from, "from")?,
+        time(&query.to, "to")?,
+        query.buckets,
+        now,
+    )
+    .map_err(bad)?;
+    let wanted: Option<Vec<CapabilityId>> = match &query.capabilities {
+        None => None,
+        Some(list) => Some(
+            list.split(',')
+                .map(|id| id.trim().parse())
+                .collect::<Result<_, _>>()
+                .map_err(|_| bad("`capabilities` holds something that is not a capability id"))?,
+        ),
+    };
+
+    // Resolve what the caller may read, then let go of the core.
+    let series: Vec<(SeriesId, Json_)> = {
+        let core = app.core.lock().map_err(poisoned)?;
+        let device = core
+            .visible_devices(&principal, now)
+            .into_iter()
+            .find(|device| device.id == DeviceId(id))
+            .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such device"))?;
+        let mut series = Vec::new();
+        for endpoint in &device.endpoints {
+            for capability in &endpoint.capabilities {
+                let schema = &capability.schema;
+                if wanted.as_ref().is_some_and(|ids| !ids.contains(&schema.id)) {
+                    continue;
+                }
+                let target = CapabilityRef {
+                    device: device.id,
+                    endpoint: endpoint.number,
+                    capability: schema.id.clone(),
+                };
+                if core.read(&principal, &target, now).is_err() {
+                    continue;
+                }
+                series.push((
+                    capability.series,
+                    json!({
+                        "endpoint": endpoint.number,
+                        "capability": schema.id,
+                        "unit": schema.unit,
+                        "fidelity": schema.fidelity,
+                    }),
+                ));
+            }
+        }
+        series
+    };
+
+    let history = app
+        .history
+        .as_ref()
+        .ok_or_else(|| error(StatusCode::SERVICE_UNAVAILABLE, "no telemetry storage"))?;
+    let mut read = history(HistoryQuery {
+        device: DeviceId(id),
+        series: series.iter().map(|(id, _)| *id).collect(),
+        from: window.from,
+        to: window.to,
+        buckets: window.buckets,
+    })
+    .await
+    .map_err(|_| {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "telemetry storage is unavailable",
+        )
+    })?;
+
+    let series: Vec<Json_> = series
+        .into_iter()
+        .map(|(id, mut description)| {
+            let buckets = read
+                .iter()
+                .position(|(found, _)| *found == id)
+                .map(|at| read.swap_remove(at).1)
+                .unwrap_or_default();
+            let points: Vec<Json_> = buckets
+                .iter()
+                .map(|bucket| {
+                    json!({
+                        "t": window.midpoint(bucket.index),
+                        "v": bucket.avg,
+                        "min": bucket.min,
+                        "max": bucket.max,
+                        "n": bucket.samples,
+                    })
+                })
+                .collect();
+            description["points"] = Json_::Array(points);
+            description
+        })
+        .collect();
+    Ok(Json(json!({
+        "device": id,
+        "from": window.from,
+        "to": window.to,
+        "bucket_ms": window.bucket_ms(),
+        "series": series,
+    })))
+}
+
+// ---- the web UI ------------------------------------------------------------
+
+/// What the page may load: itself. No inline script, no other origin.
+const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+fn content_type(path: &std::path::Path) -> &'static str {
+    match path.extension().and_then(|extension| extension.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json" | "map" | "webmanifest") => "application/json",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Everything that is not an API route: a file from the web UI's directory,
+/// or `index.html` for a path the client-side router owns.
+async fn web(State(app): State<App>, method: Method, uri: Uri) -> Response {
+    let not_found = || error(StatusCode::NOT_FOUND, "not found").into_response();
+    let path = uri.path();
+    if path == "/api" || path.starts_with("/api/") {
+        return not_found();
+    }
+    let Some(root) = &app.web else {
+        return not_found();
+    };
+    if method != Method::GET && method != Method::HEAD {
+        return error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed").into_response();
+    }
+    // Only plain names below the root: no `..`, no encoded anything, no
+    // dotfiles. The build's file names never need more.
+    let relative = std::path::Path::new(path.trim_start_matches('/'));
+    let plain = !path.contains(['%', '\\'])
+        && relative.components().all(|part| {
+            matches!(part, Component::Normal(name) if !name.to_string_lossy().starts_with('.'))
+        });
+    if !plain {
+        return not_found();
+    }
+
+    let mut file = root.join(relative);
+    let is_file = tokio::fs::metadata(&file)
+        .await
+        .is_ok_and(|found| found.is_file());
+    if !is_file {
+        // A missing asset is missing; anything else is a page of the app.
+        if relative.extension().is_some() {
+            return not_found();
+        }
+        file = root.join("index.html");
+    }
+    let Ok(bytes) = tokio::fs::read(&file).await else {
+        return not_found();
+    };
+    let is_page = file
+        .extension()
+        .is_some_and(|extension| extension == "html");
+    // Built assets have their hash in the name; the page must be re-checked.
+    let cache = if relative.starts_with("assets") && !is_page {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let mut response = (
+        [
+            (header::CONTENT_TYPE, content_type(&file)),
+            (header::CACHE_CONTROL, cache),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        bytes,
+    )
+        .into_response();
+    if is_page {
+        response.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        );
+    }
+    response
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -452,6 +798,8 @@ mod tests {
             core,
             tokens: Arc::new(tokens),
             dispatch: Some(dispatch),
+            history: None,
+            web: None,
         }
     }
 
@@ -619,5 +967,250 @@ mod tests {
         assert_eq!(status, StatusCode::NOT_FOUND);
         let (status, _) = call(&app, "GET", "/api/v1/devices/9", Some("owner-token"), None).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn a_telemetry_window_defaults_to_the_last_hour_in_120_buckets() {
+        let window = Window::plan(None, None, None, 10_000_000).unwrap();
+        assert_eq!(window.to, 10_000_000);
+        assert_eq!(window.from, 10_000_000 - 3_600_000);
+        assert_eq!(window.buckets, 120);
+        assert!((window.bucket_ms() - 30_000.0).abs() < f64::EPSILON);
+        // Points sit in the middle of their bucket.
+        assert_eq!(window.midpoint(0), window.from + 15_000);
+        assert_eq!(window.midpoint(119), window.to - 15_000);
+    }
+
+    #[test]
+    fn a_telemetry_window_is_bounded() {
+        let plan = |from, to, buckets| Window::plan(Some(from), Some(to), buckets, 0);
+        // At most 500 points per series, at least one.
+        assert_eq!(plan(0, 86_400_000, Some(100_000)).unwrap().buckets, 500);
+        assert_eq!(plan(0, 86_400_000, Some(0)).unwrap().buckets, 1);
+        // No bucket under a second: 30 s gives at most 30 buckets.
+        assert_eq!(plan(0, 30_000, Some(120)).unwrap().buckets, 30);
+        assert_eq!(plan(0, 10, None).unwrap().buckets, 1);
+        // Backwards, empty and absurd ranges are refused.
+        assert!(plan(5, 5, None).is_err());
+        assert!(plan(6, 5, None).is_err());
+        assert!(plan(0, MAX_SPAN_MS + 1, None).is_err());
+        assert!(plan(0, MAX_SPAN_MS, None).is_ok());
+    }
+
+    #[test]
+    fn times_are_rfc_3339_or_unix_milliseconds() {
+        assert_eq!(parse_time("1797760580803"), Some(1_797_760_580_803));
+        assert_eq!(parse_time("1970-01-01T00:00:01.5Z"), Some(1_500));
+        assert_eq!(parse_time("1970-01-01T08:00:00+08:00"), Some(0));
+        assert_eq!(parse_time("yesterday"), None);
+    }
+
+    /// A history that answers every series it is asked for with two buckets,
+    /// and records what it was asked.
+    fn with_history(app: App) -> (App, Arc<Mutex<Vec<HistoryQuery>>>) {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let log = asked.clone();
+        let history: History = Arc::new(move |query: HistoryQuery| {
+            log.lock().unwrap().push(query.clone());
+            Box::pin(async move {
+                let bucket = |index, avg| HistoryBucket {
+                    index,
+                    samples: 3,
+                    avg,
+                    min: avg - 0.1,
+                    max: avg + 0.1,
+                };
+                Ok(query
+                    .series
+                    .iter()
+                    .map(|series| (*series, vec![bucket(0, 28.5), bucket(3, 29.0)]))
+                    .collect())
+            })
+        });
+        (
+            App {
+                history: Some(history),
+                ..app
+            },
+            asked,
+        )
+    }
+
+    #[tokio::test]
+    async fn telemetry_is_bucketed_and_placed_in_time() {
+        let (app, asked) = with_history(app());
+        let path =
+            "/api/v1/devices/1/telemetry?capabilities=0x0402/0x0000&from=0&to=40000&buckets=4";
+        let (status, body) = call(&app, "GET", path, Some("owner-token"), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["bucket_ms"], 10_000.0);
+        let series = body["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0]["capability"], "0x0402/0x0000");
+        assert_eq!(series[0]["unit"], "°C");
+        assert_eq!(series[0]["fidelity"], "reported");
+        // Buckets 0 and 3 of four 10 s buckets; the two between have no point.
+        assert_eq!(
+            series[0]["points"],
+            json!([
+                { "t": 5_000, "v": 28.5, "min": 28.4, "max": 28.6, "n": 3 },
+                { "t": 35_000, "v": 29.0, "min": 28.9, "max": 29.1, "n": 3 },
+            ])
+        );
+        let asked = asked.lock().unwrap();
+        assert_eq!(
+            (asked[0].from, asked[0].to, asked[0].buckets),
+            (0, 40_000, 4)
+        );
+        assert_eq!(asked[0].series.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn telemetry_only_covers_what_the_caller_may_view() {
+        let (app, asked) = with_history(app());
+        // The agent asks for both; it holds `view` on the temperature only.
+        let path = "/api/v1/devices/1/telemetry?capabilities=0x0201/0x0011,0x0402/0x0000";
+        let (status, body) = call(&app, "GET", path, Some("agent-token"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let series = body["series"].as_array().unwrap();
+        assert_eq!(series.len(), 1);
+        assert_eq!(series[0]["capability"], "0x0402/0x0000");
+        assert_eq!(asked.lock().unwrap()[0].series.len(), 1);
+
+        // With no list, the owner gets every capability of the device.
+        let path = "/api/v1/devices/1/telemetry";
+        let (_, body) = call(&app, "GET", path, Some("owner-token"), None).await;
+        assert_eq!(body["series"].as_array().unwrap().len(), 2);
+
+        let (status, _) = call(&app, "GET", path, Some("stranger-token"), None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, _) = call(&app, "GET", path, None, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_telemetry_query_that_makes_no_sense_is_refused() {
+        let (app, _) = with_history(app());
+        for query in ["from=soon", "from=5&to=5", "capabilities=thermostat"] {
+            let path = format!("/api/v1/devices/1/telemetry?{query}");
+            let (status, _) = call(&app, "GET", &path, Some("owner-token"), None).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+        }
+        // No storage behind the API: say so.
+        let path = "/api/v1/devices/1/telemetry";
+        let (status, _) = call(&super::tests::app(), "GET", path, Some("owner-token"), None).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// A built web UI in a scratch directory, with a file next to it that
+    /// must never be served.
+    fn with_web(app: App, name: &str) -> App {
+        let scratch =
+            std::env::temp_dir().join(format!("penatia-web-{name}-{}", std::process::id()));
+        let root = scratch.join("dist");
+        std::fs::create_dir_all(root.join("assets")).unwrap();
+        std::fs::write(
+            root.join("index.html"),
+            "<!doctype html><title>Penatia</title>",
+        )
+        .unwrap();
+        std::fs::write(root.join("assets/app-1a2b.js"), "console.log(1)").unwrap();
+        std::fs::write(root.join(".secret"), "hidden").unwrap();
+        std::fs::write(scratch.join("outside.txt"), "outside").unwrap();
+        App {
+            web: Some(root),
+            ..app
+        }
+    }
+
+    async fn fetch(app: &App, path: &str) -> (StatusCode, HeaderMap, String) {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        let response = router(app.clone()).oneshot(request).await.unwrap();
+        let (status, headers) = (response.status(), response.headers().clone());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_web_ui_is_served_with_no_token_and_no_secret_in_it() {
+        let app = with_web(app(), "serve");
+        let (status, headers, body) = fetch(&app, "/").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers[header::CONTENT_TYPE], "text/html; charset=utf-8");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
+        assert!(
+            headers[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("default-src 'self'")
+        );
+        assert!(body.contains("<title>Penatia</title>"));
+        assert!(!body.contains("owner-token"));
+
+        let (status, headers, body) = fetch(&app, "/assets/app-1a2b.js").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers[header::CONTENT_TYPE],
+            "text/javascript; charset=utf-8"
+        );
+        assert!(
+            headers[header::CACHE_CONTROL]
+                .to_str()
+                .unwrap()
+                .contains("immutable")
+        );
+        assert_eq!(body, "console.log(1)");
+
+        // A client-side route is the page; a missing asset is missing.
+        let (status, _, body) = fetch(&app, "/devices/1").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("<title>Penatia</title>"));
+        assert_eq!(
+            fetch(&app, "/assets/gone.js").await.0,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[tokio::test]
+    async fn the_web_ui_serves_nothing_outside_its_directory() {
+        let app = with_web(app(), "confine");
+        for path in [
+            "/../outside.txt",
+            "/assets/../../outside.txt",
+            "/%2e%2e/outside.txt",
+            "/..%2foutside.txt",
+            "/.secret",
+            "//etc/passwd",
+        ] {
+            let (status, _, body) = fetch(&app, path).await;
+            assert!(
+                !body.contains("outside") && !body.contains("hidden"),
+                "{path}"
+            );
+            assert_ne!(
+                (status, body.contains("root:")),
+                (StatusCode::OK, true),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            fetch(&app, "/../outside.txt").await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(fetch(&app, "/.secret").await.0, StatusCode::NOT_FOUND);
+
+        // Unknown API paths are not the page, and without a directory there
+        // is no page at all.
+        let (status, _, body) = fetch(&app, "/api/v1/nope").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(body.contains("error"));
+        assert_eq!(
+            fetch(&super::tests::app(), "/").await.0,
+            StatusCode::NOT_FOUND
+        );
     }
 }

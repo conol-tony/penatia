@@ -1,0 +1,152 @@
+// The gateway's HTTP API, as the web UI uses it. Same origin, bearer token.
+
+export type Scalar = boolean | number | string | null;
+
+export interface Capability {
+  id: string;
+  type: "bool" | "int" | "float" | "text";
+  unit: string | null;
+  min: number | null;
+  max: number | null;
+  writable: boolean;
+  /** `reported`: the device said so. `assumed`: the last command sent. */
+  fidelity: "reported" | "assumed";
+  value: Scalar;
+  reported_at: number | null;
+  pending: boolean;
+}
+
+export interface Endpoint {
+  number: number;
+  label: string;
+  capabilities: Capability[];
+}
+
+export interface Device {
+  id: number;
+  name: string;
+  model: string | null;
+  lifecycle: string;
+  availability: "unknown" | "available" | "unavailable";
+  endpoints: Endpoint[];
+}
+
+export interface Point {
+  /** Middle of the bucket, Unix milliseconds. */
+  t: number;
+  /** Average of the readings in the bucket. */
+  v: number;
+  min: number;
+  max: number;
+  n: number;
+}
+
+export interface Series {
+  endpoint: number;
+  capability: string;
+  unit: string | null;
+  points: Point[];
+}
+
+export interface Telemetry {
+  from: number;
+  to: number;
+  bucket_ms: number;
+  series: Series[];
+}
+
+export interface AuditRecord {
+  seq: number;
+  at: number;
+  kind:
+    | "action_requested"
+    | "action_denied"
+    | "action_rejected"
+    | "action_expired"
+    | "action_succeeded"
+    | "action_failed";
+  /** The `action_requested` record this one completes. */
+  command: number | null;
+  detail: string;
+  target: { device: number; endpoint: number; capability: string };
+}
+
+export interface CommandResult {
+  command: number;
+  status: "succeeded" | "failed" | "pending";
+  failure: string | null;
+}
+
+/** `status` 0: the gateway could not be reached at all. */
+export class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+async function request<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      ...init,
+      headers: { ...init.headers, Authorization: `Bearer ${token}` },
+      signal: init.signal ?? AbortSignal.timeout(35_000),
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    throw new ApiError(0, "The gateway cannot be reached.");
+  }
+  let body: unknown = null;
+  try {
+    body = await response.json();
+  } catch {
+    // An empty or non-JSON body: the status says enough.
+  }
+  // A command that failed at the device answers 502 with a full result.
+  if (response.ok || (body !== null && typeof body === "object" && "status" in body)) {
+    return body as T;
+  }
+  const message =
+    body !== null && typeof body === "object" && "error" in body
+      ? String((body as { error: unknown }).error)
+      : `HTTP ${response.status}`;
+  throw new ApiError(response.status, message);
+}
+
+export const api = {
+  devices: (token: string, signal?: AbortSignal) =>
+    request<{ devices: Device[] }>(token, "/api/v1/devices", { signal }).then((r) => r.devices),
+
+  telemetry: (
+    token: string,
+    device: number,
+    capabilities: string[],
+    from: number,
+    to: number,
+    buckets: number,
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({
+      capabilities: capabilities.join(","),
+      from: String(from),
+      to: String(to),
+      buckets: String(buckets),
+    });
+    return request<Telemetry>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal });
+  },
+
+  audit: (token: string, signal?: AbortSignal) =>
+    request<{ audit: AuditRecord[] }>(token, "/api/v1/audit?limit=40", { signal }).then(
+      (r) => r.audit,
+    ),
+
+  set: (token: string, device: number, endpoint: number, capability: string, value: Scalar) =>
+    request<CommandResult>(token, "/api/v1/commands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ device, endpoint, capability, value, wait_ms: 8000 }),
+    }),
+};

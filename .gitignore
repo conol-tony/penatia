@@ -2,3 +2,5 @@
 *.wasm
 *.cwasm
 .env
+/web/node_modules
+/web/dist
