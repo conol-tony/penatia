@@ -18,6 +18,9 @@
 //! | 2 room sensor | temperature, °C | `0x0402/0x0000` Temperature Measurement · MeasuredValue | `ac json` → `tempC` |
 //! | 2 | humidity, % | `0x0405/0x0000` Relative Humidity Measurement · MeasuredValue | `ac json` → `rh` |
 //! | 2 | pressure, hPa | `0x0403/0x0000` Pressure Measurement · MeasuredValue | `ac json` → `hPa` |
+//! | 2 | battery estimate, % | `x.daikin.battery-percent` | `batteryPercent` |
+//! | 2 | battery voltage, mV | `x.daikin.battery-mv` | `vbatMv` |
+//! | 2 | charger state | `x.daikin.charge-state` | `chargeState` |
 //!
 //! Endpoint 1 is **assumed** state: infrared is one-way, the air conditioner
 //! never answers, and `ac json` returns what the remote last set — not what
@@ -47,6 +50,9 @@ pub const ROCK_SETTING: Cap = matter(0x0202, 0x0008);
 pub const TEMPERATURE: Cap = matter(0x0402, 0x0000);
 pub const PRESSURE: Cap = matter(0x0403, 0x0000);
 pub const HUMIDITY: Cap = matter(0x0405, 0x0000);
+pub const BATTERY_PERCENT: Cap = Cap::Extension("x.daikin.battery-percent");
+pub const BATTERY_MV: Cap = Cap::Extension("x.daikin.battery-mv");
+pub const CHARGE_STATE: Cap = Cap::Extension("x.daikin.charge-state");
 pub const FAN_QUIET: Cap = Cap::Extension("x.daikin.fan-quiet");
 pub const POWERFUL: Cap = Cap::Extension("x.daikin.powerful");
 pub const ECONO: Cap = Cap::Extension("x.daikin.econo");
@@ -96,6 +102,7 @@ pub enum Val {
     Bool(bool),
     Int(i64),
     Num(f64),
+    Text(String),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +110,7 @@ pub enum Kind {
     Bool,
     Int,
     Num,
+    Text,
 }
 
 /// One declared capability.
@@ -168,12 +176,23 @@ pub fn air_conditioner() -> Vec<Decl> {
     decls
 }
 
-/// Endpoint 2: the BME280 on the SF32 keyboard board. Ranges are the sensor's.
+/// Endpoint 2 reports BME280 readings and the SF32 remote battery.
 pub fn room_sensor() -> Vec<Decl> {
     vec![
         measurement(TEMPERATURE, "°C", (-40.0, 85.0)),
         measurement(HUMIDITY, "%", (0.0, 100.0)),
         measurement(PRESSURE, "hPa", (300.0, 1100.0)),
+        measurement(BATTERY_PERCENT, "%", (0.0, 100.0)),
+        measurement(BATTERY_MV, "mV", (0.0, 5000.0)),
+        Decl {
+            cap: CHARGE_STATE,
+            kind: Kind::Text,
+            writable: false,
+            nullable: true,
+            unit: None,
+            range: None,
+            reported: true,
+        },
     ]
 }
 
@@ -189,7 +208,7 @@ pub fn command_lines(cap: Cap, value: &Val) -> Result<Vec<String>, String> {
                 Val::Num(n) => *n,
                 #[allow(clippy::cast_precision_loss)]
                 Val::Int(i) => *i as f64,
-                Val::Null | Val::Bool(_) => f64::NAN,
+                Val::Null | Val::Bool(_) | Val::Text(_) => f64::NAN,
             };
             let halves = celsius * 2.0;
             if !(18.0..=32.0).contains(&celsius) || halves.fract() != 0.0 {
@@ -287,6 +306,19 @@ pub fn observations(status: &Status, with_sensor: bool) -> Vec<(u16, Cap, Val)> 
         out.push((SENSOR_ENDPOINT, TEMPERATURE, reading(status.temp_c)));
         out.push((SENSOR_ENDPOINT, HUMIDITY, reading(status.rh)));
         out.push((SENSOR_ENDPOINT, PRESSURE, reading(status.hpa)));
+        let percent = status.battery_percent.filter(|p| *p <= 100);
+        let voltage = status.vbat_mv.filter(|mv| (0..=5000).contains(mv));
+        out.push((
+            SENSOR_ENDPOINT,
+            BATTERY_PERCENT,
+            reading(percent.map(f64::from)),
+        ));
+        out.push((SENSOR_ENDPOINT, BATTERY_MV, reading(voltage.map(f64::from))));
+        out.push((
+            SENSOR_ENDPOINT,
+            CHARGE_STATE,
+            status.charge_state.clone().map_or(Val::Null, Val::Text),
+        ));
     }
     out
 }
@@ -370,12 +402,30 @@ mod tests {
         assert_eq!(get(2, TEMPERATURE), Some(Val::Num(24.6)));
         assert_eq!(get(2, HUMIDITY), Some(Val::Num(55.2)));
         assert_eq!(get(2, PRESSURE), Some(Val::Num(1008.3)));
+        assert_eq!(get(2, BATTERY_PERCENT), Some(Val::Num(81.0)));
+        assert_eq!(get(2, BATTERY_MV), Some(Val::Num(4012.0)));
+        assert_eq!(get(2, CHARGE_STATE), Some(Val::Text("charging".into())));
 
         assert!(
             observations(&status, false)
                 .iter()
                 .all(|(endpoint, ..)| *endpoint == 1)
         );
+    }
+
+    #[test]
+    fn missing_battery_readings_do_not_turn_into_zeroes() {
+        let json = crate::protocol::tests::SF32_JSON.replace(
+            r#""vbatMv":4012,"batteryPercent":81,"chargeState":"charging","#,
+            r#""vbatMv":-1,"#,
+        );
+        let Some(Reply::Status(status)) = parse_line(&json) else {
+            panic!()
+        };
+        let readings = observations(&status, true);
+        for cap in [BATTERY_MV, BATTERY_PERCENT, CHARGE_STATE] {
+            assert!(readings.contains(&(SENSOR_ENDPOINT, cap, Val::Null)));
+        }
     }
 
     #[test]

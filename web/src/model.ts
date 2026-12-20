@@ -13,6 +13,9 @@ export const CAP = {
   temperature: "0x0402/0x0000",
   pressure: "0x0403/0x0000",
   humidity: "0x0405/0x0000",
+  batteryPercent: "x.daikin.battery-percent",
+  batteryMv: "x.daikin.battery-mv",
+  chargeState: "x.daikin.charge-state",
 } as const;
 
 export const MODES = [

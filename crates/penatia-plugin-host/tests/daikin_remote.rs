@@ -21,7 +21,7 @@ const OWNER: Principal = Principal::User(1);
 const SETPOINT: CapabilityId = CapabilityId::matter(0x0201, 0x0011);
 const ROOM_TEMPERATURE: CapabilityId = CapabilityId::matter(0x0402, 0x0000);
 
-const STATUS: &str = r#"{"power":true,"mode":"COOL","temp":24.5,"fan":"AUTO","swingV":true,"swingH":false,"powerful":false,"econo":false,"quiet":false,"sensor":false,"comfort":false,"onTimer":null,"offTimer":null,"clock":"13:45","day":6,"autosend":true,"sends":12,"irPower":"ok","vbatMv":4012,"charger":"charging","tempC":24.6,"rh":55.2,"hPa":1008.3,"envStatus":"ok","envAgeS":3}"#;
+const STATUS: &str = r#"{"power":true,"mode":"COOL","temp":24.5,"fan":"AUTO","swingV":true,"swingH":false,"powerful":false,"econo":false,"quiet":false,"sensor":false,"comfort":false,"onTimer":null,"offTimer":null,"clock":"13:45","day":6,"autosend":true,"sends":12,"irPower":"ok","vbatMv":4012,"batteryPercent":81,"chargeState":"charging","charger":"charging","tempC":24.6,"rh":55.2,"hPa":1008.3,"envStatus":"ok","envAgeS":3}"#;
 
 fn settings(port: &str) -> Vec<(String, String)> {
     vec![("port".to_owned(), port.to_owned())]
@@ -120,6 +120,21 @@ fn declares_observes_and_executes_a_set_over_serial() {
     let room_state = core.read(&OWNER, &room, 1_000).unwrap();
     assert_eq!(room_state.effective(), Some(&Value::Float(24.6)));
     assert_eq!(room_state.fidelity, Fidelity::Reported);
+
+    for (name, expected) in [
+        ("battery-percent", Value::Float(81.0)),
+        ("battery-mv", Value::Float(4012.0)),
+        ("charge-state", Value::Text("charging".into())),
+    ] {
+        let battery = CapabilityRef {
+            device,
+            endpoint: 2,
+            capability: CapabilityId::Extension(format!("x.daikin.{name}")),
+        };
+        let state = core.read(&OWNER, &battery, 1_000).unwrap();
+        assert_eq!(state.effective(), Some(&expected));
+        assert_eq!(state.fidelity, Fidelity::Reported);
+    }
 
     // A set: grant → audit → ticket → plugin.
     let ticket = core

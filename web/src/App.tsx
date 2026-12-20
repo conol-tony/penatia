@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { Battery } from "./Battery";
 import { AcPanel, AcSkeleton } from "./AcPanel";
 import { Activity } from "./Activity";
 import { ApiError, api } from "./api";
@@ -101,6 +102,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           )}
         </div>
         <div className="top-right">
+          <Battery sensor={home?.sensor} live={link === "live"} />
           <span className={`link-state link-${link}`} role="status">
             <span className="link-dot" aria-hidden="true" />
             {LINK_LABEL[link]}
@@ -120,8 +122,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       )}
       {link === "silent" && (
         <p className="notice banner" role="status">
-          The remote is not answering the gateway. Check that the board is plugged in and the serial bridge is
-          running. Values below are the last ones known.
+          The remote is not answering the gateway. Check the board’s power and WiFi connection. Values below are the last ones known.
         </p>
       )}
 

@@ -50,6 +50,13 @@ pub struct Status {
     pub rh: Option<f64>,
     #[serde(rename = "hPa", default)]
     pub hpa: Option<f64>,
+    /// Battery readings are optional on earlier SF32 firmware.
+    #[serde(rename = "vbatMv", default)]
+    pub vbat_mv: Option<i32>,
+    #[serde(rename = "batteryPercent", default)]
+    pub battery_percent: Option<u8>,
+    #[serde(rename = "chargeState", default)]
+    pub charge_state: Option<String>,
 }
 
 /// A line that means something.
@@ -134,7 +141,7 @@ pub(crate) mod tests {
     use super::*;
 
     /// `ac json` on the SF32 build, as `ac_ctrl_json()` formats it.
-    pub(crate) const SF32_JSON: &str = r#"{"power":true,"mode":"COOL","temp":24.5,"fan":"AUTO","swingV":true,"swingH":false,"powerful":false,"econo":false,"quiet":false,"sensor":false,"comfort":false,"onTimer":null,"offTimer":null,"clock":"13:45","day":6,"autosend":true,"sends":12,"irPower":"ok","vbatMv":4012,"charger":"charging","tempC":24.6,"rh":55.2,"hPa":1008.3,"envStatus":"ok","envAgeS":3}"#;
+    pub(crate) const SF32_JSON: &str = r#"{"power":true,"mode":"COOL","temp":24.5,"fan":"AUTO","swingV":true,"swingH":false,"powerful":false,"econo":false,"quiet":false,"sensor":false,"comfort":false,"onTimer":null,"offTimer":null,"clock":"13:45","day":6,"autosend":true,"sends":12,"irPower":"ok","vbatMv":4012,"batteryPercent":81,"chargeState":"charging","charger":"charging","tempC":24.6,"rh":55.2,"hPa":1008.3,"envStatus":"ok","envAgeS":3}"#;
 
     #[test]
     fn parses_the_sf32_status_object() {

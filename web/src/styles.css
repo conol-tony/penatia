@@ -227,6 +227,26 @@ output {
 
 /* ---- link state --------------------------------------------------------- */
 
+.battery {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+
+.battery svg {
+  color: var(--humidity);
+}
+
+.battery-low svg, .battery-low {
+  color: var(--danger);
+}
+
+.battery-stale svg, .battery-stale {
+  color: var(--muted);
+}
+
 .link-state {
   display: inline-flex;
   align-items: center;

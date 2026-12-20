@@ -59,6 +59,7 @@ fn value(val: Val) -> Value {
         Val::Bool(b) => Value::Boolean(b),
         Val::Int(i) => Value::Integer(i),
         Val::Num(n) => Value::Number(n),
+        Val::Text(s) => Value::Text(s),
     }
 }
 
@@ -84,6 +85,7 @@ fn declare(decl: Decl) -> CapabilityDecl {
             Kind::Bool => ValueType::Boolean,
             Kind::Int => ValueType::Integer,
             Kind::Num => ValueType::Number,
+            Kind::Text => ValueType::Text,
         },
         access,
         unit: decl.unit.map(str::to_owned),

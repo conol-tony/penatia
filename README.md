@@ -175,10 +175,13 @@ One database `penatia`, two schemas, two roles (DR-0009). See
 
 [`conol-tony/daikin-remote`](https://github.com/conol-tony/daikin-remote) is
 firmware for a LilyGo T-Display that emulates the Daikin ARC466A41 infrared
-remote. It has no network API, only a serial console, so the plugin reaches it
-through `host.serial`. (The board has WiFi hardware, but the firmware
-implements no network interface; a network transport is a future direction,
-not part of this skeleton.) The capability map is in
+remote. The SF32 serves the same commands over USB serial and WiFi TCP.
+Penatia polls `ac json` over `host.serial`. Endpoint 2 reports the BME280
+readings and three read-only battery capabilities. The numeric
+`x.daikin.battery-percent` (estimated from voltage) and `x.daikin.battery-mv`
+also have telemetry history. The text attribute `x.daikin.charge-state`
+drives the dashboard charging indicator independently of the estimate.
+Older firmware can omit these readings. The capability map is in
 [`plugins/daikin-remote/src/model.rs`](plugins/daikin-remote/src/model.rs) and
 in `docs/SKELETON.md`.
 
