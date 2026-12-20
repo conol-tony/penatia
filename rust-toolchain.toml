@@ -1,0 +1,5 @@
+[toolchain]
+channel = "stable"
+components = ["rustfmt", "clippy"]
+# Plugins are Wasm components built from core modules with no WASI imports.
+targets = ["wasm32-unknown-unknown"]

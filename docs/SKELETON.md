@@ -1,0 +1,153 @@
+# The v0.1 skeleton
+
+What is in this repository, which design decisions it applies, and what is
+deliberately not there yet. "Stubbed" below always means: the boundary exists
+and is typed, the thing behind it does not.
+
+## Decisions applied
+
+| Decision | Where it shows |
+|----------|----------------|
+| DR-0010 minimal core | `penatia-core` has no transport, no async runtime, no database client and names no vendor or protocol. HTTP is a separate crate that only calls `Core`. The Daikin knowledge lives entirely in `plugins/daikin-remote`. |
+| DR-0009 one database, two schemas | `migrations/`: database `penatia`, schemas `app` / `telemetry`, roles `penatia_app` / `penatia_telemetry` with role-level `statement_timeout` and `synchronous_commit = off` on telemetry. Raw telemetry is partitioned by day. |
+| DR-0011 no Wasmtime pin, signed `.wasm`, JIT | `wasmtime = "51"` (a plain requirement; Dependabot moves it), Cranelift enabled. The host only compiles `.wasm` components (`PluginRuntime::compile`); nothing deserializes precompiled code, and the manifest refuses any file that is not `*.wasm`. Ed25519 signature + SHA-256 are checked by `artifact::verify`. |
+| DR-0002 Wasmtime, Component Model | `penatia-plugin-host`: `bindgen!` from `wit/plugin.wit`, `default-features = false`, epoch interruption with a ticker thread, per-store `StoreLimits`, no pooling allocator. |
+| RFC 0003 plugin contract | `wit/plugin.wit`: exports `init` / `on-event` / `on-command` / `teardown`; imports `net`, `serial`, `timer`, `kv`, `secrets`, `emit`, `stream`, `clock`, `log`. No WASI: plugins are built for `wasm32-unknown-unknown`, so they cannot import anything else. |
+| RFC 0003 §4 failure rules | Deadline per call (manifest, capped at 1 s); a trapped instance is never reused; a trap means no effect; `emit` never blocks (`CoalescingQueue` coalesces per series and counts drops); the audit row is written before the command exists. |
+| RFC 0001 / DR-0007 vocabulary | `CapabilityId` is a Matter cluster + attribute or `x.<vendor>.<name>`. The telemetry key is the capability *instance*, so one cluster on two endpoints is two series. |
+| DR-0003 deployment | `deploy/Dockerfile` is Debian slim with the binary as PID 1; the release workflow builds for `aarch64-unknown-linux-gnu` (glibc). |
+| DR-0004 MIT | `LICENSE`; dependency licences are not checked automatically yet. |
+
+## What runs and is tested
+
+* **Core** (38 tests): capability ids, lifecycle, registry, state machine
+  (reported / desired / optimistic, assumed vs reported fidelity,
+  availability), ingest validation, the coalescing queue, day-partition
+  planning, the event bus, grant evaluation, audit ordering (including "no
+  audit, no action").
+* **Plugin host** (6 unit + 11 integration tests): manifest parsing, install
+  checks, and — against real Wasm components in Wasmtime — an endless loop cut
+  off at the deadline, unbounded allocation hitting the store limit, a port
+  outside the manifest denied at call time, `kv` granted and denied, a trap
+  discarding effects, one plugin failing without touching another.
+* **daikin-remote plugin** (24 native tests + 4 end-to-end): see below.
+* **HTTP app** (4 tests): token required, grants filter what a caller sees.
+* **Migrations**: applied to PostgreSQL 17 with `migrations/smoke_test.sql`
+  (CI does the same).
+
+## The daikin-remote plugin
+
+The board is the remote, not the air conditioner. Infrared is one-way, so
+everything about the air conditioner is **assumed** state: what the remote last
+sent. Someone picking up the original remote makes it wrong, and nothing can
+detect that. Only the BME280 readings are **reported**.
+
+One device, two endpoints:
+
+| Endpoint | Capability | Matter id | Console command (set) | State from `ac json` | Fidelity |
+|----------|------------|-----------|-----------------------|----------------------|----------|
+| 1 Air conditioner (`0x0072`) | power | `0x0006/0x0000` On/Off · OnOff | `ac on` / `ac off` | `power` | assumed |
+| 1 | cooling set-point °C, 18.0–32.0 step 0.5 | `0x0201/0x0011` Thermostat · OccupiedCoolingSetpoint | `ac temp 24.5` | `temp` | assumed |
+| 1 | mode: 3 Cool, 7 FanOnly, 8 Dry | `0x0201/0x001C` Thermostat · SystemMode | `ac mode cool\|fan\|dry` | `mode` | assumed |
+| 1 | fan mode: 1 Low, 2 Medium, 3 High, 5 Auto | `0x0202/0x0000` Fan Control · FanMode | `ac fan 1\|3\|5\|auto` | `fan` | assumed |
+| 1 | fan speed 1–5, null on auto/quiet | `0x0202/0x0006` Fan Control · SpeedSetting | `ac fan <1–5>` | `fan` | assumed |
+| 1 | swing bits: 1 left-right, 2 up-down | `0x0202/0x0008` Fan Control · RockSetting | `ac swing h on\|off` then `ac swing v on\|off` | `swingH`, `swingV` | assumed |
+| 1 | quiet fan | `x.daikin.fan-quiet` | `ac fan quiet` / `ac fan auto` | `fan` | assumed |
+| 1 | Powerful | `x.daikin.powerful` | `ac powerful on\|off` | `powerful` | assumed |
+| 1 | Econo | `x.daikin.econo` | `ac econo on\|off` | `econo` | assumed |
+| 1 | outdoor-unit quiet | `x.daikin.outdoor-quiet` | `ac quiet on\|off` | `quiet` | assumed |
+| 1 | Intelligent Eye | `x.daikin.intelligent-eye` | `ac sensor on\|off` | `sensor` | assumed |
+| 1 | Comfort airflow | `x.daikin.comfort-airflow` | `ac comfort on\|off` | `comfort` | assumed |
+| 2 Room sensor (`0x0302`) | temperature °C | `0x0402/0x0000` Temperature Measurement | — | `tempC` | reported |
+| 2 | humidity % | `0x0405/0x0000` Relative Humidity Measurement | — | `rh` | reported |
+| 2 | pressure hPa | `0x0403/0x0000` Pressure Measurement | — | `hPa` | reported |
+
+How it talks to the board:
+
+* **Port** — `init` opens the port named in the `port` setting, which must be
+  listed in the manifest. `board = sf32` (default) is 1 000 000 baud with the
+  room sensor; `board = esp32` is 115 200 baud and declares endpoint 1 only.
+* **State** — `ac json` on a repeating timer (10 s by default) and right after
+  every command. The shell's echo, prompt and log lines are skipped.
+* **Set** — stop-and-wait, one line outstanding at a time: the change line,
+  wait for `OK`, then `ac send`, wait for `OK sent`. The command succeeds only
+  then. `ERR …` fails it and nothing is sent; `WARN sent, IR LED power not ok`
+  fails it too, because nothing reached the unit. `ac send` clears the
+  firmware's pending auto-send, so the frame goes out once.
+* **Failure** — a watchdog timer (3 s) fails the command in flight and marks
+  the device unavailable; the next answer brings it back. A command that waits
+  in the queue past its TTL is never sent.
+
+Judgement calls in the mapping, open to change:
+
+* SystemMode reports the mode regardless of power; power is On/Off only.
+  SystemMode `0` (Off) is refused rather than mapped to `ac off`.
+* FanMode is lossy by nature (Low/Medium/High for five speeds, quiet reported
+  as Low); SpeedSetting carries the exact speed.
+* The BME280 is on endpoint 2 as its own sensor, not as the thermostat's
+  LocalTemperature: it measures the remote's board, not the air conditioner.
+
+Not mapped: timers, clock, `ac raw` / `ac sendraw`, `ac env offset`, auto-send,
+battery voltage and IR power state, and the heat-pump build's `auto` / `heat`
+modes (a mode the map does not know is left out, not guessed).
+
+Not verified: the plugin has only met a scripted console built from the
+firmware's source. It has not been run against a physical board.
+
+## Deliberately stubbed
+
+**Nothing drives a plugin in the running binary.** `PluginInstance` is the
+synchronous body of the actor: load, instantiate, call. The loop around it —
+a thread per instance, the event queue with a priority lane for commands,
+arming and firing timers, reading serial ports, restart with backoff, disable
+after N failures — is not written. The end-to-end test plays that loop by hand.
+
+* **`host.serial` has no real backend.** `NoSerial` returns `unsupported`; tests
+  use a recording port. A termios backend has to be written on `rustix` or
+  `nix`: the usual serial crate is, as far as I know, MPL-2.0, which the
+  licence constraint excludes — check before choosing.
+* **`host.net` and `host.stream`** check permissions and then return
+  `unsupported`. **`host.kv`** is in memory; **`host.secrets`** is a map.
+* **No database client.** `Core` is in memory. The registry, grants, audit and
+  kv have their tables in `migrations/` but nothing reads or writes them.
+  `penatia migrations` lists the embedded SQL and does not apply it; there is
+  no version table. Client and migration library are an open design question.
+* **Telemetry is a shell**: samples reach `CoalescingQueue`; there is no COPY
+  writer, no rollup job, no retention job. The scheduler is planning functions
+  only.
+* **HTTP is read-only**: `/health` and `GET /api/v1/devices`. No write route
+  (it needs the actor loop), no TLS, no sessions or local auth (one dev token
+  from `PENATIA_DEV_TOKEN`), no SSE/WebSocket.
+* **Not started**: MCP server, MQTT, web UI, media relay (RFC 0002), relay,
+  the out-of-process plugin tier, users / homes / rooms, events table,
+  `invoke` commands and high-risk confirmation in the core, backup, upgrade.
+* **Install flow**: `artifact::verify` exists and is tested, and `penatia plugin
+  check` uses it, but there is no `plugin install`, no trusted-key store and no
+  signing tool. CI and the release workflow produce unsigned components.
+* **Licence check**: no `cargo-deny` job yet.
+* **Workflows are unrun.** `ci.yml` mirrors commands that pass locally;
+  `release.yml` and `deploy/Dockerfile` have never executed.
+
+## Where the skeleton had to choose
+
+These are not settled by the design notes; each is marked provisional in code.
+
+* **The core contract** (`penatia_core::Core`). DR-0010 defers it to a later
+  RFC. This is the smallest surface the skeleton needs.
+* **State fidelity** (`reported` / `assumed`). RFC 0003 names the need and
+  leaves it open; an IR remote cannot be described honestly without it.
+* **Effects and `host.emit`** both carry observations (the RFC lists both). The
+  host treats them alike: applied only if the call returns.
+* **`on-command` returns `accepted`** and the result follows as a
+  `command-result` effect, because a serial exchange cannot finish inside one
+  200 ms call without blocking.
+* **Handles are plain `u32`**, not WIT resources.
+* **Manifest is TOML**; the RFC sketches YAML.
+* **The signature covers the component only**, not the manifest.
+* **Desired vs a differing report**: the state machine keeps `desired` and does
+  nothing else. Whether the system re-sends or yields to the person who changed
+  the device is not decided.
+* **Telemetry `value` is `double precision`**: booleans and enum codes fit,
+  text does not.
+* **Grants** have no room scope (Room is not a concept yet) and treat every
+  principal alike (how user roles relate to grants is open).

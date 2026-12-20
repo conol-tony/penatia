@@ -1,0 +1,12 @@
+[plugin]
+id = "dev.penatia.test-fixture"
+version = "0.1.0"
+wasm = "test_fixture.wasm"
+
+[permissions]
+serial = ["/dev/ttyFIXTURE"]
+kv = true
+
+[limits]
+memory_mb = 8
+deadline_ms = 100

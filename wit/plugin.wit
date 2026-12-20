@@ -1,0 +1,318 @@
+/// The Penatia plugin contract (RFC 0003, draft v2).
+///
+/// A plugin instance is a single-threaded actor owned by the host. The host
+/// drives it through four calls (`init`, `on-event`, `on-command`,
+/// `teardown`); the plugin reaches the outside world only through the host
+/// imports below, each of which is granted by the manifest and checked at call
+/// time. There is no ambient WASI: no filesystem, no environment, no sockets.
+///
+/// Versioned, not frozen: this is 0.1.0 and will change before 1.0.
+package penatia:plugin@0.1.0;
+
+/// Shared vocabulary: capability identity, values, declarations, events,
+/// commands and effects.
+interface types {
+    /// What went wrong in a host call or a plugin call.
+    enum error-code {
+        /// The manifest does not grant this capability or this target.
+        denied,
+        not-found,
+        /// The host does not implement this yet.
+        unsupported,
+        busy,
+        io,
+        invalid,
+        timeout,
+    }
+
+    record error {
+        code: error-code,
+        message: string,
+    }
+
+    /// A Matter cluster id plus attribute id (RFC 0001, DR-0007).
+    record matter-id {
+        cluster: u32,
+        attribute: u32,
+    }
+
+    /// The type of a capability: a Matter attribute, or a namespaced extension
+    /// `x.<vendor>.<name>` where no Matter cluster exists.
+    variant capability-id {
+        matter(matter-id),
+        extension(string),
+    }
+
+    /// A capability value in human units (°C, %, hPa). Matter's wire units
+    /// (0.01 °C, 0–254 level, mired) never cross this boundary.
+    variant value {
+        null,
+        boolean(bool),
+        integer(s64),
+        number(f64),
+        text(string),
+    }
+
+    enum value-type {
+        boolean,
+        integer,
+        number,
+        text,
+    }
+
+    flags access {
+        readable,
+        writable,
+        reportable,
+        nullable,
+    }
+
+    /// Where a value comes from. PROVISIONAL: RFC 0003 names the need for a
+    /// state fidelity class and leaves it unsettled.
+    enum fidelity {
+        /// The device said so.
+        reported,
+        /// Nothing reports back (IR, open-loop): the value is the last command
+        /// the plugin sent, and may be wrong.
+        assumed,
+    }
+
+    record capability-decl {
+        id: capability-id,
+        value-type: value-type,
+        access: access,
+        unit: option<string>,
+        min: option<f64>,
+        max: option<f64>,
+        fidelity: fidelity,
+    }
+
+    record endpoint-decl {
+        /// Endpoint number, stable within the device.
+        number: u16,
+        /// Matter Device Type id, used as the UI profile.
+        device-type: option<u32>,
+        label: string,
+        capabilities: list<capability-decl>,
+    }
+
+    record device-decl {
+        /// Stable within the plugin instance; the host maps it to a Device.
+        key: string,
+        name: string,
+        vendor: option<string>,
+        model: option<string>,
+        endpoints: list<endpoint-decl>,
+    }
+
+    record plugin-config {
+        /// The installed instance, e.g. `daikin-remote/living-room`.
+        instance: string,
+        /// Owner-supplied settings from the install dialog.
+        settings: list<tuple<string, string>>,
+    }
+
+    record init-result {
+        devices: list<device-decl>,
+    }
+
+    /// One sample of one capability.
+    record observation {
+        device: string,
+        endpoint: u16,
+        capability: capability-id,
+        value: value,
+        /// Unix milliseconds; `none` means "now, by the host clock".
+        at-unix-ms: option<u64>,
+    }
+
+    record bytes-in {
+        handle: u32,
+        data: list<u8>,
+    }
+
+    /// The only way a plugin wakes up.
+    variant event {
+        /// A timer armed with `timer.set` fired.
+        timer(u32),
+        serial-rx(bytes-in),
+        serial-closed(u32),
+        net-rx(bytes-in),
+        net-closed(u32),
+    }
+
+    record invoke {
+        /// Matter command id within the capability's cluster.
+        command: u32,
+        args: list<tuple<string, value>>,
+    }
+
+    variant command-kind {
+        /// Declarative: make the capability hold this value. Never `toggle`.
+        set(value),
+        /// One-shot imperative.
+        invoke(invoke),
+    }
+
+    record command {
+        /// Host-assigned; echoed in the command result.
+        id: u64,
+        device: string,
+        endpoint: u16,
+        capability: capability-id,
+        kind: command-kind,
+        /// Remaining time to live. An expired command is never delivered late.
+        ttl-ms: u32,
+    }
+
+    /// The immediate answer to `on-command`.
+    variant outcome {
+        /// Done within this call.
+        done,
+        /// Sent to the device; a `command-result` effect follows.
+        accepted,
+        rejected(string),
+    }
+
+    record command-result {
+        id: u64,
+        /// `none` is success; `some` carries the failure.
+        failure: option<string>,
+    }
+
+    record availability {
+        device: string,
+        available: bool,
+    }
+
+    /// What a call asks the host to apply. The host validates and applies the
+    /// list after the call returns; a trap before return means no effect.
+    variant effect {
+        observe(observation),
+        command-result(command-result),
+        availability(availability),
+    }
+}
+
+/// `host.net` — TCP/UDP to endpoints named in the manifest. Inbound bytes
+/// arrive as `net-rx` events; the plugin never sees a socket.
+interface net {
+    use types.{error};
+
+    /// `endpoint` is `host:port` and must be listed in the manifest.
+    connect-tcp: func(endpoint: string) -> result<u32, error>;
+    bind-udp: func(endpoint: string) -> result<u32, error>;
+    send: func(handle: u32, data: list<u8>) -> result<u32, error>;
+    send-to: func(handle: u32, endpoint: string, data: list<u8>) -> result<u32, error>;
+    close: func(handle: u32);
+}
+
+/// `host.serial` — a UART named in the manifest. Inbound bytes arrive as
+/// `serial-rx` events.
+interface serial {
+    use types.{error};
+
+    /// 8 data bits, no parity, 1 stop bit.
+    open: func(path: string, baud: u32) -> result<u32, error>;
+    write: func(handle: u32, data: list<u8>) -> result<u32, error>;
+    close: func(handle: u32);
+}
+
+/// `host.timer` — the only way to wait. A fired timer arrives as a `timer`
+/// event carrying `id`.
+interface timer {
+    /// Arming an id that is already armed replaces it.
+    set: func(id: u32, after-ms: u32, repeat: bool);
+    cancel: func(id: u32);
+}
+
+/// `host.kv` — durable protocol state, namespaced by plugin instance. Not a
+/// second device database: capability values live in the core.
+interface kv {
+    use types.{error};
+
+    get: func(key: string) -> result<option<list<u8>>, error>;
+    set: func(key: string, value: list<u8>) -> result<_, error>;
+    delete: func(key: string) -> result<_, error>;
+}
+
+/// `host.secrets` — per-plugin secret slots written by the owner. Read-only.
+interface secrets {
+    use types.{error};
+
+    get: func(slot: string) -> result<option<string>, error>;
+}
+
+/// `host.emit` — observations into ingest. Never blocks: the host queues,
+/// coalesces per series when full, and counts drops. Buffered until the
+/// current call returns; a trap discards them, like returned effects.
+interface emit {
+    use types.{observation};
+
+    observations: func(batch: list<observation>);
+}
+
+/// `host.stream` — hand a media track to a Stream (RFC 0002). Media bytes are
+/// host-handled.
+interface %stream {
+    use types.{error};
+
+    record track {
+        device: string,
+        endpoint: u16,
+        /// The Stream id within the endpoint, e.g. `live`.
+        %stream: string,
+        /// RTP codec name, e.g. `H264`, `opus`.
+        codec: string,
+    }
+
+    open-track: func(track: track) -> result<u32, error>;
+    write: func(handle: u32, packet: list<u8>) -> result<_, error>;
+    close-track: func(handle: u32);
+}
+
+/// `host.clock` — wall and monotonic time.
+interface clock {
+    now-unix-ms: func() -> u64;
+    monotonic-ms: func() -> u64;
+}
+
+/// `host.log` — structured log lines, attributed to the plugin by the host.
+interface log {
+    enum level {
+        debug,
+        info,
+        warn,
+        error,
+    }
+
+    write: func(level: level, message: string);
+}
+
+/// The four calls the host makes.
+interface plugin {
+    use types.{error, plugin-config, init-result, event, effect, command, outcome};
+
+    /// Runs once on load: declare devices, open ports, arm timers.
+    init: func(config: plugin-config) -> result<init-result, error>;
+    /// A timer fired, bytes arrived, a port closed.
+    on-event: func(event: event) -> result<list<effect>, error>;
+    /// A `set` or `invoke` from the core, whoever asked for it.
+    on-command: func(command: command) -> result<outcome, error>;
+    /// Runs on unload or reload. Skipped after a trap.
+    teardown: func() -> result<_, error>;
+}
+
+world device-plugin {
+    import net;
+    import serial;
+    import timer;
+    import kv;
+    import secrets;
+    import emit;
+    import %stream;
+    import clock;
+    import log;
+
+    export plugin;
+}

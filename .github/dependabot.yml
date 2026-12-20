@@ -1,0 +1,14 @@
+version: 2
+updates:
+  # DR-0011: Wasmtime is not pinned; this is what keeps it current.
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      wasmtime:
+        patterns: ["wasmtime*", "wit-*"]
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

@@ -1,0 +1,24 @@
+# Plugin manifest (RFC 0003 §7). `sha256` is filled in by `cargo xtask plugins`
+# when the component is packaged.
+
+[plugin]
+id = "dev.conol.daikin-remote"
+version = "0.1.0"
+wasm = "daikin_remote.wasm"
+
+[permissions]
+# The board's USB serial console. This is the only thing the plugin can open;
+# the owner edits it to the port the board enumerates as.
+serial = ["/dev/ttyACM0"]
+net = []
+kv = false
+secrets = []
+
+[provides]
+# On/Off, Thermostat, Fan Control, Temperature, Pressure, Relative Humidity.
+clusters = [0x0006, 0x0201, 0x0202, 0x0402, 0x0403, 0x0405]
+extensions = ["x.daikin.*"]
+
+[limits]
+memory_mb = 16
+deadline_ms = 200
