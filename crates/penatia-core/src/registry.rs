@@ -99,11 +99,10 @@ impl Registry {
 
     /// Record a device a plugin declared. New devices start `Discovered`.
     /// Declaring the same `(plugin, key)` again returns the existing device, so
-    /// a plugin restart does not duplicate it.
+    /// a plugin restart does not duplicate it. A plugin upgrade can add
+    /// read-only measurements on existing endpoints. Preserve existing
+    /// schemas, series, lifecycle and control permissions.
     pub fn discover(&mut self, spec: DeviceSpec) -> Result<DeviceId, RegistryError> {
-        if let Some(id) = self.find(&spec.plugin, &spec.key) {
-            return Ok(id);
-        }
         if spec.endpoints.is_empty() {
             return Err(RegistryError::NoEndpoints(spec.key));
         }
@@ -127,12 +126,53 @@ impl Registry {
             }
         }
 
-        self.next_device += 1;
-        let id = DeviceId(self.next_device);
-        let mut endpoints = Vec::with_capacity(spec.endpoints.len());
+        let known = self.find(&spec.plugin, &spec.key);
+        let id = known.unwrap_or_else(|| {
+            self.next_device += 1;
+            let id = DeviceId(self.next_device);
+            self.by_key
+                .insert((spec.plugin.clone(), spec.key.clone()), id);
+            id
+        });
+        let device = self.devices.entry(id).or_insert_with(|| Device {
+            id,
+            plugin: spec.plugin,
+            key: spec.key,
+            name: spec.name,
+            vendor: spec.vendor,
+            model: spec.model,
+            lifecycle: Lifecycle::Discovered,
+            endpoints: Vec::with_capacity(spec.endpoints.len()),
+        });
+        if device.lifecycle == Lifecycle::Removed {
+            return Ok(id);
+        }
         for endpoint in spec.endpoints {
-            let mut capabilities = Vec::with_capacity(endpoint.capabilities.len());
+            let target = if known.is_some() {
+                let Some(found) = device
+                    .endpoints
+                    .iter_mut()
+                    .find(|e| e.number == endpoint.number)
+                else {
+                    continue;
+                };
+                found
+            } else {
+                device.endpoints.push(Endpoint {
+                    number: endpoint.number,
+                    device_type: endpoint.device_type,
+                    label: endpoint.label,
+                    capabilities: Vec::with_capacity(endpoint.capabilities.len()),
+                });
+                device.endpoints.last_mut().expect("just inserted")
+            };
             for schema in endpoint.capabilities {
+                if known.is_some()
+                    && (schema.access.writable
+                        || target.capabilities.iter().any(|c| c.schema.id == schema.id))
+                {
+                    continue;
+                }
                 self.next_series += 1;
                 let series = SeriesId(self.next_series);
                 self.series.insert(
@@ -143,30 +183,9 @@ impl Registry {
                         capability: schema.id.clone(),
                     },
                 );
-                capabilities.push(Capability { series, schema });
+                target.capabilities.push(Capability { series, schema });
             }
-            endpoints.push(Endpoint {
-                number: endpoint.number,
-                device_type: endpoint.device_type,
-                label: endpoint.label,
-                capabilities,
-            });
         }
-        self.by_key
-            .insert((spec.plugin.clone(), spec.key.clone()), id);
-        self.devices.insert(
-            id,
-            Device {
-                id,
-                plugin: spec.plugin,
-                key: spec.key,
-                name: spec.name,
-                vendor: spec.vendor,
-                model: spec.model,
-                lifecycle: Lifecycle::Discovered,
-                endpoints,
-            },
-        );
         Ok(id)
     }
 

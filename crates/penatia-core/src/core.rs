@@ -134,17 +134,18 @@ impl<A: AuditLog> Core<A> {
     pub fn declare(&mut self, spec: DeviceSpec) -> Result<DeviceId, RegistryError> {
         let known = self.registry.find(&spec.plugin, &spec.key).is_some();
         let id = self.registry.discover(spec)?;
+        // track() preserves state for existing series on redeclaration.
+        let capabilities = self
+            .registry
+            .device(id)
+            .into_iter()
+            .flat_map(|device| &device.endpoints)
+            .flat_map(|endpoint| &endpoint.capabilities);
+        for capability in capabilities {
+            self.state
+                .track(capability.series, capability.schema.fidelity);
+        }
         if !known {
-            let capabilities = self
-                .registry
-                .device(id)
-                .into_iter()
-                .flat_map(|device| &device.endpoints)
-                .flat_map(|endpoint| &endpoint.capabilities);
-            for capability in capabilities {
-                self.state
-                    .track(capability.series, capability.schema.fidelity);
-            }
             self.bus.publish(&Event::DeviceDiscovered { device: id });
         }
         Ok(id)
@@ -453,6 +454,47 @@ mod tests {
             .iter()
             .map(|r| r.entry.kind)
             .collect()
+    }
+
+    #[test]
+    fn plugin_upgrade_adds_readings_and_preserves_state_and_permissions() {
+        let (mut core, target) = core_with_switch();
+        core.ingest("test", "switch-1", 1, &ON_OFF, Value::Bool(true), 100)
+            .unwrap();
+        let original = core.registry().capability(&target).unwrap().series;
+        let mut spec = two_gang_switch();
+        let mut sensor = crate::registry::tests::on_off();
+        sensor.id = CapabilityId::Extension("x.test.charging".into());
+        sensor.access = crate::model::Access::READ;
+        let mut control = crate::registry::tests::on_off();
+        control.id = CapabilityId::Extension("x.test.new-control".into());
+        spec.endpoints[0]
+            .capabilities
+            .extend([sensor.clone(), control]);
+        for _ in 0..2 {
+            assert_eq!(core.declare(spec.clone()).unwrap(), target.device);
+        }
+        assert_eq!(
+            core.registry().capability(&target).unwrap().series,
+            original
+        );
+        assert_eq!(
+            core.read(&OWNER, &target, 101).unwrap().effective(),
+            Some(&Value::Bool(true))
+        );
+        let device = core.registry().device(target.device).unwrap();
+        assert_eq!(device.endpoints[0].capabilities.len(), 2);
+        assert_eq!(device.lifecycle, Lifecycle::Ready);
+        core.ingest("test", "switch-1", 1, &sensor.id, Value::Bool(false), 102)
+            .unwrap();
+        let reading = CapabilityRef {
+            capability: sensor.id,
+            ..target
+        };
+        assert_eq!(
+            core.read(&OWNER, &reading, 102).unwrap().effective(),
+            Some(&Value::Bool(false))
+        );
     }
 
     #[test]
