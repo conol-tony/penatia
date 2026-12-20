@@ -40,6 +40,8 @@ pub struct Status {
     /// Intelligent Eye.
     pub sensor: bool,
     pub comfort: bool,
+    /// Number of frames transmitted, when the firmware exposes it.
+    pub sends: Option<u32>,
     /// BME280 readings: absent on the ESP32 build, `null` when there is no
     /// recent sample.
     #[serde(rename = "tempC", default)]
@@ -55,6 +57,7 @@ pub struct Status {
 pub enum Reply {
     Status(Box<Status>),
     Ok,
+    Sent,
     /// `ERR <reason>`, or the `WARN sent` case: the frame was clocked out but
     /// the IR LED had no power, so nothing reached the unit.
     Failed(String),
@@ -73,6 +76,9 @@ pub fn parse_line(line: &str) -> Option<Reply> {
             .ok()
             .map(|status| Reply::Status(Box::new(status)));
     }
+    if line == "OK sent" || line.starts_with("OK sent |") {
+        return Some(Reply::Sent);
+    }
     if line == "OK" || line.starts_with("OK ") {
         return Some(Reply::Ok);
     }
@@ -89,25 +95,33 @@ pub fn parse_line(line: &str) -> Option<Reply> {
 #[derive(Debug, Default)]
 pub struct LineBuffer {
     pending: Vec<u8>,
-    /// Skipping the rest of a line that was too long to keep.
-    overflowed: bool,
+    /// Skip the rest of an oversized or stale line.
+    skipping: bool,
 }
 
 impl LineBuffer {
+    /// A reply that already started cannot belong to the next write.
+    /// Preserve a possibly split shell prompt: it has no trailing newline.
+    pub fn before_write(&mut self) {
+        if !b"msh />".starts_with(self.pending.trim_ascii()) {
+            self.skipping = true;
+        }
+    }
+
     /// Feed bytes; get back every line they completed.
     pub fn push(&mut self, bytes: &[u8]) -> Vec<String> {
         let mut lines = Vec::new();
         for &byte in bytes {
             if byte == b'\n' {
-                if !self.overflowed {
+                if !self.skipping {
                     lines.push(String::from_utf8_lossy(&self.pending).trim().to_owned());
                 }
                 self.pending.clear();
-                self.overflowed = false;
+                self.skipping = false;
             } else if self.pending.len() < MAX_LINE {
                 self.pending.push(byte);
             } else {
-                self.overflowed = true;
+                self.skipping = true;
             }
         }
         lines.retain(|line| !line.is_empty());
@@ -128,6 +142,7 @@ pub(crate) mod tests {
             panic!("not a status line");
         };
         assert!(status.power);
+        assert_eq!(status.sends, Some(12));
         assert_eq!(status.mode, "COOL");
         assert_eq!(status.temp, 24.5);
         assert_eq!(status.fan, "AUTO");
@@ -162,7 +177,10 @@ pub(crate) mod tests {
     fn classifies_acknowledgements() {
         let ok = "OK | power=on mode=COOL temp=24.5 fan=AUTO swingV=on";
         assert_eq!(parse_line(ok), Some(Reply::Ok));
-        assert_eq!(parse_line("OK sent | power=on mode=COOL"), Some(Reply::Ok));
+        assert_eq!(
+            parse_line("OK sent | power=on mode=COOL"),
+            Some(Reply::Sent)
+        );
         assert_eq!(parse_line("OK power | power=on"), Some(Reply::Ok));
         assert_eq!(
             parse_line("ERR temp must be 18..32\r"),

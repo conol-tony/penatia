@@ -164,6 +164,7 @@ fn daikin_remote_runs_over_a_tcp_serial_bridge() {
         }
     };
     assert_eq!(failure, None);
+    assert_eq!(lines.recv_timeout(WAIT).unwrap(), "ac json");
     assert_eq!(lines.recv_timeout(WAIT).unwrap(), "ac temp 26.0");
     assert_eq!(lines.recv_timeout(WAIT).unwrap(), "ac send");
     // …and the read-back that confirms what the remote now holds.

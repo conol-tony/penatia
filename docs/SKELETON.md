@@ -100,11 +100,12 @@ How it talks to the board:
   room sensor; `board = esp32` is 115 200 baud and declares endpoint 1 only.
 * **State** — `ac json` on a repeating timer (10 s by default) and right after
   every command. The shell's echo, prompt and log lines are skipped.
-* **Set** — stop-and-wait, one line outstanding at a time: the change line,
-  wait for `OK`, then `ac send`, wait for `OK sent`. The command succeeds only
-  then. `ERR …` fails it and nothing is sent; `WARN sent, IR LED power not ok`
-  fails it too, because nothing reached the unit. `ac send` clears the
-  firmware's pending auto-send, so the frame goes out once.
+* **Set** — Each write waits for its own reply. SF32 first reads a fresh
+  `sends` counter with `ac json`. Each change requires `OK`, then `ac send`
+  requires `OK sent`. The driver reads back `ac json` before reporting
+  success. On SF32 the counter must have advanced by exactly one. A missing
+  counter, `ERR …` or `WARN sent, IR LED power not ok` fails the command.
+  ESP32 does not require a counter. The AC itself cannot acknowledge IR.
 * **Failure** — a watchdog timer (3 s) fails the command in flight and marks
   the device unavailable; the next answer brings it back. A command that waits
   in the queue past its TTL is never sent.

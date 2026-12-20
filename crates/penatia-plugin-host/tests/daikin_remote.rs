@@ -130,12 +130,14 @@ fn declares_observes_and_executes_a_set_over_serial() {
         .on_command(&bridge::command(&ticket, 2_001))
         .unwrap();
     assert!(matches!(outcome.value, Outcome::Accepted));
+    assert_eq!(wire.take_lines(), ["ac json"], "fresh send counter");
+    receive(&mut instance, &mut core, &format!("{STATUS}\r\n"), 2_010);
     assert_eq!(wire.take_lines(), ["ac temp 23.0"]);
 
     receive(
         &mut instance,
         &mut core,
-        "OK | power=on mode=COOL temp=23.0\r\n",
+        "OK | power=on mode=COOL temp=23.0\r\nOK sent | stale\r\n",
         2_050,
     );
     assert_eq!(wire.take_lines(), ["ac send"]);
@@ -158,16 +160,48 @@ fn declares_observes_and_executes_a_set_over_serial() {
         "FRAME 11 DA\r\nTX ok: 11 DA\r\nOK sent | temp=23.0\r\n",
         2_600,
     );
+    assert_eq!(kinds(&core), [AuditKind::ActionRequested]);
+    assert_eq!(wire.take_lines(), ["ac json"], "reads the state back");
+    let after = STATUS
+        .replace("24.5", "23.0")
+        .replace(r#""sends":12"#, r#""sends":13"#);
+    receive(&mut instance, &mut core, &format!("{after}\r\n"), 2_610);
     assert_eq!(
         kinds(&core),
         [AuditKind::ActionRequested, AuditKind::ActionSucceeded]
     );
-    assert_eq!(wire.take_lines(), ["ac json"], "reads the state back");
-    let state = core.read(&OWNER, &setpoint, 2_600).unwrap();
+    let state = core.read(&OWNER, &setpoint, 2_610).unwrap();
     assert_eq!(state.effective(), Some(&Value::Float(23.0)));
     assert_eq!(state.desired, None);
 
-    // The watchdog: no answer to the read-back means the board is gone.
+    // Another set gets "OK sent" but the counter stays at 13.
+    let ticket = core
+        .request_set(&OWNER, &setpoint, Value::Float(24.0), 3_000, 5_000)
+        .unwrap();
+    core.begin_delivery(ticket.command, 3_001).unwrap();
+    instance
+        .on_command(&bridge::command(&ticket, 3_001))
+        .unwrap();
+    assert_eq!(wire.take_lines(), ["ac json"]);
+    receive(&mut instance, &mut core, &format!("{after}\r\n"), 3_010);
+    assert_eq!(wire.take_lines(), ["ac temp 24.0"]);
+    receive(&mut instance, &mut core, "OK\r\n", 3_020);
+    assert_eq!(wire.take_lines(), ["ac send"]);
+    receive(&mut instance, &mut core, "OK sent\r\n", 3_600);
+    assert_eq!(wire.take_lines(), ["ac json"]);
+    receive(&mut instance, &mut core, &format!("{after}\r\n"), 3_610);
+    assert_eq!(
+        kinds(&core)[2..],
+        [AuditKind::ActionRequested, AuditKind::ActionFailed]
+    );
+    assert_eq!(
+        core.read(&OWNER, &setpoint, 3_610).unwrap().effective(),
+        Some(&Value::Float(23.0))
+    );
+
+    // The watchdog: no answer to the next poll means the board is gone.
+    instance.on_event(&Event::Timer(1)).unwrap();
+    assert_eq!(wire.take_lines(), ["ac json"]);
     let applied = instance.on_event(&Event::Timer(2)).unwrap();
     bridge::apply_effects(&mut core, PLUGIN, &applied.value, 6_000);
     let unavailable = applied

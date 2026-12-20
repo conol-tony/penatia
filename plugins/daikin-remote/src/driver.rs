@@ -2,8 +2,8 @@
 //!
 //! The console is stop-and-wait: one line is outstanding at a time, and the
 //! next is written only when the reply to the previous one arrived. A `set`
-//! is a short script — the state change, then `ac send` — so a command is
-//! reported successful only after the board says the infrared frame went out.
+//! waits for an explicit `OK sent` and a read-back. On SF32 we also check
+//! that the frame counter advanced exactly once during this command.
 //! (`ac send` also clears the firmware's pending auto-send, so the frame is
 //! transmitted once.)
 //!
@@ -30,6 +30,8 @@ pub struct Settings {
     pub baud: u32,
     /// Declare the BME280 endpoint (the SF32 board has one, the ESP32 does not).
     pub with_sensor: bool,
+    /// SF32 exposes a transmit counter in `ac json`.
+    pub verify_sends: bool,
     pub poll_ms: u32,
     pub reply_timeout_ms: u32,
 }
@@ -52,7 +54,7 @@ impl Settings {
         let port = get("port")
             .filter(|p| !p.is_empty())
             .ok_or("setting `port` is required")?;
-        let (default_baud, with_sensor) = match get("board").unwrap_or("sf32") {
+        let (default_baud, sf32) = match get("board").unwrap_or("sf32") {
             "sf32" => (1_000_000, true),
             "esp32" => (115_200, false),
             other => {
@@ -78,7 +80,8 @@ impl Settings {
         Ok(Self {
             port: port.to_owned(),
             baud,
-            with_sensor,
+            with_sensor: sf32,
+            verify_sends: sf32,
             poll_ms: poll_seconds * 1000,
             // `ac send` checks the battery and clocks out ~0.5 s of infrared.
             reply_timeout_ms: 3000,
@@ -119,12 +122,31 @@ pub struct SetCommand {
 }
 
 #[derive(Debug)]
+enum Step {
+    Baseline,
+    Change(String),
+    Send,
+    ReadBack,
+}
+
+impl Step {
+    fn line(&self) -> &str {
+        match self {
+            Self::Baseline | Self::ReadBack => "ac json",
+            Self::Change(line) => line,
+            Self::Send => "ac send",
+        }
+    }
+}
+
+#[derive(Debug)]
 enum Job {
     Poll,
     Set {
         id: u64,
         /// The lines still to be acknowledged; the front one is outstanding.
-        lines: VecDeque<String>,
+        steps: VecDeque<Step>,
+        before: Option<u32>,
         deadline_ms: u64,
     },
 }
@@ -193,8 +215,12 @@ impl Driver {
     pub fn on_bytes(&mut self, bytes: &[u8], now_ms: u64) -> Vec<Out> {
         let mut out = Vec::new();
         for line in self.buffer.push(bytes) {
-            if let Some(reply) = parse_line(&line) {
-                self.on_reply(reply, &mut out);
+            // A line already in this batch cannot answer a write we are
+            // about to make. Advance at most one step per serial read.
+            if let Some(reply) = parse_line(&line)
+                && self.on_reply(reply, now_ms, &mut out)
+            {
+                break;
             }
         }
         self.pump(now_ms, &mut out);
@@ -229,7 +255,7 @@ impl Driver {
         if command.ttl_ms == 0 {
             return Err("the command has already expired".to_owned());
         }
-        let mut lines: VecDeque<String> = model::command_lines(command.cap, &command.value)?.into();
+        let lines = model::command_lines(command.cap, &command.value)?;
         let queued = self
             .queue
             .iter()
@@ -238,10 +264,17 @@ impl Driver {
         if queued >= MAX_QUEUED {
             return Err(format!("busy: {queued} commands are already queued"));
         }
-        lines.push_back("ac send".to_owned());
+        let mut steps = VecDeque::new();
+        if self.settings.verify_sends {
+            // A keypad send since the last periodic poll must not count.
+            steps.push_back(Step::Baseline);
+        }
+        steps.extend(lines.into_iter().map(Step::Change));
+        steps.extend([Step::Send, Step::ReadBack]);
         self.queue.push_back(Job::Set {
             id: command.id,
-            lines,
+            steps,
+            before: None,
             deadline_ms: now_ms + u64::from(command.ttl_ms),
         });
         let mut out = Vec::new();
@@ -249,56 +282,67 @@ impl Driver {
         Ok(out)
     }
 
-    fn on_reply(&mut self, reply: Reply, out: &mut Vec<Out>) {
+    /// Returns true if the outstanding line was answered.
+    fn on_reply(&mut self, reply: Reply, now_ms: u64, out: &mut Vec<Out>) -> bool {
         self.set_available(true, out);
-        match (reply, self.in_flight.take()) {
-            // A status object is the board's state whoever asked for it.
-            (Reply::Status(status), job) => {
-                let observed = model::observations(&status, self.settings.with_sensor);
-                out.extend(
-                    observed
-                        .into_iter()
-                        .map(|(endpoint, cap, value)| Out::Observe {
-                            endpoint,
-                            cap,
-                            value,
-                        }),
-                );
-                self.in_flight = job.filter(|job| !matches!(job, Job::Poll));
+        if let Reply::Status(status) = &reply {
+            let observed = model::observations(status, self.settings.with_sensor);
+            out.extend(
+                observed
+                    .into_iter()
+                    .map(|(endpoint, cap, value)| Out::Observe {
+                        endpoint,
+                        cap,
+                        value,
+                    }),
+            );
+        }
+        let Some(Job::Set {
+            id,
+            steps,
+            before,
+            deadline_ms,
+        }) = self.in_flight.as_mut()
+        else {
+            if matches!(reply, Reply::Status(_)) {
+                return self.in_flight.take().is_some();
             }
-            (
-                Reply::Ok,
-                Some(Job::Set {
-                    id,
-                    mut lines,
-                    deadline_ms,
-                }),
-            ) => {
-                lines.pop_front();
-                if lines.is_empty() {
-                    out.push(Out::CommandResult { id, failure: None });
-                    // Read the state back right away, ahead of anything queued.
-                    self.queue.push_front(Job::Poll);
+            return false;
+        };
+
+        let failure = match (&steps[0], reply) {
+            (_, Reply::Failed(reason)) => Some(reason),
+            (Step::Baseline, Reply::Status(status)) => {
+                *before = status.sends;
+                if now_ms >= *deadline_ms {
+                    Some("expired before it could be sent".to_owned())
+                } else if before.is_none() {
+                    Some("missing IR send counter before command".to_owned())
                 } else {
-                    out.push(Out::Write(format!("{}\n", lines[0])));
-                    out.push(self.watchdog());
-                    self.in_flight = Some(Job::Set {
-                        id,
-                        lines,
-                        deadline_ms,
-                    });
+                    None
                 }
             }
-            (Reply::Failed(reason), Some(Job::Set { id, .. })) => {
-                out.push(Out::CommandResult {
-                    id,
-                    failure: Some(reason),
-                });
-            }
-            // An acknowledgement nobody is waiting for: someone is typing on
-            // the console, or the board's own keypad triggered it.
-            (Reply::Ok | Reply::Failed(_), job) => self.in_flight = job,
+            (Step::Change(_), Reply::Ok) | (Step::Send, Reply::Sent) => None,
+            (Step::ReadBack, Reply::Status(status)) => match (*before, status.sends) {
+                (Some(n), Some(m)) if m != n.wrapping_add(1) => Some(format!(
+                    "expected one IR send, counter went from {n} to {m}"
+                )),
+                (Some(_), None) => Some("missing IR send counter after command".to_owned()),
+                _ => None,
+            },
+            _ => return false,
+        };
+
+        steps.pop_front();
+        if failure.is_some() || steps.is_empty() {
+            out.push(Out::CommandResult { id: *id, failure });
+            self.in_flight = None;
+        } else {
+            self.buffer.before_write();
+            out.push(Out::Write(format!("{}\n", steps[0].line())));
+            out.push(self.watchdog());
         }
+        true
     }
 
     /// Start the next job if the line is idle.
@@ -316,9 +360,10 @@ impl Driver {
                     out.push(Out::CommandResult { id: *id, failure });
                     continue;
                 }
-                Job::Set { lines, .. } => out.push(Out::Write(format!("{}\n", lines[0]))),
+                Job::Set { steps, .. } => out.push(Out::Write(format!("{}\n", steps[0].line()))),
                 Job::Poll => out.push(Out::Write("ac json\n".to_owned())),
             }
+            self.buffer.before_write();
             out.push(self.watchdog());
             self.in_flight = Some(job);
         }
@@ -453,13 +498,23 @@ mod tests {
         assert!(writes(&out).is_empty(), "idle after the reply");
     }
 
+    fn status(driver: &mut Driver, sends: u32, now: u64) -> Vec<Out> {
+        let json = SF32_JSON.replace(r#""sends":12"#, &format!(r#""sends":{sends}"#));
+        driver.on_bytes(format!("{json}\n").as_bytes(), now)
+    }
+
+    fn begin_set(driver: &mut Driver, command: &SetCommand) -> Vec<Out> {
+        let out = driver.on_command(command, 100).unwrap();
+        assert_eq!(writes(&out), ["ac json\n"]);
+        assert!(results(&out).is_empty());
+        status(driver, 12, 100)
+    }
+
     #[test]
     fn a_set_is_change_then_send_then_read_back() {
         let mut driver = idle_driver();
 
-        let out = driver
-            .on_command(&set(7, COOLING_SETPOINT, Val::Num(23.0)), 100)
-            .unwrap();
+        let out = begin_set(&mut driver, &set(7, COOLING_SETPOINT, Val::Num(23.0)));
         assert_eq!(writes(&out), ["ac temp 23.0\n"]);
         assert!(results(&out).is_empty());
 
@@ -476,16 +531,116 @@ mod tests {
 
         let console = b"FRAME 11 DA 27\r\nTX ok: 11 DA 27\r\nOK sent | power=on temp=23.0\r\n";
         let out = driver.on_bytes(console, 700);
-        assert_eq!(results(&out), [(7, None)]);
+        assert!(results(&out).is_empty());
         assert_eq!(writes(&out), ["ac json\n"], "read the state back");
+        let out = status(&mut driver, 13, 720);
+        assert_eq!(results(&out), [(7, None)]);
+    }
+
+    #[test]
+    fn a_duplicate_change_ack_cannot_confirm_transmission() {
+        let mut driver = idle_driver();
+        begin_set(&mut driver, &set(8, ON_OFF, Val::Bool(true)));
+        let out = driver.on_bytes(b"OK | power=on\nOK | power=on\nOK sent | power=on\n", 120);
+        assert_eq!(writes(&out), ["ac send\n"]);
+        assert!(results(&out).is_empty());
+        let out = driver.on_bytes(b"OK | power=on\n", 140);
+        assert!(results(&out).is_empty());
+        let out = driver.on_timer(WATCHDOG_TIMER, 3_120);
+        assert_eq!(results(&out), [(8, Some("no reply from the board"))]);
+    }
+
+    #[test]
+    fn a_partial_reply_from_before_the_write_cannot_advance_the_script() {
+        let mut driver = idle_driver();
+        begin_set(&mut driver, &set(1, ON_OFF, Val::Bool(true)));
+        let out = driver.on_bytes(b"OK | power=on\nOK se", 120);
+        assert_eq!(writes(&out), ["ac send\n"]);
+        let out = driver.on_bytes(b"nt | stale\n", 130);
+        assert!(writes(&out).is_empty());
+        let out = driver.on_bytes(b"OK sent | power=on\nmsh /", 600);
+        assert_eq!(writes(&out), ["ac json\n"]);
+        let out = driver.on_bytes(b">", 605);
+        assert!(results(&out).is_empty());
+        let out = status(&mut driver, 13, 620);
+        assert_eq!(results(&out), [(1, None)]);
+    }
+
+    #[test]
+    fn sf32_requires_exactly_one_send_since_the_fresh_baseline() {
+        for after in [12, 13, 14, 15] {
+            let mut driver = idle_driver(); // Last periodic poll saw 12.
+            driver
+                .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
+                .unwrap();
+            status(&mut driver, 13, 105); // A keypad send since the poll.
+            driver.on_bytes(b"OK | power=on\n", 110);
+            let out = driver.on_bytes(b"OK sent | power=on\n", 600);
+            assert!(results(&out).is_empty());
+            let out = status(&mut driver, after, 620);
+            assert_eq!(results(&out).len(), 1);
+            assert_eq!(results(&out)[0].1.is_none(), after == 14);
+        }
+    }
+
+    #[test]
+    fn sf32_rejects_a_missing_counter_before_or_after_sending() {
+        let no_count = SF32_JSON.replace(r#""sends":12,"#, "") + "\n";
+        let mut driver = idle_driver();
+        driver
+            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
+            .unwrap();
+        let out = driver.on_bytes(no_count.as_bytes(), 105);
+        assert_eq!(
+            results(&out),
+            [(1, Some("missing IR send counter before command"))]
+        );
+        assert!(writes(&out).is_empty());
+
+        begin_set(&mut driver, &set(2, ON_OFF, Val::Bool(true)));
+        driver.on_bytes(b"OK\n", 110);
+        driver.on_bytes(b"OK sent\n", 610);
+        let out = driver.on_bytes(no_count.as_bytes(), 620);
+        assert_eq!(
+            results(&out),
+            [(2, Some("missing IR send counter after command"))]
+        );
+    }
+
+    #[test]
+    fn esp32_can_send_without_a_counter() {
+        let mut driver = Driver::new(settings(&[("port", "p"), ("board", "esp32")]).unwrap());
+        let out = driver
+            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
+            .unwrap();
+        assert_eq!(writes(&out), ["ac on\n"]);
+        let out = driver.on_bytes(b"OK power | power=on\n", 110);
+        assert_eq!(writes(&out), ["ac send\n"]);
+        let out = driver.on_bytes(b"OK sent | power=on\n", 600);
+        assert_eq!(writes(&out), ["ac json\n"]);
+        let no_count = SF32_JSON.replace(r#""sends":12,"#, "") + "\n";
+        let out = driver.on_bytes(no_count.as_bytes(), 620);
+        assert_eq!(results(&out), [(1, None)]);
+    }
+
+    #[test]
+    fn expired_during_baseline_does_not_change_the_board() {
+        let mut driver = idle_driver();
+        driver
+            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
+            .unwrap();
+        let out = status(&mut driver, 12, 5_100);
+        assert_eq!(
+            results(&out),
+            [(1, Some("expired before it could be sent"))]
+        );
+        assert!(writes(&out).is_empty());
     }
 
     #[test]
     fn a_refused_change_fails_the_command_and_sends_nothing() {
         let mut driver = idle_driver();
-        driver
-            .on_command(&set(8, SYSTEM_MODE, Val::Int(8)), 100)
-            .unwrap();
+        begin_set(&mut driver, &set(8, SYSTEM_MODE, Val::Int(8)));
         let out = driver.on_bytes(b"ERR mode dry|cool|fan\r\n", 120);
         assert_eq!(results(&out), [(8, Some("mode dry|cool|fan"))]);
         assert!(
@@ -497,9 +652,7 @@ mod tests {
     #[test]
     fn a_frame_sent_without_led_power_is_a_failure() {
         let mut driver = idle_driver();
-        driver
-            .on_command(&set(9, ON_OFF, Val::Bool(true)), 100)
-            .unwrap();
+        begin_set(&mut driver, &set(9, ON_OFF, Val::Bool(true)));
         driver.on_bytes(b"OK | power=on\r\n", 120);
         let out = driver.on_bytes(b"WARN sent, IR LED power not ok | power=on\r\n", 700);
         assert_eq!(results(&out), [(9, Some("IR LED power not ok"))]);
@@ -508,24 +661,22 @@ mod tests {
     #[test]
     fn swing_takes_two_changes_before_the_send() {
         let mut driver = idle_driver();
-        let out = driver
-            .on_command(&set(10, ROCK_SETTING, Val::Int(3)), 100)
-            .unwrap();
+        let out = begin_set(&mut driver, &set(10, ROCK_SETTING, Val::Int(3)));
         assert_eq!(writes(&out), ["ac swing h on\n"]);
-        let out = driver.on_bytes(b"OK | swingH=on\n", 110);
+        let out = driver.on_bytes(b"OK | swingH=on\nOK | swingV=on\n", 110);
         assert_eq!(writes(&out), ["ac swing v on\n"]);
         let out = driver.on_bytes(b"OK | swingV=on\n", 120);
         assert_eq!(writes(&out), ["ac send\n"]);
         let out = driver.on_bytes(b"OK sent | swingV=on\n", 600);
+        assert!(results(&out).is_empty());
+        let out = status(&mut driver, 13, 620);
         assert_eq!(results(&out), [(10, None)]);
     }
 
     #[test]
     fn commands_queue_behind_each_other() {
         let mut driver = idle_driver();
-        driver
-            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
-            .unwrap();
+        begin_set(&mut driver, &set(1, ON_OFF, Val::Bool(true)));
         let out = driver
             .on_command(&set(2, COOLING_SETPOINT, Val::Num(26.0)), 101)
             .unwrap();
@@ -533,10 +684,17 @@ mod tests {
 
         driver.on_bytes(b"OK | power=on\n", 110);
         let out = driver.on_bytes(b"OK sent | power=on\n", 600);
-        assert_eq!(results(&out), [(1, None)]);
+        assert!(results(&out).is_empty());
         assert_eq!(writes(&out), ["ac json\n"]);
 
-        let out = driver.on_bytes(format!("{SF32_JSON}\n").as_bytes(), 620);
+        let out = status(&mut driver, 13, 620);
+        assert_eq!(results(&out), [(1, None)]);
+        assert_eq!(
+            writes(&out),
+            ["ac json\n"],
+            "fresh baseline for the second set"
+        );
+        let out = status(&mut driver, 13, 630);
         assert_eq!(writes(&out), ["ac temp 26.0\n"]);
     }
 
@@ -560,9 +718,7 @@ mod tests {
     #[test]
     fn a_command_that_waited_past_its_ttl_is_never_sent() {
         let mut driver = idle_driver();
-        driver
-            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
-            .unwrap();
+        begin_set(&mut driver, &set(1, ON_OFF, Val::Bool(true)));
         let late = SetCommand {
             ttl_ms: 200,
             ..set(2, COOLING_SETPOINT, Val::Num(20.0))
@@ -571,10 +727,10 @@ mod tests {
 
         driver.on_bytes(b"OK | power=on\n", 150);
         driver.on_bytes(b"OK sent | power=on\n", 650);
-        let out = driver.on_bytes(format!("{SF32_JSON}\n").as_bytes(), 700);
+        let out = status(&mut driver, 13, 700);
         assert_eq!(
             results(&out),
-            [(2, Some("expired before it could be sent"))]
+            [(1, None), (2, Some("expired before it could be sent"))]
         );
         assert!(writes(&out).is_empty());
     }
@@ -621,9 +777,7 @@ mod tests {
     #[test]
     fn a_closed_port_fails_everything_in_flight() {
         let mut driver = idle_driver();
-        driver
-            .on_command(&set(1, ON_OFF, Val::Bool(true)), 100)
-            .unwrap();
+        begin_set(&mut driver, &set(1, ON_OFF, Val::Bool(true)));
         driver
             .on_command(&set(2, ON_OFF, Val::Bool(false)), 100)
             .unwrap();
