@@ -24,8 +24,8 @@ pub trait SerialBackend: Send {
 }
 
 /// The default backend: no real serial I/O yet. A termios backend has to be
-/// written against `rustix` or `nix`; the usual crate for this is MPL-2.0,
-/// which the licence constraint rules out.
+/// written against `rustix` or `nix`; the usual crate for this (`serialport`) is
+/// MPL-2.0, which the licence constraint rules out.
 pub struct NoSerial;
 
 impl SerialBackend for NoSerial {

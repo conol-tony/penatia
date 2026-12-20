@@ -20,7 +20,7 @@ rust-version = "1.97"
 publish = false
 
 # Hard constraint: every dependency is MIT, Apache-2.0 or BSD compatible.
-# Nothing enforces this in CI yet (see docs/SKELETON.md).
+# `deny.toml` enforces it: `cargo deny check licenses`, also a CI job.
 [workspace.dependencies]
 penatia-core = { path = "crates/penatia-core" }
 penatia-plugin-host = { path = "crates/penatia-plugin-host" }

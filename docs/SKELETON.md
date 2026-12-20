@@ -16,7 +16,7 @@ and is typed, the thing behind it does not.
 | RFC 0003 §4 failure rules | Deadline per call (manifest, capped at 1 s); a trapped instance is never reused; a trap means no effect; `emit` never blocks (`CoalescingQueue` coalesces per series and counts drops); the audit row is written before the command exists. |
 | RFC 0001 / DR-0007 vocabulary | `CapabilityId` is a Matter cluster + attribute or `x.<vendor>.<name>`. The telemetry key is the capability *instance*, so one cluster on two endpoints is two series. |
 | DR-0003 deployment | `deploy/Dockerfile` is Debian slim with the binary as PID 1; the release workflow builds for `aarch64-unknown-linux-gnu` (glibc). |
-| DR-0004 MIT | `LICENSE`; dependency licences are not checked automatically yet. |
+| DR-0004 MIT | `LICENSE`; `deny.toml` allows MIT, Apache-2.0 and BSD only, checked by `cargo deny check licenses` and a CI job. Two per-crate exceptions need the owner's ruling: `unicode-ident` (Unicode-3.0) and `foldhash` (Zlib, via Wasmtime's hashbrown). |
 
 ## What runs and is tested
 
@@ -104,8 +104,8 @@ after N failures — is not written. The end-to-end test plays that loop by hand
 
 * **`host.serial` has no real backend.** `NoSerial` returns `unsupported`; tests
   use a recording port. A termios backend has to be written on `rustix` or
-  `nix`: the usual serial crate is, as far as I know, MPL-2.0, which the
-  licence constraint excludes — check before choosing.
+  `nix`: the usual crate, `serialport`, is MPL-2.0, which the licence
+  constraint excludes.
 * **`host.net` and `host.stream`** check permissions and then return
   `unsupported`. **`host.kv`** is in memory; **`host.secrets`** is a map.
 * **No database client.** `Core` is in memory. The registry, grants, audit and
@@ -124,7 +124,6 @@ after N failures — is not written. The end-to-end test plays that loop by hand
 * **Install flow**: `artifact::verify` exists and is tested, and `penatia plugin
   check` uses it, but there is no `plugin install`, no trusted-key store and no
   signing tool. CI and the release workflow produce unsigned components.
-* **Licence check**: no `cargo-deny` job yet.
 * **Workflows are unrun.** `ci.yml` mirrors commands that pass locally;
   `release.yml` and `deploy/Dockerfile` have never executed.
 

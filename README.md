@@ -41,6 +41,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace      # also builds the plugins to Wasm and runs them
 cargo build --workspace
+cargo deny check licenses   # needs cargo-deny
 
 cargo xtask plugins         # package the plugins into target/plugins/
 ```
