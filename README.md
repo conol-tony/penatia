@@ -75,9 +75,18 @@ At start the gateway applies the migrations, seeds the `owner` principal and
 its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
-**The serial port.** A container on Docker Desktop cannot open the Mac's
-`/dev/cu.*`, so the port is carried over TCP by a bridge on the host, and the
-plugin is granted `tcp://host.docker.internal:7777` instead of a device path:
+**Daikin over WiFi.** The SF32 firmware serves the AC console on TCP port
+4626. Use `wifi status` on the USB console to check its address. Set both
+`serial` and `port` in `deploy/penatia.toml` to the same endpoint, currently
+`tcp://192.168.1.220:4626`. Reserve the board's DHCP address if possible.
+After changing the mounted file, run `docker compose up -d --force-recreate penatia`
+to reload it. USB and a host bridge are unnecessary during normal operation.
+
+The AC console accepts commands without authentication or encryption. Keep
+it on a trusted LAN and restrict access to the gateway where possible.
+
+**USB fallback on Docker Desktop.** Change both endpoints to
+`tcp://host.docker.internal:7777` and run the bridge on the host.
 
 ```sh
 cargo build -p penatia
@@ -150,9 +159,8 @@ the value it holds — on this device that still transmits one infrared frame.
 `PENATIA_WIRE=1` logs every byte exchanged over `host.serial`. `--listen
 127.0.0.1:8080` also serves the HTTP API on the same core.
 
-A serial endpoint is either a device path or `tcp://host:port`. The second form
-is for a serial port the process cannot see, reached through
-`penatia serial-bridge` on the machine that has it (see "Run with Docker").
+A serial endpoint can be a device path or a `tcp://host:port` connection
+to the board or a host running `penatia serial-bridge` (see "Run with Docker").
 
 With the board plugged in, `PENATIA_TEST_SERIAL=$PORT cargo test -p
 penatia-plugin-host --test runner real_board` runs the read-only hardware test;

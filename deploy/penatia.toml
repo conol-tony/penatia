@@ -9,17 +9,16 @@ kind = "user"
 token_env = "PENATIA_OWNER_TOKEN"
 grant = "admin"
 
-# The first device: the Daikin remote emulator. A container cannot open the
-# host's serial port, so the port is reached through `penatia serial-bridge`
-# running on the host.
+# The SF32 serves its AC console directly over WiFi. Keep the serial grant
+# and port identical if DHCP assigns the board a different address.
 [[plugin]]
 manifest = "/usr/share/penatia/plugins/daikin-remote/plugin.toml"
 # CI and the image build produce unsigned components; there is no signing tool
 # yet. With a signature, set `signature = "…"` and top-level `trusted_keys`.
 allow_unsigned = true
 auto_adopt = true
-serial = ["tcp://host.docker.internal:7777"]
+serial = ["tcp://192.168.1.220:4626"]
 
 [plugin.settings]
-port = "tcp://host.docker.internal:7777"
+port = "tcp://192.168.1.220:4626"
 board = "sf32"

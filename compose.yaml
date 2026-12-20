@@ -3,8 +3,8 @@
 #   cp .env.example .env        # then fill it in
 #   docker compose up -d --build
 #
-# The gateway reaches the Daikin remote's serial port through
-# `penatia serial-bridge` running on the host (see README, "Run with Docker").
+# The gateway connects to the Daikin remote over WiFi. Configure the
+# board's TCP address in deploy/penatia.toml.
 name: penatia
 
 services:
@@ -47,9 +47,6 @@ services:
     ports:
       # Plain HTTP, so loopback only.
       - "127.0.0.1:${PENATIA_HTTP_PORT:-18080}:8080"
-    extra_hosts:
-      # Docker Desktop provides this name; on Linux this line does.
-      - "host.docker.internal:host-gateway"
     restart: unless-stopped
 
 volumes:
