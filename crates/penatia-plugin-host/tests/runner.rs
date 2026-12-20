@@ -94,6 +94,7 @@ fn daikin(endpoint: &str, core: &Arc<Mutex<Core>>) -> PluginHandle {
             manifest,
             settings: vec![("port".to_owned(), endpoint.to_owned())],
             serial: Box::new(|| Box::new(SystemSerial)),
+            kv: runner::memory_kv(),
             restart: RestartPolicy::default(),
         },
         Box::new(CoreSink::new(core.clone(), "daikin", true)),
@@ -216,6 +217,7 @@ fn fixture(arm: &str, recorder: &Recorder) -> PluginHandle {
             manifest: built.manifest,
             settings: vec![("arm".to_owned(), arm.to_owned())],
             serial: Box::new(|| Box::new(SystemSerial)),
+            kv: runner::memory_kv(),
             restart: RestartPolicy {
                 initial_backoff: Duration::from_millis(10),
                 max_backoff: Duration::from_millis(20),

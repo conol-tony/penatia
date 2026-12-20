@@ -17,11 +17,11 @@ and is typed, the thing behind it does not.
 | RFC 0001 / DR-0007 vocabulary | `CapabilityId` is a Matter cluster + attribute or `x.<vendor>.<name>`. The telemetry key is the capability *instance*, so one cluster on two endpoints is two series. |
 | DR-0003 deployment | `deploy/Dockerfile` is Debian slim with the binary as PID 1; the release workflow builds for `aarch64-unknown-linux-gnu` (glibc). |
 | DR-0004 MIT | `LICENSE`; `deny.toml` allows MIT, Apache-2.0 and BSD only, checked by `cargo deny check licenses` and a CI job. |
-| DR-0012 licence exceptions | Two per-crate exceptions in `deny.toml`, accepted by the owner: `unicode-ident` (Unicode-3.0) and `foldhash` (Zlib, via Wasmtime's hashbrown). The serial backend is written on `rustix` because the usual crate, `serialport`, is MPL-2.0. |
+| DR-0012 licence exceptions | Two per-crate exceptions in `deny.toml`, accepted by the owner: `unicode-ident` (Unicode-3.0) and `foldhash` (Zlib, via Wasmtime's hashbrown). The serial backend is written on `rustix` because the usual crate, `serialport`, is MPL-2.0. **Awaiting a ruling:** `tokio-postgres` brings `unicode-normalization` and `unicode-properties` (Unicode-3.0 data tables, the licence already accepted for `unicode-ident`); they are excepted per crate in `deny.toml` and marked as not yet ruled on. |
 
 ## What runs and is tested
 
-* **Core** (38 tests): capability ids, lifecycle, registry, state machine
+* **Core** (41 tests): capability ids, lifecycle, registry, state machine
   (reported / desired / optimistic, assumed vs reported fidelity,
   availability), ingest validation, the coalescing queue, day-partition
   planning, the event bus, grant evaluation, audit ordering (including "no
@@ -46,7 +46,23 @@ and is typed, the thing behind it does not.
   board" below.
 * **daikin-remote plugin** (24 native tests + 4 end-to-end + 1 over the TCP
   endpoint under the runner): see below.
-* **HTTP app** (4 tests): token required, grants filter what a caller sees.
+* **Storage** (`penatia-store`, 1 test against a real PostgreSQL, skipped
+  without `PENATIA_TEST_DATABASE_URL`): migrations applied at start and
+  recorded in `public.penatia_migrations`; the plugin list, device registry,
+  principals, grants, audit log and plugin kv in `app` as role `penatia_app`;
+  samples in `telemetry` as role `penatia_telemetry`, in day partitions created
+  ahead of time. The audit log is written through: the core's `append` returns
+  only after the row is in `app.audit`, so "no audit, no action" holds across
+  the database.
+* **HTTP app** (9 tests): token required; grants filter what a caller sees;
+  `POST /api/v1/commands` — grant, audit, dispatch to the plugin runner, bounded
+  wait for the outcome; denials audited; `GET /api/v1/audit` for principals
+  holding `manage`.
+* **`penatia serve --config`**: the service — database, configured plugins
+  under the runner, HTTP API. **`penatia serial-bridge`**: a host serial port
+  over TCP for a gateway in a container.
+* **Compose stack** (`compose.yaml`): `postgres:17` plus the image from
+  `deploy/Dockerfile`. See "In Docker" below.
 * **Migrations**: applied to PostgreSQL 17 with `migrations/smoke_test.sql`
   (CI does the same).
 
@@ -124,40 +140,74 @@ baud) with `penatia run`:
   …`), got `OK sent | …` 0.8 s later, and the read-back `ac json` showed
   `sends` up by exactly one.
 
-Not verified: an ESP32 board (115200 baud, `OK <what> | …` replies), a set
-that changes the value, what the air conditioner itself did, behaviour when
-the board is unplugged mid-run, and anything on Linux hardware.
+### In Docker
+
+Run on a MacBook (Docker Desktop, aarch64): `docker compose up -d` plus
+`penatia serial-bridge` on the host, the plugin granted
+`tcp://host.docker.internal:7777`.
+
+* The gateway applied the three migrations, created today's and tomorrow's
+  telemetry partitions, loaded the plugin and the bridge logged its connection.
+* `GET /api/v1/devices` returned the device `ready` / `available` with the
+  assumed AC state and the BME280 readings.
+* `POST /api/v1/commands` set the cooling set-point from 25 to 25.5: HTTP 200
+  `succeeded` in 0.8 s; on the wire `ac temp 25.5` → `OK | …`, `ac send` →
+  `TX ok: …` / `OK sent | …`; the read-back showed 25.5 and `sends` 5 → 6.
+* PostgreSQL held the plugin (`running`), the device with 2 endpoints and 15
+  capabilities, the owner and its grant, the two audit rows
+  (`action_requested`, then `action_succeeded` naming it), and telemetry rows
+  in `telemetry.telemetry_20261220`.
+* After recreating the gateway container the registry came back from the
+  database with the same ids, and the plugin reported state again.
+
+Not verified: an ESP32 board (115200 baud, `OK <what> | …` replies), what the
+air conditioner itself did, behaviour when the board is unplugged mid-run, a
+serial device on Linux hardware, and the image on a Raspberry Pi.
 
 ## Deliberately stubbed
 
-* **The runner is not part of `serve`.** `penatia run` drives one plugin on an
-  in-memory core for a development session. There is no installed-plugin
-  list, so `serve` starts none; the runner reports to the core through
-  `CoreSink`, but nothing expires a command the plugin accepted and never
-  answered, and a disabled plugin stays down until the process restarts.
+* **Plugins come from a file.** `serve` runs the plugins listed in its
+  configuration; there is no install, enable, disable or remove at run time. A
+  plugin disabled after repeated failures stays down until the process
+  restarts, and nothing expires a command a plugin accepted and never answered
+  (the API answers `pending`).
 * **Serial**: no hot-plug handling beyond failing and restarting the instance,
   no port discovery, no exclusive lock on the device, no TLS or authentication
-  on the `tcp://` endpoint (it is meant for a bridge on the same host).
+  on the `tcp://` endpoint or on `serial-bridge` (both are meant for one host).
 * **`host.net` and `host.stream`** check permissions and then return
   `unsupported`. **`host.kv`** is in memory; **`host.secrets`** is a map.
-* **No database client.** `Core` is in memory. The registry, grants, audit and
-  kv have their tables in `migrations/` but nothing reads or writes them.
-  `penatia migrations` lists the embedded SQL and does not apply it; there is
-  no version table. Client and migration library are an open design question.
-* **Telemetry is a shell**: samples reach `CoalescingQueue`; there is no COPY
-  writer, no rollup job, no retention job. The scheduler is planning functions
-  only.
-* **HTTP is read-only**: `/health` and `GET /api/v1/devices`. No write route,
-  no TLS, no sessions or local auth (one dev token
-  from `PENATIA_DEV_TOKEN`), no SSE/WebSocket.
+* **`host.kv` is durable only under `serve --config`** (`app.plugin_kv`); the
+  daikin plugin does not use it, so that path has only met the storage test.
+* **State is not stored.** The core's capability state is in memory: after a
+  restart every value is unknown until the plugin reports again (seconds, for
+  a polling plugin). Commands in flight at a restart are lost; their
+  `action_requested` rows stay without an outcome.
+* **Storage is write-through, not a transaction with the core.** The audit row
+  is written while the core lock is held, so a slow database stalls the core
+  (4 s timeout). A device row that fails to write is logged, not retried.
+  Grants and principals are read once at start; there is no API to change
+  them, and the configuration file can only add an all-scope grant. Grant
+  scopes `capability_type` and `capability` are stored but not loaded.
+* **Database credentials**: the gateway connects as the database owner once
+  per start to migrate and to set the two role passwords from its environment,
+  so it holds an owner credential it otherwise does not need. No TLS to the
+  database.
+* **Telemetry is minimal**: a one-second batch `INSERT` (not `COPY`), day
+  partitions for today and tomorrow, a failed batch dropped. No rollup job, no
+  retention job, no read API; text values are not recorded.
+* **HTTP**: `set` only (no `invoke`), no TLS, no sessions or local auth
+  (bearer tokens from the environment), no SSE/WebSocket, no history route,
+  and the audit route reads the core's window of the last ~1000 records.
 * **Not started**: MCP server, MQTT, web UI, media relay (RFC 0002), relay,
   the out-of-process plugin tier, users / homes / rooms, events table,
   `invoke` commands and high-risk confirmation in the core, backup, upgrade.
-* **Install flow**: `artifact::verify` exists and is tested, and `penatia plugin
-  check` uses it, but there is no `plugin install`, no trusted-key store and no
-  signing tool. CI and the release workflow produce unsigned components.
+* **Install flow**: `artifact::verify` exists and is tested; `penatia plugin
+  check` and `serve` (with `signature` / `trusted_keys`) use it, but the
+  compose stack runs its plugin with `allow_unsigned`, and there is no
+  `plugin install`, no trusted-key store and no signing tool. CI and the release workflow produce unsigned components.
 * **Workflows are unrun.** `ci.yml` mirrors commands that pass locally;
-  `release.yml` and `deploy/Dockerfile` have never executed.
+  `release.yml` has never executed. `deploy/Dockerfile` has been built and run
+  locally, on aarch64 Docker Desktop only.
 
 ## Where the skeleton had to choose
 

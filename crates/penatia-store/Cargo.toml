@@ -1,0 +1,21 @@
+[package]
+name = "penatia-store"
+description = "PostgreSQL storage for Penatia: migrations, the registry, grants, audit, plugin kv and telemetry (DR-0009). Not core code."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+deadpool-postgres.workspace = true
+penatia-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

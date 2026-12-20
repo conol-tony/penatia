@@ -1,0 +1,211 @@
+//! The store against a real PostgreSQL. Skipped unless
+//! PENATIA_TEST_DATABASE_URL names the owner of an empty database, e.g.
+//!
+//!   docker run -d --rm -e POSTGRES_PASSWORD=test -e POSTGRES_DB=penatia \
+//!       -p 127.0.0.1:15433:5432 postgres:17
+//!   PENATIA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15433/penatia \
+//!       cargo test -p penatia-store
+
+use penatia_core::audit::{AuditEntry, AuditKind};
+use penatia_core::grants::Scope;
+use penatia_core::ingest::Sample;
+use penatia_core::model::{
+    Access, CapabilityId, CapabilityRef, CapabilitySchema, DeviceId, Fidelity, Lifecycle,
+    Principal, Privilege, SeriesId, ValueType,
+};
+use penatia_core::registry::{Capability, Device, Endpoint};
+use penatia_store::{DbConfig, MIGRATIONS, Store};
+use tokio_postgres::NoTls;
+
+fn device() -> Device {
+    let capability = |series, id, writable, fidelity, unit: &str| Capability {
+        series: SeriesId(series),
+        schema: CapabilitySchema {
+            id,
+            value_type: ValueType::Float,
+            access: Access {
+                readable: true,
+                writable,
+                reportable: true,
+                nullable: false,
+            },
+            unit: Some(unit.to_owned()),
+            min: Some(10.0),
+            max: Some(32.0),
+            fidelity,
+        },
+    };
+    Device {
+        id: DeviceId(7),
+        plugin: "test-plugin".to_owned(),
+        key: "remote".to_owned(),
+        name: "Remote".to_owned(),
+        vendor: None,
+        model: Some("ARC466A41".to_owned()),
+        lifecycle: Lifecycle::Ready,
+        endpoints: vec![Endpoint {
+            number: 1,
+            device_type: Some(0x0301),
+            label: "Air conditioner".to_owned(),
+            capabilities: vec![
+                capability(
+                    21,
+                    CapabilityId::matter(0x0201, 0x0011),
+                    true,
+                    Fidelity::Assumed,
+                    "°C",
+                ),
+                capability(
+                    22,
+                    CapabilityId::extension("x.daikin.econo").unwrap(),
+                    true,
+                    Fidelity::Assumed,
+                    "",
+                ),
+            ],
+        }],
+    }
+}
+
+#[tokio::test]
+async fn the_store_round_trips_everything_it_persists() {
+    let Ok(owner_url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let config = DbConfig {
+        owner_url: owner_url.clone(),
+        app_password: "app' password".to_owned(),
+        telemetry_password: "telemetry-password".to_owned(),
+    };
+
+    // Migrations apply once; a second start applies nothing.
+    let (_, applied) = Store::connect(&config).await.unwrap();
+    assert_eq!(applied.len(), MIGRATIONS.len());
+    let (store, applied) = Store::connect(&config).await.unwrap();
+    assert!(applied.is_empty());
+
+    // Registry: the device comes back identical, ids included.
+    store
+        .upsert_plugin("test-plugin", "0.1.0", &"ab".repeat(32), r#"{"plugin":{}}"#)
+        .await
+        .unwrap();
+    store
+        .set_plugin_state("test-plugin", "running")
+        .await
+        .unwrap();
+    let saved = device();
+    store.save_device(&saved).await.unwrap();
+    store.save_device(&saved).await.unwrap();
+    assert_eq!(store.load_devices().await.unwrap(), vec![saved]);
+
+    // Principals and grants.
+    let owner = store
+        .ensure_principal("user", "owner", &[1; 32])
+        .await
+        .unwrap();
+    let again = store
+        .ensure_principal("user", "owner", &[2; 32])
+        .await
+        .unwrap();
+    assert_eq!(owner, again);
+    store
+        .ensure_grant_on_all(owner, Privilege::Admin)
+        .await
+        .unwrap();
+    store
+        .ensure_grant_on_all(owner, Privilege::Admin)
+        .await
+        .unwrap();
+    let principals = store.principals().await.unwrap();
+    assert_eq!(principals.len(), 1);
+    assert_eq!(principals[0].principal, Principal::User(owner));
+    assert_eq!(principals[0].token_sha256, [2; 32]);
+    let grants = store.load_grants().await.unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].scope, Scope::All);
+    assert_eq!(grants[0].privilege, Privilege::Admin);
+
+    // Audit: sequence numbers from the database, read back in order.
+    let entry = |kind, command| AuditEntry {
+        at: 1_800_000_000_123,
+        principal: Principal::User(owner),
+        kind,
+        target: CapabilityRef {
+            device: DeviceId(7),
+            endpoint: 1,
+            capability: CapabilityId::matter(0x0201, 0x0011),
+        },
+        command,
+        detail: "set Float(25.5)".to_owned(),
+    };
+    let requested = entry(AuditKind::ActionRequested, None);
+    let first = store.append_audit(&requested).await.unwrap();
+    let succeeded = entry(AuditKind::ActionSucceeded, Some(first));
+    let second = store.append_audit(&succeeded).await.unwrap();
+    assert_eq!(second, first + 1);
+    let recent = store.recent_audit(10).await.unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!((recent[0].seq, &recent[0].entry), (first, &requested));
+    assert_eq!((recent[1].seq, &recent[1].entry), (second, &succeeded));
+
+    // Plugin kv.
+    assert_eq!(store.kv_get("test-plugin", "k").await.unwrap(), None);
+    store.kv_set("test-plugin", "k", b"one").await.unwrap();
+    store.kv_set("test-plugin", "k", b"two").await.unwrap();
+    let stored = store.kv_get("test-plugin", "k").await.unwrap();
+    assert_eq!(stored.as_deref(), Some(&b"two"[..]));
+    store.kv_delete("test-plugin", "k").await.unwrap();
+    assert_eq!(store.kv_get("test-plugin", "k").await.unwrap(), None);
+
+    // Telemetry: today's sample lands in today's partition, not the default.
+    assert_eq!(store.ensure_partitions().await.unwrap().len(), 2);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let sample = Sample {
+        at: i64::try_from(now).unwrap(),
+        device: DeviceId(7),
+        series: SeriesId(21),
+        value: 25.5,
+    };
+    assert_eq!(store.write_samples(&[sample]).await.unwrap(), 1);
+    assert_eq!(store.write_samples(&[]).await.unwrap(), 0);
+
+    let (owner_client, connection) = tokio_postgres::connect(&owner_url, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let row = owner_client
+        .query_one(
+            "SELECT tableoid::regclass::text, value FROM telemetry.telemetry",
+            &[],
+        )
+        .await
+        .unwrap();
+    let partition: String = row.get(0);
+    assert!(
+        partition.starts_with("telemetry.telemetry_2"),
+        "{partition}"
+    );
+    assert!((row.get::<_, f64>(1) - 25.5).abs() < f64::EPSILON);
+
+    // The audit log cannot be rewritten, even by the owner.
+    let rewrite = owner_client
+        .execute("UPDATE app.audit SET detail = 'nothing happened'", &[])
+        .await;
+    assert!(rewrite.is_err());
+    // And the app role cannot write telemetry (DR-0009).
+    let (app_client, connection) = tokio_postgres::connect(&owner_url, NoTls).await.unwrap();
+    tokio::spawn(connection);
+    app_client
+        .batch_execute("SET ROLE penatia_app")
+        .await
+        .unwrap();
+    let forbidden = app_client
+        .execute(
+            "INSERT INTO telemetry.telemetry VALUES (now(), 1, 1, 1.0)",
+            &[],
+        )
+        .await;
+    assert!(forbidden.is_err());
+}

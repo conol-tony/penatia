@@ -182,6 +182,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             manifest,
             settings,
             serial: Box::new(|| Box::new(SystemSerial)),
+            kv: runner::memory_kv(),
             restart: RestartPolicy::default(),
         },
         Box::new(Reporting {
@@ -202,6 +203,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         let app = App {
             core: core.clone(),
             tokens: Arc::new(tokens),
+            dispatch: None,
         };
         let listener = tokio.block_on(tokio::net::TcpListener::bind(listen))?;
         println!("{} http      listening on {listen}", stamp(started));

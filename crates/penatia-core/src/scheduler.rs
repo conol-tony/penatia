@@ -1,7 +1,8 @@
 //! Scheduler planning: which telemetry partitions to create and which to drop.
 //!
-//! Pure functions over dates. Running the DDL (and the rollups) belongs to the
-//! database layer, which is not written yet; `telemetry.ensure_partition` in the
+//! Pure functions over dates. Running the DDL belongs to the database layer
+//! (`penatia-store` creates today's and tomorrow's partitions and does not use
+//! this plan yet; nothing drops partitions); `telemetry.ensure_partition` in the
 //! migrations is the SQL side of [`PartitionPlan::create`].
 
 use time::{Date, Duration, Month};

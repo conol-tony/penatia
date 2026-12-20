@@ -1,0 +1,25 @@
+# Penatia configuration for the compose stack (see compose.yaml).
+# Secrets are not in this file: tokens and database passwords come from the
+# environment (.env).
+
+# Who may call the API. Seeded into app.principals / app.grants at start.
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "PENATIA_OWNER_TOKEN"
+grant = "admin"
+
+# The first device: the Daikin remote emulator. A container cannot open the
+# host's serial port, so the port is reached through `penatia serial-bridge`
+# running on the host.
+[[plugin]]
+manifest = "/usr/share/penatia/plugins/daikin-remote/plugin.toml"
+# CI and the image build produce unsigned components; there is no signing tool
+# yet. With a signature, set `signature = "…"` and top-level `trusted_keys`.
+allow_unsigned = true
+auto_adopt = true
+serial = ["tcp://host.docker.internal:7777"]
+
+[plugin.settings]
+port = "tcp://host.docker.internal:7777"
+board = "sf32"

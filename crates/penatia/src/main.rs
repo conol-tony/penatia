@@ -1,39 +1,19 @@
 //! The `penatia` binary: the core, the first-party applications, and the CLI.
 //!
-//! v0.1 skeleton. `serve` runs the HTTP application on an in-memory core with
-//! no database and no plugins loaded; the other commands inspect what ships.
+//! `serve` is the gateway (database, plugins, HTTP API); `serial-bridge`
+//! carries a host serial port to a gateway in a container; `run` drives one
+//! plugin by hand; the other commands inspect what ships.
 
 mod run;
+mod serial_bridge;
+mod serve;
 
-use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
-use penatia_app_http::{App, Tokens};
-use penatia_core::Core;
-use penatia_core::grants::Scope;
-use penatia_core::model::{Principal, Privilege};
 use penatia_plugin_host::artifact::{self, TrustedKeys};
 use penatia_plugin_host::{Manifest, PluginRuntime};
-
-/// SQL migrations, embedded so the binary can always say what schema it
-/// expects. Applied in name order to the database `penatia` (DR-0009).
-const MIGRATIONS: [(&str, &str); 3] = [
-    (
-        "0001_roles_and_schemas.sql",
-        include_str!("../../../migrations/0001_roles_and_schemas.sql"),
-    ),
-    (
-        "0002_app.sql",
-        include_str!("../../../migrations/0002_app.sql"),
-    ),
-    (
-        "0003_telemetry.sql",
-        include_str!("../../../migrations/0003_telemetry.sql"),
-    ),
-];
 
 #[derive(Parser)]
 #[command(
@@ -48,12 +28,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the gateway (skeleton: in-memory core, HTTP API only).
-    Serve {
-        /// Address for the HTTP API. Plain HTTP: keep it on loopback.
-        #[arg(long, default_value = "127.0.0.1:8080")]
-        listen: SocketAddr,
-    },
+    /// Run the gateway: database, plugins and the HTTP API.
+    Serve(serve::ServeArgs),
+    /// Carry a local serial port over TCP, for a gateway in a container.
+    SerialBridge(serial_bridge::BridgeArgs),
     /// Run one packaged plugin against real hardware and show what it does.
     Run(run::RunArgs),
     /// List the embedded SQL migrations, or print one.
@@ -90,8 +68,8 @@ fn main() -> Result<()> {
     use tracing_subscriber::util::SubscriberInitExt as _;
     // PENATIA_WIRE=1 shows every byte a plugin exchanges over `host.serial`.
     let wire = match std::env::var_os("PENATIA_WIRE") {
-        Some(_) => tracing::Level::TRACE,
-        None => tracing::Level::INFO,
+        Some(value) if !value.is_empty() => tracing::Level::TRACE,
+        _ => tracing::Level::INFO,
     };
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
@@ -102,7 +80,8 @@ fn main() -> Result<()> {
         )
         .init();
     match Cli::parse().command {
-        Command::Serve { listen } => serve(listen),
+        Command::Serve(args) => serve::serve(&args),
+        Command::SerialBridge(args) => serial_bridge::run(&args),
         Command::Run(args) => run::run(args),
         Command::Migrations { print } => migrations(print.as_deref()),
         Command::Plugin {
@@ -116,55 +95,19 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve(listen: SocketAddr) -> Result<()> {
-    let mut core = Core::in_memory();
-    let mut tokens = Tokens::new();
-    // Until home setup and local auth exist, the only way in is a token the
-    // operator supplies. Without it every API call is refused.
-    match std::env::var("PENATIA_DEV_TOKEN") {
-        Ok(token) if !token.is_empty() => {
-            let owner = Principal::User(1);
-            core.grants_mut()
-                .grant(owner.clone(), Scope::All, Privilege::Admin, None);
-            tokens.insert(&token, owner);
-        }
-        _ => tracing::warn!("PENATIA_DEV_TOKEN is not set: the API will refuse every request"),
-    }
-    tracing::warn!("skeleton: state is in memory, no database, no plugins loaded, no TLS");
-
-    let app = App {
-        core: Arc::new(Mutex::new(core)),
-        tokens: Arc::new(tokens),
-    };
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()?;
-    runtime.block_on(async {
-        let listener = tokio::net::TcpListener::bind(listen).await?;
-        tracing::info!(%listen, "HTTP API listening");
-        axum_serve(listener, app).await
-    })
-}
-
-async fn axum_serve(listener: tokio::net::TcpListener, app: App) -> Result<()> {
-    penatia_app_http::serve(listener, app, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await
-    .context("serving HTTP")
-}
-
 fn migrations(print: Option<&str>) -> Result<()> {
     match print {
         None => {
-            for (name, sql) in MIGRATIONS {
+            for (name, sql) in penatia_store::MIGRATIONS {
                 println!("{name}  ({} lines)", sql.lines().count());
             }
-            eprintln!("applying migrations is not implemented: no PostgreSQL client is chosen yet");
-            eprintln!("apply by hand: psql -v ON_ERROR_STOP=1 -d penatia -f migrations/<file>");
+            eprintln!("`penatia serve --config …` applies them at start");
         }
         Some(wanted) => {
-            let Some((_, sql)) = MIGRATIONS.iter().find(|(name, _)| *name == wanted) else {
+            let Some((_, sql)) = penatia_store::MIGRATIONS
+                .iter()
+                .find(|(name, _)| *name == wanted)
+            else {
                 bail!("no migration named `{wanted}`");
             };
             print!("{sql}");

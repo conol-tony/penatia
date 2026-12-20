@@ -1,0 +1,584 @@
+//! `penatia serve`: the gateway.
+//!
+//! With `--config` it is the whole service: PostgreSQL (migrations applied at
+//! start), the configured plugins under the plugin runner, and the HTTP API.
+//! Without it, it is the HTTP API on an empty in-memory core — a way to poke
+//! at the API with nothing else installed.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use penatia_app_http::{App, Dispatch, Tokens};
+use penatia_core::Core;
+use penatia_core::audit::{AuditError, MemoryAudit};
+use penatia_core::grants::Scope;
+use penatia_core::ingest::Sample;
+use penatia_core::model::{Principal, Privilege};
+use penatia_plugin_host::artifact::{self, TrustedKeys};
+use penatia_plugin_host::bridge::{self, CoreSink, unix_now};
+use penatia_plugin_host::io::{IoError, KvStore};
+use penatia_plugin_host::runner::{self, PluginHandle, RestartPolicy, RunnerConfig, Sink, Status};
+use penatia_plugin_host::serial::SystemSerial;
+use penatia_plugin_host::types::{DeviceDecl, Effect, Observation};
+use penatia_plugin_host::{Manifest, PluginRuntime};
+use penatia_store::{DbConfig, Store};
+use serde::Deserialize;
+use tokio::runtime::Handle;
+
+#[derive(clap::Args)]
+pub struct ServeArgs {
+    /// Address for the HTTP API. Plain HTTP: keep it on loopback, or behind
+    /// something that adds TLS.
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    listen: SocketAddr,
+    /// The configuration file: principals and plugins. With it, the database
+    /// is required (PENATIA_DATABASE_URL, PENATIA_APP_DB_PASSWORD,
+    /// PENATIA_TELEMETRY_DB_PASSWORD).
+    #[arg(long, env = "PENATIA_CONFIG")]
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Hex Ed25519 public keys trusted to sign plugins.
+    #[serde(default)]
+    trusted_keys: Vec<String>,
+    #[serde(default, rename = "principal")]
+    principals: Vec<PrincipalConfig>,
+    #[serde(default, rename = "plugin")]
+    plugins: Vec<PluginConfig>,
+}
+
+/// Someone who may call the API. Seeded into `app.principals` / `app.grants`
+/// at start; the database is what is evaluated.
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PrincipalConfig {
+    name: String,
+    kind: PrincipalKind,
+    /// The environment variable holding the bearer token. The token itself
+    /// never goes in the file; only its SHA-256 is stored.
+    token_env: String,
+    /// The privilege granted on everything.
+    grant: GrantLevel,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum PrincipalKind {
+    User,
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum GrantLevel {
+    View,
+    Operate,
+    Manage,
+    Admin,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct PluginConfig {
+    /// The packaged `plugin.toml`; the component is next to it.
+    manifest: PathBuf,
+    /// The installed name. Defaults to the plugin id.
+    instance: Option<String>,
+    /// Detached Ed25519 signature over the component (64 raw bytes).
+    signature: Option<PathBuf>,
+    /// Run a component with no signature. For development.
+    #[serde(default)]
+    allow_unsigned: bool,
+    /// Adopt the devices the plugin declares. Adoption is the owner's
+    /// decision; this file is where the owner makes it for now.
+    #[serde(default)]
+    auto_adopt: bool,
+    /// The owner's serial grant. Replaces the manifest's list.
+    serial: Option<Vec<String>>,
+    #[serde(default)]
+    settings: BTreeMap<String, String>,
+}
+
+pub fn parse_config(text: &str) -> Result<Config> {
+    toml::from_str(text).context("the configuration file is not valid")
+}
+
+fn env(name: &str) -> Result<String> {
+    match std::env::var(name) {
+        Ok(value) if !value.is_empty() => Ok(value),
+        _ => bail!("the environment variable {name} is not set"),
+    }
+}
+
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    // As PID 1 in a container a signal with no handler is ignored, so SIGTERM
+    // has to be asked for.
+    let mut terminate = signal(SignalKind::terminate()).ok();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        () = async {
+            match terminate.as_mut() {
+                Some(terminate) => { terminate.recv().await; }
+                None => std::future::pending().await,
+            }
+        } => {}
+    }
+    tracing::info!("shutting down");
+}
+
+pub fn serve(args: &ServeArgs) -> Result<()> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    match &args.config {
+        None => runtime.block_on(serve_in_memory(args.listen)),
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let config = parse_config(&text)?;
+            let service = runtime.block_on(start(&config, args.listen))?;
+            let served = runtime.block_on(service.http);
+            // Plugins stop on this thread, outside the runtime: their sinks
+            // block on it for the last writes.
+            let running = service
+                .plugins
+                .lock()
+                .map(|mut plugins| std::mem::take(&mut *plugins))
+                .unwrap_or_default();
+            for (name, handle) in running {
+                tracing::info!(plugin = %name, "stopping");
+                handle.shutdown();
+            }
+            runtime.block_on(flush_telemetry(&service.core, &service.store));
+            served?.context("serving HTTP")
+        }
+    }
+}
+
+/// The API on an empty core: no database, no plugins.
+async fn serve_in_memory(listen: SocketAddr) -> Result<()> {
+    let mut core = Core::in_memory();
+    let mut tokens = Tokens::new();
+    match std::env::var("PENATIA_DEV_TOKEN") {
+        Ok(token) if !token.is_empty() => {
+            let owner = Principal::User(1);
+            core.grants_mut()
+                .grant(owner.clone(), Scope::All, Privilege::Admin, None);
+            tokens.insert(&token, owner);
+        }
+        _ => tracing::warn!("PENATIA_DEV_TOKEN is not set: the API will refuse every request"),
+    }
+    tracing::warn!("no --config: state is in memory, no database, no plugins");
+    let app = App {
+        core: Arc::new(Mutex::new(core)),
+        tokens: Arc::new(tokens),
+        dispatch: None,
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!(%listen, "HTTP API listening");
+    penatia_app_http::serve(listener, app, shutdown_signal())
+        .await
+        .context("serving HTTP")
+}
+
+type Plugins = Arc<Mutex<HashMap<String, PluginHandle>>>;
+
+struct Service {
+    core: Arc<Mutex<Core>>,
+    store: Store,
+    plugins: Plugins,
+    http: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn connect(config: &DbConfig) -> Result<Store> {
+    // The database may still be starting (compose brings both up together).
+    let mut attempt = 0;
+    loop {
+        match Store::connect(config).await {
+            Ok((store, applied)) => {
+                for name in applied {
+                    tracing::info!(migration = name, "applied");
+                }
+                return Ok(store);
+            }
+            Err(err) if attempt < 15 => {
+                attempt += 1;
+                tracing::warn!(%err, attempt, "database not ready; retrying");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            Err(err) => return Err(err).context("connecting to the database"),
+        }
+    }
+}
+
+async fn start(config: &Config, listen: SocketAddr) -> Result<Service> {
+    let store = connect(&DbConfig {
+        owner_url: env("PENATIA_DATABASE_URL")?,
+        app_password: env("PENATIA_APP_DB_PASSWORD")?,
+        telemetry_password: env("PENATIA_TELEMETRY_DB_PASSWORD")?,
+    })
+    .await?;
+    let partitions = store.ensure_partitions().await?;
+    tracing::info!(?partitions, "telemetry partitions ready");
+
+    // Principals and grants: the file seeds the database, the database is
+    // what the core evaluates.
+    for principal in &config.principals {
+        let token = env(&principal.token_env)
+            .with_context(|| format!("the token of principal `{}`", principal.name))?;
+        let kind = match principal.kind {
+            PrincipalKind::User => "user",
+            PrincipalKind::Agent => "agent",
+        };
+        let id = store
+            .ensure_principal(kind, &principal.name, &Tokens::digest(&token))
+            .await?;
+        let privilege = match principal.grant {
+            GrantLevel::View => Privilege::View,
+            GrantLevel::Operate => Privilege::Operate,
+            GrantLevel::Manage => Privilege::Manage,
+            GrantLevel::Admin => Privilege::Admin,
+        };
+        store.ensure_grant_on_all(id, privilege).await?;
+    }
+    let mut tokens = Tokens::new();
+    for stored in store.principals().await? {
+        tokens.insert_sha256(stored.token_sha256, stored.principal);
+    }
+
+    // The audit log: written to `app.audit` before the entry counts.
+    let handle = Handle::current();
+    let writer = {
+        let store = store.clone();
+        let handle = handle.clone();
+        Box::new(move |entry: &_| {
+            handle
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(4), store.append_audit(entry)).await
+                })
+                .map_err(|_| AuditError("timed out".to_owned()))?
+                .map_err(|err| AuditError(err.to_string()))
+        })
+    };
+    let recent = store.recent_audit(1024).await?;
+    let mut core = Core::new(MemoryAudit::durable(writer, recent), 4096);
+    for grant in store.load_grants().await? {
+        core.grants_mut().grant(
+            grant.principal,
+            grant.scope,
+            grant.privilege,
+            grant.expires_at,
+        );
+    }
+    let devices = store.load_devices().await?;
+    tracing::info!(devices = devices.len(), "registry loaded");
+    for device in devices {
+        core.restore_device(device)?;
+    }
+    let core = Arc::new(Mutex::new(core));
+
+    let trusted: Vec<[u8; 32]> = config
+        .trusted_keys
+        .iter()
+        .map(|key| {
+            hex::decode(key)
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .context("`trusted_keys` entries must be 64 hex digits")
+        })
+        .collect::<Result<_>>()?;
+    let trusted =
+        TrustedKeys::from_bytes(&trusted).context("`trusted_keys` holds an invalid key")?;
+
+    let plugin_runtime = Arc::new(PluginRuntime::new()?);
+    let plugins: Plugins = Arc::default();
+    for plugin in &config.plugins {
+        let (name, running) =
+            start_plugin(plugin, &trusted, &plugin_runtime, &core, &store, &handle).await?;
+        plugins
+            .lock()
+            .map_err(|_| anyhow!("the plugin table is poisoned"))?
+            .insert(name, running);
+    }
+
+    tokio::spawn(telemetry_writer(core.clone(), store.clone()));
+
+    let app = App {
+        core: core.clone(),
+        tokens: Arc::new(tokens),
+        dispatch: Some(dispatcher(core.clone(), plugins.clone())),
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!(%listen, "HTTP API listening");
+    let http = tokio::spawn(penatia_app_http::serve(listener, app, shutdown_signal()));
+    Ok(Service {
+        core,
+        store,
+        plugins,
+        http,
+    })
+}
+
+/// Deliver an audited command to the runner of the plugin that owns the
+/// device, or fail it at once if that plugin is not there.
+fn dispatcher(core: Arc<Mutex<Core>>, plugins: Plugins) -> Dispatch {
+    Arc::new(move |ticket| {
+        let now = unix_now();
+        let Ok(mut core) = core.lock() else { return };
+        let Ok(plugins) = plugins.lock() else { return };
+        match plugins.get(&ticket.plugin) {
+            Some(plugin) => {
+                // An expired command is finished (and audited) by the core.
+                if core.begin_delivery(ticket.command, now).is_ok() {
+                    plugin.command(bridge::command(&ticket, now));
+                }
+            }
+            None => {
+                let reason = format!("plugin `{}` is not running", ticket.plugin);
+                let _ = core.complete(ticket.command, Some(reason), now);
+            }
+        }
+    })
+}
+
+async fn start_plugin(
+    plugin: &PluginConfig,
+    trusted: &TrustedKeys,
+    runtime: &Arc<PluginRuntime>,
+    core: &Arc<Mutex<Core>>,
+    store: &Store,
+    handle: &Handle,
+) -> Result<(String, PluginHandle)> {
+    let (mut manifest, manifest_json, wasm) = load_package(&plugin.manifest)?;
+    let name = plugin
+        .instance
+        .clone()
+        .unwrap_or_else(|| manifest.plugin.id.clone());
+    match &plugin.signature {
+        Some(path) => {
+            let signature =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            artifact::verify(&wasm, &manifest, &signature, trusted)
+                .with_context(|| format!("plugin `{name}`"))?;
+        }
+        None if plugin.allow_unsigned => {
+            artifact::check_format(&wasm)?;
+            let digest = artifact::sha256_hex(&wasm);
+            match manifest.plugin.sha256.as_deref() {
+                Some(expected) if expected.eq_ignore_ascii_case(&digest) => {}
+                _ => bail!("plugin `{name}`: the component does not match the manifest's sha256"),
+            }
+            tracing::warn!(plugin = %name, "running an UNSIGNED component (allow_unsigned)");
+        }
+        None => bail!("plugin `{name}` has no `signature`; set one, or `allow_unsigned = true`"),
+    }
+    if let Some(serial) = &plugin.serial {
+        manifest.permissions.serial.clone_from(serial);
+    }
+    let sha256 = artifact::sha256_hex(&wasm);
+    store
+        .upsert_plugin(&name, &manifest.plugin.version, &sha256, &manifest_json)
+        .await?;
+    let component = runtime.compile(&wasm)?;
+    tracing::info!(plugin = %name, version = %manifest.plugin.version, serial = ?manifest.permissions.serial, "plugin loaded");
+
+    let kv = {
+        let (store, handle, name) = (store.clone(), handle.clone(), name.clone());
+        Box::new(move || {
+            Box::new(PgKv {
+                store: store.clone(),
+                handle: handle.clone(),
+                plugin: name.clone(),
+            }) as Box<dyn KvStore>
+        })
+    };
+    let sink = Persisting {
+        inner: CoreSink::new(core.clone(), name.clone(), plugin.auto_adopt),
+        core: core.clone(),
+        store: store.clone(),
+        handle: handle.clone(),
+        plugin: name.clone(),
+    };
+    let running = runner::spawn(
+        runtime.clone(),
+        component,
+        RunnerConfig {
+            instance: name.clone(),
+            manifest,
+            settings: plugin.settings.clone().into_iter().collect(),
+            serial: Box::new(|| Box::new(SystemSerial)),
+            kv,
+            restart: RestartPolicy::default(),
+        },
+        Box::new(sink),
+    )?;
+    Ok((name, running))
+}
+
+/// The manifest, the manifest as JSON (for `app.plugins.manifest`), and the
+/// component.
+fn load_package(manifest_path: &Path) -> Result<(Manifest, String, Vec<u8>)> {
+    let text = std::fs::read_to_string(manifest_path)
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
+    let manifest = Manifest::parse(&text)?;
+    let as_json = serde_json::to_string(&toml::from_str::<toml::Value>(&text)?)?;
+    let wasm_path = manifest_path.with_file_name(&manifest.plugin.wasm);
+    let wasm =
+        std::fs::read(&wasm_path).with_context(|| format!("reading {}", wasm_path.display()))?;
+    Ok((manifest, as_json, wasm))
+}
+
+/// The core sink, plus write-through of what has to survive a restart: the
+/// devices the plugin declared and the plugin's state.
+struct Persisting {
+    inner: CoreSink,
+    core: Arc<Mutex<Core>>,
+    store: Store,
+    handle: Handle,
+    plugin: String,
+}
+
+impl Sink for Persisting {
+    fn declared(&mut self, devices: &[DeviceDecl]) {
+        self.inner.declared(devices);
+        let declared: Vec<_> = match self.core.lock() {
+            Ok(core) => core
+                .registry()
+                .devices()
+                .filter(|device| device.plugin == self.plugin)
+                .cloned()
+                .collect(),
+            Err(_) => return,
+        };
+        for device in declared {
+            if let Err(err) = self.handle.block_on(self.store.save_device(&device)) {
+                tracing::error!(plugin = %self.plugin, %err, "storing a device");
+            }
+        }
+    }
+
+    fn applied(&mut self, effects: &[Effect], observations: &[Observation]) {
+        self.inner.applied(effects, observations);
+    }
+
+    fn command_finished(&mut self, id: u64, failure: Option<String>) {
+        self.inner.command_finished(id, failure);
+    }
+
+    fn status(&mut self, status: &Status) {
+        self.inner.status(status);
+        let state = match status {
+            Status::Running => "running",
+            Status::Failed { reason, restart_in } => {
+                tracing::warn!(plugin = %self.plugin, %reason, ?restart_in, "plugin failed");
+                "failed"
+            }
+            Status::Disabled { .. } => "disabled",
+            Status::Stopped => "installed",
+        };
+        tracing::info!(plugin = %self.plugin, state, "plugin");
+        let stored = self
+            .handle
+            .block_on(self.store.set_plugin_state(&self.plugin, state));
+        if let Err(err) = stored {
+            tracing::error!(plugin = %self.plugin, %err, "storing the plugin state");
+        }
+    }
+}
+
+/// `host.kv` on `app.plugin_kv`, namespaced by the plugin's installed name.
+/// Called on the plugin's runner thread, never on the async runtime.
+struct PgKv {
+    store: Store,
+    handle: Handle,
+    plugin: String,
+}
+
+fn kv_error(err: impl std::fmt::Display) -> IoError {
+    IoError::Io(err.to_string())
+}
+
+impl KvStore for PgKv {
+    fn get(&self, key: &str) -> Result<Option<Vec<u8>>, IoError> {
+        self.handle
+            .block_on(self.store.kv_get(&self.plugin, key))
+            .map_err(kv_error)
+    }
+
+    fn set(&mut self, key: &str, value: Vec<u8>) -> Result<(), IoError> {
+        self.handle
+            .block_on(self.store.kv_set(&self.plugin, key, &value))
+            .map_err(kv_error)
+    }
+
+    fn delete(&mut self, key: &str) -> Result<(), IoError> {
+        self.handle
+            .block_on(self.store.kv_delete(&self.plugin, key))
+            .map_err(kv_error)
+    }
+}
+
+fn drain(core: &Arc<Mutex<Core>>) -> Vec<Sample> {
+    core.lock()
+        .map(|mut core| core.telemetry_mut().drain(5_000))
+        .unwrap_or_default()
+}
+
+async fn flush_telemetry(core: &Arc<Mutex<Core>>, store: &Store) {
+    let batch = drain(core);
+    if let Err(err) = store.write_samples(&batch).await {
+        // Telemetry is the store that may lose a batch (DR-0009).
+        tracing::warn!(%err, lost = batch.len(), "telemetry batch not written");
+    }
+}
+
+/// Drain the core's telemetry buffer once a second, and keep tomorrow's
+/// partition in place.
+async fn telemetry_writer(core: Arc<Mutex<Core>>, store: Store) {
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut ticks = 0u64;
+    loop {
+        tick.tick().await;
+        ticks += 1;
+        if ticks.is_multiple_of(3_600)
+            && let Err(err) = store.ensure_partitions().await
+        {
+            tracing::warn!(%err, "creating telemetry partitions");
+        }
+        flush_telemetry(&core, &store).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_compose_configuration_parses() {
+        let config = parse_config(include_str!("../../../deploy/penatia.toml")).unwrap();
+        assert_eq!(config.principals.len(), 1);
+        assert_eq!(config.principals[0].grant, GrantLevel::Admin);
+        let plugin = &config.plugins[0];
+        assert!(plugin.allow_unsigned && plugin.auto_adopt);
+        // The owner's grant and the plugin's setting name the same endpoint.
+        assert_eq!(
+            plugin.serial.as_deref(),
+            Some(&[plugin.settings["port"].clone()][..])
+        );
+    }
+
+    #[test]
+    fn an_unknown_key_is_an_error_not_a_silent_default() {
+        assert!(
+            parse_config("[[plugin]]\nmanifest = \"p.toml\"\nallow_unsinged = true\n").is_err()
+        );
+    }
+}

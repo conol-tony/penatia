@@ -31,14 +31,14 @@ pub struct DeviceSpec {
     pub endpoints: Vec<EndpointSpec>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Capability {
     pub series: SeriesId,
     #[serde(flatten)]
     pub schema: CapabilitySchema,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Endpoint {
     pub number: u16,
     pub device_type: Option<u32>,
@@ -46,7 +46,7 @@ pub struct Endpoint {
     pub capabilities: Vec<Capability>,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Device {
     pub id: DeviceId,
     pub plugin: String,
@@ -72,12 +72,17 @@ pub enum RegistryError {
     },
     #[error("no device {0:?}")]
     UnknownDevice(DeviceId),
+    #[error("device {0:?} is already in the registry")]
+    AlreadyKnown(DeviceId),
     #[error(transparent)]
     Lifecycle(#[from] ModelError),
 }
 
-/// In-memory registry. The PostgreSQL-backed one (`app.devices`,
-/// `app.endpoints`, `app.capabilities`) is not written yet.
+/// In-memory registry. `penatia-store` writes devices through to
+/// `app.devices`, `app.endpoints` and `app.capabilities`, and [`restore`]
+/// puts them back at start.
+///
+/// [`restore`]: Registry::restore
 #[derive(Debug, Default)]
 pub struct Registry {
     devices: BTreeMap<DeviceId, Device>,
@@ -163,6 +168,33 @@ impl Registry {
             },
         );
         Ok(id)
+    }
+
+    /// Put back a device loaded from storage, with the ids it had. New devices
+    /// are numbered after the highest id restored.
+    pub fn restore(&mut self, device: Device) -> Result<(), RegistryError> {
+        let id = device.id;
+        if self.devices.contains_key(&id) || self.find(&device.plugin, &device.key).is_some() {
+            return Err(RegistryError::AlreadyKnown(id));
+        }
+        for endpoint in &device.endpoints {
+            for capability in &endpoint.capabilities {
+                self.next_series = self.next_series.max(capability.series.0);
+                self.series.insert(
+                    capability.series,
+                    CapabilityRef {
+                        device: id,
+                        endpoint: endpoint.number,
+                        capability: capability.schema.id.clone(),
+                    },
+                );
+            }
+        }
+        self.next_device = self.next_device.max(id.0);
+        self.by_key
+            .insert((device.plugin.clone(), device.key.clone()), id);
+        self.devices.insert(id, device);
+        Ok(())
     }
 
     pub fn transition(&mut self, id: DeviceId, to: Lifecycle) -> Result<(), RegistryError> {

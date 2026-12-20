@@ -43,7 +43,6 @@ jobs:
           cp -r target/plugins "dist/${name}/plugins"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
-          cp target/release/penatia deploy/penatia
 
       - name: publish the release
         env:
@@ -57,7 +56,8 @@ jobs:
           password: ${{ github.token }}
       - uses: docker/build-push-action@v6
         with:
-          context: deploy
+          context: .
+          file: deploy/Dockerfile
           platforms: linux/arm64
           push: true
           tags: |

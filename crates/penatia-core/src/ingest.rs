@@ -151,8 +151,9 @@ impl BatchPolicy {
 #[error("telemetry write failed: {0}")]
 pub struct SinkError(pub String);
 
-/// Where batches go. The real sink is a `COPY` into `telemetry.telemetry` on
-/// the `penatia_telemetry` role; it is not written yet.
+/// Where batches go. (`penatia-store` writes batches to
+/// `telemetry.telemetry` directly from the queue; nothing implements this
+/// trait yet.)
 pub trait TelemetrySink {
     fn write_batch(&mut self, rows: &[Sample]) -> Result<(), SinkError>;
 }

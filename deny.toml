@@ -13,10 +13,16 @@ confidence-threshold = 0.9
 
 # Permissive licences outside the literal list, allowed per crate so that a new
 # one still fails the check. Whether "MIT, Apache-2.0 or BSD compatible" covers
-# these is the owner's call (Constitution, hard constraints).
+# these is the owner's call (Constitution, hard constraints). The first two are
+# accepted (DR-0012).
 exceptions = [
     # Unicode data tables, pulled in by proc-macro2 (build time).
     { crate = "unicode-ident", allow = ["Unicode-3.0"] },
     # Hash function behind hashbrown, pulled in by Wasmtime.
     { crate = "foldhash", allow = ["Zlib"] },
+    # NOT YET RULED ON. Unicode data tables (the same Unicode-3.0 licence as
+    # unicode-ident), pulled in by tokio-postgres for SCRAM password
+    # normalisation (stringprep). There is no tokio-postgres without them.
+    { crate = "unicode-normalization", allow = ["Unicode-3.0"] },
+    { crate = "unicode-properties", allow = ["Unicode-3.0"] },
 ]

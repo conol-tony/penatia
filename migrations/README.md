@@ -16,6 +16,7 @@ done
 | `0002_app.sql` | `app`: plugins, devices, endpoints, capabilities, principals, grants, audit, plugin kv and secrets |
 | `0003_telemetry.sql` | `telemetry`: raw table partitioned by day, default partition, partition helpers, rollup shells |
 
-There is no migration runner and no version table yet: the PostgreSQL client
-and migration library are an open question in the design. CI applies these
-files to a real PostgreSQL to keep them valid.
+`penatia serve --config …` applies these at start, as the database owner, and
+records each one in `public.penatia_migrations`; it then sets the passwords of
+the two roles from its environment and connects as them. Applying the files by
+hand with `psql`, as above, also works (CI does both).

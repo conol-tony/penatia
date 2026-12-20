@@ -59,7 +59,8 @@ pub trait KvStore: Send {
     fn delete(&mut self, key: &str) -> Result<(), IoError>;
 }
 
-/// Not durable. The real store is `app.plugin_kv`; its client is not written.
+/// Not durable. The durable store is `app.plugin_kv`, wired in by `penatia
+/// serve`.
 /// Clones share the same map, so the store outlives an instance restart.
 #[derive(Clone, Debug, Default)]
 pub struct MemoryKv(Arc<Mutex<HashMap<String, Vec<u8>>>>);

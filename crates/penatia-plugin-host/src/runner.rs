@@ -59,7 +59,18 @@ pub struct RunnerConfig {
     pub settings: Vec<(String, String)>,
     /// A serial backend for each (re)started instance.
     pub serial: Box<dyn Fn() -> Box<dyn SerialBackend> + Send>,
+    /// The `host.kv` store for each (re)started instance. It has to outlive a
+    /// restart: [`memory_kv`] for one that is not durable.
+    pub kv: KvFactory,
     pub restart: RestartPolicy,
+}
+
+pub type KvFactory = Box<dyn Fn() -> Box<dyn KvStore> + Send>;
+
+/// A `host.kv` store in memory, shared by every instance the runner starts.
+pub fn memory_kv() -> KvFactory {
+    let kv = MemoryKv::default();
+    Box::new(move || Box::new(kv.clone()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,7 +154,6 @@ pub fn spawn(
     let runner = Runner {
         runtime,
         component,
-        kv: MemoryKv::default(),
         sender: sender.clone(),
         receiver,
         sink,
@@ -177,8 +187,6 @@ struct Runner {
     runtime: Arc<PluginRuntime>,
     component: Component,
     config: RunnerConfig,
-    /// Survives restarts.
-    kv: MemoryKv,
     sender: Sender<Message>,
     receiver: Receiver<Message>,
     sink: Box<dyn Sink>,
@@ -237,7 +245,7 @@ impl Runner {
         let host = HostConfig {
             instance: self.config.instance.clone(),
             serial: (self.config.serial)(),
-            kv: Box::new(self.kv.clone()) as Box<dyn KvStore>,
+            kv: (self.config.kv)(),
             secrets: HashMap::new(),
             inbox: Some(inbox),
         };

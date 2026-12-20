@@ -17,7 +17,7 @@ use crate::model::{
     Value,
 };
 use crate::registry::{Device, DeviceSpec, Registry, RegistryError};
-use crate::state::{CapabilityState, StateMachine};
+use crate::state::{Availability, CapabilityState, StateMachine};
 
 /// Why the core said no.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -148,6 +148,20 @@ impl<A: AuditLog> Core<A> {
             self.bus.publish(&Event::DeviceDiscovered { device: id });
         }
         Ok(id)
+    }
+
+    /// Put back a device loaded from storage. Its state starts unknown: the
+    /// plugin reports it again.
+    pub fn restore_device(&mut self, device: Device) -> Result<(), RegistryError> {
+        for capability in device.endpoints.iter().flat_map(|e| &e.capabilities) {
+            self.state
+                .track(capability.series, capability.schema.fidelity);
+        }
+        self.registry.restore(device)
+    }
+
+    pub fn availability(&self, device: DeviceId) -> Availability {
+        self.state.availability(device)
     }
 
     pub fn adopt(&mut self, device: DeviceId) -> Result<(), RegistryError> {

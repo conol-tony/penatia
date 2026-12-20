@@ -2,4 +2,3 @@
 *.wasm
 *.cwasm
 .env
-/deploy/penatia
