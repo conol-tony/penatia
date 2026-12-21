@@ -39,7 +39,15 @@ impl Running {
             serial::close(handle);
         }
         timer::cancel(POLL_TIMER);
-        timer::set(RECONNECT_TIMER, 5000, false);
+        timer::set(
+            RECONNECT_TIMER,
+            if self.driver.settings().is_session() {
+                100
+            } else {
+                5000
+            },
+            false,
+        );
         self.driver.on_closed()
     }
 
@@ -248,7 +256,8 @@ impl Guest for DaikinRemote {
                 // A power loss can leave a half-open TCP socket with no EOF.
                 Event::Timer(WATCHDOG_TIMER)
                     if running.port.is_some()
-                        && running.driver.settings().port.starts_with("tcp://") =>
+                        && (running.driver.settings().is_session()
+                            || running.driver.settings().port.starts_with("tcp://")) =>
                 {
                     running.disconnect()
                 }

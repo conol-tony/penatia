@@ -37,6 +37,10 @@ pub struct Settings {
 }
 
 impl Settings {
+    pub fn is_session(&self) -> bool {
+        self.port == "session://device"
+    }
+
     /// From the owner's install settings:
     ///
     /// * `port` — required, e.g. `/dev/ttyACM0`
@@ -123,6 +127,7 @@ pub struct SetCommand {
 
 #[derive(Debug)]
 enum Step {
+    Session(String),
     Baseline,
     Change(String),
     Send,
@@ -133,7 +138,7 @@ impl Step {
     fn line(&self) -> &str {
         match self {
             Self::Baseline | Self::ReadBack => "ac json",
-            Self::Change(line) => line,
+            Self::Change(line) | Self::Session(line) => line,
             Self::Send => "ac send",
         }
     }
@@ -175,8 +180,11 @@ impl Driver {
         &self.settings
     }
 
-    /// After the port is open: arm the poll timer and ask for the state.
+    /// Device sessions wait for reports. Legacy consoles need a poll.
     pub fn start(&mut self, now_ms: u64) -> Vec<Out> {
+        if self.settings.is_session() {
+            return Vec::new();
+        }
         let mut out = vec![Out::ArmTimer {
             id: POLL_TIMER,
             after_ms: self.settings.poll_ms,
@@ -190,7 +198,7 @@ impl Driver {
     pub fn on_timer(&mut self, id: u32, now_ms: u64) -> Vec<Out> {
         let mut out = Vec::new();
         match id {
-            POLL_TIMER => {
+            POLL_TIMER if !self.settings.is_session() => {
                 let polling = matches!(self.in_flight, Some(Job::Poll))
                     || self.queue.iter().any(|job| matches!(job, Job::Poll));
                 if !polling {
@@ -215,6 +223,10 @@ impl Driver {
     pub fn on_bytes(&mut self, bytes: &[u8], now_ms: u64) -> Vec<Out> {
         let mut out = Vec::new();
         for line in self.buffer.push(bytes) {
+            if self.settings.is_session() {
+                self.session_line(&line, &mut out);
+                continue;
+            }
             // A line already in this batch cannot answer a write we are
             // about to make. Advance at most one step per serial read.
             if let Some(reply) = parse_line(&line)
@@ -225,6 +237,46 @@ impl Driver {
         }
         self.pump(now_ms, &mut out);
         out
+    }
+
+    // An unsolicited snapshot is always telemetry, even while a set is
+    // outstanding. Only the matching ID and one new frame complete a set.
+    fn session_line(&mut self, line: &str, out: &mut Vec<Out>) {
+        if line.starts_with('{') {
+            if let Ok(status) = serde_json::from_str(line) {
+                self.observe(&status, out);
+            }
+            return;
+        }
+        let Some(Job::Set { id, .. }) = self.in_flight.as_ref() else {
+            return;
+        };
+        let id = *id;
+        let mut parts = line.splitn(4, ' ');
+        let kind = parts.next();
+        if parts.next().and_then(|v| v.parse::<u64>().ok()) != Some(id) {
+            return;
+        }
+        let failure = match kind {
+            Some("fail") => Some("board could not send the IR frame".to_owned()),
+            Some("done") => {
+                let Some(before) = parts.next().and_then(|v| v.parse::<u32>().ok()) else {
+                    return;
+                };
+                let Some(status) = parts
+                    .next()
+                    .and_then(|json| serde_json::from_str::<crate::protocol::Status>(json).ok())
+                else {
+                    return;
+                };
+                self.observe(&status, out);
+                (status.sends != Some(before.wrapping_add(1)))
+                    .then(|| "expected one IR send".to_owned())
+            }
+            _ => return,
+        };
+        self.in_flight = None;
+        out.push(Out::CommandResult { id, failure });
     }
 
     /// The port went away.
@@ -256,6 +308,9 @@ impl Driver {
         if command.ttl_ms == 0 {
             return Err("the command has already expired".to_owned());
         }
+        if self.settings.is_session() && self.available != Some(true) {
+            return Err("waiting for a device report".to_owned());
+        }
         let lines = model::command_lines(command.cap, &command.value)?;
         let queued = self
             .queue
@@ -266,12 +321,20 @@ impl Driver {
             return Err(format!("busy: {queued} commands are already queued"));
         }
         let mut steps = VecDeque::new();
-        if self.settings.verify_sends {
-            // A keypad send since the last periodic poll must not count.
-            steps.push_back(Step::Baseline);
+        if self.settings.is_session() {
+            steps.push_back(Step::Session(format!(
+                "set {} {}",
+                command.id,
+                lines.join(";")
+            )));
+        } else {
+            if self.settings.verify_sends {
+                // A keypad send since the last periodic poll must not count.
+                steps.push_back(Step::Baseline);
+            }
+            steps.extend(lines.into_iter().map(Step::Change));
+            steps.extend([Step::Send, Step::ReadBack]);
         }
-        steps.extend(lines.into_iter().map(Step::Change));
-        steps.extend([Step::Send, Step::ReadBack]);
         self.queue.push_back(Job::Set {
             id: command.id,
             steps,
@@ -283,20 +346,26 @@ impl Driver {
         Ok(out)
     }
 
+    fn observe(&mut self, status: &crate::protocol::Status, out: &mut Vec<Out>) {
+        self.set_available(true, out);
+        let observed = model::observations(status, self.settings.with_sensor);
+        out.extend(
+            observed
+                .into_iter()
+                .map(|(endpoint, cap, value)| Out::Observe {
+                    endpoint,
+                    cap,
+                    value,
+                }),
+        );
+    }
+
     /// Returns true if the outstanding line was answered.
     fn on_reply(&mut self, reply: Reply, now_ms: u64, out: &mut Vec<Out>) -> bool {
-        self.set_available(true, out);
         if let Reply::Status(status) = &reply {
-            let observed = model::observations(status, self.settings.with_sensor);
-            out.extend(
-                observed
-                    .into_iter()
-                    .map(|(endpoint, cap, value)| Out::Observe {
-                        endpoint,
-                        cap,
-                        value,
-                    }),
-            );
+            self.observe(status, out);
+        } else {
+            self.set_available(true, out);
         }
         let Some(Job::Set {
             id,
@@ -502,6 +571,45 @@ mod tests {
     fn status(driver: &mut Driver, sends: u32, now: u64) -> Vec<Out> {
         let json = SF32_JSON.replace(r#""sends":12"#, &format!(r#""sends":{sends}"#));
         driver.on_bytes(format!("{json}\n").as_bytes(), now)
+    }
+
+    #[test]
+    fn device_session_pushes_without_polling_and_correlates_ir_results() {
+        let mut d = Driver::new(settings(&[("port", "session://device")]).unwrap());
+        let command = set(9, COOLING_SETPOINT, Val::Num(25.5));
+        assert!(d.start(0).is_empty());
+        assert!(writes(&d.on_timer(POLL_TIMER, 2)).is_empty());
+        assert!(d.on_command(&command, 3).is_err());
+        let first = status(&mut d, 12, 4);
+        assert!(first.contains(&Out::Availability(true)) && writes(&first).is_empty());
+        assert_eq!(
+            writes(&d.on_command(&command, 5).unwrap()),
+            ["set 9 ac temp 25.5
+"]
+        );
+        assert!(results(&status(&mut d, 13, 6)).is_empty());
+        assert!(
+            results(&d.on_bytes(
+                b"fail 8
+", 7
+            ))
+            .is_empty()
+        );
+        let done = format!(
+            "done 9 11 {SF32_JSON}
+"
+        );
+        assert_eq!(results(&d.on_bytes(done.as_bytes(), 8)), [(9, None)]);
+        d.on_command(&command, 9).unwrap();
+        let wrong = format!(
+            "done 9 12 {SF32_JSON}
+"
+        );
+        assert!(results(&d.on_bytes(wrong.as_bytes(), 10))[0].1.is_some());
+        d.on_command(&command, 11).unwrap();
+        assert!(results(&d.on_closed())[0].1.is_some());
+        assert!(d.start(12).is_empty());
+        assert!(writes(&status(&mut d, 13, 13)).is_empty());
     }
 
     fn begin_set(driver: &mut Driver, command: &SetCommand) -> Vec<Out> {

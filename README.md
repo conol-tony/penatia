@@ -75,22 +75,22 @@ At start the gateway applies the migrations, seeds the `owner` principal and
 its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
-**Daikin over WiFi.** The SF32 firmware serves the AC console on TCP port
-4626. The default endpoint is `tcp://daikin-remote.local:4626`. The plugin
-reopens the connection after a disconnect or reply timeout and resolves the
-name again on each attempt. It starts each connection with `ac json` and
-never resends a failed AC command. Check name resolution in the gateway with
-`docker compose exec penatia getent ahostsv4 daikin-remote.local`.
-If mDNS is unavailable, reserve an IP for the board in DHCP, check it with
-`wifi status` over USB and set both `serial` and `port` in
-`deploy/penatia.toml` to the same `tcp://<reserved-ip>:4626` endpoint.
-After changing the mounted file, run `docker compose up -d --force-recreate penatia`
-to reload it. USB and a host bridge are unnecessary during normal operation.
+**Daikin over WiFi.** Give the gateway a stable LAN address and set
+`PENATIA_DEVICE_BIND` to that IP in `.env`. Set `PENATIA_DAIKIN_KEY` to
+a separate random key generated with `openssl rand -hex 32`. Keep the key
+out of source control and rotate it on both ends if the device is lost.
+Compose publishes only the device listener on this interface, TCP 14626.
+The owner API stays on loopback.
 
-The AC console accepts commands without authentication or encryption. Keep
-it on a trusted LAN and restrict access to the gateway where possible.
+Join WiFi on the remote, then use the firmware repository's
+`sf32/provision-gateway.py <usb-port> <gateway-host>` with the same key.
+The host may be a DNS name that resolves to the gateway from the device.
+Check `wifi status` for `session=online`. The remote dials out, authenticates,
+and reports immediately and every ten seconds. Installations need no
+per-device IP reservation. The [session protocol](docs/device-sessions.md)
+authenticates messages without encrypting them. Use a trusted LAN or VPN.
 
-**USB fallback on Docker Desktop.** Change both endpoints to
+**USB fallback on Docker Desktop.** Remove the `[plugin.session]` block, change both endpoints to
 `tcp://host.docker.internal:7777` and run the bridge on the host.
 
 ```sh
@@ -125,7 +125,7 @@ docker compose exec postgres psql -U penatia -d penatia \
 ```
 
 A command goes: grant check → audit record in PostgreSQL → the plugin's
-`on-command` → serial → infrared → read-back. The call waits up to `wait_ms`
+`on-command` → device session → infrared → reported state. The call waits up to `wait_ms`
 (default 5000) and answers `succeeded`, `failed` (502) or `pending` (202).
 `PENATIA_WIRE=1 docker compose up -d` logs every byte on the serial line.
 
@@ -165,7 +165,7 @@ the value it holds — on this device that still transmits one infrared frame.
 127.0.0.1:8080` also serves the HTTP API on the same core.
 
 A serial endpoint can be a device path or a `tcp://host:port` connection
-to the board or a host running `penatia serial-bridge` (see "Run with Docker").
+to a host running `penatia serial-bridge` (see "Run with Docker").
 
 With the board plugged in, `PENATIA_TEST_SERIAL=$PORT cargo test -p
 penatia-plugin-host --test runner real_board` runs the read-only hardware test;
@@ -180,8 +180,8 @@ One database `penatia`, two schemas, two roles (DR-0009). See
 
 [`conol-tony/daikin-remote`](https://github.com/conol-tony/daikin-remote) is
 firmware for a LilyGo T-Display that emulates the Daikin ARC466A41 infrared
-remote. The SF32 serves the same commands over USB serial and WiFi TCP.
-Penatia polls `ac json` over `host.serial`. Endpoint 2 reports the BME280
+remote. The SF32 reports over an outbound WiFi session. The USB fallback
+polls the serial console. Endpoint 2 reports the BME280
 readings and three read-only battery capabilities. The numeric
 `x.daikin.battery-percent` (estimated from voltage) and `x.daikin.battery-mv`
 also have telemetry history. The text attribute `x.daikin.charge-state`

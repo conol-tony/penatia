@@ -98,7 +98,11 @@ How it talks to the board:
 * **Port** — `init` opens the port named in the `port` setting, which must be
   listed in the manifest. `board = sf32` (default) is 1 000 000 baud with the
   room sensor; `board = esp32` is 115 200 baud and declares endpoint 1 only.
-* **State** — `ac json` on a repeating timer (10 s by default) and right after
+* **WiFi** — the default SF32 deployment uses [authenticated device sessions](device-sessions.md).
+  The board connects to the gateway and reports on its own schedule. Each
+  set returns a correlated snapshot and the IR counter before transmission.
+  The following console behavior applies to legacy serial connections.
+* **Console state** — `ac json` on a repeating timer (10 s by default) and right after
   every command. The shell's echo, prompt and log lines are skipped.
 * **Set** — Each write waits for its own reply. SF32 first reads a fresh
   `sends` counter with `ac json`. Each change requires `OK`, then `ac send`
@@ -120,14 +124,12 @@ Judgement calls in the mapping, open to change:
   LocalTemperature: it measures the remote's board, not the air conditioner.
 
 Not mapped: timers, clock, `ac raw` / `ac sendraw`, `ac env offset`, auto-send,
-battery voltage and IR power state, and the heat-pump build's `auto` / `heat`
+IR power state, and the heat-pump build's `auto` / `heat`
 modes (a mode the map does not know is left out, not guessed).
 
-The board has WiFi hardware, but the firmware implements no network interface.
-A network transport is a future direction; today the only way in is the serial
-console.
+Endpoint 2 also exposes battery voltage, estimated percentage and charge state.
 
-### On the real board
+### Original serial deployment
 
 Run on macOS against a T-Display-SF32 + T-SF32-Keyboard (CH343, 1,000,000
 baud) with `penatia run`:

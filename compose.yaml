@@ -3,8 +3,7 @@
 #   cp .env.example .env        # then fill it in
 #   docker compose up -d --build
 #
-# The gateway connects to the Daikin remote over WiFi. Configure the
-# board's TCP address in deploy/penatia.toml.
+# The remote connects to the device listener on the configured LAN interface.
 name: penatia
 
 services:
@@ -34,6 +33,7 @@ services:
       postgres:
         condition: service_healthy
     environment:
+      PENATIA_DAIKIN_KEY: ${PENATIA_DAIKIN_KEY:?set a unique 32-byte hex device key in .env}
       PENATIA_CONFIG: /etc/penatia/penatia.toml
       # Passwords go into this URL as they are: keep them URL-safe (hex).
       PENATIA_DATABASE_URL: postgres://penatia:${PENATIA_DB_OWNER_PASSWORD}@postgres:5432/penatia
@@ -45,6 +45,7 @@ services:
     volumes:
       - ./deploy/penatia.toml:/etc/penatia/penatia.toml:ro
     ports:
+      - "${PENATIA_DEVICE_BIND:?set the gateway LAN IP in .env}:14626:14626"
       # Plain HTTP, so loopback only.
       - "127.0.0.1:${PENATIA_HTTP_PORT:-18080}:8080"
     restart: unless-stopped

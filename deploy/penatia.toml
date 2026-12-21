@@ -9,16 +9,19 @@ kind = "user"
 token_env = "PENATIA_OWNER_TOKEN"
 grant = "admin"
 
-# The SF32 serves its AC console directly over WiFi. Keep the serial grant
-# and port identical. Resolve the mDNS name on every reconnect.
+# The gateway accepts a single authenticated device session for this plugin.
 [[plugin]]
 manifest = "/usr/share/penatia/plugins/daikin-remote/plugin.toml"
 # CI and the image build produce unsigned components; there is no signing tool
 # yet. With a signature, set `signature = "…"` and top-level `trusted_keys`.
 allow_unsigned = true
 auto_adopt = true
-serial = ["tcp://daikin-remote.local:4626"]
+serial = ["session://device"]
+
+[plugin.session]
+bind = "0.0.0.0:14626"
+key_env = "PENATIA_DAIKIN_KEY"
 
 [plugin.settings]
-port = "tcp://daikin-remote.local:4626"
+port = "session://device"
 board = "sf32"
