@@ -23,6 +23,7 @@ use penatia_plugin_host::bridge::{self, CoreSink, unix_now};
 use penatia_plugin_host::io::{IoError, KvStore};
 use penatia_plugin_host::runner::{self, PluginHandle, RestartPolicy, RunnerConfig, Sink, Status};
 use penatia_plugin_host::serial::SystemSerial;
+use penatia_plugin_host::session;
 use penatia_plugin_host::types::{DeviceDecl, Effect, Observation};
 use penatia_plugin_host::{Manifest, PluginRuntime};
 use penatia_store::{DbConfig, Store};
@@ -90,7 +91,15 @@ enum GrantLevel {
 
 #[derive(Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
+struct SessionConfig {
+    bind: SocketAddr,
+    key_env: String,
+}
+
+#[derive(Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 struct PluginConfig {
+    session: Option<SessionConfig>,
     /// The packaged `plugin.toml`; the component is next to it.
     manifest: PathBuf,
     /// The installed name. Defaults to the plugin id.
@@ -467,6 +476,21 @@ async fn start_plugin(
         handle: handle.clone(),
         plugin: name.clone(),
     };
+    // Bind at startup so a missing key, conflicting grant or occupied port
+    // fails configuration, not a guest call. The key stays outside Wasm.
+    let session = if let Some(cfg) = &plugin.session {
+        if manifest.permissions.serial != [session::ENDPOINT]
+            || plugin.settings.get("port").map(String::as_str) != Some(session::ENDPOINT)
+        {
+            bail!("device session requires the exclusive session://device grant and port");
+        }
+        let listener = session::Listener::bind(cfg.bind, env(&cfg.key_env)?)
+            .context("binding the device session")?;
+        tracing::info!(plugin = %name, address = %cfg.bind, "listening for device");
+        Some(listener)
+    } else {
+        None
+    };
     let running = runner::spawn(
         runtime.clone(),
         component,
@@ -474,7 +498,10 @@ async fn start_plugin(
             instance: name.clone(),
             manifest,
             settings: plugin.settings.clone().into_iter().collect(),
-            serial: Box::new(|| Box::new(SystemSerial)),
+            serial: Box::new(move || match &session {
+                Some(listener) => Box::new(listener.clone()),
+                None => Box::new(SystemSerial),
+            }),
             kv,
             restart: RestartPolicy::default(),
         },

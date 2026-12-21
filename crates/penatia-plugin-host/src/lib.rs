@@ -22,6 +22,7 @@ pub mod manifest;
 pub mod runner;
 pub mod runtime;
 pub mod serial;
+pub mod session;
 
 pub use host::bindings::penatia::plugin::types;
 pub use manifest::Manifest;

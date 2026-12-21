@@ -35,6 +35,8 @@ deadpool-postgres = "0.15"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
 hex = "0.4"
+hmac = "0.13"
+rand = "0.10"
 http-body-util = "0.1"
 # Serial ports: termios, poll, a custom ioctl. Not `serialport` (MPL-2.0).
 rustix = { version = "1", features = ["event", "fs", "pty", "termios"] }

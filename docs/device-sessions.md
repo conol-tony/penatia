@@ -1,0 +1,36 @@
+# Device-initiated sessions
+
+A battery remote connects to one gateway TCP listener. A persistent session
+traverses NAT and lets the existing audited HTTP command wait for an immediate
+result. HTTP reports with command fetching would need a queue, expiration
+and another request cycle. The gateway never dials or polls the remote.
+
+Following DR-0010 and RFC 0003, the host owns sockets and credentials. An
+explicit per-instance grant exposes a session as a duplex line stream through
+the existing serial WIT events. A Wasm guest cannot bind arbitrary ports or
+read the key. The guest owns the reports and command semantics. Keeping the
+plugin instance and device key `remote` preserves device IDs and series.
+
+Provision a unique 32-byte random key per listener via the gateway environment
+and USB. The remote stores the key and gateway host/port on its flash filesystem.
+Use a stable gateway LAN address or resolvable DNS name. No device address,
+Bonjour, port forwarding or serial bridge is needed.
+
+## Wire format, version 1
+
+All records are LF-terminated ASCII. Gateway and device each send a fresh
+16-byte random nonce as 32 lowercase hex characters, gateway first. All
+subsequent lines are lowercase hex HMAC-SHA256, space and payload. The MAC
+covers `P1`, direction (`D` or `G`), both hex nonces in wire order, an implicit
+eight-digit lowercase hex counter per direction starting at zero, and the
+payload excluding LF. The key is the 64 ASCII hex characters as provisioned.
+The device proves possession with `hello`, the gateway with `ready`. Reject
+bad tags and disconnect on timeout. This authenticates both directions and
+detects replay. Contents remain visible. Deploy on a trusted LAN or VPN.
+
+The SF32 sends a JSON snapshot immediately and every ten seconds. The host
+acknowledges receipt with `.` so the remote can detect a silent link. Only an
+explicit command sends `set ID ac ...[;ac ...]`. The board applies the edits,
+transmits once, then returns `done ID PREVIOUS_SEND_COUNT JSON` or `fail ID`.
+Unsolicited snapshots never complete commands. Drop pending work on loss
+and never replay it on reconnect.
