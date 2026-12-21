@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 
-use crate::driver::{Driver, Out, SetCommand, Settings};
+use crate::driver::{Driver, Out, POLL_TIMER, SetCommand, Settings, WATCHDOG_TIMER};
 use crate::model::{self, Cap, Decl, Kind, Val};
 
 wit_bindgen::generate!({ world: "device-plugin", path: "../../wit" });
@@ -21,12 +21,42 @@ use penatia::plugin::{clock, log, serial, timer};
 /// The one device this plugin instance supplies.
 const DEVICE: &str = "remote";
 
+const RECONNECT_TIMER: u32 = 3;
+
 struct Running {
     driver: Driver,
-    port: u32,
+    port: Option<u32>,
     /// Effects produced where the contract has no way to return them
     /// (`on-command`); handed over on the next event.
     deferred: Vec<Effect>,
+}
+
+impl Running {
+    // Fail pending sets, even if the board may already have sent IR. Only
+    // poll state on the new connection. Never replay a control command.
+    fn disconnect(&mut self) -> Vec<Out> {
+        if let Some(handle) = self.port.take() {
+            serial::close(handle);
+        }
+        timer::cancel(POLL_TIMER);
+        timer::set(RECONNECT_TIMER, 5000, false);
+        self.driver.on_closed()
+    }
+
+    fn reconnect(&mut self, now: u64) -> Result<Vec<Out>, Error> {
+        let settings = self.driver.settings();
+        match serial::open(&settings.port, settings.baud) {
+            Ok(handle) => {
+                self.port = Some(handle);
+                Ok(self.driver.start(now))
+            }
+            Err(error) if matches!(error.code, ErrorCode::Io | ErrorCode::Timeout) => {
+                log::write(log::Level::Warn, &error.message);
+                Ok(self.disconnect())
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
 thread_local! {
@@ -130,13 +160,14 @@ fn device(settings: &Settings) -> DeviceDecl {
 }
 
 /// Carry out the driver's outputs; return the ones that are effects.
-fn apply(port: u32, outputs: Vec<Out>) -> Vec<Effect> {
+fn apply(port: Option<u32>, outputs: Vec<Out>) -> Vec<Effect> {
     let mut effects = Vec::new();
     for output in outputs {
         match output {
             Out::Write(line) => {
                 // A lost write shows up as a missing reply: the watchdog fails
                 // the command and marks the device unavailable.
+                let Some(port) = port else { continue };
                 if let Err(error) = serial::write(port, line.as_bytes()) {
                     log::write(
                         log::Level::Warn,
@@ -192,17 +223,15 @@ impl Guest for DaikinRemote {
             code: ErrorCode::Invalid,
             message,
         })?;
-        let port = serial::open(&settings.port, settings.baud)?;
         let declared = device(&settings);
-        let mut driver = Driver::new(settings);
-        let deferred = apply(port, driver.start(clock::monotonic_ms()));
-        RUNNING.with_borrow_mut(|running| {
-            *running = Some(Running {
-                driver,
-                port,
-                deferred,
-            })
-        });
+        let mut running = Running {
+            driver: Driver::new(settings),
+            port: None,
+            deferred: Vec::new(),
+        };
+        let outputs = running.reconnect(clock::monotonic_ms())?;
+        running.deferred = apply(running.port, outputs);
+        RUNNING.with_borrow_mut(|state| *state = Some(running));
         Ok(InitResult {
             devices: vec![declared],
         })
@@ -213,11 +242,21 @@ impl Guest for DaikinRemote {
             let running = running.as_mut().ok_or_else(not_running)?;
             let now = clock::monotonic_ms();
             let outputs = match event {
-                Event::Timer(id) => running.driver.on_timer(id, now),
-                Event::SerialRx(rx) if rx.handle == running.port => {
+                Event::Timer(RECONNECT_TIMER) if running.port.is_none() => {
+                    running.reconnect(now)?
+                }
+                // A power loss can leave a half-open TCP socket with no EOF.
+                Event::Timer(WATCHDOG_TIMER)
+                    if running.port.is_some()
+                        && running.driver.settings().port.starts_with("tcp://") =>
+                {
+                    running.disconnect()
+                }
+                Event::Timer(id) if running.port.is_some() => running.driver.on_timer(id, now),
+                Event::SerialRx(rx) if Some(rx.handle) == running.port => {
                     running.driver.on_bytes(&rx.data, now)
                 }
-                Event::SerialClosed(handle) if handle == running.port => running.driver.on_closed(),
+                Event::SerialClosed(handle) if Some(handle) == running.port => running.disconnect(),
                 _ => Vec::new(),
             };
             let mut effects = std::mem::take(&mut running.deferred);
@@ -229,6 +268,9 @@ impl Guest for DaikinRemote {
     fn on_command(command: Command) -> Result<Outcome, Error> {
         RUNNING.with_borrow_mut(|running| {
             let running = running.as_mut().ok_or_else(not_running)?;
+            if running.port.is_none() {
+                return Ok(Outcome::Rejected("board disconnected".to_owned()));
+            }
             let CommandKind::Set(wanted) = &command.kind else {
                 return Ok(Outcome::Rejected(
                     "this device has no invocable commands".to_owned(),
@@ -259,9 +301,12 @@ impl Guest for DaikinRemote {
 
     fn teardown() -> Result<(), Error> {
         if let Some(running) = RUNNING.with_borrow_mut(Option::take) {
-            timer::cancel(crate::driver::POLL_TIMER);
-            timer::cancel(crate::driver::WATCHDOG_TIMER);
-            serial::close(running.port);
+            timer::cancel(POLL_TIMER);
+            timer::cancel(WATCHDOG_TIMER);
+            timer::cancel(RECONNECT_TIMER);
+            if let Some(port) = running.port {
+                serial::close(port);
+            }
         }
         Ok(())
     }

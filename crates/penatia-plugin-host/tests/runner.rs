@@ -16,6 +16,7 @@ use penatia_core::Core;
 use penatia_core::events::Event;
 use penatia_core::grants::Scope;
 use penatia_core::model::{CapabilityId, CapabilityRef, Principal, Privilege, Value};
+use penatia_core::state::Availability;
 use penatia_plugin_host::PluginRuntime;
 use penatia_plugin_host::bridge::{self, CoreSink, unix_now};
 use penatia_plugin_host::io::{PortInput, SerialBackend};
@@ -179,18 +180,63 @@ fn daikin_remote_runs_over_a_tcp_serial_bridge() {
 }
 
 #[test]
-fn a_bridge_that_is_not_there_fails_the_plugin_not_the_host() {
-    // Bind and drop: nothing listens on this port.
-    let port = TcpListener::bind("127.0.0.1:0")
+fn daikin_recovers_from_offline_start_silent_peer_and_eof() {
+    // Start before the board is listening. The guest must stay up and
+    // declare the same device even when connecting fails.
+    let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
-        .unwrap()
-        .port();
-    let endpoint = format!("tcp://127.0.0.1:{port}");
-    let core = Arc::new(Mutex::new(Core::in_memory()));
-    let handle = daikin(&endpoint, &core);
-    std::thread::sleep(Duration::from_millis(300));
-    // Still restarting with backoff; shutting down must not hang.
+        .unwrap();
+    let mut core = Core::in_memory();
+    core.grants_mut()
+        .grant(OWNER, Scope::All, Privilege::Admin, None);
+    let core = Arc::new(Mutex::new(core));
+    let handle = daikin(&format!("tcp://{addr}"), &core);
+    let id = wait_for("device declaration while offline", || {
+        let core = core.lock().unwrap();
+        let id = core.registry().devices().next()?.id;
+        (core.availability(id) == Availability::Unavailable).then_some(id)
+    });
+    let listener = TcpListener::bind(addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let accept = || {
+        let stream = wait_for("a fresh TCP connection", || listener.accept().ok()).0;
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream
+    };
+    let next_poll = || {
+        let mut stream = accept();
+        let mut buf = [0; 8];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ac json\n");
+        stream
+    };
+    let mut silent = next_poll();
+    // Hold the socket open without replying, just like a power loss.
+    let mut rebooting = next_poll();
+    assert_eq!(silent.read(&mut [0]).unwrap(), 0);
+    rebooting.write_all(b"{\"power\":").unwrap();
+    drop(rebooting);
+    let stream = accept();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || simulated_board(stream, &tx));
+    assert_eq!(rx.recv_timeout(WAIT).unwrap(), "ac json");
+    wait_for("a reading on the original device", || {
+        let core = core.lock().unwrap();
+        if core.availability(id) != Availability::Available {
+            return None;
+        }
+        let target = CapabilityRef {
+            device: id,
+            endpoint: 1,
+            capability: SETPOINT,
+        };
+        core.read(&OWNER, &target, unix_now())
+            .ok()?
+            .effective()
+            .cloned()
+    });
     handle.shutdown();
 }
 

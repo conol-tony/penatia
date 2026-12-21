@@ -76,9 +76,14 @@ its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
 **Daikin over WiFi.** The SF32 firmware serves the AC console on TCP port
-4626. Use `wifi status` on the USB console to check its address. Set both
-`serial` and `port` in `deploy/penatia.toml` to the same endpoint, currently
-`tcp://192.168.1.220:4626`. Reserve the board's DHCP address if possible.
+4626. The default endpoint is `tcp://daikin-remote.local:4626`. The plugin
+reopens the connection after a disconnect or reply timeout and resolves the
+name again on each attempt. It starts each connection with `ac json` and
+never resends a failed AC command. Check name resolution in the gateway with
+`docker compose exec penatia getent ahostsv4 daikin-remote.local`.
+If mDNS is unavailable, reserve an IP for the board in DHCP, check it with
+`wifi status` over USB and set both `serial` and `port` in
+`deploy/penatia.toml` to the same `tcp://<reserved-ip>:4626` endpoint.
 After changing the mounted file, run `docker compose up -d --force-recreate penatia`
 to reload it. USB and a host bridge are unnecessary during normal operation.
 

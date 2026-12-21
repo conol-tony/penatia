@@ -18,8 +18,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::os::unix::fs::OpenOptionsExt;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -29,8 +29,8 @@ use rustix::termios::{ControlModes, QueueSelector, SpecialCodeIndex, tcflush, tc
 
 use crate::io::{IoError, PortInput, PortSink, SerialBackend, SerialPort};
 
-/// How long a read waits before checking whether the port was closed.
-const READ_POLL: Duration = Duration::from_millis(100);
+/// Bound the wait before checking for outgoing TCP data or a closed port.
+const READ_POLL: Duration = Duration::from_millis(25);
 /// A write that cannot make progress for this long fails.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
@@ -83,15 +83,28 @@ impl SerialBackend for SystemSerial {
                 let file = open_device(&path, baud)?;
                 let reader = file.try_clone().map_err(|err| io_error(&path, err))?;
                 // A tty read with VMIN = 0 returns 0 bytes on timeout.
-                spawn_reader(endpoint, reader, false, closed.clone(), sink)?;
+                spawn_reader(endpoint, reader, closed.clone(), sink)?;
                 Box::new(DevicePort { file, closed })
             }
             Endpoint::Tcp(address) => {
-                let stream = connect(&address)?;
-                let reader = stream.try_clone().map_err(|err| io_error(&address, err))?;
-                // A socket read returns 0 bytes when the peer closed.
-                spawn_reader(endpoint, reader, true, closed.clone(), sink)?;
-                Box::new(TcpPort { stream, closed })
+                // DNS and TCP connect can outlast a guest call's epoch deadline.
+                // Give each handle its own worker. Failure is a SerialClosed
+                // event, including when the peer is absent at startup.
+                let (tx, rx) = mpsc::sync_channel(8);
+                let stop = closed.clone();
+                thread::Builder::new()
+                    .name(format!("serial {endpoint}"))
+                    .spawn(move || {
+                        let result = serve_tcp(&address, &rx, &stop, &sink);
+                        if !stop.load(Ordering::Acquire) {
+                            if let Err(error) = result {
+                                tracing::warn!(%address, %error, "TCP serial connection failed");
+                            }
+                            sink(PortInput::Closed);
+                        }
+                    })
+                    .map_err(|err| io_error(endpoint, err))?;
+                Box::new(TcpPort { tx, closed })
             }
         };
         Ok(port)
@@ -201,7 +214,6 @@ fn connect(address: &str) -> Result<TcpStream, IoError> {
 fn spawn_reader(
     endpoint: &str,
     mut reader: impl Read + Send + 'static,
-    zero_is_eof: bool,
     closed: Arc<AtomicBool>,
     sink: PortSink,
 ) -> Result<(), IoError> {
@@ -209,7 +221,6 @@ fn spawn_reader(
         let mut buffer = [0u8; 1024];
         while !closed.load(Ordering::Relaxed) {
             match reader.read(&mut buffer) {
-                Ok(0) if zero_is_eof => break,
                 Ok(0) => {}
                 Ok(n) => sink(PortInput::Data(buffer[..n].to_vec())),
                 Err(err) if is_retry(err.kind()) => {}
@@ -267,15 +278,44 @@ impl Drop for DevicePort {
     }
 }
 
+/// A bounded write queue belongs to one connection attempt only. In
+/// particular, never flush queued commands after its handle was dropped.
+fn serve_tcp(
+    address: &str,
+    rx: &mpsc::Receiver<Vec<u8>>,
+    closed: &AtomicBool,
+    sink: &PortSink,
+) -> Result<(), IoError> {
+    let mut stream = connect(address)?;
+    let mut buffer = [0u8; 1024];
+    while !closed.load(Ordering::Acquire) {
+        for data in rx.try_iter() {
+            if closed.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            stream
+                .write_all(&data)
+                .map_err(|err| io_error("serial bridge write", err))?;
+        }
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => sink(PortInput::Data(buffer[..n].to_vec())),
+            Err(err) if is_retry(err.kind()) => {}
+            Err(err) => return Err(io_error("serial bridge read", err)),
+        }
+    }
+    Ok(())
+}
+
 struct TcpPort {
-    stream: TcpStream,
+    tx: mpsc::SyncSender<Vec<u8>>,
     closed: Arc<AtomicBool>,
 }
 
 impl SerialPort for TcpPort {
     fn write(&mut self, data: &[u8]) -> Result<usize, IoError> {
-        self.stream
-            .write_all(data)
+        self.tx
+            .try_send(data.to_vec())
             .map_err(|err| io_error("serial bridge write", err))?;
         Ok(data.len())
     }
@@ -283,8 +323,7 @@ impl SerialPort for TcpPort {
 
 impl Drop for TcpPort {
     fn drop(&mut self) {
-        self.closed.store(true, Ordering::Relaxed);
-        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        self.closed.store(true, Ordering::Release);
     }
 }
 

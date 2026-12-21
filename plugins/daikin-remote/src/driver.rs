@@ -229,6 +229,7 @@ impl Driver {
 
     /// The port went away.
     pub fn on_closed(&mut self) -> Vec<Out> {
+        self.buffer = LineBuffer::default();
         let mut out = Vec::new();
         let jobs = self
             .in_flight
