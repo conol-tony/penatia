@@ -8,7 +8,7 @@ and is typed, the thing behind it does not.
 
 | Decision | Where it shows |
 |----------|----------------|
-| DR-0010 minimal core | `penatia-core` has no transport, no async runtime, no database client and names no vendor or protocol. HTTP is a separate crate that only calls `Core`. The Daikin knowledge lives entirely in `plugins/daikin-remote`. |
+| DR-0010 minimal core | `penatia-core` has no transport, no async runtime, no database client and names no vendor or protocol. HTTP is a separate crate that only calls `Core`. The Daikin protocol lives in `plugins/daikin-remote`. The dashboard recognizes selected capability sets for specialized panels. |
 | DR-0009 one database, two schemas | `migrations/`: database `penatia`, schemas `app` / `telemetry`, roles `penatia_app` / `penatia_telemetry` with role-level `statement_timeout` and `synchronous_commit = off` on telemetry. Raw telemetry is partitioned by day. |
 | DR-0011 no Wasmtime pin, signed `.wasm`, JIT | `wasmtime = "51"` (a plain requirement; Dependabot moves it), Cranelift enabled. The host only compiles `.wasm` components (`PluginRuntime::compile`); nothing deserializes precompiled code, and the manifest refuses any file that is not `*.wasm`. Ed25519 signature + SHA-256 are checked by `artifact::verify`. |
 | DR-0002 Wasmtime, Component Model | `penatia-plugin-host`: `bindgen!` from `wit/plugin.wit`, `default-features = false`, epoch interruption with a ticker thread, per-store `StoreLimits`, no pooling allocator. |
@@ -54,10 +54,13 @@ and is typed, the thing behind it does not.
   ahead of time. The audit log is written through: the core's `append` returns
   only after the row is in `app.audit`, so "no audit, no action" holds across
   the database.
-* **HTTP app** (9 tests): token required; grants filter what a caller sees;
+* **HTTP app** (17 tests): token required; grants filter what a caller sees;
   `POST /api/v1/commands` — grant, audit, dispatch to the plugin runner, bounded
   wait for the outcome; denials audited; `GET /api/v1/audit` for principals
-  holding `manage`.
+  holding `manage`. See the dashboard contract below.
+* **Web dashboard** (`web/`): registry overview, device pages, endpoint
+  controls, telemetry and recent commands. See the [Chrome fixture and
+  live check](../README.md#check-the-dashboard).
 * **`penatia serve --config`**: the service — database, configured plugins
   under the runner, HTTP API. **`penatia serial-bridge`**: a host serial port
   over TCP for a gateway in a container.
@@ -65,6 +68,39 @@ and is typed, the thing behind it does not.
   `deploy/Dockerfile`. See "In Docker" below.
 * **Migrations**: applied to PostgreSQL 17 with `migrations/smoke_test.sql`
   (CI does the same).
+
+## Dashboard contract
+
+`GET /api/v1/devices` and `GET /api/v1/devices/{id}` expose capabilities
+with a `view` grant. The same fields appear in command response state.
+
+| Field | Meaning |
+|-------|---------|
+| `writable` | The schema accepts writes. |
+| `can_set` | The schema is writable and this caller currently has `operate` on the target. The core still checks the command. |
+| `nullable` | The schema accepts a null value. |
+| `label` | Plugin display name for the capability, or null. The UI falls back to the capability ID. |
+| `choices` | Typed values with labels and a warning flag. Defaults to an empty list. |
+
+The optional [manifest vocabulary](../plugins/daikin-remote/plugin.toml)
+is keyed by canonical capability ID and scoped to the plugin instance.
+It describes values for clients. The schema, grants and plugin still
+determine which commands succeed.
+
+While visible, the dashboard polls the registry every four seconds. Only
+the open device page requests history and activity, every ten seconds.
+`GET /api/v1/devices/{id}/telemetry` returns bucketed series visible to
+the caller. Match both endpoint number and capability ID within the device.
+`GET /api/v1/audit?device=1&limit=40` filters the recent window by device
+and `manage` grant before applying the limit. Omit `device` to include all
+managed targets.
+
+The UI selects dedicated AC and climate panels by endpoint type and
+capabilities. Remaining capabilities use endpoint panels with choice,
+boolean, number or text controls and a clear action for nullable values.
+Controls require a connected gateway, an available, ready device and
+permission to set the capability. Pending commands block further edits
+on that endpoint.
 
 ## The daikin-remote plugin
 
@@ -197,11 +233,11 @@ serial device on Linux hardware, and the image on a Raspberry Pi.
   database.
 * **Telemetry is minimal**: a one-second batch `INSERT` (not `COPY`), day
   partitions for today and tomorrow, a failed batch dropped. No rollup job, no
-  retention job, no read API; text values are not recorded.
+  retention job. Text values are not recorded.
 * **HTTP**: `set` only (no `invoke`), no TLS, no sessions or local auth
-  (bearer tokens from the environment), no SSE/WebSocket, no history route,
+  (bearer tokens from the environment), no SSE/WebSocket,
   and the audit route reads the core's window of the last ~1000 records.
-* **Not started**: MCP server, MQTT, web UI, media relay (RFC 0002), relay,
+* **Not started**: MCP server, MQTT, media relay (RFC 0002), relay,
   the out-of-process plugin tier, users / homes / rooms, events table,
   `invoke` commands and high-risk confirmation in the core, backup, upgrade.
 * **Install flow**: `artifact::verify` exists and is tested; `penatia plugin

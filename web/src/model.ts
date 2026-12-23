@@ -7,6 +7,7 @@ export const CAP = {
   power: "0x0006/0x0000",
   setpoint: "0x0201/0x0011",
   mode: "0x0201/0x001c",
+  fanMode: "0x0202/0x0000",
   fanSpeed: "0x0202/0x0006",
   swing: "0x0202/0x0008",
   fanQuiet: "x.daikin.fan-quiet",
@@ -18,80 +19,118 @@ export const CAP = {
   chargeState: "x.daikin.charge-state",
 } as const;
 
-export const MODES = [
-  { value: 3, label: "Cool" },
-  { value: 8, label: "Dry" },
-  { value: 7, label: "Fan" },
-] as const;
+export const featureIds = [
+  CAP.fanQuiet,
+  "x.daikin.powerful",
+  "x.daikin.econo",
+  "x.daikin.outdoor-quiet",
+  "x.daikin.intelligent-eye",
+  "x.daikin.comfort-airflow",
+];
 
 export const SWING = { leftRight: 1, upDown: 2 } as const;
 
-const FEATURE_NAMES: Record<string, string> = {
-  "x.daikin.powerful": "Powerful",
-  "x.daikin.econo": "Econo",
-  "x.daikin.outdoor-quiet": "Quiet outdoor unit",
-  "x.daikin.intelligent-eye": "Intelligent Eye",
-  "x.daikin.comfort-airflow": "Comfort airflow",
-};
-
-export function featureName(id: string): string | undefined {
-  return FEATURE_NAMES[id];
-}
-
-export function findCapability(endpoint: Endpoint | undefined, id: string): Capability | undefined {
+export function findCapability(endpoint: Endpoint | undefined, id: string) {
   return endpoint?.capabilities.find((capability) => capability.id === id);
 }
 
-export interface Home {
-  device: Device;
-  sensor: Endpoint | undefined;
-  ac: Endpoint | undefined;
-}
-
-/** The first device with a room sensor or an air conditioner on it. */
-export function findHome(devices: Device[]): Home | undefined {
-  for (const device of devices) {
-    const sensor = device.endpoints.find((e) => findCapability(e, CAP.temperature));
-    const ac = device.endpoints.find((e) => findCapability(e, CAP.setpoint));
-    if (sensor || ac) return { device, sensor, ac };
-  }
-  return undefined;
-}
-
-export function asNumber(value: Scalar | undefined): number | null {
+export function asNumber(value: Scalar | undefined) {
   return typeof value === "number" ? value : null;
 }
 
-/** What a command did, in words: "Set cooling setpoint to 25.5 °C". */
-export function describeCommand(capability: string, detail: string): string {
-  const match = /^set (\w+)(?:\((.*)\))?$/.exec(detail);
-  const kind = match?.[1];
-  const raw = match?.[2] ?? "";
-  const number = kind === "Int" || kind === "Float" ? Number(raw) : null;
-  const on = kind === "Bool" ? raw === "true" : null;
+export function label(c: Capability) {
+  return c.label || c.id;
+}
 
-  switch (capability) {
-    case CAP.power:
-      return on === null ? "Switch power" : on ? "Turn on" : "Turn off";
-    case CAP.setpoint:
-      return number === null ? "Set cooling setpoint" : `Set cooling setpoint to ${number.toFixed(1)} °C`;
-    case CAP.mode: {
-      const mode = MODES.find((m) => m.value === number);
-      return `Set mode to ${mode ? mode.label.toLowerCase() : raw}`;
-    }
-    case CAP.fanSpeed:
-      return number === null ? "Set fan to auto" : `Set fan to speed ${number}`;
-    case CAP.swing: {
-      if (number === null) return "Set swing";
-      const parts = [
-        number & SWING.upDown ? "up and down" : null,
-        number & SWING.leftRight ? "left and right" : null,
-      ].filter(Boolean);
-      return parts.length ? `Swing ${parts.join(", ")}` : "Stop swing";
-    }
-    default: {
-      const name = featureName(capability) ?? capability;
-      return on === null ? `Set ${name}` : `Turn ${name} ${on ? "on" : "off"}`;
+export function display(c: Capability, value = c.value): string {
+  const choice = c.choices.find((option) => option.value === value);
+  if (choice) return choice.label;
+  if (value === null) return c.nullable && c.reported_at !== null ? "Unset" : "—";
+  if (typeof value === "boolean") return value ? "On" : "Off";
+  const text = typeof value === "number" ? String(Number(value.toPrecision(6))) : value;
+  return c.unit ? `${text}\u00a0${c.unit}` : text;
+}
+
+export function numeric(c: Capability) {
+  return !c.choices.length && (c.type === "float" || c.type === "int");
+}
+
+export function capabilities(device: Device) {
+  return device.endpoints.flatMap((e) => e.capabilities);
+}
+
+// Match the whole control surface. Partial grants and unfamiliar variants
+// keep the generic controls. Only the matched capabilities are consumed.
+const controls: string[] = [CAP.power, CAP.setpoint, CAP.mode, CAP.fanSpeed, CAP.swing, CAP.fanQuiet];
+const climate: string[] = [CAP.temperature, CAP.humidity, CAP.pressure];
+
+export function presentation(device: Device) {
+  const ac = device.endpoints.find(
+    (e) =>
+      e.device_type === 0x0072 &&
+      controls.every((id) => findCapability(e, id)?.can_set) &&
+      findCapability(e, CAP.mode)?.choices.length &&
+      findCapability(e, CAP.fanSpeed)?.nullable,
+  );
+  const sensor = device.endpoints.find(
+    (e) =>
+      e.device_type === 0x0302 &&
+      climate.every((id, i) => {
+        const c = findCapability(e, id);
+        return c && !c.writable && c.unit === ["°C", "%", "hPa"][i] && numeric(c);
+      }),
+  );
+  const battery = device.endpoints.find((e) => findCapability(e, CAP.batteryPercent));
+  const other = device.endpoints
+    .map((e) => ({
+      ...e,
+      capabilities: e.capabilities.filter((c) => {
+        if (
+          e === ac &&
+          (controls.includes(c.id) ||
+            c.id === CAP.fanMode ||
+            (featureIds.includes(c.id) && c.type === "bool" && c.can_set))
+        )
+          return false;
+        if (e === sensor && climate.includes(c.id)) return false;
+        if (e === battery && (c.id === CAP.batteryPercent || c.id === CAP.chargeState || c.id === CAP.batteryMv))
+          return false;
+        return true;
+      }),
+    }))
+    .filter((e) => e.capabilities.length);
+  return { ac, sensor, battery, other };
+}
+
+export function warnings(device: Device) {
+  const alerts = new Set<string>();
+  if (device.lifecycle !== "ready" && device.lifecycle !== "unavailable") alerts.add(device.lifecycle);
+  for (const e of device.endpoints) {
+    for (const c of e.capabilities) {
+      if (c.pending) alerts.add("Command pending");
+      if (typeof c.value === "number" && ((c.min !== null && c.value < c.min) || (c.max !== null && c.value > c.max))) {
+        alerts.add(`${label(c)} out of range`);
+      }
+      if (
+        c.id === CAP.batteryPercent &&
+        typeof c.value === "number" &&
+        c.value <= 15 &&
+        findCapability(e, CAP.chargeState)?.value !== "not_present" &&
+        findCapability(e, CAP.chargeState)?.value !== "charging"
+      )
+        alerts.add("Low battery");
+      const warning = c.choices.find((choice) => choice.warning && choice.value === c.value);
+      if (warning) alerts.add(`${label(c)} · ${warning.label}`);
     }
   }
+  return [...alerts];
+}
+
+export function describeCommand(c: Capability | undefined, detail: string) {
+  const match = /^set (\w+)(?:\((.*)\))?$/.exec(detail);
+  if (!c || !match) return "Command";
+  const [, kind, raw] = match;
+  if (kind === "Null") return c.id === CAP.fanSpeed ? "Set fan to auto" : `Clear ${label(c)}`;
+  const value = kind === "Bool" ? raw === "true" : kind === "Text" ? raw : Number(raw);
+  return `Set ${label(c)} to ${display(c, value)}`;
 }

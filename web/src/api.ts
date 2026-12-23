@@ -9,6 +9,10 @@ export interface Capability {
   min: number | null;
   max: number | null;
   writable: boolean;
+  can_set: boolean;
+  nullable: boolean;
+  label: string | null;
+  choices: { value: Scalar; label: string; warning?: boolean }[];
   /** `reported`: the device said so. `assumed`: the last command sent. */
   fidelity: "reported" | "assumed";
   value: Scalar;
@@ -18,6 +22,7 @@ export interface Capability {
 
 export interface Endpoint {
   number: number;
+  device_type: number | null;
   label: string;
   capabilities: Capability[];
 }
@@ -26,6 +31,8 @@ export interface Device {
   id: number;
   name: string;
   model: string | null;
+  vendor: string | null;
+  plugin: string;
   lifecycle: string;
   availability: "unknown" | "available" | "unavailable";
   endpoints: Endpoint[];
@@ -138,8 +145,8 @@ export const api = {
     return request<Telemetry>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal });
   },
 
-  audit: (token: string, signal?: AbortSignal) =>
-    request<{ audit: AuditRecord[] }>(token, "/api/v1/audit?limit=40", { signal }).then(
+  audit: (token: string, device: number, signal?: AbortSignal) =>
+    request<{ audit: AuditRecord[] }>(token, `/api/v1/audit?device=${device}&limit=40`, { signal }).then(
       (r) => r.audit,
     ),
 

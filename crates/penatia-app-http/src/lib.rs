@@ -33,8 +33,8 @@ use penatia_core::Core;
 use penatia_core::core::{Refusal, Ticket};
 use penatia_core::events::Event;
 use penatia_core::model::{
-    CapabilityId, CapabilityRef, DeviceId, Principal, Privilege, SeriesId, UnixMillis, Value,
-    ValueType,
+    CapabilityId, CapabilityInfo, CapabilityRef, DeviceId, Principal, Privilege, SeriesId,
+    UnixMillis, Value, ValueType,
 };
 use penatia_core::registry::Device;
 use serde::Deserialize;
@@ -106,6 +106,8 @@ pub type History =
 pub struct App {
     pub core: Arc<Mutex<Core>>,
     pub tokens: Arc<Tokens>,
+    /// Plugin instance → canonical capability id → optional vocabulary.
+    pub catalog: Arc<HashMap<String, HashMap<String, CapabilityInfo>>>,
     /// `None`: nothing runs plugins, so commands are refused.
     pub dispatch: Option<Dispatch>,
     /// `None`: no telemetry storage, so there is no history.
@@ -170,6 +172,7 @@ fn poisoned<T>(_: T) -> Reply {
 
 /// One capability as the caller may see it, or `None` without a `view` grant.
 fn capability_json(
+    app: &App,
     core: &Core,
     principal: &Principal,
     target: &CapabilityRef,
@@ -177,6 +180,11 @@ fn capability_json(
 ) -> Option<Json_> {
     let state = core.read(principal, target, now).ok()?;
     let schema = &core.registry().capability(target)?.schema;
+    let plugin = &core.registry().device(target.device)?.plugin;
+    let info = app
+        .catalog
+        .get(plugin)
+        .and_then(|entries| entries.get(&schema.id.to_string()));
     Some(json!({
         "id": schema.id,
         "type": schema.value_type,
@@ -184,6 +192,10 @@ fn capability_json(
         "min": schema.min,
         "max": schema.max,
         "writable": schema.access.writable,
+        "nullable": schema.access.nullable,
+        "can_set": schema.access.writable && core.grants().allows(principal, target, Privilege::Operate, now),
+        "label": info.map(|entry| &entry.label),
+        "choices": info.map(|entry| entry.choices.as_slice()).unwrap_or_default(),
         "fidelity": schema.fidelity,
         "value": state.effective(),
         "reported": state.reported.as_ref().map(|r| &r.value),
@@ -193,7 +205,13 @@ fn capability_json(
     }))
 }
 
-fn device_json(core: &Core, principal: &Principal, device: &Device, now: UnixMillis) -> Json_ {
+fn device_json(
+    app: &App,
+    core: &Core,
+    principal: &Principal,
+    device: &Device,
+    now: UnixMillis,
+) -> Json_ {
     let endpoints: Vec<Json_> = device
         .endpoints
         .iter()
@@ -208,7 +226,7 @@ fn device_json(core: &Core, principal: &Principal, device: &Device, now: UnixMil
                         endpoint: endpoint.number,
                         capability: capability.schema.id.clone(),
                     };
-                    capability_json(core, principal, &target, now)
+                    capability_json(app, core, principal, &target, now)
                 })
                 .collect();
             json!({
@@ -238,7 +256,7 @@ async fn devices(State(app): State<App>, headers: HeaderMap) -> Result<Json<Json
     let devices: Vec<Json_> = core
         .visible_devices(&principal, now)
         .into_iter()
-        .map(|device| device_json(&core, &principal, device, now))
+        .map(|device| device_json(&app, &core, &principal, device, now))
         .collect();
     Ok(Json(json!({ "devices": devices })))
 }
@@ -255,7 +273,7 @@ async fn device(
     core.visible_devices(&principal, now)
         .into_iter()
         .find(|device| device.id == DeviceId(id))
-        .map(|device| Json(device_json(&core, &principal, device, now)))
+        .map(|device| Json(device_json(&app, &core, &principal, device, now)))
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "no such device"))
 }
 
@@ -372,7 +390,7 @@ fn set(app: &App, principal: &Principal, body: &SetRequest) -> Reply {
         .core
         .lock()
         .ok()
-        .and_then(|core| capability_json(&core, principal, &target, now()));
+        .and_then(|core| capability_json(app, &core, principal, &target, now()));
     let (status, name, failure) = match outcome {
         Some(None) => (StatusCode::OK, "succeeded", None),
         Some(Some(reason)) => (StatusCode::BAD_GATEWAY, "failed", Some(reason)),
@@ -387,6 +405,7 @@ fn set(app: &App, principal: &Principal, body: &SetRequest) -> Reply {
 
 #[derive(Deserialize)]
 struct AuditQuery {
+    device: Option<i64>,
     limit: Option<usize>,
 }
 
@@ -405,6 +424,11 @@ async fn audit(
         .records()
         .iter()
         .rev()
+        .filter(|record| {
+            query
+                .device
+                .is_none_or(|id| record.entry.target.device == DeviceId(id))
+        })
         .filter(|record| {
             core.grants()
                 .allows(&principal, &record.entry.target, Privilege::Manage, now)
@@ -797,6 +821,16 @@ mod tests {
         App {
             core,
             tokens: Arc::new(tokens),
+            catalog: Arc::new(HashMap::from([(
+                "test".into(),
+                HashMap::from([(
+                    SETPOINT.to_string(),
+                    CapabilityInfo {
+                        label: "Target".into(),
+                        choices: vec![],
+                    },
+                )]),
+            )])),
             dispatch: Some(dispatch),
             history: None,
             web: None,
@@ -863,6 +897,11 @@ mod tests {
         let capabilities = &body["devices"][0]["endpoints"][0]["capabilities"];
         assert_eq!(capabilities[0]["id"], "0x0201/0x0011");
         assert_eq!(capabilities[0]["value"], 24.5);
+        assert_eq!(capabilities[0]["can_set"], true);
+        assert_eq!(capabilities[0]["label"], "Target");
+        assert_eq!(capabilities[1]["label"], Json_::Null);
+        assert_eq!(capabilities[1]["choices"], json!([]));
+        assert_eq!(capabilities[1]["can_set"], false);
         assert_eq!(capabilities[0]["fidelity"], "assumed");
         assert_eq!(capabilities[1]["fidelity"], "reported");
     }
@@ -905,6 +944,15 @@ mod tests {
             .collect();
         assert_eq!(kinds, ["action_succeeded", "action_requested"]);
         assert_eq!(log["audit"][0]["command"], reply["command"]);
+        let (_, other) = call(
+            &app,
+            "GET",
+            "/api/v1/audit?device=2",
+            Some("owner-token"),
+            None,
+        )
+        .await;
+        assert_eq!(other["audit"], json!([]));
 
         let (_, device) = call(&app, "GET", "/api/v1/devices/1", Some("owner-token"), None).await;
         assert_eq!(device["endpoints"][0]["capabilities"][0]["value"], 25.0);

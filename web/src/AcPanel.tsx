@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { ApiError, type Device, type Endpoint, type Scalar, api } from "./api";
 import { fixed } from "./format";
-import { CAP, MODES, SWING, asNumber, featureName, findCapability } from "./model";
+import { CAP, SWING, asNumber, featureIds, findCapability, label } from "./model";
 
 interface Props {
   device: Device;
   ac: Endpoint;
   token: string;
+  disabled: boolean;
   /** A command finished, one way or the other: read state and audit again. */
   onSent: () => void;
   onUnauthorized: () => void;
@@ -52,7 +53,7 @@ const FAN_OPTIONS: Option<number | null>[] = [
   ...[1, 2, 3, 4, 5].map((speed) => ({ value: speed, label: String(speed), name: `Fan speed ${speed}` })),
 ];
 
-export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
+export function AcPanel({ device, ac, token, disabled, onSent, onUnauthorized }: Props) {
   // One command at a time: the remote takes them one by one anyway.
   const [sending, setSending] = useState<{ capability: string; value: Scalar } | null>(null);
   const [problem, setProblem] = useState<string | null>(null);
@@ -67,10 +68,11 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
   const fan = value(CAP.fanSpeed);
   const fanQuiet = value(CAP.fanQuiet) === true;
   const swing = asNumber(value(CAP.swing));
-  const features = ac.capabilities.filter((c) => featureName(c.id) && c.type === "bool" && c.writable);
-  const busy = sending !== null;
+  const features = ac.capabilities.filter((c) => featureIds.includes(c.id) && c.type === "bool" && c.can_set);
+  const busy = disabled || sending !== null || ac.capabilities.some((c) => c.pending);
 
   const send = async (capability: string, next: Scalar) => {
+    if (busy) return;
     setSending({ capability, value: next });
     setProblem(null);
     try {
@@ -111,7 +113,10 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
       else setDraft(null);
     }, 700);
   };
-  useEffect(() => () => window.clearTimeout(settle.current), []);
+  useEffect(() => {
+    if (busy) setDraft(null);
+    return () => window.clearTimeout(settle.current);
+  }, [busy]);
   // Let go of the draft once the gateway shows it, or once sending it failed.
   useEffect(() => {
     if (draft !== null && !busy && (draft === setpoint || problem !== null)) setDraft(null);
@@ -183,7 +188,11 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
           </button>
         </div>
         <div className="control-hint figures">
-          {draft !== null && !busy ? "Sending when you stop" : busy && sending?.capability === CAP.setpoint ? "Sending" : `${lo} to ${hi} °C`}
+          {draft !== null && !busy
+            ? "Sending when you stop"
+            : busy && sending?.capability === CAP.setpoint
+              ? "Sending"
+              : `${lo} to ${hi} °C`}
         </div>
       </div>
 
@@ -191,7 +200,7 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
         <div className="control-label">Mode</div>
         <Segmented
           label="Mode"
-          options={MODES}
+          options={findCapability(ac, CAP.mode)!.choices}
           value={mode}
           disabled={busy}
           sending={sendingOf(CAP.mode)}
@@ -250,7 +259,7 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
                 disabled={busy || typeof feature.value !== "boolean"}
                 onClick={() => void send(feature.id, !feature.value)}
               >
-                {featureName(feature.id)}
+                {label(feature)}
               </button>
             ))}
           </div>
@@ -265,18 +274,6 @@ export function AcPanel({ device, ac, token, onSent, onUnauthorized }: Props) {
           </button>
         </p>
       )}
-    </section>
-  );
-}
-
-export function AcSkeleton() {
-  return (
-    <section className="panel ac" aria-hidden="true">
-      <div className="skeleton skeleton-line" style={{ width: "45%" }} />
-      <div className="skeleton skeleton-line" style={{ width: "80%" }} />
-      <div className="skeleton skeleton-block" />
-      <div className="skeleton skeleton-block" />
-      <div className="skeleton skeleton-block" />
     </section>
   );
 }

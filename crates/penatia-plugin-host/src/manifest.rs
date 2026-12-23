@@ -17,6 +17,9 @@ pub struct Manifest {
     pub permissions: Permissions,
     #[serde(default)]
     pub provides: Provides,
+    /// Canonical capability id → display name and supported enum values.
+    #[serde(default)]
+    pub capabilities: std::collections::HashMap<String, penatia_core::model::CapabilityInfo>,
     #[serde(default)]
     pub limits: Limits,
 }
@@ -124,6 +127,9 @@ mod tests {
     fn parses_the_daikin_manifest() {
         let manifest = Manifest::parse(DAIKIN).unwrap();
         assert_eq!(manifest.plugin.id, "dev.conol.daikin-remote");
+        let mode = &manifest.capabilities["0x0201/0x001c"];
+        assert_eq!(mode.choices.len(), 3);
+        assert_eq!(mode.choices[0].value, penatia_core::model::Value::Int(3));
         assert_eq!(manifest.permissions.serial, ["/dev/ttyACM0"]);
         assert!(manifest.permissions.net.is_empty());
         assert!(!manifest.permissions.kv);

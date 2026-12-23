@@ -22,3 +22,57 @@ extensions = ["x.daikin.*"]
 [limits]
 memory_mb = 16
 deadline_ms = 200
+
+# Descriptions for API clients, scoped to this plugin instance.
+[capabilities]
+"0x0006/0x0000" = { label = "Power" }
+"0x0201/0x0011" = { label = "Cooling setpoint" }
+"0x0202/0x0006" = { label = "Fan speed" }
+"0x0402/0x0000" = { label = "Temperature" }
+"0x0405/0x0000" = { label = "Humidity" }
+"0x0403/0x0000" = { label = "Pressure" }
+"x.daikin.battery-percent" = { label = "Battery" }
+"x.daikin.battery-mv" = { label = "Battery voltage" }
+"x.daikin.fan-quiet" = { label = "Quiet fan" }
+"x.daikin.powerful" = { label = "Powerful" }
+"x.daikin.econo" = { label = "Econo" }
+"x.daikin.outdoor-quiet" = { label = "Quiet outdoor unit" }
+"x.daikin.intelligent-eye" = { label = "Intelligent Eye" }
+"x.daikin.comfort-airflow" = { label = "Comfort airflow" }
+
+[capabilities."0x0201/0x001c"]
+label = "Mode"
+choices = [
+  { value = 3, label = "Cool" },
+  { value = 8, label = "Dry" },
+  { value = 7, label = "Fan" },
+]
+
+[capabilities."0x0202/0x0000"]
+label = "Fan mode"
+choices = [
+  { value = 1, label = "Low" },
+  { value = 2, label = "Medium" },
+  { value = 3, label = "High" },
+  { value = 5, label = "Auto" },
+]
+
+[capabilities."0x0202/0x0008"]
+label = "Swing"
+choices = [
+  { value = 0, label = "Off" },
+  { value = 1, label = "Left and right" },
+  { value = 2, label = "Up and down" },
+  { value = 3, label = "Both axes" },
+]
+
+[capabilities."x.daikin.charge-state"]
+label = "Charge status"
+choices = [
+  { value = "charging", label = "Charging" },
+  { value = "full", label = "Full" },
+  { value = "discharging", label = "On battery" },
+  { value = "not_present", label = "No battery", warning = true },
+  { value = "not_charging", label = "Not charging" },
+  { value = "unknown", label = "Unknown" },
+]

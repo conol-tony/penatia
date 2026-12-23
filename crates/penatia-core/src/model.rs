@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 
 /// Milliseconds since the Unix epoch.
 pub type UnixMillis = i64;
@@ -96,7 +96,7 @@ impl Serialize for CapabilityId {
 }
 
 /// A capability value in human units (°C, %, hPa).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Value {
     Null,
@@ -171,6 +171,26 @@ pub enum Fidelity {
     /// Nothing reports back (IR, open-loop): the value is the last command
     /// sent, and may be wrong.
     Assumed,
+}
+
+/// Optional vocabulary supplied by a plugin. Descriptive only. Validation
+/// and authorization still use the declared schema and the caller's grants.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapabilityInfo {
+    pub label: String,
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    /// Surface this state even when it is not a headline reading.
+    #[serde(default)]
+    pub warning: bool,
+    pub value: Value,
+    pub label: String,
 }
 
 /// The schema of one capability on one endpoint.

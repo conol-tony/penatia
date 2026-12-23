@@ -1,6 +1,6 @@
-import type { AuditRecord } from "./api";
+import type { AuditRecord, Device } from "./api";
 import { ago, dayAndTime } from "./format";
-import { describeCommand } from "./model";
+import { describeCommand, findCapability } from "./model";
 
 interface Row {
   seq: number;
@@ -11,14 +11,15 @@ interface Row {
 }
 
 /** One row per request: the audit log has a record for the ask and one for how it ended. */
-function rows(records: AuditRecord[]): Row[] {
+function rows(device: Device, records: AuditRecord[]): Row[] {
   const outcomes = new Map<number, AuditRecord>();
   for (const record of records) {
     if (record.command !== null) outcomes.set(record.command, record);
   }
   const result: Row[] = [];
   for (const record of records) {
-    const what = describeCommand(record.target.capability, record.detail);
+    const endpoint = device.endpoints.find((e) => e.number === record.target.endpoint);
+    const what = describeCommand(findCapability(endpoint, record.target.capability), record.detail);
     if (record.kind === "action_requested") {
       const end = outcomes.get(record.seq);
       result.push({
@@ -26,7 +27,11 @@ function rows(records: AuditRecord[]): Row[] {
         at: record.at,
         what,
         outcome: !end ? "waiting" : end.kind === "action_succeeded" ? "sent" : "failed",
-        note: !end ? "No answer from the remote" : end.kind === "action_expired" ? "Expired before delivery" : end.detail,
+        note: !end
+          ? "No answer from the device"
+          : end.kind === "action_expired"
+            ? "Expired before delivery"
+            : end.detail,
       });
     } else if (record.kind === "action_denied" || record.kind === "action_rejected") {
       result.push({
@@ -49,8 +54,18 @@ const OUTCOME_LABEL: Record<Row["outcome"], string> = {
   refused: "Refused",
 };
 
-export function Activity({ records, failed, now }: { records: AuditRecord[] | undefined; failed: boolean; now: number }) {
-  const list = records ? rows(records) : [];
+export function Activity({
+  device,
+  records,
+  failed,
+  now,
+}: {
+  device: Device;
+  records: AuditRecord[] | undefined;
+  failed: boolean;
+  now: number;
+}) {
+  const list = records ? rows(device, records) : [];
   return (
     <section className="panel activity" aria-labelledby="activity-title">
       <header className="panel-head">

@@ -194,6 +194,7 @@ async fn serve_in_memory(args: &ServeArgs) -> Result<()> {
     let app = App {
         core: Arc::new(Mutex::new(core)),
         tokens: Arc::new(tokens),
+        catalog: Arc::default(),
         dispatch: None,
         history: None,
         web: web_dir(args),
@@ -367,9 +368,11 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
 
     let plugin_runtime = Arc::new(PluginRuntime::new()?);
     let plugins: Plugins = Arc::default();
+    let mut catalog = HashMap::new();
     for plugin in &config.plugins {
-        let (name, running) =
+        let (name, running, capabilities) =
             start_plugin(plugin, &trusted, &plugin_runtime, &core, &store, &handle).await?;
+        catalog.insert(name.clone(), capabilities);
         plugins
             .lock()
             .map_err(|_| anyhow!("the plugin table is poisoned"))?
@@ -381,6 +384,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let app = App {
         core: core.clone(),
         tokens: Arc::new(tokens),
+        catalog: Arc::new(catalog),
         dispatch: Some(dispatcher(core.clone(), plugins.clone())),
         history: Some(history(store.clone())),
         web: web_dir(args),
@@ -425,7 +429,11 @@ async fn start_plugin(
     core: &Arc<Mutex<Core>>,
     store: &Store,
     handle: &Handle,
-) -> Result<(String, PluginHandle)> {
+) -> Result<(
+    String,
+    PluginHandle,
+    HashMap<String, penatia_core::model::CapabilityInfo>,
+)> {
     let (mut manifest, manifest_json, wasm) = load_package(&plugin.manifest)?;
     let name = plugin
         .instance
@@ -491,6 +499,7 @@ async fn start_plugin(
     } else {
         None
     };
+    let capabilities = std::mem::take(&mut manifest.capabilities);
     let running = runner::spawn(
         runtime.clone(),
         component,
@@ -507,7 +516,7 @@ async fn start_plugin(
         },
         Box::new(sink),
     )?;
-    Ok((name, running))
+    Ok((name, running, capabilities))
 }
 
 /// The manifest, the manifest as JSON (for `app.plugins.manifest`), and the

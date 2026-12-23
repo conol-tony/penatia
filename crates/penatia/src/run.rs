@@ -144,6 +144,10 @@ pub fn run(args: RunArgs) -> Result<()> {
     let wanted = args.command.as_deref().map(parse_command).transpose()?;
 
     let instance = manifest.plugin.id.clone();
+    let catalog = Arc::new(std::collections::HashMap::from([(
+        instance.clone(),
+        std::mem::take(&mut manifest.capabilities),
+    )]));
     println!(
         "{} plugin    {instance} {}",
         stamp(started),
@@ -203,6 +207,7 @@ pub fn run(args: RunArgs) -> Result<()> {
         let app = App {
             core: core.clone(),
             tokens: Arc::new(tokens),
+            catalog,
             dispatch: None,
             history: None,
             web: None,

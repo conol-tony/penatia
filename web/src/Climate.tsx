@@ -13,13 +13,13 @@ export const RANGES = [
 export type Range = (typeof RANGES)[number];
 
 interface Props {
-  sensor: Endpoint | undefined;
+  sensor: Endpoint;
   telemetry: Telemetry | undefined;
   telemetryFailed: boolean;
   range: Range;
   onRange: (range: Range) => void;
   now: number;
-  /** The gateway answers and the sensor has reported recently. */
+  /** The device and gateway are online. */
   live: boolean;
 }
 
@@ -74,23 +74,11 @@ export function Climate({ sensor, telemetry, telemetryFailed, range, onRange, no
           <h2 id="climate-title">Room climate</h2>
           <p className="quiet">
             <span className="tag tag-reported">Measured</span>
-            BME280 on the remote
+            {sensor.label}
             {readAt ? `, read ${ago(readAt, now)}` : ""}
           </p>
         </div>
-        <div className="tabs" role="group" aria-label="Time range">
-          {RANGES.map((option) => (
-            <button
-              key={option.key}
-              type="button"
-              className="tab"
-              aria-pressed={option.key === range.key}
-              onClick={() => onRange(option)}
-            >
-              {option.label}
-            </button>
-          ))}
-        </div>
+        <RangeTabs range={range} onRange={onRange} />
       </header>
 
       <div className="readouts">
@@ -146,5 +134,23 @@ export function Climate({ sensor, telemetry, telemetryFailed, range, onRange, no
         </div>
       </div>
     </section>
+  );
+}
+
+export function RangeTabs({ range, onRange }: Pick<Props, "range" | "onRange">) {
+  return (
+    <div className="tabs" role="group" aria-label="Time range">
+      {RANGES.map((option) => (
+        <button
+          key={option.key}
+          type="button"
+          className="tab"
+          aria-pressed={option.key === range.key}
+          onClick={() => onRange(option)}
+        >
+          {option.label}
+        </button>
+      ))}
+    </div>
   );
 }

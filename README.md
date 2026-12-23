@@ -25,6 +25,7 @@ crates/
                         plugin kv, telemetry. An adapter, not core code.
   penatia-app-http/     first-party northbound app: the HTTP API (axum).
   penatia/              the `penatia` binary and CLI: serve, serial-bridge, run.
+web/                    React dashboard and Chrome fixture test.
 wit/plugin.wit          the plugin contract (RFC 0003).
 plugins/
   daikin-remote/        first device plugin: Daikin ARC466A41 IR remote emulator
@@ -128,6 +129,46 @@ A command goes: grant check → audit record in PostgreSQL → the plugin's
 `on-command` → device session → infrared → reported state. The call waits up to `wait_ms`
 (default 5000) and answers `succeeded`, `failed` (502) or `pending` (202).
 `PENATIA_WIRE=1 docker compose up -d` logs every byte on the serial line.
+
+## Dashboard
+
+Open [Overview](http://127.0.0.1:18080/#/) in the Compose stack and paste
+`PENATIA_OWNER_TOKEN` from `.env`. The browser saves it in local storage.
+Use **Forget token** to remove it.
+
+* **Overview** (`#/`) shows the online and attention counts, then a tile
+  for each visible device with its last report, warnings and key readings.
+* **Device** (`#/devices/<id>`) opens from a tile or the device list.
+  The Daikin page separates measured room climate from the AC settings
+  the remote last sent. Infrared is one-way. A successful command confirms
+  transmission only. Other capabilities appear under their endpoint, with
+  numeric trends and controls where permitted.
+* Select **15 min**, **1 hour**, **6 hours** or **24 hours** for history.
+  **Recent activity** pairs commands with outcomes for this device.
+  If the gateway or device goes offline, the page keeps the last known
+  values visible and disables controls.
+
+The Docker build includes the UI. For local development with Node 22,
+run `npm ci` and `npm run dev` in `web/` to proxy API calls to Compose.
+Use `npm run build` there to type-check and build `web/dist/`.
+
+### Check the dashboard
+
+From the repository root with Chrome installed and the built UI running
+on port 18080, run the fixture alone or include the online Daikin remote.
+Playwright is an optional test dependency.
+
+```sh
+npm install --prefix web --no-save --package-lock=false playwright@1.63.0
+env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
+node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
+```
+
+The live check reads the gateway alongside a simulated dual outlet. Both
+runs intercept all API writes. They check separate histories for identical
+capability IDs on two endpoints, command targets and value types, offline
+and recovery states, a removed device, 36 devices and an empty registry.
+Screenshots go to the supplied directory (default `/tmp/penatia-dashboard`).
 
 ## Try it without Docker
 

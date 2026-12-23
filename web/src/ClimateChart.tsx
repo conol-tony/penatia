@@ -236,7 +236,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
       {empty && (
         <div className="chart-empty">
           <p>No readings in this range.</p>
-          <p className="quiet">The sensor reports every 10 seconds while the gateway can reach the remote.</p>
+          <p className="quiet">Try a longer time range.</p>
         </div>
       )}
     </div>
