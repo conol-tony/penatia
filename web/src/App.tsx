@@ -1,3 +1,4 @@
+import { Provisioning } from "./Provisioning";
 import { useCallback, useEffect, useState } from "react";
 import { Battery } from "./Battery";
 import { AcPanel } from "./AcPanel";
@@ -161,6 +162,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <h1>Device no longer visible</h1>
               <a href="#/">Return to overview</a>
             </section>
+          )}
+          {devices && (!id || selected) && (
+            <Provisioning key={"provisioning-" + (id ?? "overview")} token={token} devices={devices} selected={selected} reload={registry.reload} />
           )}
         </main>
       </div>

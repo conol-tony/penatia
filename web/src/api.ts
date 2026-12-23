@@ -123,7 +123,33 @@ async function request<T>(token: string, path: string, init: RequestInit = {}): 
   throw new ApiError(response.status, message);
 }
 
+export interface Candidate {
+  id: string;
+  kind: string;
+  model: string;
+  firmware: string;
+}
+
+export interface Pairing {
+  id: string;
+  instance: string;
+  name: string;
+}
+
 export const api = {
+  provisioning: (token: string, signal: AbortSignal) =>
+    request<{ discovered: Candidate[]; paired: Pairing[] }>(token, "/api/v1/provisioning", { signal }),
+
+  approve: (token: string, { id, kind }: Candidate, name: string, code: string) =>
+    request<{ id: string }>(token, "/api/v1/provisioning", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id, kind, name, code }),
+    }),
+
+  remove: (token: string, id: string) =>
+    request<{ removed: string }>(token, "/api/v1/provisioning/" + encodeURIComponent(id), { method: "DELETE" }),
+
   devices: (token: string, signal?: AbortSignal) =>
     request<{ devices: Device[] }>(token, "/api/v1/devices", { signal }).then((r) => r.devices),
 
