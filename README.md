@@ -68,7 +68,7 @@ The whole service — PostgreSQL and the gateway, with the daikin-remote plugin
 loaded — on one machine:
 
 ```sh
-cp .env.example .env               # fill in: openssl rand -hex 24 for each value
+cp .env.example .env               # generate passwords and token with openssl rand -hex 24
 docker compose up -d --build       # API on http://127.0.0.1:18080
 ```
 
@@ -76,19 +76,31 @@ At start the gateway applies the migrations, seeds the `owner` principal and
 its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
-**Daikin over WiFi.** Give the gateway a stable LAN address and set
-`PENATIA_DEVICE_BIND` to that IP in `.env`. For a manually provisioned legacy device only, set `PENATIA_DAIKIN_KEY` to
-a separate random key generated with `openssl rand -hex 32`. Keep the key
-out of source control and rotate it on both ends if the device is lost.
-Compose publishes only the device listener on this interface, TCP 14626.
-The owner API stays on loopback.
+### Pair a WiFi remote
 
-Join WiFi on the remote, then use the firmware repository's
-`sf32/provision-gateway.py <usb-port> <gateway-host>` with the same key.
-The host may be a DNS name that resolves to the gateway from the device.
-Check `wifi status` for `session=online`. The remote dials out, authenticates,
-and reports immediately and every ten seconds. Installations need no
-per-device IP reservation. The [session protocol](docs/device-sessions.md)
+Set `PENATIA_DEVICE_BIND` to the gateway's stable LAN IPv4 address.
+New installations can leave `PENATIA_DAIKIN_KEY` blank. Compose publishes
+the device listener on TCP 14626 and keeps the owner API on loopback.
+Run `python3 deploy/discovery.py` on the host alongside Compose to forward
+LAN broadcasts on UDP 14627 to the container through loopback UDP 14628.
+The remote and host must share a broadcast domain.
+
+1. Join WiFi on the remote and press **ESC → ENTER → 5**.
+2. In [Overview](http://127.0.0.1:18080/#/) under **Discovered devices**,
+   match the eight-character ID. Enter a name and the eight groups of four
+   hex digits on the display. Choose **Approve**. Penatia selects the
+   Daikin remote plugin. Leave setup open until the remote reports online.
+3. To revoke access, open the device page and choose **Gateway access →
+   Remove device → Confirm removal**. An offline board clears its pairing
+   the next time it reaches the gateway. Pairing again starts new history.
+
+**Existing device 1.** Keep the existing environment key and flash settings
+to preserve its identity and history. For a manual legacy installation,
+generate a separate key with `openssl rand -hex 32` and use the same value
+in `PENATIA_DAIKIN_KEY` and the firmware repository's
+`sf32/provision-gateway.py <usb-port> <gateway-host>`. USB `wifi status`
+shows the session state. See [device provisioning](docs/device-provisioning.md)
+for migration and recovery. The [session protocol](docs/device-sessions.md)
 authenticates messages without encrypting them. Use a trusted LAN or VPN.
 
 **USB fallback on Docker Desktop.** Remove the `[plugin.session]` block, change both endpoints to
@@ -170,6 +182,25 @@ capability IDs on two endpoints, command targets and value types, offline
 and recovery states, a removed device, 36 devices and an empty registry.
 Screenshots go to the supplied directory (default `/tmp/penatia-dashboard`).
 
+### Check provisioning without a board
+
+Use a fresh **disposable PostgreSQL cluster**. The test changes the two
+database role passwords and writes synthetic enrollments, telemetry and
+commands. It starts its own loopback gateway, UDP relay and Chrome, then
+prints the screenshot directory. Run from the repository root with Python 3
+and Playwright installed as above.
+
+```sh
+cargo build -p penatia
+cargo xtask plugins
+(cd web && npm run build)
+docker run --rm -d --name penatia-pair-test -p 127.0.0.1:15438:5432 \
+    -e POSTGRES_DB=penatia -e POSTGRES_PASSWORD=test postgres:17
+PENATIA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15438/penatia \
+    node web/test/provisioning.cjs
+docker stop penatia-pair-test
+```
+
 ## Try it without Docker
 
 ```sh
@@ -235,13 +266,3 @@ in `docs/SKELETON.md`.
 
 MIT. Every dependency must be MIT, Apache-2.0 or BSD compatible; the two
 accepted exceptions (DR-0012) are listed in `deny.toml`.
-
-## Pair a WiFi remote
-
-Set `PENATIA_DEVICE_BIND` to the gateway LAN IP. With Compose, run
-`python3 deploy/discovery.py` on the host for UDP broadcast forwarding.
-On a remote connected to WiFi press ESC → ENTER → 5. Match the ID under
-**Discovered devices** on [Overview](http://127.0.0.1:18080/#/), enter the
-one-time code and a name, then approve. Use **Remove device** on the device
-page to revoke it. See [device provisioning](docs/device-provisioning.md)
-for trust, ports, recovery and the optional legacy key.

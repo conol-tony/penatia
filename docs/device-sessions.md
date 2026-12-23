@@ -24,7 +24,12 @@ subsequent lines are lowercase hex HMAC-SHA256, space and payload. The MAC
 covers `P1`, direction (`D` or `G`), both hex nonces in wire order, an implicit
 eight-digit lowercase hex counter per direction starting at zero, and the
 payload excluding LF. The key is the 64 ASCII hex characters as provisioned.
-The device proves possession with `hello`, the gateway with `ready`. Reject
+The paired device proves possession with `hello <id>` (legacy uses `hello`).
+The gateway responds with `ready`. A signed `leave` ends the pairing.
+The one exception to normal record framing is a revoked enrollment's
+`removed <token>` response in place of ready. The remote verifies the
+[release token](device-provisioning.md#registry-sessions-and-removal)
+before clearing its gateway file. Reject
 bad tags and disconnect on timeout. This authenticates both directions and
 detects replay. Contents remain visible. Deploy on a trusted LAN or VPN.
 

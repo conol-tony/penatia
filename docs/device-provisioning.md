@@ -76,6 +76,20 @@ no manufacturer attestation, forward secrecy or protection from screen
 observation, flash extraction, database compromise or a compromised owner.
 Protect backups. [P1](device-sessions.md) authenticates traffic in cleartext.
 
+## Owner API
+
+Use the dashboard token as a bearer token. `GET /api/v1/provisioning`
+lists `discovered` candidates (id, kind, model and firmware) and `paired`
+enrollments (id, instance and name). Match the first eight ID characters
+with the display. `POST /api/v1/provisioning` accepts JSON with the full
+`id`, `kind`, `name` and ungrouped lowercase `code`. Success means approval
+is stored. The remote needs another announcement to collect it. A 409
+can indicate an expired announcement or incorrect code. Verify the ID
+again before retrying. `DELETE /api/v1/provisioning/{id}` revokes an
+enrollment. The ID here is the enrollment string or `legacy`, distinct
+from the integer registry ID in dashboard links. If approval is revoked
+before delivery, reboot the still-unpaired remote to generate a new ID.
+
 ## Registry, sessions and removal
 
 Only the installed Daikin template matches daikin-remote / sf32. Each
