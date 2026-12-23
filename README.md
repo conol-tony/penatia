@@ -235,3 +235,13 @@ in `docs/SKELETON.md`.
 
 MIT. Every dependency must be MIT, Apache-2.0 or BSD compatible; the two
 accepted exceptions (DR-0012) are listed in `deny.toml`.
+
+## Pair a WiFi remote
+
+Set `PENATIA_DEVICE_BIND` to the gateway LAN IP. With Compose, run
+`python3 deploy/discovery.py` on the host for UDP broadcast forwarding.
+On a remote connected to WiFi press ESC → ENTER → 5. Match the ID under
+**Discovered devices** on [Overview](http://127.0.0.1:18080/#/), enter the
+one-time code and a name, then approve. Use **Remove device** on the device
+page to revoke it. See [device provisioning](docs/device-provisioning.md)
+for trust, ports, recovery and the optional legacy key.
