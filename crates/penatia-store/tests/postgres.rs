@@ -14,7 +14,7 @@ use penatia_core::model::{
     Principal, Privilege, SeriesId, ValueType,
 };
 use penatia_core::registry::{Capability, Device, Endpoint};
-use penatia_store::{DbConfig, MIGRATIONS, Store};
+use penatia_store::{DbConfig, MIGRATIONS, Pairing, Store};
 use tokio_postgres::NoTls;
 
 fn device() -> Device {
@@ -256,4 +256,30 @@ async fn the_store_round_trips_everything_it_persists() {
         )
         .await;
     assert!(forbidden.is_err());
+
+    // A late declaration cannot reactivate the instance.
+    let pairing = Pairing {
+        enrollment: "1".repeat(32),
+        instance: "test-plugin".into(),
+        name: "Study".into(),
+        credential: Some("2".repeat(64)),
+        delivery: Some("signed payload".into()),
+        release: None,
+    };
+    store.approve(&pairing).await.unwrap();
+    assert_eq!(
+        store.pairings().await.unwrap()[0].credential,
+        pairing.credential
+    );
+    let release = "3".repeat(64);
+    store.retire(&pairing, &release).await.unwrap();
+    assert!(store.approve(&pairing).await.is_err());
+    let retired = store.pairings().await.unwrap().pop().unwrap();
+    assert!(retired.credential.is_none() && retired.delivery.is_none());
+    assert_eq!(retired.release, Some(release));
+    store.save_device(&device()).await.unwrap();
+    assert_eq!(
+        store.load_devices().await.unwrap()[0].lifecycle,
+        Lifecycle::Removed
+    );
 }

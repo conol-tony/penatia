@@ -54,19 +54,60 @@ pub struct Pairing {
 
 impl Store {
     pub async fn pairings(&self) -> Result<Vec<Pairing>> {
-        Ok(self.app.get().await?.query("SELECT enrollment,instance,name,credential,delivery,release_token FROM app.pairings",&[]).await?.iter().map(|r|Pairing{enrollment:r.get(0),instance:r.get(1),name:r.get(2),credential:r.get(3),delivery:r.get(4),release:r.get(5)}).collect())
+        let rows = self.app.get().await?.query(
+            "SELECT enrollment, instance, name, credential, delivery, release_token FROM app.pairings",
+            &[],
+        ).await?;
+        Ok(rows
+            .iter()
+            .map(|row| Pairing {
+                enrollment: row.get(0),
+                instance: row.get(1),
+                name: row.get(2),
+                credential: row.get(3),
+                delivery: row.get(4),
+                release: row.get(5),
+            })
+            .collect())
     }
 
     pub async fn approve(&self, p: &Pairing) -> Result<()> {
-        self.app.get().await?.execute("INSERT INTO app.pairings(enrollment,instance,name,credential,delivery) VALUES ($1,$2,$3,$4,$5)",&[&p.enrollment,&p.instance,&p.name,&p.credential,&p.delivery]).await?;
+        self.app
+            .get()
+            .await?
+            .execute(
+                "INSERT INTO app.pairings (enrollment, instance, name, credential, delivery)
+             VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &p.enrollment,
+                    &p.instance,
+                    &p.name,
+                    &p.credential,
+                    &p.delivery,
+                ],
+            )
+            .await?;
         Ok(())
     }
 
     pub async fn retire(&self, p: &Pairing, token: &str) -> Result<()> {
         let mut client = self.app.get().await?;
         let tx = client.transaction().await?;
-        tx.execute("INSERT INTO app.pairings(enrollment,instance,name,release_token) VALUES ($1,$2,$3,$4)
-           ON CONFLICT (enrollment) DO UPDATE SET credential=NULL, delivery=NULL, release_token=EXCLUDED.release_token",&[&p.enrollment,&p.instance,&p.name,&token]).await?;
+        // Serialize against the first declaration, even for the legacy slot
+        // which has no pairing row until it is removed.
+        tx.query(
+            "SELECT id FROM app.plugins WHERE id=$1 FOR UPDATE",
+            &[&p.instance],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO app.pairings (enrollment, instance, name, release_token)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (enrollment) DO UPDATE
+             SET credential=NULL, delivery=NULL, release_token=EXCLUDED.release_token",
+            &[&p.enrollment, &p.instance, &p.name, &token],
+        )
+        .await?;
         tx.execute(
             "UPDATE app.devices SET lifecycle='removed' WHERE plugin_id=$1",
             &[&p.instance],
@@ -371,6 +412,23 @@ impl Store {
     pub async fn save_device(&self, device: &Device) -> Result<()> {
         let mut client = self.app.get().await?;
         let tx = client.transaction().await?;
+        tx.query(
+            "SELECT id FROM app.plugins WHERE id=$1 FOR UPDATE",
+            &[&device.plugin],
+        )
+        .await?;
+        let removed = tx
+            .query_opt(
+                "SELECT 1 FROM app.pairings WHERE instance=$1 AND release_token IS NOT NULL",
+                &[&device.plugin],
+            )
+            .await?
+            .is_some();
+        let lifecycle = if removed {
+            Lifecycle::Removed
+        } else {
+            device.lifecycle
+        };
         tx.execute(
             "INSERT INTO app.devices (id, plugin_id, key, name, vendor, model, lifecycle)
              OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, $5, $6, $7)
@@ -384,7 +442,7 @@ impl Store {
                 &device.name,
                 &device.vendor,
                 &device.model,
-                &lifecycle_name(device.lifecycle),
+                &lifecycle_name(lifecycle),
             ],
         )
         .await?;

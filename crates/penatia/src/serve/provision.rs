@@ -135,15 +135,16 @@ impl Manager {
             loop {
                 self.seen.retain(|_, c| c.last.elapsed() < TTL);
                 tokio::select! {
-                    msg=rx.recv()=>{
-                        let Some((action,reply))=msg else {break;};
-                        let _=reply.send(self.owner(action).await);
+                    msg = rx.recv() => {
+                        let Some((action, reply)) = msg else { break };
+                        let _ = reply.send(self.owner(action).await);
                     }
-                    packet=udp.recv_from(&mut buf)=>{
-                        if let Ok((n,from))=packet && n<buf.len() &&
-                           let Ok(line)=std::str::from_utf8(&buf[..n]) &&
-                           let Some(response)=self.hear(line){
-                            let _=udp.send_to(response.as_bytes(),from).await;
+                    packet = udp.recv_from(&mut buf) => {
+                        if let Ok((n, from)) = packet && n < buf.len()
+                            && let Ok(line) = std::str::from_utf8(&buf[..n])
+                            && let Some(response) = self.hear(line)
+                        {
+                            let _ = udp.send_to(response.as_bytes(), from).await;
                         }
                     }
                 }
@@ -252,6 +253,10 @@ impl Manager {
                 row.delivery = None;
                 row.release = Some(token);
                 let runner = self.plugins.lock().unwrap().remove(&row.instance);
+                // Drain any in-progress declaration before retiring the registry entry.
+                if let Some(runner) = runner {
+                    let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
+                }
                 {
                     let mut core = self.core.lock().unwrap();
                     let ids: Vec<_> = core
@@ -263,9 +268,6 @@ impl Manager {
                     for id in ids {
                         let _ = core.retire(id);
                     }
-                }
-                if let Some(runner) = runner {
-                    let _ = tokio::task::spawn_blocking(move || runner.shutdown()).await;
                 }
                 Ok(json!({"removed":id}))
             }
