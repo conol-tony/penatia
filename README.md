@@ -77,7 +77,7 @@ its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
 **Daikin over WiFi.** Give the gateway a stable LAN address and set
-`PENATIA_DEVICE_BIND` to that IP in `.env`. Set `PENATIA_DAIKIN_KEY` to
+`PENATIA_DEVICE_BIND` to that IP in `.env`. For a manually provisioned legacy device only, set `PENATIA_DAIKIN_KEY` to
 a separate random key generated with `openssl rand -hex 32`. Keep the key
 out of source control and rotate it on both ends if the device is lost.
 Compose publishes only the device listener on this interface, TCP 14626.

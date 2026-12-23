@@ -23,7 +23,7 @@ use tokio_postgres::NoTls;
 
 /// SQL migrations, embedded so the binary can always say what schema it
 /// expects. Applied in name order.
-pub const MIGRATIONS: [(&str, &str); 3] = [
+pub const MIGRATIONS: [(&str, &str); 4] = [
     (
         "0001_roles_and_schemas.sql",
         include_str!("../../../migrations/0001_roles_and_schemas.sql"),
@@ -36,7 +36,46 @@ pub const MIGRATIONS: [(&str, &str); 3] = [
         "0003_telemetry.sql",
         include_str!("../../../migrations/0003_telemetry.sql"),
     ),
+    (
+        "0004_pairings.sql",
+        include_str!("../../../migrations/0004_pairings.sql"),
+    ),
 ];
+
+#[derive(Clone)]
+pub struct Pairing {
+    pub enrollment: String,
+    pub instance: String,
+    pub name: String,
+    pub credential: Option<String>,
+    pub delivery: Option<String>,
+    pub release: Option<String>,
+}
+
+impl Store {
+    pub async fn pairings(&self) -> Result<Vec<Pairing>> {
+        Ok(self.app.get().await?.query("SELECT enrollment,instance,name,credential,delivery,release_token FROM app.pairings",&[]).await?.iter().map(|r|Pairing{enrollment:r.get(0),instance:r.get(1),name:r.get(2),credential:r.get(3),delivery:r.get(4),release:r.get(5)}).collect())
+    }
+
+    pub async fn approve(&self, p: &Pairing) -> Result<()> {
+        self.app.get().await?.execute("INSERT INTO app.pairings(enrollment,instance,name,credential,delivery) VALUES ($1,$2,$3,$4,$5)",&[&p.enrollment,&p.instance,&p.name,&p.credential,&p.delivery]).await?;
+        Ok(())
+    }
+
+    pub async fn retire(&self, p: &Pairing, token: &str) -> Result<()> {
+        let mut client = self.app.get().await?;
+        let tx = client.transaction().await?;
+        tx.execute("INSERT INTO app.pairings(enrollment,instance,name,release_token) VALUES ($1,$2,$3,$4)
+           ON CONFLICT (enrollment) DO UPDATE SET credential=NULL, delivery=NULL, release_token=EXCLUDED.release_token",&[&p.enrollment,&p.instance,&p.name,&token]).await?;
+        tx.execute(
+            "UPDATE app.devices SET lifecycle='removed' WHERE plugin_id=$1",
+            &[&p.instance],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -337,7 +376,7 @@ impl Store {
              OVERRIDING SYSTEM VALUE VALUES ($1, $2, $3, $4, $5, $6, $7)
              ON CONFLICT (id) DO UPDATE
              SET name = EXCLUDED.name, vendor = EXCLUDED.vendor, model = EXCLUDED.model,
-                 lifecycle = EXCLUDED.lifecycle",
+                 lifecycle = EXCLUDED.lifecycle WHERE app.devices.lifecycle <> 'removed'",
             &[
                 &device.id.0,
                 &device.plugin,

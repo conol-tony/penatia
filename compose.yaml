@@ -33,7 +33,8 @@ services:
       postgres:
         condition: service_healthy
     environment:
-      PENATIA_DAIKIN_KEY: ${PENATIA_DAIKIN_KEY:?set a unique 32-byte hex device key in .env}
+      PENATIA_DAIKIN_KEY: ${PENATIA_DAIKIN_KEY:-}
+      PENATIA_DEVICE_BIND: ${PENATIA_DEVICE_BIND:?set the gateway LAN IP}
       PENATIA_CONFIG: /etc/penatia/penatia.toml
       # Passwords go into this URL as they are: keep them URL-safe (hex).
       PENATIA_DATABASE_URL: postgres://penatia:${PENATIA_DB_OWNER_PASSWORD}@postgres:5432/penatia
@@ -46,6 +47,7 @@ services:
       - ./deploy/penatia.toml:/etc/penatia/penatia.toml:ro
     ports:
       - "${PENATIA_DEVICE_BIND:?set the gateway LAN IP in .env}:14626:14626"
+      - "127.0.0.1:14628:14627/udp"
       # Plain HTTP, so loopback only.
       - "127.0.0.1:${PENATIA_HTTP_PORT:-18080}:8080"
     restart: unless-stopped

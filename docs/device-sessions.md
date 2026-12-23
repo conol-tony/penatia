@@ -11,7 +11,7 @@ the existing serial WIT events. A Wasm guest cannot bind arbitrary ports or
 read the key. The guest owns the reports and command semantics. Keeping the
 plugin instance and device key `remote` preserves device IDs and series.
 
-Provision a unique 32-byte random key per listener via the gateway environment
+For new devices see [device provisioning](device-provisioning.md). The shared listener routes the authenticated `hello <id>` to a dedicated plugin instance. For the legacy slot provision a unique 32-byte random key via the gateway environment
 and USB. The remote stores the key and gateway host/port on its flash filesystem.
 Use a stable gateway LAN address or resolvable DNS name. No device address,
 Bonjour, port forwarding or serial bridge is needed.
@@ -28,7 +28,7 @@ The device proves possession with `hello`, the gateway with `ready`. Reject
 bad tags and disconnect on timeout. This authenticates both directions and
 detects replay. Contents remain visible. Deploy on a trusted LAN or VPN.
 
-The SF32 sends a JSON snapshot immediately and every ten seconds. The host
+The SF32 sends a JSON snapshot immediately and every ten seconds on USB or 25 seconds on battery. The host
 acknowledges receipt with `.` so the remote can detect a silent link. Only an
 explicit command sends `set ID ac ...[;ac ...]`. The board applies the edits,
 transmits once, then returns `done ID PREVIOUS_SEND_COUNT JSON` or `fail ID`.

@@ -106,6 +106,7 @@ pub type History =
 pub struct App {
     pub core: Arc<Mutex<Core>>,
     pub tokens: Arc<Tokens>,
+    pub provision: Option<Provision>,
     /// Plugin instance → canonical capability id → optional vocabulary.
     pub catalog: Arc<HashMap<String, HashMap<String, CapabilityInfo>>>,
     /// `None`: nothing runs plugins, so commands are refused.
@@ -119,6 +120,8 @@ pub struct App {
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/api/v1/provisioning", get(discovery).post(approve))
+        .route("/api/v1/provisioning/{id}", axum::routing::delete(remove))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/telemetry", get(telemetry))
@@ -170,6 +173,66 @@ fn poisoned<T>(_: T) -> Reply {
     error(StatusCode::INTERNAL_SERVER_ERROR, "the core is unavailable")
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Approval {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub kind: String,
+}
+pub enum Enrollment {
+    List,
+    Approve(Approval),
+    Remove(String),
+}
+pub type ProvisionResult = Result<Json_, &'static str>;
+pub type Provision =
+    Arc<dyn Fn(Enrollment) -> Pin<Box<dyn Future<Output = ProvisionResult> + Send>> + Send + Sync>;
+
+async fn provision(app: App, headers: HeaderMap, action: Enrollment) -> Result<Json<Json_>, Reply> {
+    let principal = authenticate(&app, &headers)?;
+    let allowed = matches!(principal, Principal::User(_))
+        && app
+            .core
+            .lock()
+            .map_err(poisoned)?
+            .grants()
+            .of(&principal)
+            .any(|g| {
+                g.privilege == Privilege::Admin
+                    && g.scope == penatia_core::grants::Scope::All
+                    && g.expires_at.is_none_or(|t| t > now())
+            });
+    if !allowed {
+        return Err(error(StatusCode::FORBIDDEN, "owner access required"));
+    }
+    let handler = app
+        .provision
+        .ok_or_else(|| error(StatusCode::NOT_FOUND, "provisioning disabled"))?;
+    handler(action)
+        .await
+        .map(Json)
+        .map_err(|why| error(StatusCode::CONFLICT, why))
+}
+async fn discovery(State(app): State<App>, headers: HeaderMap) -> Result<Json<Json_>, Reply> {
+    provision(app, headers, Enrollment::List).await
+}
+async fn approve(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Json(body): Json<Approval>,
+) -> Result<Json<Json_>, Reply> {
+    provision(app, headers, Enrollment::Approve(body)).await
+}
+async fn remove(
+    State(app): State<App>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Json<Json_>, Reply> {
+    provision(app, headers, Enrollment::Remove(id)).await
+}
+
 /// One capability as the caller may see it, or `None` without a `view` grant.
 fn capability_json(
     app: &App,
@@ -184,6 +247,11 @@ fn capability_json(
     let info = app
         .catalog
         .get(plugin)
+        .or_else(|| {
+            plugin
+                .split_once('@')
+                .and_then(|(base, _)| app.catalog.get(base))
+        })
         .and_then(|entries| entries.get(&schema.id.to_string()));
     Some(json!({
         "id": schema.id,
@@ -821,6 +889,7 @@ mod tests {
         App {
             core,
             tokens: Arc::new(tokens),
+            provision: None,
             catalog: Arc::new(HashMap::from([(
                 "test".into(),
                 HashMap::from([(
@@ -869,6 +938,27 @@ mod tests {
             status,
             serde_json::from_slice(&bytes).unwrap_or(Json_::Null),
         )
+    }
+
+    #[tokio::test]
+    async fn provisioning_requires_a_global_user_admin() {
+        let mut app = app();
+        app.provision = Some(Arc::new(|_| Box::pin(async { Ok(json!({})) })));
+        for (token, status) in [
+            (None, 401),
+            (Some("agent-token"), 403),
+            (Some("owner-token"), 200),
+        ] {
+            for (method, path) in [
+                ("GET", "/api/v1/provisioning"),
+                ("DELETE", "/api/v1/provisioning/legacy"),
+            ] {
+                assert_eq!(
+                    call(&app, method, path, token, None).await.0.as_u16(),
+                    status
+                );
+            }
+        }
     }
 
     #[tokio::test]

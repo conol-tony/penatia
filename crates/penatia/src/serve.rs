@@ -5,6 +5,8 @@
 //! Without it, it is the HTTP API on an empty in-memory core — a way to poke
 //! at the API with nothing else installed.
 
+mod provision;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -47,7 +49,7 @@ pub struct ServeArgs {
     web_dir: Option<PathBuf>,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     /// Hex Ed25519 public keys trusted to sign plugins.
@@ -61,7 +63,7 @@ pub struct Config {
 
 /// Someone who may call the API. Seeded into `app.principals` / `app.grants`
 /// at start; the database is what is evaluated.
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PrincipalConfig {
     name: String,
@@ -89,14 +91,16 @@ enum GrantLevel {
     Admin,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct SessionConfig {
     bind: SocketAddr,
     key_env: String,
+    discovery: Option<SocketAddr>,
+    host_env: Option<String>,
 }
 
-#[derive(Debug, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct PluginConfig {
     session: Option<SessionConfig>,
@@ -195,6 +199,7 @@ async fn serve_in_memory(args: &ServeArgs) -> Result<()> {
         core: Arc::new(Mutex::new(core)),
         tokens: Arc::new(tokens),
         catalog: Arc::default(),
+        provision: None,
         dispatch: None,
         history: None,
         web: web_dir(args),
@@ -369,9 +374,54 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let plugin_runtime = Arc::new(PluginRuntime::new()?);
     let plugins: Plugins = Arc::default();
     let mut catalog = HashMap::new();
+    let mut provision = None;
     for plugin in &config.plugins {
-        let (name, running, capabilities) =
-            start_plugin(plugin, &trusted, &plugin_runtime, &core, &store, &handle).await?;
+        if let Some(cfg) = &plugin.session
+            && let Some(addr) = cfg.discovery
+        {
+            if provision.is_some() {
+                bail!("only one discovery listener supported");
+            }
+            let (manifest, _, _) = load_package(&plugin.manifest)?;
+            if manifest.plugin.id != "dev.conol.daikin-remote"
+                || plugin.instance.is_some()
+                || !plugin.auto_adopt
+                || plugin.settings.get("board").map(String::as_str) != Some("sf32")
+            {
+                bail!("discovery requires the Daikin SF32 auto-adopt template");
+            }
+            catalog.insert(manifest.plugin.id, manifest.capabilities);
+            provision = Some(
+                provision::Manager::start(
+                    provision::Manager {
+                        core: core.clone(),
+                        store: store.clone(),
+                        plugins: plugins.clone(),
+                        runtime: plugin_runtime.clone(),
+                        trusted: trusted.clone(),
+                        template: plugin.clone(),
+                        hub: session::Hub::bind(cfg.bind)?.0,
+                        host: env(cfg.host_env.as_deref().context("missing host_env")?)?,
+                        port: cfg.bind.port(),
+                        known: HashMap::new(),
+                        seen: HashMap::new(),
+                    },
+                    addr,
+                )
+                .await?,
+            );
+            continue;
+        }
+        let (name, running, capabilities) = start_plugin(
+            plugin,
+            &trusted,
+            &plugin_runtime,
+            &core,
+            &store,
+            &handle,
+            None,
+        )
+        .await?;
         catalog.insert(name.clone(), capabilities);
         plugins
             .lock()
@@ -385,6 +435,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
         core: core.clone(),
         tokens: Arc::new(tokens),
         catalog: Arc::new(catalog),
+        provision,
         dispatch: Some(dispatcher(core.clone(), plugins.clone())),
         history: Some(history(store.clone())),
         web: web_dir(args),
@@ -429,6 +480,7 @@ async fn start_plugin(
     core: &Arc<Mutex<Core>>,
     store: &Store,
     handle: &Handle,
+    binding: Option<(session::Listener, String)>,
 ) -> Result<(
     String,
     PluginHandle,
@@ -478,6 +530,7 @@ async fn start_plugin(
         })
     };
     let sink = Persisting {
+        display_name: binding.as_ref().map(|(_, name)| name.clone()),
         inner: CoreSink::new(core.clone(), name.clone(), plugin.auto_adopt),
         core: core.clone(),
         store: store.clone(),
@@ -492,8 +545,12 @@ async fn start_plugin(
         {
             bail!("device session requires the exclusive session://device grant and port");
         }
-        let listener = session::Listener::bind(cfg.bind, env(&cfg.key_env)?)
-            .context("binding the device session")?;
+        let listener = if let Some((listener, _)) = binding {
+            listener
+        } else {
+            let (hub, _) = session::Hub::bind(cfg.bind)?;
+            hub.register("legacy", env(&cfg.key_env)?)?
+        };
         tracing::info!(plugin = %name, address = %cfg.bind, "listening for device");
         Some(listener)
     } else {
@@ -535,6 +592,7 @@ fn load_package(manifest_path: &Path) -> Result<(Manifest, String, Vec<u8>)> {
 /// The core sink, plus write-through of what has to survive a restart: the
 /// devices the plugin declared and the plugin's state.
 struct Persisting {
+    display_name: Option<String>,
     inner: CoreSink,
     core: Arc<Mutex<Core>>,
     store: Store,
@@ -544,7 +602,15 @@ struct Persisting {
 
 impl Sink for Persisting {
     fn declared(&mut self, devices: &[DeviceDecl]) {
-        self.inner.declared(devices);
+        if let Some(name) = &self.display_name {
+            let mut named = devices.to_vec();
+            for decl in &mut named {
+                decl.name.clone_from(name);
+            }
+            self.inner.declared(&named);
+        } else {
+            self.inner.declared(devices);
+        }
         let declared: Vec<_> = match self.core.lock() {
             Ok(core) => core
                 .registry()

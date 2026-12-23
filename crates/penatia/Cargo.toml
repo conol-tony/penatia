@@ -13,6 +13,9 @@ publish.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
+rand.workspace = true
+hmac.workspace = true
+sha2.workspace = true
 penatia-app-http.workspace = true
 penatia-core.workspace = true
 penatia-plugin-host.workspace = true
@@ -20,7 +23,7 @@ penatia-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 

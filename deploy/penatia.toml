@@ -9,7 +9,7 @@ kind = "user"
 token_env = "PENATIA_OWNER_TOKEN"
 grant = "admin"
 
-# The gateway accepts a single authenticated device session for this plugin.
+# Template for enrolled devices and the optional legacy slot.
 [[plugin]]
 manifest = "/usr/share/penatia/plugins/daikin-remote/plugin.toml"
 # CI and the image build produce unsigned components; there is no signing tool
@@ -21,6 +21,8 @@ serial = ["session://device"]
 [plugin.session]
 bind = "0.0.0.0:14626"
 key_env = "PENATIA_DAIKIN_KEY"
+discovery = "0.0.0.0:14627"
+host_env = "PENATIA_DEVICE_BIND"
 
 [plugin.settings]
 port = "session://device"

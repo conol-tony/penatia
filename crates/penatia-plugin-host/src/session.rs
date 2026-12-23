@@ -1,4 +1,4 @@
-//! An owner-bound listener, one authenticated device per plugin instance.
+//! One TCP listener routes verified peers to isolated plugin instances.
 //! The guest gets only the line stream. See docs/device-sessions.md.
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -15,31 +15,141 @@ const MAX_LINE: usize = 1024;
 const TICK: Duration = Duration::from_millis(50);
 pub const ENDPOINT: &str = "session://device";
 
+use std::collections::HashMap;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+
 #[derive(Clone)]
-pub struct Listener {
-    socket: Arc<TcpListener>,
-    key: Arc<str>,
+enum Route {
+    Live {
+        key: String,
+        tx: mpsc::SyncSender<Peer>,
+        revoked: Arc<AtomicBool>,
+    },
+    Removed(String),
 }
 
-impl Listener {
-    pub fn bind(addr: SocketAddr, key: String) -> io::Result<Self> {
+#[derive(Clone, Default)]
+pub struct Hub(Arc<Mutex<HashMap<String, Route>>>);
+
+impl Hub {
+    pub fn bind(addr: SocketAddr) -> io::Result<(Self, SocketAddr)> {
+        let socket = TcpListener::bind(addr)?;
+        let local = socket.local_addr()?;
+        socket.set_nonblocking(true)?;
+        let hub = Self::default();
+        let weak = Arc::downgrade(&hub.0);
+        thread::Builder::new()
+            .name("device listener".into())
+            .spawn(move || {
+                let busy = Arc::new(AtomicUsize::new(0));
+                while let Some(routes) = weak.upgrade() {
+                    if let Ok((stream, _)) = socket.accept() {
+                        if busy.load(Ordering::Relaxed) >= 8 {
+                            continue;
+                        }
+                        let count = busy.clone();
+                        count.fetch_add(1, Ordering::Relaxed);
+                        thread::spawn(move || {
+                            let _ = Hub(routes).route(stream);
+                            count.fetch_sub(1, Ordering::Relaxed);
+                        });
+                    } else {
+                        thread::sleep(TICK);
+                    }
+                }
+            })?;
+        Ok((hub, local))
+    }
+
+    pub fn register(&self, id: &str, key: String) -> io::Result<Listener> {
         if key.len() != 64
             || !key
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         {
-            return Err(io::Error::other(
-                "session key must be 64 lowercase hex digits",
-            ));
+            return Err(io::Error::other("invalid session key"));
         }
-        let socket = TcpListener::bind(addr)?;
-        socket.set_nonblocking(true)?;
-        Ok(Self {
-            socket: Arc::new(socket),
-            key: key.into(),
+        let (tx, rx) = mpsc::sync_channel(1);
+        let revoked = Arc::new(AtomicBool::new(false));
+        let mut routes = self.0.lock().unwrap();
+        if routes.contains_key(id) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        routes.insert(
+            id.into(),
+            Route::Live {
+                key,
+                tx,
+                revoked: revoked.clone(),
+            },
+        );
+        Ok(Listener {
+            _hub: self.clone(),
+            rx: Arc::new(Mutex::new(rx)),
+            revoked,
         })
     }
 
+    pub fn revoke(&self, id: &str, token: String) {
+        if let Some(Route::Live { revoked, .. }) = self
+            .0
+            .lock()
+            .unwrap()
+            .insert(id.into(), Route::Removed(token))
+        {
+            revoked.store(true, Ordering::Release);
+        }
+    }
+
+    fn route(&self, stream: TcpStream) -> io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(TICK))?;
+        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+        let mut peer = Peer::new(stream);
+        let proof = peer.challenge()?;
+        let body = proof.get(65..).ok_or(io::ErrorKind::InvalidData)?;
+        let id = if body == b"hello" {
+            "legacy"
+        } else {
+            let bytes = body
+                .strip_prefix(b"hello ")
+                .ok_or(io::ErrorKind::InvalidData)?;
+            if bytes.len() != 32 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            std::str::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?
+        };
+        let route = self
+            .0
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        match route {
+            Route::Removed(token) => writeln!(peer.reader.get_mut(), "removed {token}"),
+            Route::Live { key, tx, .. } => {
+                peer.key = key;
+                peer.verify(&proof)?;
+                tx.try_send(peer)
+                    .map_err(|_| io::ErrorKind::WouldBlock.into())
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Listener {
+    _hub: Hub,
+    rx: Arc<Mutex<mpsc::Receiver<Peer>>>,
+    revoked: Arc<AtomicBool>,
+}
+
+impl Listener {
     fn serve(&self, outgoing: &mpsc::Receiver<Vec<u8>>, sink: &PortSink) -> io::Result<()> {
         loop {
             match outgoing.try_recv() {
@@ -47,22 +157,17 @@ impl Listener {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Ok(_) => return Err(io::Error::other("device offline")),
             }
-            match self.socket.accept() {
-                Ok((stream, _)) => {
-                    stream.set_nonblocking(false)?;
-                    stream.set_nodelay(true)?;
-                    stream.set_read_timeout(Some(TICK))?;
-                    stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-                    let mut peer = Peer::new(stream, &self.key);
-                    if peer.authenticate().is_err() {
-                        tracing::warn!("device authentication failed");
-                        continue;
+            match self.rx.lock().unwrap().recv_timeout(TICK) {
+                Ok(mut peer) => {
+                    if self.revoked.load(Ordering::Acquire) {
+                        return Ok(());
                     }
+                    peer.send(b"ready")?;
                     tracing::info!("device session authenticated");
-                    return peer.run(outgoing, sink);
+                    return peer.run(outgoing, sink, &self.revoked);
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => thread::sleep(TICK),
-                Err(e) => return Err(e),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
         }
     }
@@ -107,10 +212,10 @@ impl SerialBackend for Listener {
     }
 }
 
-struct Peer<'a> {
+struct Peer {
     reader: BufReader<TcpStream>,
     partial: Vec<u8>,
-    key: &'a str,
+    key: String,
     nonces: String,
     tx: u32,
     rx: u32,
@@ -123,12 +228,12 @@ fn mac(key: &str, nonces: &str, dir: char, seq: u32, data: &[u8]) -> Hmac<Sha256
     h
 }
 
-impl<'a> Peer<'a> {
-    fn new(socket: TcpStream, key: &'a str) -> Self {
+impl Peer {
+    fn new(socket: TcpStream) -> Self {
         Self {
             reader: BufReader::new(socket),
             partial: Vec::new(),
-            key,
+            key: String::new(),
             nonces: hex::encode(rand::random::<[u8; 16]>()),
             tx: 0,
             rx: 0,
@@ -168,7 +273,7 @@ impl<'a> Peer<'a> {
         }
     }
 
-    fn authenticate(&mut self) -> io::Result<()> {
+    fn challenge(&mut self) -> io::Result<Vec<u8>> {
         let until = Instant::now() + Duration::from_secs(5);
         writeln!(self.reader.get_mut(), "{}", self.nonces)?;
         let nonce = loop {
@@ -185,10 +290,7 @@ impl<'a> Peer<'a> {
                 break line;
             }
         };
-        if self.verify(&proof)? != b"hello" {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        self.send(b"ready")
+        Ok(proof)
     }
 
     fn verify<'b>(&mut self, record: &'b [u8]) -> io::Result<&'b [u8]> {
@@ -197,7 +299,7 @@ impl<'a> Peer<'a> {
         }
         let body = &record[65..];
         let tag = hex::decode(&record[..64]).map_err(|_| io::ErrorKind::InvalidData)?;
-        mac(self.key, &self.nonces, 'D', self.rx, body)
+        mac(&self.key, &self.nonces, 'D', self.rx, body)
             .verify_slice(&tag)
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
         self.rx += 1;
@@ -205,7 +307,7 @@ impl<'a> Peer<'a> {
     }
 
     fn send(&mut self, body: &[u8]) -> io::Result<()> {
-        let tag = mac(self.key, &self.nonces, 'G', self.tx, body)
+        let tag = mac(&self.key, &self.nonces, 'G', self.tx, body)
             .finalize()
             .into_bytes();
         self.tx += 1;
@@ -216,16 +318,27 @@ impl<'a> Peer<'a> {
         self.reader.get_mut().write_all(&line)
     }
 
-    fn run(&mut self, outgoing: &mpsc::Receiver<Vec<u8>>, sink: &PortSink) -> io::Result<()> {
+    fn run(
+        &mut self,
+        outgoing: &mpsc::Receiver<Vec<u8>>,
+        sink: &PortSink,
+        revoked: &AtomicBool,
+    ) -> io::Result<()> {
         let timeout = Duration::from_secs(35);
         let mut until = Instant::now() + timeout;
         loop {
+            if revoked.load(Ordering::Acquire) {
+                return self.send(b"leave");
+            }
             match outgoing.try_recv() {
                 Ok(line) => self.send(&line)?,
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
             if let Some(record) = self.line(until)? {
+                if revoked.load(Ordering::Acquire) {
+                    return self.send(b"leave");
+                }
                 let mut data = self.verify(&record)?.to_vec();
                 data.push(b'\n');
                 sink(PortInput::Data(data));
@@ -264,8 +377,8 @@ mod tests {
     #[test]
     fn only_authenticated_non_replayed_frames_reach_the_guest() {
         let key = "a".repeat(64);
-        let mut listener = Listener::bind("127.0.0.1:0".parse().unwrap(), key.clone()).unwrap();
-        let addr = listener.socket.local_addr().unwrap();
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut listener = hub.register("legacy", key.clone()).unwrap();
         let (tx, rx) = mpsc::channel();
         let mut port = listener
             .open(

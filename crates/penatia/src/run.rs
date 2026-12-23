@@ -208,6 +208,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             core: core.clone(),
             tokens: Arc::new(tokens),
             catalog,
+            provision: None,
             dispatch: None,
             history: None,
             web: None,

@@ -15,6 +15,7 @@ done
 | `0001_roles_and_schemas.sql` | roles `penatia_app` / `penatia_telemetry`, schemas `app` / `telemetry`, role-level settings |
 | `0002_app.sql` | `app`: plugins, devices, endpoints, capabilities, principals, grants, audit, plugin kv and secrets |
 | `0003_telemetry.sql` | `telemetry`: raw table partitioned by day, default partition, partition helpers, rollup shells |
+| `0004_pairings.sql` | Enrollment credentials, delivery packets and revocation tombstones |
 
 `penatia serve --config …` applies these at start, as the database owner, and
 records each one in `public.penatia_migrations`; it then sets the passwords of

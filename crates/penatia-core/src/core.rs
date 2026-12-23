@@ -169,6 +169,11 @@ impl<A: AuditLog> Core<A> {
         self.registry.adopt(device)
     }
 
+    /// Retire a device without recycling its identity or telemetry series.
+    pub fn retire(&mut self, device: DeviceId) -> Result<(), RegistryError> {
+        self.registry.transition(device, Lifecycle::Removed)
+    }
+
     /// A plugin observed a value. It can only speak for devices it declared.
     pub fn ingest(
         &mut self,
@@ -244,6 +249,7 @@ impl<A: AuditLog> Core<A> {
     pub fn visible_devices(&self, principal: &Principal, now: UnixMillis) -> Vec<&Device> {
         self.registry
             .devices()
+            .filter(|device| device.lifecycle != Lifecycle::Removed)
             .filter(|device| {
                 device.endpoints.iter().any(|endpoint| {
                     endpoint.capabilities.iter().any(|capability| {
