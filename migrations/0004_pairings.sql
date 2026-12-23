@@ -10,3 +10,4 @@ CREATE TABLE app.pairings (
     release_token text CHECK (release_token ~ '^[0-9a-f]{64}$'),
     CHECK ((credential IS NULL) <> (release_token IS NULL))
 );
+RESET ROLE;
