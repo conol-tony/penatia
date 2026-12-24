@@ -80,6 +80,29 @@ const computer = {
   })),
 };
 
+const hotCpuHost = {
+  ...fixture,
+  id: 99003,
+  name: "Render node",
+  model: "Penatia Agent",
+  plugin: "dev.conol.host@render",
+  endpoints: [
+    ["Processor", ["cpu-percent", "CPU", 91.2, "%"], ["load-1", "Load · 1 min", 4.0], ["load-5", "Load · 5 min", 4.0],
+      ["load-15", "Load · 15 min", 3.5], ["cpu-count", "Logical CPUs", 8]],
+    ["Memory and swap", ["memory-percent", "Memory", 42.0, "%"], ["memory-used", "Memory used", 14e9, "B"],
+      ["memory-total", "Memory total", 34359738368, "B"], ["swap-used", "Swap used", 0, "B"],
+      ["swap-total", "Swap total", 8 * 2 ** 30, "B"]],
+    ["Root volume · /", ["disk-free", "Disk free", 600e9, "B"], ["disk-used", "Disk used", 400e9, "B"],
+      ["disk-total", "Disk total", 1000e9, "B"]],
+  ].map(([label, ...metrics], index) => ({
+    number: index + 1, label, device_type: null,
+    capabilities: metrics.map(([name, label, value, unit]) => ({
+      ...fixture.endpoints[0].capabilities[0], id: "x.host." + name, label, value,
+      type: name === "cpu-count" ? "int" : "float", unit: unit || null,
+    })),
+  })),
+};
+
 function history(params, device = fixture) {
   const from = Number(params.get("from")),
     to = Number(params.get("to"));
@@ -89,13 +112,15 @@ function history(params, device = fixture) {
     to,
     bucket_ms,
     series: device.endpoints.flatMap((e, index) => e.capabilities
-      .filter((c) => params.get("capabilities").split(",").includes(c.id) && !c.writable)
+      .filter((c) => params.get("capabilities").split(",").includes(c.id) && !c.writable && typeof c.value === "number")
       .map((c) => ({
       endpoint: e.number,
       capability: c.id,
       unit: c.unit,
       points: Array.from({ length: 60 }, (_, i) => {
-        const v = c.value * (1 + 0.15 * Math.sin(i / (index + 2)) + 0.1 * Math.cos(i / 5));
+        const v = device === hotCpuHost && c.id === "x.host.cpu-percent"
+          ? 91
+          : c.value * (1 + 0.15 * Math.sin(i / (index + 2)) + 0.1 * Math.cos(i / 5));
         return { t: from + bucket_ms * (i + 0.5), v, min: v, max: v, n: 1 };
       }),
     }))),
@@ -110,6 +135,7 @@ async function run(browser) {
     commands = [];
   page.on("pageerror", (err) => errors.push(err.message));
   let mode = "mixed";
+  let failFixtureAudit = false;
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
     const { pathname, searchParams } = new URL(req.url());
@@ -130,11 +156,37 @@ async function run(browser) {
           devices: Array.from({ length: 36 }, (_, i) => ({ ...fixture, id: i + 100, name: `Studio outlets ${i + 1}` })),
         });
       const devices = owner ? (await (await route.fetch()).json()).devices : [];
-      return reply({ devices: [...devices, fixture, computer] });
+      return reply({ devices: [...devices, fixture, computer, hotCpuHost] });
     }
     if (pathname.endsWith(`/${computer.id}/telemetry`)) return reply(history(searchParams, computer));
+    if (pathname.endsWith(`/${hotCpuHost.id}/telemetry`)) return reply(history(searchParams, hotCpuHost));
     if (pathname.endsWith(`/${fixture.id}/telemetry`)) return reply(history(searchParams));
-    if (pathname.endsWith("/audit") && [fixture.id, computer.id].includes(Number(searchParams.get("device")))) return reply({ audit: [] });
+    if (pathname.endsWith("/audit") && [fixture.id, computer.id, hotCpuHost.id].includes(Number(searchParams.get("device")))) {
+      if (Number(searchParams.get("device")) === fixture.id && failFixtureAudit) return route.abort("failed");
+      return reply({
+        audit:
+          Number(searchParams.get("device")) === fixture.id
+            ? [
+                {
+                  seq: 10,
+                  at: Date.now() - 120_000,
+                  kind: "action_requested",
+                  command: null,
+                  detail: "set Bool(true)",
+                  target: { device: fixture.id, endpoint: 4, capability: "0x0006/0x0000" },
+                },
+                {
+                  seq: 11,
+                  at: Date.now() - 119_000,
+                  kind: "action_succeeded",
+                  command: 10,
+                  detail: "",
+                  target: { device: fixture.id, endpoint: 4, capability: "0x0006/0x0000" },
+                },
+              ]
+            : [],
+      });
+    }
     return owner ? route.continue() : route.abort();
   });
 
@@ -175,14 +227,20 @@ async function run(browser) {
     await open("Daikin remote");
     await page.locator(".climate .line").first().waitFor();
     await page.locator(".ac").waitFor();
+    assert.equal(await page.locator(".climate-strips .strip").count(), 2, "climate history uses two aligned strips");
     assert.match(await page.locator(".readouts").innerText(), /\d+\.\d/);
     assert.match(await page.locator(".status").first().innerText(), /Online/);
     assert.equal(await page.locator(".ac button:disabled").count(), 0);
     console.log((await page.locator("main").innerText()).slice(0, 420));
     await capture("phone", phone);
     await capture("dashboard", desktop);
-    await page.locator(".chart").first().hover();
+    await page.locator(".climate .strip-plot svg .hit").first().hover();
+    await page.locator(".climate .tooltip").getByText(/Average of/).waitFor();
+    assert.match(await page.locator(".climate .tooltip-time").innerText(), /\d{2}:\d{2}:\d{2}–\d{2}:\d{2}:\d{2}/);
     await capture("dashboard-crosshair", desktop);
+    await page.locator(".climate .strip-plot svg .hit").first().click();
+    await page.getByRole("button", { name: "Back to live" }).waitFor();
+    await page.getByRole("button", { name: "Back to live" }).click();
     await page.getByRole("button", { name: "24 hours" }).click();
     await page.locator(".climate .line").first().waitFor();
     await capture("dashboard-24h", desktop);
@@ -193,7 +251,20 @@ async function run(browser) {
   await tile.waitFor();
   assert.deepEqual(await tile.locator("dd").allTextContents(), ["37%", "54%", "96% used", "5"]);
   assert.match(await tile.locator(".verdict").innerText(), /Disk 96% full[^·]*· Swap 81% in use[^·]*· Load 1\.0× cores/);
-  assert.match(await page.locator(".page-title").innerText(), owner ? /needs? attention/ : /1 needs attention/);
+  // Overview attention list flags sustained high CPU on Render node as well.
+  await page.locator(".attention").getByText(/Render node — CPU 91% over 5 min/).waitFor();
+  assert.match(await page.locator(".page-title").innerText(), /needs? attention/);
+  // Hysteresis: disk stepping from 96% (Critical) to 94.5% stays Critical until below 94%.
+  const diskFreeCap = computer.endpoints[3].capabilities.find((c) => c.id === "x.host.disk-free");
+  const diskUsedCap = computer.endpoints[3].capabilities.find((c) => c.id === "x.host.disk-used");
+  diskFreeCap.value = 54.7e9; // 94.5% used (in 94..95% deadband)
+  diskUsedCap.value = 939.9e9;
+  await tile.locator(".verdict").getByText(/Disk 9[45]% full/).waitFor({ timeout: 7000 });
+  assert.match(await tile.locator(".verdict").innerText(), /Under pressure[\s\S]*Disk 9[45]% full\s*\(Critical\)/);
+  // Restore to 96% for the rest of the checks.
+  diskFreeCap.value = 40e9;
+  diskUsedCap.value = 954.6e9;
+  await tile.locator(".verdict").getByText(/Disk 96% full/).waitFor({ timeout: 7000 });
   await open(computer.name);
   await page.locator(".timechart .line").first().waitFor();
   const host = await page.locator("main").innerText();
@@ -238,6 +309,13 @@ async function run(browser) {
   await open(fixture.name);
   await page.locator(".trend .line").first().waitFor();
   assert.match(await page.locator("main").innerText(), /Recent commands/);
+  assert.match(await page.locator(".activity").innerText(), /Checked /);
+  assert.match(await page.locator(".activity .event-time").first().innerText(), /\d{2}:\d{2} · /);
+  // Stale command log shows paused banner while preserving cached rows.
+  failFixtureAudit = true;
+  await page.locator(".activity .paused").getByText(/Command log paused · updated .* · retrying/).waitFor({ timeout: 13000 });
+  assert.equal(await page.locator(".activity .event").count(), 1);
+  failFixtureAudit = false;
   const trends = page.locator(".trend");
   assert.equal(await trends.count(), 2);
   assert.notEqual(await trends.first().innerText(), await trends.last().innerText());

@@ -119,10 +119,15 @@ function waitingFor(state: ProvisioningState, devices: Device[]) {
   });
 }
 
-/** Something to act on: a candidate, a pairing in progress, an error, or no devices yet. */
-export function discoveryActive(state: ProvisioningState, devices: Device[]) {
+/** Something to act on: a candidate, a pairing in progress, an error (while gateway is up), or no devices yet. */
+export function discoveryActive(state: ProvisioningState, devices: Device[], connected = true) {
   if (hidden(state) || !state.data) return false;
-  return !devices.length || state.data.discovered.length > 0 || waitingFor(state, devices).length > 0 || state.error !== undefined;
+  return (
+    !devices.length ||
+    state.data.discovered.length > 0 ||
+    waitingFor(state, devices).length > 0 ||
+    (connected && state.error !== undefined)
+  );
 }
 
 /** Device settings: identifiers and revocation, out of the way of monitoring. */
@@ -167,12 +172,18 @@ export function DeviceSettings({ state, device, token, reload }: Actions & { sta
 const INSTRUCTIONS =
   "Adopt only devices you recognize. Names are unverified. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.";
 
-export function Provisioning({ state, devices, token, reload }: Actions & { state: ProvisioningState; devices: Device[] }) {
+export function Provisioning({
+  state,
+  devices,
+  token,
+  reload,
+  connected = true,
+}: Actions & { state: ProvisioningState; devices: Device[]; connected?: boolean }) {
   if (hidden(state) || !state.data) return null;
   const actions = { token, reload: () => (state.reload(), reload()) };
   const { discovered } = state.data;
   const waiting = waitingFor(state, devices);
-  if (!discoveryActive(state, devices)) {
+  if (!discoveryActive(state, devices, connected)) {
     return (
       <details className="discovery-idle">
         <summary>

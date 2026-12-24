@@ -1,6 +1,6 @@
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import type { Capability, Device, Point, Telemetry } from "./api";
-import { zeroAxis } from "./chart";
+import { nearest, zeroAxis } from "./chart";
 import { ago, bytes, byteTicks, percent, time, timeWithSeconds } from "./format";
 import {
   HOST,
@@ -10,20 +10,19 @@ import {
   THRESHOLDS,
   agentKinds,
   cores,
+  deviceSignals,
   diskUsedPercent,
   hostCapabilities,
   offenders,
   reading,
   recentMean,
   signal,
-  signals,
   swapPercent,
   worst,
 } from "./host";
 import { display, label } from "./model";
 import { type ChartSeries, type Cursor, MiniTrend, TimeChart, type ValueAxis, type Window } from "./TimeChart";
 import { type Range, Toolbar, historyStart } from "./Toolbar";
-import { nearest } from "./chart";
 
 /** Status in a shape and a word as well as a colour. */
 export function Mark({ level, quiet }: { level: Level | undefined; quiet?: boolean }) {
@@ -136,7 +135,12 @@ function Tile(props: {
       </span>
       <span className={`summary-value figures level-${props.valueLevel ?? "ok"}`}>
         {props.value}
-        {props.unit && <span className="summary-unit">{props.unit}</span>}
+        {props.unit && (
+          <>
+            {" "}
+            <span className="summary-unit">{props.unit}</span>
+          </>
+        )}
       </span>
       {props.lines.map((line, i) => (
         <span key={i} className="summary-line figures">
@@ -196,16 +200,19 @@ interface Props {
   onRange: (range: Range) => void;
   /** The device and gateway are both online: values are current. */
   live: boolean;
+  /** Pre-computed hysteresis-stabilized signals (with 5-min CPU mean). */
+  signalList?: Signal[];
 }
 
-export function HostView({ device, history, historyFailed, historyAt, range, onRange, live }: Props) {
+export function HostView({ device, history, historyFailed, historyAt, range, onRange, live, signalList }: Props) {
   const [cursor, setCursor] = useState<Cursor | null>(null);
+  useEffect(() => setCursor(null), [range.key]);
   const caps = hostCapabilities(device);
   const get = (id: string) => reading(caps, id);
   const p = (id: string) => points(history, id);
   const n = cores(caps);
   const recent = history && Date.now() - history.to < 120_000 ? recentMean(p(HOST.cpu), 5 * 60_000) : null;
-  const list = signals(caps, recent);
+  const list = signalList ?? deviceSignals(device.id, caps, recent);
   const status = (key: Signal["key"]) => (live ? signal(list, key)?.level : undefined);
   const scroll = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
   const kinds = agentKinds(caps);
@@ -380,6 +387,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             <ol className="ranked">
               {stack.ranked.map((k, i) => {
                 const at = cursor ? nearest(k.points, cursor.t, (history.bucket_ms * 3) / 4) : null;
+                const numericValue = cursor ? (at ? at.v : 0) : k.now;
                 const value = cursor ? (at ? count(at.v) : "–") : String(k.now);
                 return (
                   <li key={k.c.id}>
@@ -387,7 +395,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
                     <span className="ranked-name">{label(k.c)}</span>
                     <b className="figures">{value}</b>
                     <span className="ranked-bar" aria-hidden="true">
-                      <span style={{ width: `${(k.now / top) * 100}%` }} />
+                      <span style={{ width: `${Math.min(100, (numericValue / top) * 100)}%` }} />
                     </span>
                     <span className="quiet small figures">peak {count(k.peak)}</span>
                   </li>
@@ -402,6 +410,14 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
       );
     }
     if (caps.has(HOST.diskFree)) {
+      const freePoints = p(HOST.diskFree);
+      const diskAxis = byteAxis(peak(freePoints) * 1.25, "B");
+      const diskSummary = stats(freePoints) ? (
+        <>
+          {total ? `Zoomed 0–${bytes(diskAxis.max)} of ${bytes(total)} · ` : ""}
+          <Summary list={freePoints} format={(v) => bytes(v)} />
+        </>
+      ) : undefined;
       charts.push(
         <section className="panel chart-panel" id="chart-disk" key="disk">
           <header className="panel-head">
@@ -429,9 +445,10 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             {...common}
             id="disk"
             name={`Disk space available, ${range.name}`}
-            series={[{ key: "free", label: "Available", points: p(HOST.diskFree), tone: "s3", form: "area", format: (v) => bytes(v) }]}
-            axis={byteAxis(peak(p(HOST.diskFree)) * 1.25, "B")}
+            series={[{ key: "free", label: "Available", points: freePoints, tone: "s3", form: "area", format: (v) => bytes(v) }]}
+            axis={diskAxis}
             height={120}
+            summary={diskSummary}
           />
         </section>,
       );
@@ -445,7 +462,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
           const v = (id: string) => nearest(p(id), cursor.t, reach)?.v;
           const t = nearest(p(HOST.cpu), cursor.t, reach)?.t ?? cursor.t;
           const half = history.bucket_ms / 2;
-          const fmt = history.to - history.from <= 20 * 60_000 ? timeWithSeconds : time;
+          const fmt = history.bucket_ms < 60_000 ? timeWithSeconds : time;
           const item = (name: string, value: number | undefined, f: (v: number) => string) => (
             <span key={name}>
               {name} <b>{value === undefined ? "–" : f(value)}</b>
@@ -483,6 +500,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
         failed={historyFailed}
         loadedAt={historyAt}
         inspect={inspect}
+        pinned={!!cursor?.pinned}
         onLive={() => setCursor(null)}
       />
       {live && <Verdict list={list} />}
@@ -498,7 +516,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
               l1 !== null ? `Load ${load(l1)} · ${l5 === null ? "–" : load(l5)} · ${l15 === null ? "–" : load(l15)}` : "",
               ratio !== null ? (
                 <>
-                  {ratio.toFixed(1)}× {n} cores <Mark level={status("load")} quiet />
+                  {ratio.toFixed(1)}× {n} cores <Mark level={status("load")} />
                 </>
               ) : direction ? (
                 `Load ${direction}`
@@ -521,7 +539,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
               memUsed !== null && memTotal ? `${gib(memUsed)} of ${gib(memTotal)}` : "",
               swapUsed !== null && swapTotal ? (
                 <>
-                  Swap {gib(swapUsed)} · {pct(swap!)} <Mark level={status("swap")} quiet />
+                  Swap {gib(swapUsed)} · {pct(swap!)} <Mark level={status("swap")} />
                 </>
               ) : (
                 ""

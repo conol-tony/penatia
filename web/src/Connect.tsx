@@ -63,8 +63,8 @@ export function Connect({ reason, onConnected }: Props) {
           {checking ? "Checking token" : "Connect to gateway"}
         </button>
         <p className="quiet small" id="token-note">
-          The token stays in this browser's local storage and is sent only to this gateway. Use "Forget token" to
-          remove it.
+          The token stays in this browser's local storage and is sent only to this gateway. Use "Sign out" in the
+          Gateway menu to remove it.
         </p>
       </form>
     </main>

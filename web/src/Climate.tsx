@@ -3,7 +3,8 @@ import type { Endpoint, Point, Telemetry } from "./api";
 import { ClimateChart } from "./ClimateChart";
 import { ago, fixed } from "./format";
 import { CAP, asNumber, findCapability } from "./model";
-import type { Range } from "./Toolbar";
+import type { Cursor } from "./TimeChart";
+import { type Range, historyStart } from "./Toolbar";
 
 function spread(points: Point[]): { low: number; high: number } | null {
   if (!points.length) return null;
@@ -107,18 +108,30 @@ export function ClimateNow({ sensor, telemetry, range, now, live }: {
 }
 
 /** How the room got here: the history for the toolbar's range. */
-export function ClimateHistory({ telemetry, telemetryFailed, range, live }: {
+export function ClimateHistory({
+  telemetry,
+  telemetryFailed,
+  range,
+  live,
+  cursor,
+  onCursor,
+}: {
   telemetry: Telemetry | undefined;
   telemetryFailed: boolean;
   range: Range;
   live: boolean;
+  cursor: Cursor | null;
+  onCursor: (cursor: Cursor | null) => void;
 }) {
   return (
-    <section className="panel climate" aria-labelledby="climate-history-title">
+    <section
+      className={`panel climate${!live ? " stale" : ""}${telemetryFailed && telemetry ? " paused-history" : ""}`}
+      aria-labelledby="climate-history-title"
+    >
       <header className="panel-head">
         <div>
           <h2 id="climate-history-title">Climate history</h2>
-          <p className="quiet">Interval averages. Hover, tap or use the arrow keys to read a moment.</p>
+          <p className="quiet">Aligned interval averages. Hover, tap or use the arrow keys to inspect a moment.</p>
         </div>
       </header>
       <ClimateChart
@@ -127,6 +140,9 @@ export function ClimateHistory({ telemetry, telemetryFailed, range, live }: {
         rangeName={range.name}
         rangeKey={range.key}
         live={live && !telemetryFailed}
+        cursor={cursor}
+        onCursor={onCursor}
+        historyStart={historyStart(telemetry)}
       />
       {telemetry === undefined && telemetryFailed && (
         <p className="notice notice-inline" role="status">

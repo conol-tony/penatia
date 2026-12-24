@@ -142,7 +142,7 @@ export function TimeChart(props: Props) {
       .map((s, i) => (latest[i] ? ` ${s.label} ${s.now ?? s.format(latest[i]!.v)}.` : ""))
       .join("") +
     " Use the left and right arrow keys to read values, Escape to return to live.";
-  const precise = w.to - w.from <= 20 * 60_000;
+  const precise = w.bucketMs < 60_000;
   const start = props.historyStart !== null && props.historyStart > w.from + w.bucketMs * 2 ? props.historyStart : null;
 
   return (
@@ -176,7 +176,15 @@ export function TimeChart(props: Props) {
             {start !== null && (
               <g className="no-history">
                 <rect x={plot.left} y={plot.top} width={Math.max(0, plot.x(start) - plot.left)} height={plot.bottom - plot.top} />
-                <text x={plot.x(start) - 6} y={plot.top + 12} textAnchor="end">
+                <text
+                  x={plot.x(start) - 6}
+                  y={
+                    props.rules?.some((r) => plot.y(r.value) < plot.top + 14) && plot.right - plot.x(start) < 130
+                      ? plot.top + 26
+                      : plot.top + 13
+                  }
+                  textAnchor="end"
+                >
                   {plot.x(start) - plot.left > 120 ? `History starts ${time(start)}` : ""}
                 </text>
               </g>
@@ -184,9 +192,11 @@ export function TimeChart(props: Props) {
             {axis.ticks.map((tick, i) => (
               <g key={tick}>
                 <line className={i === 0 ? "grid grid-base" : "grid"} x1={plot.left} x2={plot.right} y1={plot.y(tick)} y2={plot.y(tick)} />
-                <text className="tick" x={plot.left - 8} y={plot.y(tick)} dy="0.32em" textAnchor="end">
-                  {axis.labels[i]}
-                </text>
+                {!empty && (
+                  <text className="tick" x={plot.left - 8} y={plot.y(tick)} dy="0.32em" textAnchor="end">
+                    {axis.labels[i]}
+                  </text>
+                )}
               </g>
             ))}
             {plot.times.map(({ t, label }) => (
@@ -208,14 +218,19 @@ export function TimeChart(props: Props) {
                 )),
               )}
             </g>
-            {props.rules?.map((rule) => (
-              <g key={rule.label} className="rule">
-                <line x1={plot.left} x2={plot.right} y1={plot.y(rule.value)} y2={plot.y(rule.value)} />
-                <text x={plot.right - 4} y={plot.y(rule.value) - 5} textAnchor="end">
-                  {rule.label}
-                </text>
-              </g>
-            ))}
+            {!empty &&
+              props.rules?.map((rule) => {
+                const ry = plot.y(rule.value);
+                const below = ry < plot.top + 14;
+                return (
+                  <g key={rule.label} className="rule">
+                    <line x1={plot.left} x2={plot.right} y1={ry} y2={ry} />
+                    <text x={plot.right - 4} y={below ? ry + 13 : ry - 5} textAnchor="end">
+                      {rule.label}
+                    </text>
+                  </g>
+                );
+              })}
             {shown && (
               <g>
                 <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.top} y2={plot.bottom} />

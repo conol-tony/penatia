@@ -1,12 +1,13 @@
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
-import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Battery } from "./Battery";
 import { AcPanel } from "./AcPanel";
 import { Activity } from "./Activity";
 import { ApiError, api, type Device, type Capability } from "./api";
+import { nearest } from "./chart";
 import { ClimateHistory, ClimateNow } from "./Climate";
 import { Connect } from "./Connect";
-import { ago, bytes, percent, time } from "./format";
+import { ago, bytes, fixed, percent, time, timeWithSeconds } from "./format";
 import { useNow, usePoll } from "./hooks";
 import { CAP, capabilities, display, findCapability, label, numeric, presentation, warnings } from "./model";
 import { EndpointPanel } from "./EndpointPanel";
@@ -14,6 +15,7 @@ import {
   AGENT_PREFIX,
   HOST,
   agentKinds,
+  deviceSignals,
   diskUsedPercent,
   hostCapabilities,
   identity,
@@ -22,11 +24,11 @@ import {
   reading,
   recentMean,
   signal,
-  signals,
   swapPercent,
+  worst,
 } from "./host";
 import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostView";
-import { MiniTrend } from "./TimeChart";
+import { type Cursor, MiniTrend } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
 
 const TOKEN_KEY = "penatia.token";
@@ -89,6 +91,17 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const registry = usePoll("devices", 4000, (signal) => api.devices(token, signal));
   const provisioning = useProvisioning(token);
   const [hash, setHash] = useState(location.hash);
+  const [cpuMeans, setCpuMeans] = useState<Record<number, number | null>>({});
+
+  const reportCpuMean = useCallback((deviceId: number, mean: number | null) => {
+    setCpuMeans((prev) => {
+      const prevVal = prev[deviceId] ?? null;
+      if (prevVal === mean) return prev;
+      if (prevVal !== null && mean !== null && Math.abs(prevVal - mean) < 0.05) return prev;
+      return { ...prev, [deviceId]: mean };
+    });
+  }, []);
+
   useEffect(() => {
     const navigate = () => {
       setHash(location.hash);
@@ -112,9 +125,33 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   useEffect(() => {
     document.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [id, selected?.id]);
+
   const [menu, setMenu] = useState(false);
   const [switcher, setSwitcher] = useState(false);
+  const menuRef = useRef<HTMLDetailsElement>(null);
+  const switcherRef = useRef<HTMLDetailsElement>(null);
   useEffect(() => setSwitcher(false), [hash]);
+
+  useEffect(() => {
+    if (!menu && !switcher) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setMenu(false);
+        setSwitcher(false);
+      }
+    };
+    const onPointer = (e: PointerEvent) => {
+      const target = e.target as Node;
+      if (menu && menuRef.current && !menuRef.current.contains(target)) setMenu(false);
+      if (switcher && switcherRef.current && !switcherRef.current.contains(target)) setSwitcher(false);
+    };
+    document.addEventListener("keydown", onKey);
+    document.addEventListener("pointerdown", onPointer);
+    return () => {
+      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("pointerdown", onPointer);
+    };
+  }, [menu, switcher]);
 
   return (
     <div className="app">
@@ -130,7 +167,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               {failed ? "Gateway offline" : devices ? "Gateway online" : "Connecting"}
             </span>
           </span>
-          <details className="menu" open={menu} onToggle={(e) => setMenu(e.currentTarget.open)}>
+          <details className="menu" ref={menuRef} open={menu} onToggle={(e) => setMenu(e.currentTarget.open)}>
             <summary className="button button-quiet" aria-label="Gateway menu">
               Gateway
               <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
@@ -166,7 +203,10 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           </div>
           {devices?.map((device) => (
             <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
-              <span className={`link-dot ${dotOf(device, !failed)}`} title={availability[device.availability]} />
+              <span
+                className={`link-dot ${dotOf(device, !failed, cpuMeans[device.id] ?? null)}`}
+                title={availability[device.availability]}
+              />
               <span>{device.name}</span>
             </a>
           ))}
@@ -176,11 +216,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             Overview
           </a>
           {devices && devices.length > 0 && (
-            <details className="switcher" open={switcher} onToggle={(e) => setSwitcher(e.currentTarget.open)}>
+            <details className="switcher" ref={switcherRef} open={switcher} onToggle={(e) => setSwitcher(e.currentTarget.open)}>
               <summary aria-label="Choose a device">
                 {selected ? (
                   <>
-                    <span className={`link-dot ${dotOf(selected, !failed)}`} aria-hidden="true" />
+                    <span className={`link-dot ${dotOf(selected, !failed, cpuMeans[selected.id] ?? null)}`} aria-hidden="true" />
                     <span className="switcher-name">{selected.name}</span>
                   </>
                 ) : (
@@ -193,7 +233,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <div className="switcher-list">
                 {devices.map((device) => (
                   <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
-                    <span className={`link-dot ${dotOf(device, !failed)}`} aria-hidden="true" />
+                    <span className={`link-dot ${dotOf(device, !failed, cpuMeans[device.id] ?? null)}`} aria-hidden="true" />
                     <span>{device.name}</span>
                     <span className="quiet small">{failed ? "Unknown" : availability[device.availability]}</span>
                   </a>
@@ -222,9 +262,17 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               now={now}
               connected={!failed}
               token={token}
+              cpuMeans={cpuMeans}
+              onCpuMean={reportCpuMean}
               discovery={
-                discoveryActive(provisioning, devices) && (
-                  <Provisioning state={provisioning} token={token} devices={devices} reload={registry.reload} />
+                discoveryActive(provisioning, devices, !failed) && (
+                  <Provisioning
+                    state={provisioning}
+                    token={token}
+                    devices={devices}
+                    reload={registry.reload}
+                    connected={!failed}
+                  />
                 )
               }
             />
@@ -237,6 +285,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               connected={!failed}
               reload={registry.reload}
               onUnauthorized={onUnauthorized}
+              onCpuMean={reportCpuMean}
               settings={<DeviceSettings state={provisioning} device={selected} token={token} reload={registry.reload} />}
             />
           ) : (
@@ -245,8 +294,14 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <a href="#/">Return to overview</a>
             </section>
           )}
-          {devices && !id && (devices.length === 0 || !discoveryActive(provisioning, devices)) && (
-            <Provisioning state={provisioning} token={token} devices={devices} reload={registry.reload} />
+          {devices && !id && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
+            <Provisioning
+              state={provisioning}
+              token={token}
+              devices={devices}
+              reload={registry.reload}
+              connected={!failed}
+            />
           )}
         </main>
       </div>
@@ -254,14 +309,14 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   );
 }
 
-function dotOf(device: Device, connected: boolean) {
+function dotOf(device: Device, connected: boolean, cpuMean: number | null = null) {
   if (!connected) return "unknown";
   if (device.availability !== "available") return device.availability;
-  return isHost(device) ? hostLevel(device) : warnings(device).length ? "warn" : "available";
+  return isHost(device) ? hostLevel(device, cpuMean) : warnings(device).length ? "warn" : "available";
 }
 
-function hostLevel(device: Device) {
-  const bad = offenders(signals(hostCapabilities(device)));
+function hostLevel(device: Device, cpuMean: number | null = null) {
+  const bad = offenders(deviceSignals(device.id, hostCapabilities(device), cpuMean));
   return bad[0]?.level ?? "available";
 }
 
@@ -307,23 +362,37 @@ function Alerts({ device }: { device: Device }) {
   const alerts = warnings(device);
   return alerts.length ? (
     <p className="alert-text">
-      <Mark level="warn" quiet /> {alerts.join(" · ")}
+      <Mark level="warn" /> {alerts.join(" · ")}
     </p>
   ) : null;
 }
 
-function Overview(props: { devices: Device[]; now: number; connected: boolean; token: string; discovery: ReactNode }) {
-  const { devices, now, connected } = props;
+function Overview(props: {
+  devices: Device[];
+  now: number;
+  connected: boolean;
+  token: string;
+  cpuMeans: Record<number, number | null>;
+  onCpuMean: (deviceId: number, mean: number | null) => void;
+  discovery: ReactNode;
+}) {
+  const { devices, now, connected, cpuMeans } = props;
   const reasons = devices
-    .map((d) => ({
-      d,
-      why:
+    .map((d) => {
+      const cpuMean = cpuMeans[d.id] ?? null;
+      const why =
         d.availability === "unavailable"
-          ? [`Offline since ${latestReport(d) ? time(latestReport(d)) : "first start"}`, ...warnings(d)]
+          ? [`Offline since ${latestReport(d) ? time(latestReport(d)) : "first start"}`, ...warnings(d, cpuMean)]
           : d.availability === "unknown"
             ? ["Waiting for the first report"]
-            : warnings(d),
-    }))
+            : warnings(d, cpuMean);
+      const sev: "crit" | "warn" =
+        d.availability === "unavailable" ||
+        (isHost(d) && worst(deviceSignals(d.id, hostCapabilities(d), cpuMean)) === "crit")
+          ? "crit"
+          : "warn";
+      return { d, why, sev };
+    })
     .filter((r) => r.why.length);
   return (
     <>
@@ -341,8 +410,8 @@ function Overview(props: { devices: Device[]; now: number; connected: boolean; t
       </header>
       {connected && reasons.length > 0 && (
         <ul className="attention">
-          {reasons.map(({ d, why }) => (
-            <li key={d.id}>
+          {reasons.map(({ d, why, sev }) => (
+            <li key={d.id} className={`attention-${sev}`}>
               <a href={`#/devices/${d.id}`}>{d.name}</a> <span className="quiet">—</span> {why.join(" · ")}
             </li>
           ))}
@@ -352,7 +421,14 @@ function Overview(props: { devices: Device[]; now: number; connected: boolean; t
       <div className="tiles">
         {devices.map((device) =>
           isHost(device) ? (
-            <HostTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
+            <HostTile
+              key={device.id}
+              device={device}
+              now={now}
+              connected={connected}
+              token={props.token}
+              onCpuMean={props.onCpuMean}
+            />
           ) : (
             <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
           ),
@@ -383,7 +459,19 @@ function TileFrame(props: { device: Device; now: number; connected: boolean; chi
 
 const HOUR = RANGES[1];
 
-function HostTile({ device, now, connected, token }: { device: Device; now: number; connected: boolean; token: string }) {
+function HostTile({
+  device,
+  now,
+  connected,
+  token,
+  onCpuMean,
+}: {
+  device: Device;
+  now: number;
+  connected: boolean;
+  token: string;
+  onCpuMean: (deviceId: number, mean: number | null) => void;
+}) {
   const caps = hostCapabilities(device);
   const ids = [HOST.cpu, HOST.memory, HOST.agents].filter((id) => caps.has(id));
   const history = usePoll(`tile:${device.id}`, 30_000, (signal) => {
@@ -392,7 +480,10 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
   }).data;
   const live = connected && device.availability === "available";
   const cpuMean = history && Date.now() - history.to < 120_000 ? recentMean(points(history, HOST.cpu), 5 * 60_000) : null;
-  const list = signals(caps, cpuMean);
+  useEffect(() => {
+    onCpuMean(device.id, cpuMean);
+  }, [device.id, cpuMean, onCpuMean]);
+  const list = deviceSignals(device.id, caps, cpuMean);
   const level = (key: Parameters<typeof signal>[1]) => (live ? signal(list, key)?.level : undefined);
   const w = history && windowOf(history);
   const cpu = reading(caps, HOST.cpu);
@@ -418,7 +509,7 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
         {cpu !== null && (
           <div>
             <dt>
-              CPU <Mark level={level("cpu")} quiet />
+              <span>CPU</span> <Mark level={level("cpu")} />
             </dt>
             <dd>{percent(cpu)}</dd>
             {w && <MiniTrend points={points(history, HOST.cpu)} window={w} max={100} tone="s1" />}
@@ -427,7 +518,7 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
         {memory !== null && (
           <div>
             <dt>
-              Memory <Mark level={worse(level("memory"), level("swap")) as never} quiet />
+              <span>Memory</span> <Mark level={worse(level("memory"), level("swap")) as never} />
             </dt>
             <dd>{percent(memory)}</dd>
             {swap !== null && <span className="cell-line">Swap {percent(swap)} in use</span>}
@@ -437,7 +528,7 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
         {used !== null && (
           <div>
             <dt>
-              Disk / <Mark level={level("disk")} quiet />
+              <span>Disk /</span> <Mark level={level("disk")} />
             </dt>
             <dd>
               {percent(used)} <span className="cell-unit">used</span>
@@ -452,7 +543,10 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
           <div>
             <dt>{label(agents)}</dt>
             <dd>{display(agents)}</dd>
-            <span className="cell-line">
+            <span
+              className="cell-line"
+              title={kinds.map((c) => `${label(c)} ${c.value}`).join(" · ") || undefined}
+            >
               {kinds
                 .slice(0, 2)
                 .map((c) => `${label(c)} ${c.value}`)
@@ -475,10 +569,20 @@ function HostTile({ device, now, connected, token }: { device: Device; now: numb
   );
 }
 
+/** Describe an assumed state's provenance without misrepresenting periodic heartbeats as IR send times. */
+function assumedNote(c: Capability, latest: number, now: number): string {
+  if (c.fidelity !== "assumed") return "Reported by the unit";
+  if (c.reported_at && latest > 0 && latest - c.reported_at > 60_000) {
+    return `Last sent ${ago(c.reported_at, now)}`;
+  }
+  return "As last sent";
+}
+
 function DeviceTile({ device, now, connected, token }: { device: Device; now: number; connected: boolean; token: string }) {
   const { sensor, battery, ac } = presentation(device);
   const live = connected && device.availability === "available";
   const all = capabilities(device);
+  const latest = latestReport(device);
   const history = usePoll(`tile:${device.id}`, 30_000, async (signal) => {
     if (!sensor) return undefined;
     const to = Date.now();
@@ -513,8 +617,10 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
                   ? device.endpoints.find((e) => e.capabilities.includes(c))?.label + " · "
                   : ""}
                 {label(c)}
+                {c.fidelity === "assumed" ? " · assumed" : ""}
               </dt>
               <dd>{display(c)}</dd>
+              {c.fidelity === "assumed" && <span className="cell-line">{assumedNote(c, latest, now)}</span>}
               {w && sensor && (c.id === CAP.temperature || c.id === CAP.humidity) && (
                 <ClimateTrend points={points(history, c.id)} window={w} tone={c.id === CAP.temperature ? "temperature" : "humidity"} />
               )}
@@ -524,7 +630,12 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
             <div data-cap={power.id}>
               <dt>AC{power.fidelity === "assumed" ? " · assumed" : ""}</dt>
               <dd>{power.value === true ? "On" : power.value === false ? "Off" : "Unknown"}</dd>
-              <span className="cell-line">{power.fidelity === "assumed" ? "As last sent" : "Reported by the unit"}</span>
+              <span
+                className="cell-line"
+                title={power.reported_at ? new Date(power.reported_at).toLocaleString() : undefined}
+              >
+                {assumedNote(power, latest, now)}
+              </span>
             </div>
           )}
         </dl>
@@ -556,13 +667,17 @@ function DevicePage(props: {
   connected: boolean;
   reload: () => void;
   onUnauthorized: () => void;
+  onCpuMean: (deviceId: number, mean: number | null) => void;
   settings: ReactNode;
 }) {
-  const { device, token, now } = props;
+  const { device, token, now, onCpuMean } = props;
   const { sensor, battery, ac, host, other } = presentation(device);
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
   const [range, setRange] = useState<Range>(() => initialRange(device.id));
+  const [climateCursor, setClimateCursor] = useState<Cursor | null>(null);
+  useEffect(() => setClimateCursor(null), [range.key]);
+
   const caps = hostCapabilities(device);
   const series = other
     .flatMap((e) => e.capabilities)
@@ -601,6 +716,48 @@ function DevicePage(props: {
   const failed = telemetry.error !== undefined;
   const ident = host ? identity(caps) : [device.vendor, device.model].filter(Boolean).join(" ") || device.plugin.split("@")[0];
 
+  const hostCpuMean =
+    host && history && Date.now() - history.to < 120_000 ? recentMean(points(history, HOST.cpu), 5 * 60_000) : null;
+  useEffect(() => {
+    if (host) onCpuMean(device.id, hostCpuMean);
+  }, [host, device.id, hostCpuMean, onCpuMean]);
+  const hostSignalList = host ? deviceSignals(device.id, caps, hostCpuMean) : [];
+
+  const sensorHistory =
+    sensor && history ? { ...history, series: history.series.filter((s) => s.endpoint === sensor.number) } : undefined;
+  const climateInspect =
+    sensor && climateCursor && sensorHistory
+      ? (() => {
+          const reach = sensorHistory.bucket_ms * 0.75;
+          const pt = (cap: string) => nearest(points(sensorHistory, cap), climateCursor.t, reach);
+          const tp = pt(CAP.temperature);
+          const hp = pt(CAP.humidity);
+          const pp = pt(CAP.pressure);
+          const shown = tp ?? hp;
+          if (!shown) return undefined;
+          const half = sensorHistory.bucket_ms / 2;
+          const fmt = sensorHistory.bucket_ms < 60_000 ? timeWithSeconds : time;
+          return (
+            <span className="inspect figures">
+              <span className="inspect-time">
+                {fmt(shown.t - half)}–{fmt(shown.t + half)}
+              </span>
+              <span>
+                Temperature <b>{tp ? `${fixed(tp.v)}\u00a0°C` : "–"}</b>
+              </span>
+              <span>
+                Humidity <b>{hp ? `${fixed(hp.v)}%` : "–"}</b>
+              </span>
+              {pp && (
+                <span>
+                  Pressure <b>{fixed(pp.v)}\u00a0hPa</b>
+                </span>
+              )}
+            </span>
+          );
+        })()
+      : undefined;
+
   return (
     <>
       <header className="page-title">
@@ -612,7 +769,7 @@ function DevicePage(props: {
             connected={props.connected}
             extra={
               <>
-                {host && live && offenders(signals(caps)).length === 0 && <span className="healthy">✓ Healthy</span>}
+                {host && live && offenders(hostSignalList).length === 0 && <span className="healthy">✓ Healthy</span>}
                 {battery && <Battery sensor={battery} live={live} />}
               </>
             }
@@ -639,6 +796,7 @@ function DevicePage(props: {
           range={range}
           onRange={pickRange}
           live={live}
+          signalList={hostSignalList}
         />
       ) : (
         ids.length > 0 && (
@@ -649,6 +807,9 @@ function DevicePage(props: {
             primary={history?.series.find((s) => s.capability === (sensor ? CAP.temperature : ids[0]))?.points ?? []}
             failed={failed}
             loadedAt={telemetry.at}
+            inspect={climateInspect}
+            pinned={!!climateCursor?.pinned}
+            onLive={() => setClimateCursor(null)}
           />
         )
       )}
@@ -661,16 +822,20 @@ function DevicePage(props: {
         )}
         {sensor && (
           <ClimateHistory
-            telemetry={history && { ...history, series: history.series.filter((s) => s.endpoint === sensor.number) }}
+            telemetry={sensorHistory}
             telemetryFailed={failed}
             range={range}
             live={live}
+            cursor={climateCursor}
+            onCursor={setClimateCursor}
           />
         )}
         {other.map((endpoint) => (
           <EndpointPanel key={endpoint.number} {...actions} endpoint={endpoint} history={history} failed={failed} now={now} />
         ))}
-        {commands && <Activity device={device} records={audit.data} failed={audit.error !== undefined} now={now} />}
+        {commands && (
+          <Activity device={device} records={audit.data} failed={audit.error !== undefined} loadedAt={audit.at} now={now} />
+        )}
       </div>
       {host && <AllReadings device={device} now={now} />}
       {props.settings}

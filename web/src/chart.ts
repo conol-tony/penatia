@@ -89,13 +89,14 @@ function spacing(points: Point[]): number {
 
 /**
  * Runs of consecutive buckets. A missing bucket breaks the line: no data is
- * not a slope. A series that reports less often than once per bucket only
- * breaks where its own rhythm does.
+ * not a slope. A series whose steady cadence is slower than one bucket only
+ * breaks when a sample of its own cadence is missed.
  */
 export function segments(points: Point[], bucketMs: number): Point[][] {
   const runs: Point[][] = [];
   let run: Point[] = [];
-  const limit = Math.max(bucketMs * 1.5, spacing(points) * 2.5);
+  const cadence = points.length >= 4 ? spacing(points) : 0;
+  const limit = Math.max(bucketMs, cadence) * 1.5;
   for (const point of points) {
     const last = run[run.length - 1];
     if (last && point.t - last.t > limit) {

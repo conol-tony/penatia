@@ -1,11 +1,13 @@
 import { type KeyboardEvent, type PointerEvent, useMemo, useRef, useState } from "react";
 import type { Point, Telemetry } from "./api";
-import { type XY, alignedAxis, area, curve, extent, nearest, segments, timeTicks } from "./chart";
+import { type XY, alignedAxis, band, curve, extent, nearest, segments, timeTicks } from "./chart";
 import { dayAndTime, fixed, time, timeWithSeconds } from "./format";
 import { useWidth } from "./hooks";
 import { CAP } from "./model";
+import type { Cursor } from "./TimeChart";
 
-const MARGIN = { top: 22, right: 44, bottom: 28, left: 44 };
+const MARGIN_TOP = { top: 10, right: 12, bottom: 10, left: 60 };
+const MARGIN_BOTTOM = { top: 10, right: 12, bottom: 26, left: 60 };
 
 interface Props {
   data: Telemetry | undefined;
@@ -17,17 +19,27 @@ interface Props {
   rangeKey: string;
   /** The readings are current: mark the newest point. */
   live: boolean;
+  cursor: Cursor | null;
+  onCursor: (cursor: Cursor | null) => void;
+  historyStart: number | null;
 }
 
 function pointsOf(data: Telemetry | undefined, capability: string): Point[] {
   return data?.series.find((series) => series.capability === capability)?.points ?? [];
 }
 
-export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props) {
+function spreadText(points: Point[], unit: string): string {
+  const r = extent(points);
+  if (!r) return "";
+  return `min ${fixed(r[0])} · max ${fixed(r[1])}${unit}`;
+}
+
+export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor, onCursor, historyStart }: Props) {
   const frame = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
-  const height = width > 0 && width < 520 ? 240 : 320;
-  const [cursor, setCursor] = useState<number | null>(null);
+  const narrow = width > 0 && width < 520;
+  const topHeight = narrow ? 112 : 132;
+  const bottomHeight = narrow ? 132 : 154;
 
   const temperature = pointsOf(data, CAP.temperature);
   const humidity = pointsOf(data, CAP.humidity);
@@ -35,69 +47,97 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
 
   const plot = useMemo(() => {
     if (!data || width === 0) return null;
-    const left = MARGIN.left;
-    const right = width - MARGIN.right;
-    const top = MARGIN.top;
-    const bottom = height - MARGIN.bottom;
+    const left = MARGIN_TOP.left;
+    const right = Math.max(left + 10, width - MARGIN_TOP.right);
     const x = (t: number) => left + ((t - data.from) / (data.to - data.from)) * (right - left);
-    const temperatureRange = extent(temperature) ?? [26, 28];
-    const humidityRange = extent(humidity) ?? [50, 60];
+
+    const tRange = extent(temperature) ?? [26, 28];
+    const hRange = extent(humidity) ?? [50, 60];
     // At least 0.5 °C and 2 % per gridline: a quiet room draws a quiet line.
-    const tAxis = alignedAxis(temperatureRange[0], temperatureRange[1], 0.5);
-    const hAxis = alignedAxis(humidityRange[0], humidityRange[1], 2);
-    const y = (axis: typeof tAxis) => (v: number) =>
-      bottom - ((v - axis.lo) / (axis.hi - axis.lo)) * (bottom - top);
-    const yT = y(tAxis);
-    const yH = y(hAxis);
+    const tAxis = alignedAxis(tRange[0], tRange[1], 0.5, 3);
+    const hAxis = alignedAxis(hRange[0], hRange[1], 2, 3);
+
+    const tTop = MARGIN_TOP.top;
+    const tBottom = topHeight - MARGIN_TOP.bottom;
+    const yT = (v: number) => tBottom - ((v - tAxis.lo) / (tAxis.hi - tAxis.lo)) * (tBottom - tTop);
+
+    const hTop = MARGIN_BOTTOM.top;
+    const hBottom = bottomHeight - MARGIN_BOTTOM.bottom;
+    const yH = (v: number) => hBottom - ((v - hAxis.lo) / (hAxis.hi - hAxis.lo)) * (hBottom - hTop);
+
     const paths = (points: Point[], scale: (v: number) => number) =>
       segments(points, data.bucket_ms).map((run) => {
         const xy: XY[] = run.map((p) => [x(p.t), scale(p.v)]);
-        return { line: curve(xy), fill: area(xy, bottom), single: xy.length === 1 ? xy[0]! : null };
+        const hasSpread = run.some((p) => p.max > p.min);
+        const spread = hasSpread
+          ? band(
+              run.map((p) => [x(p.t), scale(p.max)] as XY),
+              run.map((p) => [x(p.t), scale(p.min)] as XY),
+            )
+          : "";
+        return { line: curve(xy), spread, single: xy.length === 1 ? xy[0]! : null };
       });
+
+    const days = data.to - data.from >= 6 * 3_600_000;
+    const times = timeTicks(data.from, data.to, right - left, days ? 96 : 84).map((t, i, all) => {
+      const previous = all[i - 1];
+      const newDay = previous !== undefined && new Date(previous).getDate() !== new Date(t).getDate();
+      return { t, label: days && (i === 0 || newDay) ? dayAndTime(t) : time(t) };
+    });
+
     return {
       left,
       right,
-      top,
-      bottom,
+      tTop,
+      tBottom,
+      hTop,
+      hBottom,
       x,
       yT,
       yH,
       tAxis,
       hAxis,
-      gridY: tAxis.ticks.map(yT),
-      times: timeTicks(data.from, data.to, right - left),
+      times,
       temperature: paths(temperature, yT),
       humidity: paths(humidity, yH),
     };
-  }, [data, width, height, temperature, humidity]);
+  }, [data, width, topHeight, bottomHeight, temperature, humidity]);
 
   const empty = !!data && temperature.length === 0 && humidity.length === 0;
-  const reach = data ? Math.max(data.bucket_ms * 1.5, 15_000) : 0;
-  const at = cursor === null ? null : {
-    t: nearest(temperature, cursor, reach),
-    h: nearest(humidity, cursor, reach),
-    p: nearest(pressure, cursor, reach),
-  };
+  const reach = data ? data.bucket_ms * 0.75 : 0;
+  const at =
+    cursor === null
+      ? null
+      : {
+          t: nearest(temperature, cursor.t, reach),
+          h: nearest(humidity, cursor.t, reach),
+          p: nearest(pressure, cursor.t, reach),
+        };
   const shown = at && (at.t ?? at.h);
 
-  const move = (event: PointerEvent<SVGRectElement>) => {
+  const pick = (event: PointerEvent<SVGRectElement>, pin: boolean, source: string) => {
     if (!plot || !data) return;
     const box = event.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
-    setCursor(data.from + ratio * (data.to - data.from));
+    onCursor({ t: data.from + ratio * (data.to - data.from), pinned: pin, source });
   };
 
-  // Arrow keys walk the crosshair along the readings, for people not using a pointer.
+  const move = (event: PointerEvent<SVGRectElement>, source: string) => {
+    if (cursor?.pinned && event.buttons === 0) return;
+    pick(event, event.buttons !== 0 || !!cursor?.pinned, source);
+  };
+
+  // Arrow keys walk bucket by bucket along the readings, for people not using a pointer.
   const key = (event: KeyboardEvent<HTMLDivElement>) => {
     const line = temperature.length ? temperature : humidity;
     if (!line.length) return;
-    if (event.key === "Escape") return setCursor(null);
+    if (event.key === "Escape") return onCursor(null);
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (!step) return;
     event.preventDefault();
-    const current = cursor === null ? line.length : line.findIndex((p) => p === nearest(line, cursor, Infinity));
+    const current = cursor === null ? line.length : line.findIndex((p) => p === nearest(line, cursor.t, Infinity));
     const next = Math.min(line.length - 1, Math.max(0, current + step));
-    setCursor(line[next]!.t);
+    onCursor({ t: line[next]!.t, pinned: true, source: "climate" });
   };
 
   const latestT = temperature[temperature.length - 1];
@@ -106,141 +146,229 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
     `Temperature and humidity, ${rangeName}.` +
     (latestT ? ` Temperature ${fixed(latestT.v)} degrees Celsius.` : "") +
     (latestH ? ` Humidity ${fixed(latestH.v)} percent.` : "") +
-    " Use the left and right arrow keys to read values.";
-  const precise = data ? data.to - data.from <= 20 * 60_000 : false;
+    " Use the left and right arrow keys to read values, Escape to return to live.";
+  const precise = data ? data.bucket_ms < 60_000 : false;
+  const start = data && historyStart !== null && historyStart > data.from + data.bucket_ms * 2 ? historyStart : null;
+
+  const shownT = cursor ? at?.t : latestT;
+  const shownH = cursor ? at?.h : latestH;
 
   return (
     <div
-      className="chart"
+      className="chart climate-strips"
       ref={frame}
-      style={{ height }}
       tabIndex={0}
       role="group"
       aria-label={label}
       onKeyDown={key}
-      onBlur={() => setCursor(null)}
     >
-      {loading && <div className="chart-skeleton" aria-hidden="true" />}
-      {plot && data && (
-        <svg width={width} height={height} aria-hidden="true">
-          <defs>
-            <linearGradient id="fill-temperature" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" className="stop-temperature" stopOpacity="0.26" />
-              <stop offset="1" className="stop-temperature" stopOpacity="0" />
-            </linearGradient>
-            <clipPath id="plot-area">
-              <rect x={plot.left} y={plot.top - 4} width={plot.right - plot.left} height={plot.bottom - plot.top + 4} />
-            </clipPath>
-          </defs>
+      {loading && <div className="chart-skeleton" style={{ height: topHeight + bottomHeight + 48 }} aria-hidden="true" />}
 
-          {plot.gridY.map((y, i) => (
-            <line key={i} className={i === 0 ? "grid grid-base" : "grid"} x1={plot.left} x2={plot.right} y1={y} y2={y} />
-          ))}
-          {!empty && (
-            <>
-              <text className="tick tick-temperature axis-unit" x={plot.left - 8} y={plot.top - 12} textAnchor="end">
-                °C
-              </text>
-              <text className="tick tick-humidity axis-unit" x={plot.right + 8} y={plot.top - 12}>
-                % RH
-              </text>
-            </>
-          )}
-          {!empty &&
-            plot.tAxis.ticks.map((tick, i) => (
-              <text key={tick} className="tick tick-temperature" x={plot.left - 8} y={plot.gridY[i]} dy="0.32em" textAnchor="end">
-                {tick.toFixed(plot.tAxis.step < 1 ? 1 : 0)}
-              </text>
-            ))}
-          {!empty &&
-            plot.hAxis.ticks.map((tick, i) => (
-              <text key={tick} className="tick tick-humidity" x={plot.right + 8} y={plot.gridY[i]} dy="0.32em">
-                {tick.toFixed(plot.hAxis.step < 1 ? 1 : 0)}
-              </text>
-            ))}
-          {plot.times.map((t, i) => (
-            <g key={t}>
-              <line className="grid-time" x1={plot.x(t)} x2={plot.x(t)} y1={plot.bottom} y2={plot.bottom + 4} />
-              <text className="tick" x={plot.x(t)} y={plot.bottom + 18} textAnchor="middle">
-                {data.to - data.from >= 6 * 3_600_000 &&
-                (i === 0 || new Date(plot.times[i - 1]!).getDate() !== new Date(t).getDate())
-                  ? dayAndTime(t)
-                  : time(t)}
-              </text>
-            </g>
-          ))}
-
-          <g key={rangeKey} className="curves" clipPath="url(#plot-area)">
-            {plot.humidity.map((run, i) => (
-              <g key={`h${i}`}>
-                <path d={run.line} className="line line-humidity" />
-                {run.single && <circle cx={run.single[0]} cy={run.single[1]} r="2" className="dot-humidity" />}
+      <div className="strip">
+        <div className="strip-head">
+          <span className="strip-title">
+            <span className="swatch swatch-temperature" />
+            Temperature
+            <b className="figures">{shownT ? `${fixed(shownT.v)}\u00a0°C` : "–"}</b>
+          </span>
+          <span className="quiet small figures">
+            {cursor && at?.t && at.t.n > 1 && at.t.max > at.t.min
+              ? `${fixed(at.t.min)}–${fixed(at.t.max)}\u00a0°C`
+              : spreadText(temperature, "\u00a0°C")}
+          </span>
+        </div>
+        <div className="strip-plot" style={{ height: topHeight }}>
+          {plot && data && (
+            <svg width={width} height={topHeight} aria-hidden="true">
+              {start !== null && (
+                <g className="no-history">
+                  <rect
+                    x={plot.left}
+                    y={plot.tTop}
+                    width={Math.max(0, plot.x(start) - plot.left)}
+                    height={plot.tBottom - plot.tTop}
+                  />
+                  <text x={plot.x(start) - 6} y={plot.tTop + 13} textAnchor="end">
+                    {plot.x(start) - plot.left > 120 ? `History starts ${time(start)}` : ""}
+                  </text>
+                </g>
+              )}
+              {plot.tAxis.ticks.map((tick, i) => (
+                <g key={tick}>
+                  <line
+                    className={i === 0 ? "grid grid-base" : "grid"}
+                    x1={plot.left}
+                    x2={plot.right}
+                    y1={plot.yT(tick)}
+                    y2={plot.yT(tick)}
+                  />
+                  {!empty && (
+                    <text className="tick tick-temperature" x={plot.left - 8} y={plot.yT(tick)} dy="0.32em" textAnchor="end">
+                      {tick.toFixed(plot.tAxis.step < 1 ? 1 : 0)} °C
+                    </text>
+                  )}
+                </g>
+              ))}
+              <g key={`t-${rangeKey}`} className="curves">
+                {plot.temperature.map((run, i) => (
+                  <g key={`t${i}`} className="tone-temperature">
+                    {run.spread && <path d={run.spread} className="spread" />}
+                    <path d={run.line} className="line line-temperature" />
+                    {run.single && <circle cx={run.single[0]} cy={run.single[1]} r="2" className="dot-temperature" />}
+                  </g>
+                ))}
               </g>
-            ))}
-            {plot.temperature.map((run, i) => (
-              <g key={`t${i}`}>
-                <path d={run.fill} fill="url(#fill-temperature)" />
-                <path d={run.line} className="line line-temperature" />
-                {run.single && <circle cx={run.single[0]} cy={run.single[1]} r="2" className="dot-temperature" />}
+              {live && !shown && latestT && (
+                <circle className="now now-temperature" cx={plot.x(latestT.t)} cy={plot.yT(latestT.v)} r="3" />
+              )}
+              {shown && (
+                <g>
+                  <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.tTop} y2={plot.tBottom} />
+                  {at.t && <circle className="marker dot-temperature" cx={plot.x(at.t.t)} cy={plot.yT(at.t.v)} r="4" />}
+                </g>
+              )}
+              <rect
+                className="hit"
+                x={plot.left}
+                y={plot.tTop}
+                width={Math.max(0, plot.right - plot.left)}
+                height={Math.max(0, plot.tBottom - plot.tTop)}
+                onPointerMove={(e) => move(e, "temperature")}
+                onPointerDown={(e) => pick(e, true, "temperature")}
+                onPointerLeave={() => {
+                  if (!cursor?.pinned) onCursor(null);
+                }}
+              />
+            </svg>
+          )}
+        </div>
+      </div>
+
+      <div className="strip">
+        <div className="strip-head">
+          <span className="strip-title">
+            <span className="swatch swatch-humidity" />
+            Humidity
+            <b className="figures">{shownH ? `${fixed(shownH.v)}%` : "–"}</b>
+          </span>
+          <span className="quiet small figures">
+            {cursor && at?.h && at.h.n > 1 && at.h.max > at.h.min
+              ? `${fixed(at.h.min)}–${fixed(at.h.max)}%`
+              : spreadText(humidity, "%")}
+          </span>
+        </div>
+        <div className="strip-plot" style={{ height: bottomHeight }}>
+          {plot && data && (
+            <svg width={width} height={bottomHeight} aria-hidden="true">
+              {start !== null && (
+                <g className="no-history">
+                  <rect
+                    x={plot.left}
+                    y={plot.hTop}
+                    width={Math.max(0, plot.x(start) - plot.left)}
+                    height={plot.hBottom - plot.hTop}
+                  />
+                </g>
+              )}
+              {plot.hAxis.ticks.map((tick, i) => (
+                <g key={tick}>
+                  <line
+                    className={i === 0 ? "grid grid-base" : "grid"}
+                    x1={plot.left}
+                    x2={plot.right}
+                    y1={plot.yH(tick)}
+                    y2={plot.yH(tick)}
+                  />
+                  {!empty && (
+                    <text className="tick tick-humidity" x={plot.left - 8} y={plot.yH(tick)} dy="0.32em" textAnchor="end">
+                      {tick.toFixed(plot.hAxis.step < 1 ? 1 : 0)}%
+                    </text>
+                  )}
+                </g>
+              ))}
+              {plot.times.map(({ t, label: tickLabel }) => (
+                <g key={t}>
+                  <line className="grid-time" x1={plot.x(t)} x2={plot.x(t)} y1={plot.hBottom} y2={plot.hBottom + 4} />
+                  <text className="tick" x={plot.x(t)} y={plot.hBottom + 18} textAnchor="middle">
+                    {tickLabel}
+                  </text>
+                </g>
+              ))}
+              <g key={`h-${rangeKey}`} className="curves">
+                {plot.humidity.map((run, i) => (
+                  <g key={`h${i}`} className="tone-humidity">
+                    {run.spread && <path d={run.spread} className="spread" />}
+                    <path d={run.line} className="line line-humidity" />
+                    {run.single && <circle cx={run.single[0]} cy={run.single[1]} r="2" className="dot-humidity" />}
+                  </g>
+                ))}
               </g>
-            ))}
-          </g>
-
-          {live && !shown && latestH && (
-            <circle className="now now-humidity" cx={plot.x(latestH.t)} cy={plot.yH(latestH.v)} r="3" />
+              {live && !shown && latestH && (
+                <circle className="now now-humidity" cx={plot.x(latestH.t)} cy={plot.yH(latestH.v)} r="3" />
+              )}
+              {shown && (
+                <g>
+                  <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.hTop} y2={plot.hBottom} />
+                  {at.h && <circle className="marker dot-humidity" cx={plot.x(at.h.t)} cy={plot.yH(at.h.v)} r="4" />}
+                </g>
+              )}
+              <rect
+                className="hit"
+                x={plot.left}
+                y={plot.hTop}
+                width={Math.max(0, plot.right - plot.left)}
+                height={Math.max(0, plot.hBottom - plot.hTop)}
+                onPointerMove={(e) => move(e, "humidity")}
+                onPointerDown={(e) => pick(e, true, "humidity")}
+                onPointerLeave={() => {
+                  if (!cursor?.pinned) onCursor(null);
+                }}
+              />
+            </svg>
           )}
-          {live && !shown && latestT && (
-            <circle className="now now-temperature" cx={plot.x(latestT.t)} cy={plot.yT(latestT.v)} r="3" />
-          )}
-
-          {shown && (
-            <g>
-              <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.top} y2={plot.bottom} />
-              {at.h && <circle className="marker dot-humidity" cx={plot.x(at.h.t)} cy={plot.yH(at.h.v)} r="4" />}
-              {at.t && <circle className="marker dot-temperature" cx={plot.x(at.t.t)} cy={plot.yT(at.t.v)} r="4" />}
-            </g>
-          )}
-
-          <rect
-            className="hit"
-            x={plot.left}
-            y={plot.top}
-            width={Math.max(0, plot.right - plot.left)}
-            height={Math.max(0, plot.bottom - plot.top)}
-            onPointerMove={move}
-            onPointerDown={move}
-            onPointerLeave={() => setCursor(null)}
-          />
-        </svg>
-      )}
+        </div>
+      </div>
 
       {plot && data && shown && at && (
         <div
           className={`tooltip ${plot.x(shown.t) > width * 0.58 ? "tooltip-left" : ""}`}
-          style={{ left: plot.x(shown.t) }}
+          style={{ left: plot.x(shown.t), top: cursor?.source === "humidity" ? topHeight + 36 : 28 }}
           role="status"
         >
           <div className="tooltip-time">
-            {(precise ? timeWithSeconds : time)(shown.t - data.bucket_ms / 2)}–{(precise ? timeWithSeconds : time)(shown.t + data.bucket_ms / 2)}
+            {(precise ? timeWithSeconds : time)(shown.t - data.bucket_ms / 2)}–
+            {(precise ? timeWithSeconds : time)(shown.t + data.bucket_ms / 2)}
           </div>
           <div className="tooltip-row">
             <span className="swatch swatch-temperature" />
             <span>Temperature</span>
-            <b>{fixed(at.t?.v)} °C</b>
+            <b>{at.t ? `${fixed(at.t.v)}\u00a0°C` : "–"}</b>
+            {at.t && at.t.n > 1 && at.t.max > at.t.min && (
+              <span className="tooltip-range">
+                {fixed(at.t.min)}–{fixed(at.t.max)}\u00a0°C
+              </span>
+            )}
           </div>
           <div className="tooltip-row">
             <span className="swatch swatch-humidity" />
             <span>Humidity</span>
-            <b>{fixed(at.h?.v)}%</b>
+            <b>{at.h ? `${fixed(at.h.v)}%` : "–"}</b>
+            {at.h && at.h.n > 1 && at.h.max > at.h.min && (
+              <span className="tooltip-range">
+                {fixed(at.h.min)}–{fixed(at.h.max)}%
+              </span>
+            )}
           </div>
           {at.p && (
             <div className="tooltip-row tooltip-quiet">
               <span className="swatch swatch-pressure" />
               <span>Pressure</span>
-              <b>{fixed(at.p.v)} hPa</b>
+              <b>{fixed(at.p.v)}\u00a0hPa</b>
             </div>
           )}
-          <div className="tooltip-note">Interval averages</div>
+          <div className="tooltip-note">
+            Average of {shown.n} {shown.n === 1 ? "reading" : "readings"}
+          </div>
         </div>
       )}
 
@@ -291,7 +419,7 @@ export function Sparkline({ points, from, to, bucketMs, inspect }: {
         height={height}
         onPointerMove={inspect && ((event) => {
           const offset = event.clientX - event.currentTarget.getBoundingClientRect().left;
-          select(nearest(points, from + (offset / width) * (to - from), bucketMs * 1.5));
+          select(nearest(points, from + (offset / width) * (to - from), bucketMs * 0.75));
         })}
         onPointerLeave={inspect && (() => select(null))}
       >

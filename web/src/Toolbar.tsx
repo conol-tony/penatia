@@ -51,6 +51,8 @@ interface Props {
   loadedAt: number | undefined;
   /** What the shared cursor reads, if anything is inspected. */
   inspect?: ReactNode;
+  /** True when the cursor is pinned (tap/click/keyboard) rather than transient hover. */
+  pinned?: boolean;
   onLive?: () => void;
 }
 
@@ -67,9 +69,11 @@ export function Toolbar(props: Props) {
         {props.inspect ? (
           <>
             {props.inspect}
-            <button type="button" className="link" onClick={props.onLive}>
-              Back to live
-            </button>
+            {props.pinned && props.onLive && (
+              <button type="button" className="link" onClick={props.onLive}>
+                Back to live
+              </button>
+            )}
           </>
         ) : props.failed && history ? (
           <span className="paused">

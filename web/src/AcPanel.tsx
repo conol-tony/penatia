@@ -172,7 +172,7 @@ export function AcPanel({ device, ac, token, disabled, onSent, onUnauthorized }:
             </svg>
           </button>
           <output className="setpoint" data-draft={draft !== null || undefined} aria-live="polite">
-            <span className="num">{fixed(shownSetpoint)}</span>
+            <span className="figures">{fixed(shownSetpoint)}</span>
             <span className="setpoint-unit">°C</span>
           </output>
           <button
