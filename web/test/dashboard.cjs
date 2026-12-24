@@ -359,7 +359,7 @@ async function run(browser) {
   assert.match(await page.locator("#chart-cpu .legend-basis").first().innerText(), /Now/);
   await page.locator("#chart-cpu .chart").first().hover();
   await page.locator(".tooltip").getByText(/Average of/).waitFor();
-  assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+%[\s\S]*Load 1m[\s\S]*5m[\s\S]*Agent CLIs\s+\d/);
+  assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+%[\s\S]*Load 1m[\s\S]*5m[\s\S]*Agent CLIs\s+(?:avg\s+)?\d/);
   assert.equal(await page.locator(".marker").count() >= 6, true, "one cursor across every chart");
   // R2-04: Pin survives refresh unchanged & paused banner stays visible while pinned.
   await page.locator("#chart-cpu .chart").first().click();
