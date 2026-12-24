@@ -106,6 +106,99 @@ journalctl --user -u penatia-agent.service -n 20
 Use `systemctl --user restart penatia-agent` after a binary update or
 `systemctl --user disable --now penatia-agent` to stop and disable it.
 
+## Optional Conol session counts
+
+Run the agent as the same user as the local Conol engines. With no
+`~/.config/penatia-agent/conol.json`, the agent sends only host reports.
+Opt in only on a trusted connection. Anyone who can observe P1 traffic
+can see the role codes and session counts. Use a VPN or encrypted tunnel
+for a remote gateway.
+
+First list the installations. Then explicitly assign up to three slots.
+This example assigns the unnamed installation to Production and the
+`staging` profile to Staging.
+
+```sh
+penatia-agent --setup-conol
+penatia-agent --setup-conol 0:prod:- 1:staging:staging
+penatia-agent --sample
+```
+
+Use `~/.local/bin/penatia-agent` or `target/release/penatia-agent` if the
+executable is outside your PATH. The setup and sample commands work
+without a gateway or pairing. Setup with no assignments lists every
+discovered profile, including omitted ones, and leaves the map unchanged.
+The example writes this private file (0600) atomically.
+
+```json
+{"v":1,"slots":[{"profile":null,"role":"prod"},{"profile":"staging","role":"staging"},null]}
+```
+
+* Use `SLOT:ROLE:PROFILE`. Slots 0, 1 and 2 are persistent history positions.
+  Leave unused positions null. Setup preserves earlier assignments. A renamed
+  directory leaves a missing slot. Remap it by specifying that slot and its
+  existing role with the new profile. Never reorder, compact or reuse slots.
+* Choose distinct public roles from `default` (Unprofiled), `prod`, `staging`,
+  `dev`, `test` and `other`. The agent never infers them from pairing data.
+  Omitted profiles stay outside the totals.
+* Use `-` for `~/.conol/engine`. A named profile uses `~/.conol/engine-<name>`,
+  including `engine-default` for a literal `--profile default`. Names match
+  `[a-z0-9][a-z0-9-]{0,23}`.
+* For an engine using `CONOL_ENGINE_HOME`, append its absolute data directory,
+  for example `2:dev:lab:/srv/conol/lab`. This sets `dataDir` in that slot.
+  Use a path without symlinks. The snapshot must match the bound profile.
+  Duplicate directories or worker UUIDs cannot count twice.
+
+Restart the agent after changing the map. On Linux run
+`systemctl --user restart penatia-agent`. On macOS run
+`launchctl kickstart -k "gui/$(id -u)/ai.conol.penatia.agent"`.
+To disable, move the map aside and restart. Keep it to restore the same
+positions later. Pairing and host history stay intact. If the map fails
+validation, the agent logs a startup diagnostic and continues host monitoring.
+
+### Reading the two records
+
+`--sample` prints the existing host report first and, when enabled, a
+second JSON line like this one. During normal operation the agent waits
+for the host acknowledgement before sending the second record every six
+seconds. An older guest ignores it. Display and history require a gateway
+with Conol support.
+
+```json
+{"conol":{"v":1,"e":[["prod","ok",[1,2,0,0,0,0],1,4],["staging","offline"],null]}}
+```
+
+Here Production has three sessions working, one waiting on a person and
+four idle. Staging stopped cleanly. Each `ok` entry lists working counts in
+the order Claude Code, Codex, Grok Build (including legacy Cursor), opencode,
+Antigravity and Other, followed by total waiting and total idle. A session
+is a live Conol driver. The independent Agent CLIs metric counts processes.
+The second record contains no profile names, paths, worker or session IDs,
+prompts, models, accounts or server addresses.
+
+| Slot | Evidence | Slot history | Combined totals |
+| --- | --- | --- | --- |
+| `null` | Unbound | None | Excluded |
+| `ok` | Running snapshot at most 30 seconds old | Measured, including zero | Measured |
+| `offline` | Clean stop with all counts zero | Gap | Zero until superseded |
+| `missing` | Directory absent | Gap | Unavailable |
+| `unknown` | Directory present without `sessions.json` | Gap | Unavailable |
+| `stale` | Expired snapshot or missed read deadline | Gap | Unavailable |
+| `invalid` | Unsafe, incompatible, malformed or mismatched data | Gap | Unavailable |
+
+The guest can show each healthy slot even when any unavailable slot makes
+all combined numbers null. If every bound engine stopped cleanly, totals
+are zero. A crash can leave apparent work for about 36 seconds.
+
+Check that each engine owns its private directory (0700) and regular
+`sessions.json` (0600, at most 4 KiB). Check the engine with
+`conol-engine sessions --json` on versions that support export. Readers
+run in parallel with a shared 50 ms budget. A timestamp more than two
+seconds in the future or changed bytes under the same worker sequence
+are invalid. A repeated running sequence expires on a monotonic clock.
+When rolling back to an older engine without export, remove its obsolete
+`sessions.json` after stopping the writer to avoid a lingering stop marker.
+
 ## Data and interpretation
 
 The agent samples at six-second intervals. The first report needs a

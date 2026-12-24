@@ -104,6 +104,11 @@ The count includes idle CLIs and Conol agent backends. It excludes nested
 workers and known helpers. See [counting rules](docs/host-monitoring.md#what-agent-clis-counts).
 Open it for six-second readings and history including load averages, swap,
 root volume capacity, network and disk rates, and counts by agent kind.
+To report working, waiting and idle **Conol sessions**, run
+`target/release/penatia-agent --setup-conol` to list local profiles, then
+[choose up to three slots](docs/host-monitoring.md#optional-conol-session-counts).
+Sending session counts and public role codes is opt-in. P1 carries them in plaintext.
+
 For startup at login, see [macOS LaunchAgent and Linux systemd user
 installation](docs/host-monitoring.md).
 

@@ -1,6 +1,7 @@
 //! One outbound, read-only device per computer.
 mod agents;
 mod collect;
+mod conol;
 mod protocol;
 
 use std::fs::{self, OpenOptions};
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use collect::Collector;
+use conol::Readers;
 use protocol::{Address, Gateway, Reply};
 
 const INTERVAL: Duration = Duration::from_secs(6);
@@ -48,8 +50,19 @@ fn enroll(path: &Path, target: Option<&Address>) -> Result<Gateway> {
     }
 }
 
+fn sample(
+    collector: &mut Collector,
+    readers: &mut Option<Readers>,
+) -> Result<(String, Option<String>)> {
+    let conol = readers
+        .as_mut()
+        .map(|r| serde_json::to_string(&r.sample()))
+        .transpose()?;
+    Ok((serde_json::to_string(&collector.sample()?)?, conol))
+}
+
 // Success means the authenticated controller explicitly ended the pairing.
-fn run(gateway: &Gateway, delay: &mut u64) -> Result<()> {
+fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Result<()> {
     let mut session = gateway.connect()?;
     if matches!(session.hello()?, Reply::Removed) {
         return Ok(());
@@ -58,8 +71,8 @@ fn run(gateway: &Gateway, delay: &mut u64) -> Result<()> {
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
     loop {
         let start = Instant::now();
-        let report = serde_json::to_string(&collector.sample()?)?;
-        if matches!(session.exchange(&report)?, Reply::Removed) {
+        let (host, conol) = sample(&mut collector, readers)?;
+        if matches!(session.report(&host, conol.as_deref())?, Reply::Removed) {
             return Ok(());
         }
         *delay = 1;
@@ -69,12 +82,23 @@ fn run(gateway: &Gateway, delay: &mut u64) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT]";
+    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
+        Some("--setup-conol") => {
+            return conol::setup(
+                &std::env::home_dir().context("No home directory")?,
+                args.collect(),
+            );
+        }
         Some("--sample") if args.next().is_none() => {
+            let mut readers = std::env::home_dir().as_deref().and_then(Readers::load);
             let mut collector = Collector::new();
             sleep(Duration::from_secs(1));
-            println!("{}", serde_json::to_string(&collector.sample()?)?);
+            let (host, conol) = sample(&mut collector, &mut readers)?;
+            println!("{host}");
+            if let Some(record) = conol {
+                println!("{record}");
+            }
             return Ok(());
         }
         Some("--gateway") => Some(args.next().context(usage)?),
@@ -89,9 +113,8 @@ fn main() -> Result<()> {
     };
     ensure!(args.next().is_none(), usage);
     let target = gateway.as_deref().map(str::parse::<Address>).transpose()?;
-    let dir = std::env::home_dir()
-        .context("No home directory")?
-        .join(".config/penatia-agent");
+    let home = std::env::home_dir().context("No home directory")?;
+    let dir = home.join(".config/penatia-agent");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -103,11 +126,12 @@ fn main() -> Result<()> {
         .open(dir.join("lock"))?;
     lock.try_lock().context("Another agent is running")?;
     let path = dir.join("gateway.json");
+    let mut readers = Readers::load(&home);
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
         let mut delay = 1;
-        while let Err(e) = run(&gateway, &mut delay) {
+        while let Err(e) = run(&gateway, &mut delay, &mut readers) {
             eprintln!("{e}. Retrying in {delay}s");
             sleep(Duration::from_secs(delay));
             delay = (delay * 2).min(60);
