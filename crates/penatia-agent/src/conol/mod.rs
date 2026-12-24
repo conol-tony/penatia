@@ -203,7 +203,9 @@ fn discover(home: &Path) -> Result<Vec<Option<String>>> {
 pub fn setup(home: &Path, args: Vec<String>) -> Result<()> {
     let profiles = discover(home)?;
     let dir = files::directory(&home.join(".config/penatia-agent"), true)?;
-    dir.try_lock().context("Another setup is running")?;
+    // Serialize setup's read-modify-rename, including back-to-back invocations.
+    dir.lock()
+        .context("Could not lock the Conol setup directory")?;
     let mut map = Config::load(home)?.unwrap_or(Config {
         v: 1,
         slots: [None, None, None],
