@@ -292,6 +292,9 @@ async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   await scope("All");
   await page.getByRole("button", { name: "24 hours" }).click();
   await panel.getByText("All engines · 2 of 240 intervals reported. No activity in those samples.").waitFor();
+  // Fable #4: 24h waiting overlay draws as a lighter polyline (no vertical step H walls).
+  const waitPath24 = await panel.locator(".tone-waiting path.line").first().getAttribute("d");
+  assert(waitPath24 && !waitPath24.includes("H"), `24h waiting line should use polyline, got: ${waitPath24}`);
   await shot("conol-r7-zero-gap-24h", 1440);
   await page.setViewportSize({ width: 1440, height: 940 });
   await page.getByRole("button", { name: "1 hour" }).click();
@@ -445,15 +448,27 @@ async function runConol(browser) {
   assert.doesNotMatch(await page.locator(".tile").innerText(), /idle|Agent CLIs/i);
   await shot("conol-overview", 1440);
   await shot("conol-overview-phone", 390);
-  // R7-04: Disk spans the phone row, so the session headline and breakdown fit the first screen.
+  // R7-04 + Fable #11: Disk spans the phone row, and MiniTrend step sparklines stay inside [0, width].
   const phoneFit = await page.evaluate(() => {
     const disk = document.querySelector(".tile .cell-disk").getBoundingClientRect();
     const cells = document.querySelector(".tile .host-cells").getBoundingClientRect();
     const agents = [...document.querySelectorAll(".tile .cell-wide .cell-line")].pop().getBoundingClientRect();
-    return { diskWidth: disk.width, cellsWidth: cells.width, agentsBottom: agents.bottom };
+    const spark = document.querySelector(".tile .cell-wide .minitrend svg");
+    const line = spark?.querySelector("path.line");
+    const bbox = line ? line.getBBox() : null;
+    const svgW = spark ? Number(spark.getAttribute("width")) : 0;
+    return {
+      diskWidth: disk.width,
+      cellsWidth: cells.width,
+      agentsBottom: agents.bottom,
+      sparkMinX: bbox ? bbox.x : 0,
+      sparkMaxX: bbox ? bbox.x + bbox.width : 0,
+      svgW,
+    };
   });
   assert(phoneFit.diskWidth > phoneFit.cellsWidth - 2, "Disk spans both phone columns");
   assert(phoneFit.agentsBottom <= 844, `session breakdown below the phone fold: ${phoneFit.agentsBottom}`);
+  assert(phoneFit.sparkMinX >= -0.5 && phoneFit.sparkMaxX <= phoneFit.svgW + 0.5, `sparkline escaped its baseline: ${JSON.stringify(phoneFit)}`);
   await page.setViewportSize({ width: 1440, height: 940 });
 
   // RFC example 2: a stale slot never yields a combined total.
@@ -487,10 +502,10 @@ async function runConol(browser) {
   assert.equal(await tile.locator(".summary-value").innerText(), "3 working · 1 waiting");
   assert.match(await tile.innerText(), /Coding agents[\s\S]*Staging stopped/);
   assert.equal(await page.locator(".endpoint").count(), 0, "every Conol reading is in the host view");
-  assert.match(await page.locator("#chart-agents").innerText(), /Agent CLIs[\s\S]*Codex\s+3/, "CLI processes stay below");
+  assert.match(await page.locator("#chart-agents").innerText(), /Agent CLIs[\s\S]*Codex\s+3[\s\S]*Claude Code\s+2/, "CLI processes stay below with harmonised agent naming");
   const rows = await panel.locator("tbody tr").allInnerTexts();
   assert.match(rows[0], /Production\s+Codex 2 · Claude Code 1\s+3\s+1\s+4/);
-  assert.match(rows[1], /Staging\s+Stopped\s+–\s+–\s+–/);
+  assert.match(rows[1], /Staging\s+Stopped\s+0\s+0\s+0/);
   assert.match(rows[2], /All\s+3\s+1\s+4/);
 
   // All: working stacked by agent from zero, waiting as a line of its own.
@@ -533,11 +548,12 @@ async function runConol(browser) {
   await readout.getByText(/No readings for \d/).waitFor();
   await page.locator(".toolbar-live.desktop-live").click();
 
-  // One environment: its working and waiting lines.
+  // One environment: its filled working step area and waiting line.
   await panel.getByRole("button", { name: "Production" }).click();
   assert.deepEqual((await legend.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Working 3", "Waiting 1"]);
   assert.equal(await panel.locator("path.stacked").count(), 0);
-  assert.match(await panel.locator(".chart-summary").innerText(), /Sampled peak 4 working · 2 waiting/);
+  assert.equal((await panel.locator("path.fill").count()) > 0, true, "single-environment working draws a filled step area");
+  assert.match(await panel.locator(".chart-summary").innerText(), /total working \(per-agent split is under All\)\. Sampled peak 4 working · 2 waiting/);
   await panel.getByRole("button", { name: "Staging" }).click();
   await panel.getByText("No activity recorded in sampled intervals.").waitFor();
   assert.equal(await coverage(), "Staging · 100 of 120 intervals reported. No activity in those samples.");

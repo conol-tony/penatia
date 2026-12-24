@@ -146,6 +146,15 @@ export function agentKinds(caps: Map<string, Capability>): Capability[] {
   return [...caps.values()].filter((c) => c.id.startsWith(AGENT_PREFIX));
 }
 
+/** Harmonise CLI process names with Conol session names on the web side. */
+const KIND_LABEL: Record<string, string> = {
+  "x.host.agents-claude": "Claude Code",
+};
+
+export function agentKindLabel(c: Capability): string {
+  return KIND_LABEL[c.id] ?? c.label ?? c.id;
+}
+
 /** Persistent colour token per coding-agent kind so rank changes never recolour history. */
 const KIND_TONE: Record<string, string> = {
   "x.host.agents-claude": "s1",

@@ -32,6 +32,8 @@ export interface ChartSeries {
   /** Colour token: `s1` … `s6`, or `other`. */
   tone: string;
   form?: "area" | "line" | "step";
+  /** Draw a soft translucent area under a non-stacked step series. */
+  fill?: boolean;
   /** 1 is the strongest stroke, 3 the faintest. */
   weight?: 1 | 2 | 3;
   pattern?: StrokePattern;
@@ -158,7 +160,17 @@ export function TimeChart(props: Props) {
               s.form === "step" ? halfPx : undefined,
             )
           : "";
-        return { line, spread, fill: s.form === "area" ? polyArea(xy, bottom) : "" };
+        const fill =
+          s.form === "area"
+            ? polyArea(xy, bottom)
+            : s.form === "step" && s.fill
+              ? band(
+                  xy,
+                  xy.map(([px]) => [px, bottom] as XY),
+                  halfPx,
+                )
+              : "";
+        return { line, spread, fill };
       });
       if (onStack) for (const p of s.points) stack.set(p.t, (stack.get(p.t) ?? 0) + p.v);
       return { s, runs };
@@ -193,8 +205,10 @@ export function TimeChart(props: Props) {
       if (hit) {
         onCursor({ t: hit.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       } else {
-        // Pin the bucket itself, so every series and scope can be read at the same interval.
-        const bucket = w.from + (Math.floor((t - w.from) / w.bucketMs) + 0.5) * w.bucketMs;
+        // Pin the bucket itself, clamped inside the window so every series and scope can be read at the same interval.
+        const count = Math.max(1, Math.round((w.to - w.from) / w.bucketMs));
+        const idx = Math.min(count - 1, Math.max(0, Math.floor((t - w.from) / w.bucketMs)));
+        const bucket = w.from + (idx + 0.5) * w.bucketMs;
         onCursor({ t: bucket, pinned: true, source: id, empty: true, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       }
       return;
@@ -459,6 +473,16 @@ function polyArea(xy: XY[], bottom: number): string {
   return `${polyline(xy)}L${last[0].toFixed(1)},${bottom}L${first[0].toFixed(1)},${bottom}Z`;
 }
 
+function clampedSteps(xy: XY[], half: number, lo: number, hi: number): string {
+  return xy
+    .map(([x, y], i) => {
+      const x0 = Math.max(lo, Math.min(hi, x - half));
+      const x1 = Math.max(lo, Math.min(hi, x + half));
+      return `${i ? "L" : "M"}${x0.toFixed(1)},${y.toFixed(1)}H${x1.toFixed(1)}`;
+    })
+    .join("");
+}
+
 /** A 1-hour trace on a fixed scale, for summaries. Carries its own duration caption. */
 export function MiniTrend({
   points,
@@ -478,7 +502,7 @@ export function MiniTrend({
   const frame = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
   const height = 28;
-  const x = (t: number) => ((t - w.from) / (w.to - w.from)) * width;
+  const x = (t: number) => Math.max(0, Math.min(width, ((t - w.from) / (w.to - w.from)) * width));
   const y = (v: number) => height - 1 - (Math.min(Math.max(v, 0), max) / (max || 1)) * (height - 3);
   const runs = width ? segments(points, w.bucketMs).map((run) => run.map((p) => [x(p.t), y(p.v)] as XY)) : [];
   const halfPx = (w.bucketMs / (w.to - w.from)) * width * 0.5;
@@ -495,9 +519,9 @@ export function MiniTrend({
               className="line"
               d={
                 form === "step"
-                  ? steps(xy, halfPx)
+                  ? clampedSteps(xy, halfPx, 0, width)
                   : xy.length === 1
-                    ? `M${xy[0]![0] - 1.5},${xy[0]![1]}h3`
+                    ? `M${Math.max(0, xy[0]![0] - 1.5)},${xy[0]![1]}h3`
                     : polyline(xy)
               }
             />

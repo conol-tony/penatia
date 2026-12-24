@@ -20,6 +20,7 @@ import {
   HOST,
   type HostHealth,
   LEVEL_WORD,
+  agentKindLabel,
   agentKinds,
   cpuCoverageLabel,
   diskUsedPercent,
@@ -540,7 +541,7 @@ function HostTile({
   const conol = live ? summarize(caps) : null;
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
-    .sort((a, b) => (b.value as number) - (a.value as number) || label(a).localeCompare(label(b)));
+    .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
   return (
     <TileFrame device={device} now={now} connected={connected} stale={!live} footer={<span>{identity(caps)}</span>}>
       {live ? (
@@ -630,11 +631,11 @@ function HostTile({
             <dd>{display(agents)}</dd>
             <span
               className="cell-line cell-line-wrap"
-              title={kinds.map((c) => `${label(c)} ${c.value}`).join(" · ") || undefined}
+              title={kinds.map((c) => `${agentKindLabel(c)} ${c.value}`).join(" · ") || undefined}
             >
               {kinds
                 .slice(0, 2)
-                .map((c) => `${label(c)} ${c.value}`)
+                .map((c) => `${agentKindLabel(c)} ${c.value}`)
                 .join(" · ")}
               {kinds.length > 2 && ` · +${kinds.length - 2}`}
             </span>

@@ -77,16 +77,22 @@ export function ConolPanel(props: Props) {
       ...extra,
     };
   };
-  const waitingLine = line(ids.waiting, "Waiting", "waiting", { pattern: "long-dash", overlay: true });
+  const { from, to, bucketMs } = props.chart.window;
+  const intervals = Math.round((to - from) / bucketMs);
+  // On dense 24h views (6-min averages), draw the waiting overlay as a lighter polyline to avoid a stepped comb.
+  const waitingLine = line(ids.waiting, "Waiting", "waiting", {
+    form: intervals >= 200 ? "line" : "step",
+    weight: 2,
+    pattern: "long-dash",
+    overlay: true,
+  });
   const active = HARNESSES.filter((h) => peak(points(h.id)) > 0 || (reading(caps, h.id) ?? 0) > 0);
   const stacked = scope === "all" && active.length > 0;
   const series = stacked
     ? [...active.map((h) => line(h.id, h.label, h.tone)), waitingLine]
-    : [line(ids.working, "Working", "s1"), waitingLine];
+    : [line(ids.working, "Working", "s1", { fill: true }), waitingLine];
 
   // Coverage of this scope's own buckets: CPU coverage says nothing about sessions.
-  const { from, to, bucketMs } = props.chart.window;
-  const intervals = Math.round((to - from) / bucketMs);
   const inWindow = (list: Point[]) => list.filter((p) => p.t >= from && p.t <= to);
   const reportedIn = (id: { working: string; waiting: string }) =>
     new Set([...inWindow(points(id.working)), ...inWindow(points(id.waiting))].map((p) => Math.floor((p.t - from) / bucketMs))).size;
@@ -150,8 +156,13 @@ export function ConolPanel(props: Props) {
           working.length > 0 &&
           !quiet && (
             <>
-              Interval averages{stacked && ", working stacked by agent"}. Sampled peak {peak(working)} working ·{" "}
-              {peak(waiting)} waiting
+              Interval averages
+              {stacked
+                ? ", working stacked by agent"
+                : props.scopes.length > 2 && scope !== "all"
+                  ? ", total working (per-agent split is under All)"
+                  : ""}
+              . Sampled peak {peak(working)} working · {peak(waiting)} waiting
             </>
           )
         }
@@ -163,7 +174,9 @@ export function ConolPanel(props: Props) {
 
 function Environments({ caps, envs }: { caps: Map<string, Capability>; envs: Environment[] }) {
   if (!envs.length) return <p className="quiet small conol-none">No current session counts.</p>;
-  const cell = (n: number | null): ReactNode => <td className="figures">{n ?? "–"}</td>;
+  const cell = (n: number | null, muted = false): ReactNode => (
+    <td className={`figures${muted ? " quiet" : ""}`}>{n ?? "–"}</td>
+  );
   const total = reading(caps, CONOL.working);
   return (
     <table className="conol-envs">
@@ -176,19 +189,22 @@ function Environments({ caps, envs }: { caps: Map<string, Capability>; envs: Env
         </tr>
       </thead>
       <tbody>
-        {envs.map((e) => (
-          <tr key={e.slot}>
-            <th scope="row">
-              {e.role}
-              <span className="quiet small">
-                {e.state === "ok" ? e.agents : e.state === "stopped" ? "Stopped" : `Unavailable · ${e.reason}`}
-              </span>
-            </th>
-            {cell(e.working)}
-            {cell(e.waiting)}
-            {cell(e.idle)}
-          </tr>
-        ))}
+        {envs.map((e) => {
+          const stopped = e.state === "stopped";
+          return (
+            <tr key={e.slot}>
+              <th scope="row">
+                {e.role}
+                <span className="quiet small">
+                  {e.state === "ok" ? e.agents : stopped ? "Stopped" : `Unavailable · ${e.reason}`}
+                </span>
+              </th>
+              {cell(stopped ? (e.working ?? 0) : e.working, stopped)}
+              {cell(stopped ? (e.waiting ?? 0) : e.waiting, stopped)}
+              {cell(stopped ? (e.idle ?? 0) : e.idle, stopped)}
+            </tr>
+          );
+        })}
         {envs.length > 1 && (
           <tr>
             <th scope="row">

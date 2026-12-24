@@ -11,6 +11,7 @@ import {
   type Level,
   type Signal,
   THRESHOLDS,
+  agentKindLabel,
   agentKinds,
   agentTone,
   cores,
@@ -168,14 +169,14 @@ function agentStack(kinds: Capability[], history: Telemetry | undefined) {
   const ranked = kinds
     .map((c) => ({ c, points: points(history, c.id), now: typeof c.value === "number" ? c.value : 0, tone: agentTone(c.id) }))
     .map((k) => ({ ...k, peak: peak(k.points) }))
-    .sort((a, b) => b.now - a.now || b.peak - a.peak || label(a.c).localeCompare(label(b.c)));
+    .sort((a, b) => b.now - a.now || b.peak - a.peak || agentKindLabel(a.c).localeCompare(agentKindLabel(b.c)));
   const active = ranked.filter((k) => k.peak > 0 || k.now > 0);
   const idle = ranked.filter((k) => !(k.peak > 0 || k.now > 0));
   const shown = active.slice(0, 5);
   const rest = active.slice(5);
   const series: ChartSeries[] = shown.map((k) => ({
     key: k.c.id,
-    label: label(k.c),
+    label: agentKindLabel(k.c),
     points: k.points,
     tone: k.tone,
     format: count,
@@ -314,8 +315,8 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
   // Positive current counts only for summary (matches Overview tile consistently).
   const runningKinds = kinds
     .filter((c) => typeof c.value === "number" && c.value > 0)
-    .sort((a, b) => (b.value as number) - (a.value as number) || label(a).localeCompare(label(b)));
-  const topKinds = runningKinds.slice(0, 2).map((k) => `${label(k)} ${k.value}`);
+    .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
+  const topKinds = runningKinds.slice(0, 2).map((k) => `${agentKindLabel(k)} ${k.value}`);
   const more = runningKinds.length - 2;
 
   const lockedOf = (id: string): Point | null | undefined => (cursor?.pinned && locked ? locked.points[id] : undefined);
@@ -636,7 +637,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
                 return (
                   <li key={k.c.id}>
                     <span className={`swatch tone-${stack.shownIds.has(k.c.id) ? k.tone : "other"}`} />
-                    <span className="ranked-name">{label(k.c)}</span>
+                    <span className="ranked-name">{agentKindLabel(k.c)}</span>
                     <b className="figures">{value}</b>
                     <span className="ranked-bar" aria-hidden="true">
                       <span style={{ width: `${Math.min(100, (numericValue / top) * 100)}%` }} />
@@ -646,7 +647,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
                 );
               })}
               {stack.idle.length > 0 && (
-                <li className="ranked-idle quiet small">Not running: {stack.idle.map((k) => label(k.c)).join(", ")}</li>
+                <li className="ranked-idle quiet small">Not running: {stack.idle.map((k) => agentKindLabel(k.c)).join(", ")}</li>
               )}
             </ol>
           </div>

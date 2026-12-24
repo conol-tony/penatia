@@ -1450,7 +1450,7 @@ input[aria-invalid="true"] {
 .chart-zero-note {
   position: absolute;
   left: 72px;
-  top: 14px;
+  top: 22px;
   pointer-events: none;
 }
 .chart-summary { margin-top: 4px; font-size: var(--fs-12); color: var(--muted); }
