@@ -11,7 +11,8 @@ host so it can see the machine's processes, network interfaces and volumes.
    address. Upgrade a running stack with
    `docker compose up -d --build --no-deps penatia`. Restart the host's
    `deploy/discovery.py` relay after updating it. With a native gateway
-   listening on UDP 14627, omit the relay.
+   listening on UDP 14627, omit the relay. TCP-only agents also work
+   without a relay.
 2. On the computer, from the repository root, build and optionally check
    a single local sample. This mode does no discovery and needs no pairing.
 
@@ -22,11 +23,38 @@ host so it can see the machine's processes, network interfaces and volumes.
 
 3. Start the agent using one of the methods below. For a foreground test,
    run `target/release/penatia-agent` instead.
-4. On a trusted broadcast domain, match **Ready to adopt** in the log with
+4. On the LAN or over a trusted remote connection, match **Ready to adopt** in the log with
    the eight-character ID in **Overview → Discovered devices**. Name the
-   computer and click **Adopt**. The next broadcast retrieves its offer.
+   computer and click **Adopt**. A LAN agent retrieves its offer on the
+   next broadcast. A TCP agent receives it on its open connection.
    Open the new tile to inspect values and history. The host plugin is
    selected automatically. The gateway never executes commands on the host.
+
+### Remote gateway
+
+Use a DNS name or IPv4 address and the TCP port reachable **from the agent**.
+For example, a tunnel might forward local TCP 24626 to the device listener
+on 14626. Choose one of these forms.
+
+```sh
+target/release/penatia-agent --gateway penatia.example.com:14626
+PENATIA_GATEWAY=127.0.0.1:24626 target/release/penatia-agent
+```
+
+The flag takes precedence over the environment. With an explicit address
+the agent never broadcasts, even if the server is unreachable. Only outbound
+TCP is required. Use **Overview → Discovered devices → Remote TCP** and
+check the ID against the agent log. The suggested hostname is unverified.
+A pending connection expires after 150 seconds and the agent retries with
+backoff. The server returns a signed offer on the same socket. The agent
+checks the supplied destination matches its configured address, saves it
+with the new key, then opens a fresh P1 connection.
+
+A paired agent reuses its saved credential. A configured address overrides
+the route for that run. To switch to a different controller, remove the
+old pairing and restart with the new address. Use a VPN or authenticated,
+encrypted tunnel if the network is untrusted. Both claims and metric values
+are plaintext. See [TCP claims](device-provisioning.md#remote-tcp-claims).
 
 ### macOS
 
@@ -39,6 +67,10 @@ deploy/install-agent-macos.sh
 tail "$HOME/Library/Logs/penatia-agent.log"
 launchctl print "gui/$(id -u)/ai.conol.penatia.agent"
 ```
+
+To set the address for future logins, run
+`PENATIA_GATEWAY=penatia.example.com:14626 deploy/install-agent-macos.sh`.
+Repeat the setting when reinstalling to keep the override.
 
 To stop the job use `launchctl bootout "gui/$(id -u)/ai.conol.penatia.agent"`.
 Remove `~/Library/LaunchAgents/ai.conol.penatia.agent.plist` to disable
@@ -54,6 +86,19 @@ if the service should run between logins.
 install -Dm755 target/release/penatia-agent "$HOME/.local/bin/penatia-agent"
 install -Dm644 deploy/penatia-agent.service "$HOME/.config/systemd/user/penatia-agent.service"
 systemctl --user daemon-reload
+```
+
+For a remote machine, before starting the service, use
+`systemctl --user edit penatia-agent.service` to add a drop-in.
+
+```ini
+[Service]
+Environment=PENATIA_GATEWAY=penatia.example.com:14626
+```
+
+Start the service and find the ID in its log.
+
+```sh
 systemctl --user enable --now penatia-agent.service
 journalctl --user -u penatia-agent.service -n 20
 ```
@@ -101,7 +146,7 @@ renamed binaries and wrappers can affect counts.
 
 ## Device contract and recovery
 
-The agent broadcasts PD2 every five seconds until adopted. See
+Without an explicit gateway, the agent broadcasts PD2 every five seconds until adopted. See
 [provisioning](device-provisioning.md) for the trust model. Any reachable
 controller can claim a new device. The offer is verified and saved atomically
 to `~/.config/penatia-agent/gateway.json` (0600). Protect this file and

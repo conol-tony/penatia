@@ -44,8 +44,8 @@ async function api(path, method = "GET", body) {
   return data;
 }
 
-async function until(f) {
-  for (let i = 0; i < 200; i++) {
+async function until(f, attempts = 200) {
+  for (let i = 0; i < attempts; i++) {
     const value = await f();
     if (value) return value;
     await sleep(150);
@@ -73,7 +73,7 @@ async function start(withLegacy = true) {
   await until(async () => {
     assert.equal(gateway.exitCode, null);
     return api("provisioning").catch(() => false);
-  });
+  }, 1200); // Debug Wasmtime JITs each restored instance before listening.
 }
 
 async function stop() {
@@ -150,13 +150,30 @@ async function connect(id, key, revoked = false, metrics) {
   return { read, send, report, socket };
 }
 
-async function enroll(page, name, profile = "daikin-remote sf32") {
+async function claim(fields) {
+  const socket = net.connect(14636, host);
+  sockets.add(socket);
+  const lines = readline.createInterface({ input: socket })[Symbol.asyncIterator]();
+  assert.match((await lines.next()).value, /^[0-9a-f]{32}$/);
+  socket.write("PC2 " + fields + " via test-box gateway.example 24626\n");
+  return lines;
+}
+
+async function enroll(page, name, profile = "daikin-remote sf32", tcp = false) {
   const id = random();
   const dh = createECDH("prime256v1");
-  const packet = "PD2 " + id + " " + profile + " 2 " + dh.generateKeys("hex").slice(2);
-  const announce = () => udp.send(packet, 14638, host);
-  announce();
-  await until(async () => (await api("provisioning")).discovered.some((d) => d.id === id));
+  const fields = id + " " + profile + " 2 " + dh.generateKeys("hex").slice(2);
+  const announce = () => udp.send("PD2 " + fields, 14638, host);
+  const stream = tcp ? await claim(fields) : null;
+  if (!tcp) announce();
+  const pending = await until(async () => (await api("provisioning")).discovered.find((d) => d.id === id));
+  assert.equal(pending.source, tcp ? "tcp" : "lan");
+  if (tcp) {
+    assert.equal(pending.hostname, "test-box");
+    const duplicate = await claim(fields);
+    assert((await duplicate.next()).done, "Duplicate claim should be closed");
+    assert(!(await devices()).some((d) => d.plugin.endsWith("@" + id)));
+  }
   await page.goto(base.split("/api/")[0] + "/#/");
   await page.getByText(id.slice(0, 8), { exact: true }).waitFor();
   assert.equal(await page.locator("main h1").count(), 1, "stale device page after removal");
@@ -173,6 +190,10 @@ async function enroll(page, name, profile = "daikin-remote sf32") {
     );
     assert.deepEqual(overflow, []);
   }
+  if (tcp) {
+    assert.match(await form.innerText(), /Remote TCP/);
+    assert.equal(await form.getByLabel("Device name").inputValue(), "test-box");
+  }
   await form.getByLabel("Device name").fill(name);
   const response = page.waitForResponse(
     (r) => r.url() === base + "provisioning" && r.request().method() === "POST",
@@ -181,11 +202,20 @@ async function enroll(page, name, profile = "daikin-remote sf32") {
   assert.equal((await response).status(), 200);
   await page.getByText("Adopting…", {exact:true}).first().waitFor();
   const listing = JSON.stringify(await api("provisioning"));
-  const reply = once(udp, "message", { signal: AbortSignal.timeout(3000) });
-  announce();
-  const data = (await reply)[0].toString();
+  let data;
+  if (tcp) {
+    data = (await stream.next()).value;
+    // Simulate a dropped offer. The original identity retrieves the same packet.
+    const retry = await claim(fields);
+    assert.equal((await retry.next()).value, data);
+  } else {
+    const reply = once(udp, "message", { signal: AbortSignal.timeout(3000) });
+    announce();
+    data = (await reply)[0].toString();
+  }
   const payload = data.slice(0, -65);
-  assert.equal(payload.slice(0, -129), "PG2 " + id + " " + profile + " 2 127.0.0.1 14636");
+  const address = tcp ? "gateway.example 24626" : "127.0.0.1 14636";
+  assert.equal(payload.slice(0, -129), "PG2 " + id + " " + profile + " 2 " + address);
   const shared = dh.computeSecret(Buffer.from("04" + payload.slice(-128), "hex"));
   const key = Buffer.from(hkdfSync("sha256", shared, id, payload, 32)).toString("hex");
   assert.equal(data.slice(-65), " " + mac(key, payload));
@@ -286,6 +316,10 @@ async function test() {
   assert(!(await devices()).some((d) => d.id === 1));
   await connect(next.id, next.key);
   console.log("Legacy revocation survives the environment key, new remote unaffected");
+  const tcp = await enroll(page, "Tunnel", "host macos", true);
+  await connect(tcp.id, tcp.key, false, metrics);
+  await until(async () => (await devices()).find((d) => d.name === "Tunnel" && d.availability === "available"));
+  console.log("TCP claim, duplicate rejection, same-socket offer, retry and P1 telemetry passed");
   assert.deepEqual(errors, []);
   console.log("Re-adopted with fresh identity and session key. Chrome captures in", dir);
 }

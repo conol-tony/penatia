@@ -12,6 +12,10 @@ plutil -create xml1 "$plist.new"
 plutil -insert Label -string "$label" "$plist.new"
 plutil -insert ProgramArguments -array "$plist.new"
 plutil -insert ProgramArguments.0 -string "$bin" "$plist.new"
+if [ -n "${PENATIA_GATEWAY:-}" ]; then
+    plutil -insert EnvironmentVariables -dictionary "$plist.new"
+    plutil -insert EnvironmentVariables.PENATIA_GATEWAY -string "$PENATIA_GATEWAY" "$plist.new"
+fi
 plutil -insert KeepAlive -bool true "$plist.new"
 plutil -insert RunAtLoad -bool true "$plist.new"
 plutil -insert ThrottleInterval -integer 10 "$plist.new"

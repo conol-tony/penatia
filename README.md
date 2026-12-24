@@ -87,6 +87,12 @@ to monitor run `cargo build --release --locked -p penatia-agent`, then
 devices**, enter a name and click **Adopt** on a trusted LAN. No setup code or
 owner token is needed on the computer.
 
+For a remote gateway, use `target/release/penatia-agent --gateway penatia.example.com:14626`
+or set `PENATIA_GATEWAY=penatia.example.com:14626`. This skips broadcast
+discovery and uses outbound TCP only. Look for **Remote TCP** and click
+**Adopt** after checking the ID. Use a trusted VPN or encrypted tunnel.
+Claims and telemetry are visible on the wire.
+
 The tile shows CPU, memory, free disk space and coding agent processes.
 Open it for six-second readings and history including load averages, swap,
 root volume capacity, network and disk rates, and counts by agent kind.

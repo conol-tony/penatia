@@ -147,7 +147,11 @@ async function run(browser) {
   await page.locator("#token").fill(owner || "fixture");
   await page.getByRole("button", { name: "Connect to gateway" }).click();
   await page.locator(".tile").first().waitFor();
-  const open = (name) => page.locator("nav a").filter({ hasText: name }).first().click();
+  const open = async (name) => {
+    await page.locator("nav a").filter({ hasText: name }).first().click();
+    // The old device can still have matching trends until hashchange renders.
+    await page.locator("main h1").filter({ hasText: name }).waitFor();
+  };
   console.log(await page.locator("main").innerText());
   await capture("overview", desktop);
   await capture("overview-phone", phone);
@@ -168,7 +172,9 @@ async function run(browser) {
     await capture("dashboard-24h", desktop);
     await page.getByRole("button", { name: "1 hour" }).click();
   }
+  if (owner) await open("Overview");
   const tile = page.locator(".tile").filter({ hasText: computer.name });
+  await tile.waitFor();
   assert.deepEqual(await tile.locator("dd").allTextContents(), ["37.2%", "54.3%", "842\u00a0GB", "5"]);
   await open(computer.name);
   await page.locator(".trend .line").first().waitFor();

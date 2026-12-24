@@ -11,7 +11,8 @@
 For [computers](host-monitoring.md), run the agent and match the ID in
 its log. Use the same Adopt button and removal flow below. In both PD2
 and PG2 replace `daikin-remote sf32` with `host macos` or `host linux`.
-The relay must recognize the profile too.
+The relay must recognize the profile too for LAN discovery. Remote TCP
+claims use the session listener directly.
 
 ## Owner flow
 
@@ -84,6 +85,48 @@ port, point and tag before writing host, port, K and ID to `/gateway.cfg`.
 The name is controller metadata. The board connects over TCP with
 `hello <id>`. No private or session key crosses the network.
 
+## Remote TCP claims
+
+An unpaired host configured with `--gateway HOST:PORT` or `PENATIA_GATEWAY`
+opens an outbound TCP connection to the session listener. It reads the
+normal P1 challenge and responds **instead of the device nonce** with one
+LF-terminated ASCII line. The host model selects the fixed capability set.
+The following example shows the fields for a Linux computer.
+
+    PC2 <id> host linux 2 <device-public> via <hostname> <host> <port>
+
+The ID and point use the PD2 encoding. The hostname is a display hint.
+The target host and port are the address the agent dialed. This accommodates
+a VPN name or forwarded port the server does not know. The server never
+dials that address. Only host profiles are accepted on this path.
+
+An unauthenticated claim can create **only** a pending candidate. The
+listener releases its handshake worker and the provisioning actor holds
+the socket until approval, disconnect, or expiry after 150 seconds.
+At most 32 of 64 pending slots can be TCP claims. The actor accepts at
+most six attempts per source IP per ten-second window and bounds its
+source table to 128 entries. A shared NAT may share a limit. Duplicate
+claims cannot extend or replace a pending TCP entry. Rejected sockets
+close. The agent retries with the same ID and ephemeral key and backs off
+from one second to one minute. A process restart before adoption creates
+a fresh identity.
+
+Only an authorized owner can approve the entry using the normal Adopt
+button. Approval saves the pairing, then sends the same PG2 offer as LAN
+adoption with LF on the **original TCP connection**. The requested host
+and port are part of the authenticated offer. The agent rejects redirects,
+saves the credential and reconnects using P1. A repeated claim after lost
+delivery can retrieve the original offer for the same ID. It cannot change
+the pairing. The original private key is required to derive the credential.
+
+The claim, hostname, public keys, target address and subsequent telemetry
+are visible to network observers. The per-device key is derived locally
+and never transmitted. Neither an ID nor a claimed hostname authenticates
+a person or machine. Verify the short ID with the operator. Active peers
+can impersonate a controller during initial adoption. Restrict access to
+the listener with a trusted network, VPN or authenticated encrypted tunnel.
+Keep the dashboard and API private. No UDP forwarding is needed.
+
 ## Registry and API
 
 An announcement only enters a bounded cache (64 candidates, 150 seconds).
@@ -92,7 +135,7 @@ entries. `POST /api/v1/provisioning` accepts the full `id`, `kind` and
 optional `name`. Penatia matches the announced kind, model and version
 against its installed templates. It stores the name, unique plugin
 instance, enrollment, credential and delivery packet in PostgreSQL.
-The next announcement receives that packet. Retries survive packet loss
+For LAN discovery, the next announcement receives that packet. Retries survive packet loss
 and gateway restart. If the board reboots before delivery, remove the
 pending entry and adopt the new ID.
 

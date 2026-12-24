@@ -18,6 +18,10 @@ Bonjour, port forwarding or serial bridge is needed.
 
 ## Wire format, version 1
 
+An unpaired computer may answer the initial gateway nonce with a
+[PC2 claim](device-provisioning.md#remote-tcp-claims) on this port. That
+connection carries only adoption, and a new connection runs P1 afterward.
+
 All records are LF-terminated ASCII. Gateway and device each send a fresh
 16-byte random nonce as 32 lowercase hex characters, gateway first. All
 subsequent lines are lowercase hex HMAC-SHA256, space and payload. The MAC
