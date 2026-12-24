@@ -247,7 +247,7 @@ async function test() {
   await page.goto(base.split("/api/")[0]);
   await page.locator("#token").fill(token);
   await page.getByRole("button", { name: "Connect to gateway" }).click();
-  await page.getByText("Discovered devices").waitFor();
+  await page.locator("summary").filter({ hasText: "Add device" }).waitFor();
   const computer = await enroll(page, "Build server", "host linux");
   const first = await enroll(page, "Study");
   await stop();
@@ -289,6 +289,7 @@ async function test() {
   console.log("Legacy device 1, restored pairing, telemetry, command and acknowledgement:", command);
   await page.reload();
   await page.locator("nav a").filter({ hasText: "Study" }).click();
+  await page.getByText("Device settings", { exact: true }).click();
   await page.getByRole("button", { name: "Remove device" }).click();
   await page.screenshot({ path: dir + "/remove.png", fullPage: true });
   await page.getByRole("button", { name: "Confirm removal" }).click();

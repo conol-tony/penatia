@@ -524,7 +524,7 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
             <div data-cap={power.id}>
               <dt>AC{power.fidelity === "assumed" ? " · assumed" : ""}</dt>
               <dd>{power.value === true ? "On" : power.value === false ? "Off" : "Unknown"}</dd>
-              <span className="cell-line">{power.fidelity === "assumed" ? "From the last command sent" : "Reported by the unit"}</span>
+              <span className="cell-line">{power.fidelity === "assumed" ? "As last sent" : "Reported by the unit"}</span>
             </div>
           )}
         </dl>
