@@ -1,6 +1,6 @@
 import type { ReactNode } from "react";
 import type { Endpoint, Point, Telemetry } from "./api";
-import { ClimateChart } from "./ClimateChart";
+import { ClimateChart, type ClimatePointSet } from "./ClimateChart";
 import { ago, fixed } from "./format";
 import { CAP, asNumber, findCapability } from "./model";
 import type { Cursor } from "./TimeChart";
@@ -109,20 +109,26 @@ export function ClimateNow({ sensor, telemetry, range, now, live }: {
 
 /** How the room got here: the history for the toolbar's range. */
 export function ClimateHistory({
+  sensor,
   telemetry,
   telemetryFailed,
   range,
   live,
   cursor,
   onCursor,
+  lockedAt,
 }: {
+  sensor: Endpoint;
   telemetry: Telemetry | undefined;
   telemetryFailed: boolean;
   range: Range;
   live: boolean;
   cursor: Cursor | null;
   onCursor: (cursor: Cursor | null) => void;
+  lockedAt?: ClimatePointSet | null;
 }) {
+  const nowTemp = asNumber(findCapability(sensor, CAP.temperature)?.value);
+  const nowHum = asNumber(findCapability(sensor, CAP.humidity)?.value);
   return (
     <section
       className={`panel climate${!live ? " stale" : ""}${telemetryFailed && telemetry ? " paused-history" : ""}`}
@@ -140,8 +146,11 @@ export function ClimateHistory({
         rangeName={range.name}
         rangeKey={range.key}
         live={live && !telemetryFailed}
+        nowTemp={nowTemp}
+        nowHum={nowHum}
         cursor={cursor}
         onCursor={onCursor}
+        lockedAt={lockedAt}
         historyStart={historyStart(telemetry)}
       />
       {telemetry === undefined && telemetryFailed && (

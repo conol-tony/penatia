@@ -49,56 +49,82 @@ interface Props {
   failed: boolean;
   /** When the history last loaded, for "History paused". */
   loadedAt: number | undefined;
-  /** What the shared cursor reads, if anything is inspected. */
+  /** Compact single-row desktop readout when inspecting. */
   inspect?: ReactNode;
+  /** Phone in-flow inspection card body (time, values, extrema, count) so no floating tooltip is needed. */
+  inspectPanel?: ReactNode;
   /** True when the cursor is pinned (tap/click/keyboard) rather than transient hover. */
   pinned?: boolean;
   onLive?: () => void;
 }
 
-/** One time range, its coverage and the inspected moment, in the same place on every device page. */
+/**
+ * One time range, its coverage, pause status and the inspected moment, in the
+ * same place on every device page. Keeps height steady while hovering and
+ * always surfaces paused-history warnings even while pinned.
+ */
 export function Toolbar(props: Props) {
   const { history, range } = props;
   const intervals = history ? Math.round((history.to - history.from) / history.bucket_ms) : 0;
   const start = historyStart(history);
   const late = history && start !== null && start > history.from + history.bucket_ms * 2;
   const shorter = late ? RANGES.find((r) => r.ms < range.ms && r.ms >= history!.to - start!) : undefined;
+  const pauseText =
+    props.failed && history
+      ? `History paused · updated ${props.loadedAt ? timeWithSeconds(props.loadedAt) : "earlier"} · retrying`
+      : props.failed
+        ? "History unavailable · retrying"
+        : null;
+
   return (
-    <div className="toolbar">
-      <div className="toolbar-info" aria-live="polite">
-        {props.inspect ? (
-          <>
-            {props.inspect}
-            {props.pinned && props.onLive && (
-              <button type="button" className="link" onClick={props.onLive}>
-                Back to live
-              </button>
-            )}
-          </>
-        ) : props.failed && history ? (
-          <span className="paused">
-            History paused · updated {props.loadedAt ? timeWithSeconds(props.loadedAt) : "earlier"} · retrying
-          </span>
-        ) : props.failed ? (
-          <span className="paused">History unavailable · retrying</span>
-        ) : history ? (
-          <span className="quiet figures">
-            {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
-            {late && ` · history starts ${time(start!)}`}
-            {shorter && (
-              <>
-                {" · "}
-                <button type="button" className="link" onClick={() => props.onRange(shorter)}>
-                  Show {shorter.label}
-                </button>
-              </>
-            )}
-          </span>
-        ) : (
-          <span className="quiet">Loading history…</span>
-        )}
+    <div className="toolbar-wrap">
+      <div className="toolbar">
+        <div className="toolbar-info" aria-live="polite">
+          {props.inspect ? (
+            <div className="toolbar-inspect-desktop">{props.inspect}</div>
+          ) : pauseText ? (
+            <span className="paused figures">{pauseText}</span>
+          ) : history ? (
+            <span className="quiet figures toolbar-coverage">
+              {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
+              {late && ` · history starts ${time(start!)}`}
+              {shorter && (
+                <>
+                  {" · "}
+                  <button type="button" className="link toolbar-action" onClick={() => props.onRange(shorter)}>
+                    Show {shorter.label}
+                  </button>
+                </>
+              )}
+            </span>
+          ) : (
+            <span className="quiet">Loading history…</span>
+          )}
+        </div>
+        <div className="toolbar-controls">
+          {props.pinned && props.onLive && (
+            <button type="button" className="button button-quiet toolbar-live desktop-live" onClick={props.onLive}>
+              Back to live
+            </button>
+          )}
+          <RangeTabs range={range} onRange={props.onRange} />
+        </div>
       </div>
-      <RangeTabs range={range} onRange={props.onRange} />
+      {pauseText && props.inspect && (
+        <p className="paused small figures toolbar-paused" role="status">
+          {pauseText}
+        </p>
+      )}
+      {props.inspectPanel && (
+        <div className="inspect-panel" role="status" aria-live="polite">
+          <div className="inspect-panel-body">{props.inspectPanel}</div>
+          {props.pinned && props.onLive && (
+            <button type="button" className="button button-quiet toolbar-live" onClick={props.onLive}>
+              Back to live
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

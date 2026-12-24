@@ -1,23 +1,26 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { Capability, Device, Point, Telemetry } from "./api";
 import { nearest, zeroAxis } from "./chart";
 import { ago, bytes, byteTicks, percent, time, timeWithSeconds } from "./format";
 import {
   HOST,
+  type HostHealth,
   LEVEL_WORD,
   type Level,
   type Signal,
   THRESHOLDS,
   agentKinds,
+  agentTone,
   cores,
-  deviceSignals,
+  cpuCoverageLabel,
   diskUsedPercent,
   hostCapabilities,
+  isMacOs,
   offenders,
   reading,
-  recentMean,
   signal,
   swapPercent,
+  verdictHeadline,
   worst,
 } from "./host";
 import { display, label } from "./model";
@@ -36,7 +39,7 @@ export function Mark({ level, quiet }: { level: Level | undefined; quiet?: boole
   );
 }
 
-/** "Under pressure: Disk 96% full · Swap 81% in use", worst first. */
+/** "Under pressure: ● Disk 96% full (Critical) · ▲ RAM 84% used (High)", worst first. */
 export function Verdict({ list, compact }: { list: Signal[]; compact?: boolean }) {
   const bad = offenders(list);
   if (!bad.length) return null;
@@ -44,14 +47,14 @@ export function Verdict({ list, compact }: { list: Signal[]; compact?: boolean }
   return (
     <div className={`verdict verdict-${level}${compact ? " verdict-compact" : ""}`} role="status">
       <span className="verdict-head">
-        <span aria-hidden="true">{level === "crit" ? "●" : "▲"}</span> {level === "crit" ? "Under pressure" : "Running high"}
+        <span aria-hidden="true">{level === "crit" ? "●" : "▲"}</span> {verdictHeadline(bad)}
       </span>
       <span className="verdict-items">
         {bad.map((s, i) => (
           <span key={s.key} className={`verdict-item level-${s.level}`}>
             {i > 0 && <span className="sep"> · </span>}
-            {s.phrase}
-            <span className="visually-hidden"> ({LEVEL_WORD[s.level]})</span>
+            <span aria-hidden="true">{s.level === "crit" ? "●" : "▲"}</span> {s.phrase}{" "}
+            <span className="verdict-level">({LEVEL_WORD[s.level]})</span>
           </span>
         ))}
       </span>
@@ -117,9 +120,11 @@ function peak(...lists: Point[][]): number {
 function Tile(props: {
   id: string;
   title: string;
-  /** The tile's worst signal: border and mark. */
-  level?: Level;
-  /** The headline value's own signal, which can be milder than the tile's. */
+  /** Border severity (highest in this group). */
+  borderLevel?: Level;
+  /** Badge bound directly to the headline metric itself. */
+  headLevel?: Level;
+  /** Colour of the headline value (same metric as headLevel). */
   valueLevel?: Level;
   value: ReactNode;
   unit?: string;
@@ -128,10 +133,14 @@ function Tile(props: {
   onOpen: () => void;
 }) {
   return (
-    <button type="button" className={`summary-tile level-${props.level ?? "ok"}`} onClick={props.onOpen} aria-describedby={undefined}>
+    <button
+      type="button"
+      className={`summary-tile level-${props.borderLevel ?? props.headLevel ?? "ok"}`}
+      onClick={props.onOpen}
+    >
       <span className="summary-head">
         <span className="summary-title">{props.title}</span>
-        <Mark level={props.level} />
+        <Mark level={props.headLevel} />
       </span>
       <span className={`summary-value figures level-${props.valueLevel ?? "ok"}`}>
         {props.value}
@@ -152,23 +161,21 @@ function Tile(props: {
   );
 }
 
-const TONES = ["s1", "s2", "s3", "s4", "s5"];
-
-/** Kinds by size, largest at the bottom of the stack; after five, the rest are "Other". */
+/** Persistent colours by agent kind; after five active kinds, the rest fold into "Other". */
 function agentStack(kinds: Capability[], history: Telemetry | undefined) {
   const ranked = kinds
-    .map((c) => ({ c, points: points(history, c.id), now: typeof c.value === "number" ? c.value : 0 }))
+    .map((c) => ({ c, points: points(history, c.id), now: typeof c.value === "number" ? c.value : 0, tone: agentTone(c.id) }))
     .map((k) => ({ ...k, peak: peak(k.points) }))
-    .sort((a, b) => b.now - a.now || b.peak - a.peak);
+    .sort((a, b) => b.now - a.now || b.peak - a.peak || label(a.c).localeCompare(label(b.c)));
   const active = ranked.filter((k) => k.peak > 0 || k.now > 0);
   const idle = ranked.filter((k) => !(k.peak > 0 || k.now > 0));
   const shown = active.slice(0, 5);
   const rest = active.slice(5);
-  const series: ChartSeries[] = shown.map((k, i) => ({
+  const series: ChartSeries[] = shown.map((k) => ({
     key: k.c.id,
     label: label(k.c),
     points: k.points,
-    tone: TONES[i]!,
+    tone: k.tone,
     format: count,
     now: String(k.now),
   }));
@@ -188,34 +195,78 @@ function agentStack(kinds: Capability[], history: Telemetry | undefined) {
       now: String(rest.reduce((n, k) => n + k.now, 0)),
     });
   }
-  return { ranked: active, idle, series };
+  return { ranked: active, idle, series, shownIds: new Set(shown.map((k) => k.c.id)) };
+}
+
+interface PinnedSnapshot {
+  t: number;
+  bucketMs: number;
+  points: Record<string, Point | null>;
 }
 
 interface Props {
   device: Device;
   history: Telemetry | undefined;
+  /** Dedicated 1-hour telemetry for summary sparklines, independent of the selected chart range. */
+  tileHistory: Telemetry | undefined;
   historyFailed: boolean;
   historyAt: number | undefined;
   range: Range;
   onRange: (range: Range) => void;
   /** The device and gateway are both online: values are current. */
   live: boolean;
-  /** Pre-computed hysteresis-stabilized signals (with 5-min CPU mean). */
-  signalList?: Signal[];
+  /** Shared range-independent evaluated health (includes 300 s CPU window & hysteresis). */
+  health: HostHealth;
 }
 
-export function HostView({ device, history, historyFailed, historyAt, range, onRange, live, signalList }: Props) {
+export function HostView({ device, history, tileHistory, historyFailed, historyAt, range, onRange, live, health }: Props) {
   const [cursor, setCursor] = useState<Cursor | null>(null);
-  useEffect(() => setCursor(null), [range.key]);
+  const [locked, setLocked] = useState<PinnedSnapshot | null>(null);
+
+  useEffect(() => {
+    setCursor(null);
+    setLocked(null);
+  }, [range.key]);
+
   const caps = hostCapabilities(device);
   const get = (id: string) => reading(caps, id);
-  const p = (id: string) => points(history, id);
+  const p = useCallback((id: string) => points(history, id), [history]);
+  const kinds = agentKinds(caps);
+
+  const handleCursor = useCallback(
+    (next: Cursor | null) => {
+      setCursor(next);
+      if (!next || !next.pinned || next.empty || !history) {
+        setLocked(null);
+        return;
+      }
+      const reach = history.bucket_ms * 0.75;
+      const snap: Record<string, Point | null> = {};
+      const ids = [
+        HOST.cpu,
+        HOST.load1,
+        HOST.load5,
+        HOST.load15,
+        HOST.memoryUsed,
+        HOST.swapUsed,
+        HOST.rx,
+        HOST.tx,
+        HOST.read,
+        HOST.write,
+        HOST.diskFree,
+        HOST.agents,
+        ...kinds.map((k) => k.id),
+      ];
+      for (const id of ids) snap[id] = nearest(points(history, id), next.t, reach);
+      setLocked({ t: next.t, bucketMs: next.bucketMs ?? history.bucket_ms, points: snap });
+    },
+    [history, kinds],
+  );
+
   const n = cores(caps);
-  const recent = history && Date.now() - history.to < 120_000 ? recentMean(p(HOST.cpu), 5 * 60_000) : null;
-  const list = signalList ?? deviceSignals(device.id, caps, recent);
+  const list = health.signals;
   const status = (key: Signal["key"]) => (live ? signal(list, key)?.level : undefined);
   const scroll = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
-  const kinds = agentKinds(caps);
   const agents = caps.get(HOST.agents);
   const agentLabel = agents ? label(agents) : "Agent CLIs";
   const stack = agentStack(kinds, history);
@@ -234,14 +285,23 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
   const direction = l1 !== null && l15 !== null && l15 > 0 ? (l1 / l15 > 1.1 ? "rising" : l1 / l15 < 0.9 ? "falling" : "steady") : null;
   const worse = (a?: Level, b?: Level): Level | undefined => (a === "crit" || b === "crit" ? "crit" : a === "warn" || b === "warn" ? "warn" : a ?? b);
   const hour = history ? windowOf(history) : null;
-  // Summary tiles always show the last hour, whatever the charts' range.
-  const lastHour = history ? { ...windowOf(history), from: Math.max(history.from, history.to - 3_600_000) } : null;
-  const recentPoints = (id: string) => (lastHour ? p(id).filter((pt) => pt.t >= lastHour.from) : []);
+  const tileWin = tileHistory ? windowOf(tileHistory) : null;
+  const tilePoints = (id: string) => points(tileHistory, id);
   const start = historyStart(history);
+  const cpuNote = live ? cpuCoverageLabel(health.cpu) : null;
+
+  // Positive current counts only for summary (matches Overview tile consistently).
+  const runningKinds = kinds
+    .filter((c) => typeof c.value === "number" && c.value > 0)
+    .sort((a, b) => (b.value as number) - (a.value as number) || label(a).localeCompare(label(b)));
+  const topKinds = runningKinds.slice(0, 2).map((k) => `${label(k)} ${k.value}`);
+  const more = runningKinds.length - 2;
+
+  const lockedOf = (id: string): Point | null | undefined => (cursor?.pinned && locked ? locked.points[id] : undefined);
 
   const charts: ReactNode[] = [];
   if (history && hour) {
-    const common = { window: hour, cursor, onCursor: setCursor, historyStart: start };
+    const common = { window: hour, cursor, onCursor: handleCursor, historyStart: start, live };
     charts.push(
       <section className="panel chart-panel" id="chart-cpu" key="cpu">
         <header className="panel-head">
@@ -249,7 +309,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             <h2>CPU and load</h2>
             <p className="quiet">
               CPU busy across all cores. Load counts runnable work and has no unit
-              {n ? `; the line marks ${n} logical CPUs.` : "; this agent does not report its CPU count yet."}
+              {n ? `; the dashed line marks ${n} logical CPUs.` : "; this agent does not report its CPU count yet."}
             </p>
           </div>
         </header>
@@ -257,7 +317,19 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
           {...common}
           id="cpu"
           name={`CPU busy, ${range.name}`}
-          series={[{ key: "cpu", label: "CPU busy", points: p(HOST.cpu), tone: "s1", form: "area", band: true, format: pct1, now: cpu === null ? undefined : pct1(cpu) }]}
+          series={[
+            {
+              key: "cpu",
+              label: "CPU busy",
+              points: p(HOST.cpu),
+              tone: "s1",
+              form: "area",
+              band: true,
+              format: pct1,
+              now: cpu === null ? "–" : pct1(cpu),
+              lockedPoint: lockedOf(HOST.cpu),
+            },
+          ]}
           axis={PERCENT_AXIS}
           height={150}
           summary={<Summary list={p(HOST.cpu)} format={pct} />}
@@ -267,9 +339,39 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
           id="load"
           name={`Load average, ${range.name}`}
           series={[
-            { key: "l1", label: "1 min", points: p(HOST.load1), tone: "s2", weight: 1, format: load },
-            { key: "l5", label: "5 min", points: p(HOST.load5), tone: "s2", weight: 2, format: load },
-            { key: "l15", label: "15 min", points: p(HOST.load15), tone: "s2", weight: 3, dashed: true, format: load },
+            {
+              key: "l1",
+              label: "1 min",
+              points: p(HOST.load1),
+              tone: "s2",
+              weight: 2,
+              pattern: "long-dash",
+              format: load,
+              now: l1 === null ? "–" : load(l1),
+              lockedPoint: lockedOf(HOST.load1),
+            },
+            {
+              key: "l5",
+              label: "5 min",
+              points: p(HOST.load5),
+              tone: "s2",
+              weight: 1,
+              pattern: "solid",
+              format: load,
+              now: l5 === null ? "–" : load(l5),
+              lockedPoint: lockedOf(HOST.load5),
+            },
+            {
+              key: "l15",
+              label: "15 min",
+              points: p(HOST.load15),
+              tone: "s2",
+              weight: 2,
+              pattern: "dot",
+              format: load,
+              now: l15 === null ? "–" : load(l15),
+              lockedPoint: lockedOf(HOST.load15),
+            },
           ]}
           axis={(() => {
             const a = zeroAxis(Math.max(peak(p(HOST.load1), p(HOST.load5), p(HOST.load15)), n ? n * 1.5 : 1));
@@ -293,7 +395,19 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             {...common}
             id="memory"
             name={`Memory used, ${range.name}`}
-            series={[{ key: "mem", label: "Memory used", points: p(HOST.memoryUsed), tone: "s3", form: "area", band: true, format: gib }]}
+            series={[
+              {
+                key: "mem",
+                label: "RAM used",
+                points: p(HOST.memoryUsed),
+                tone: "s3",
+                form: "area",
+                band: true,
+                format: gib,
+                now: memUsed === null ? "–" : gib(memUsed),
+                lockedPoint: lockedOf(HOST.memoryUsed),
+              },
+            ]}
             axis={byteAxis(Math.max(memTotal ?? 0, peak(p(HOST.memoryUsed))), "B", true)}
             rules={memTotal ? [{ value: memTotal, label: `${gib(memTotal)} installed` }] : undefined}
             height={150}
@@ -303,7 +417,18 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             {...common}
             id="swap"
             name={`Swap in use, ${range.name}`}
-            series={[{ key: "swap", label: "Swap in use", points: p(HOST.swapUsed), tone: "s4", form: "area", format: gib }]}
+            series={[
+              {
+                key: "swap",
+                label: "Swap in use",
+                points: p(HOST.swapUsed),
+                tone: "s4",
+                form: "area",
+                format: gib,
+                now: swapUsed === null ? "–" : gib(swapUsed),
+                lockedPoint: lockedOf(HOST.swapUsed),
+              },
+            ]}
             axis={byteAxis(Math.max(swapTotal ?? 0, peak(p(HOST.swapUsed))), "B", true)}
             rules={swapTotal ? [{ value: swapTotal, label: `${gib(swapTotal)} swap` }] : undefined}
             height={110}
@@ -325,8 +450,27 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             id="network"
             name={`Network throughput, ${range.name}`}
             series={[
-              { key: "rx", label: "Receive", points: p(HOST.rx), tone: "s1", format: rate, band: true },
-              { key: "tx", label: "Send", points: p(HOST.tx), tone: "s5", format: rate },
+              {
+                key: "rx",
+                label: "Receive",
+                points: p(HOST.rx),
+                tone: "s1",
+                format: rate,
+                band: true,
+                now: rx === null ? "–" : rate(rx),
+                lockedPoint: lockedOf(HOST.rx),
+              },
+              {
+                key: "tx",
+                label: "Send",
+                points: p(HOST.tx),
+                tone: "s5",
+                pattern: "long-dash",
+                format: rate,
+                band: true,
+                now: tx === null ? "–" : rate(tx),
+                lockedPoint: lockedOf(HOST.tx),
+              },
             ]}
             axis={byteAxis(peak(p(HOST.rx), p(HOST.tx)), "B/s")}
             height={170}
@@ -351,8 +495,27 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             id="io"
             name={`Disk throughput, ${range.name}`}
             series={[
-              { key: "read", label: "Read", points: p(HOST.read), tone: "s3", format: rate, band: true },
-              { key: "write", label: "Write", points: p(HOST.write), tone: "s4", format: rate },
+              {
+                key: "read",
+                label: "Read",
+                points: p(HOST.read),
+                tone: "s3",
+                format: rate,
+                band: true,
+                now: rd === null ? "–" : rate(rd),
+                lockedPoint: lockedOf(HOST.read),
+              },
+              {
+                key: "write",
+                label: "Write",
+                points: p(HOST.write),
+                tone: "s4",
+                pattern: "long-dash",
+                format: rate,
+                band: true,
+                now: wr === null ? "–" : rate(wr),
+                lockedPoint: lockedOf(HOST.write),
+              },
             ]}
             axis={byteAxis(peak(p(HOST.read), p(HOST.write)), "B/s")}
             height={170}
@@ -362,8 +525,12 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
     }
     if (agents || kinds.length) {
       const top = Math.max(1, ...stack.ranked.map((k) => Math.max(k.now, k.peak)));
+      const lockedStackSeries = stack.series.map((s) => ({
+        ...s,
+        lockedPoint: s.key === "other" ? undefined : lockedOf(s.key),
+      }));
       charts.push(
-        <section className="panel chart-panel chart-agents" id="chart-agents" key="agents">
+        <section className="panel chart-panel chart-panel-wide chart-agents" id="chart-agents" key="agents">
           <header className="panel-head">
             <div>
               <h2>{agentLabel}</h2>
@@ -377,27 +544,37 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
               {...common}
               id="agents"
               name={`${agentLabel} by kind, ${range.name}`}
-              series={stack.series}
+              series={lockedStackSeries}
               stacked
               legend={false}
               axis={countAxis(peak(p(HOST.agents)) || stack.series.reduce((s, k) => s + peak(k.points), 0))}
               height={170}
-              summary={<>Interval averages, stacked by kind. <Summary list={p(HOST.agents)} format={count} /></>}
+              summary={
+                <>
+                  Interval averages, stacked by kind. <Summary list={p(HOST.agents)} format={count} />
+                </>
+              }
             />
             <ol className="ranked">
-              {stack.ranked.map((k, i) => {
-                const at = cursor ? nearest(k.points, cursor.t, (history.bucket_ms * 3) / 4) : null;
+              {stack.ranked.map((k) => {
+                const at = cursor
+                  ? cursor.empty
+                    ? null
+                    : cursor.pinned && locked
+                      ? locked.points[k.c.id] ?? null
+                      : nearest(k.points, cursor.t, (history.bucket_ms * 3) / 4)
+                  : null;
                 const numericValue = cursor ? (at ? at.v : 0) : k.now;
                 const value = cursor ? (at ? count(at.v) : "–") : String(k.now);
                 return (
                   <li key={k.c.id}>
-                    <span className={`swatch tone-${i < 5 ? TONES[i] : "other"}`} />
+                    <span className={`swatch tone-${stack.shownIds.has(k.c.id) ? k.tone : "other"}`} />
                     <span className="ranked-name">{label(k.c)}</span>
                     <b className="figures">{value}</b>
                     <span className="ranked-bar" aria-hidden="true">
                       <span style={{ width: `${Math.min(100, (numericValue / top) * 100)}%` }} />
                     </span>
-                    <span className="quiet small figures">peak {count(k.peak)}</span>
+                    <span className="quiet small figures ranked-peak">peak {count(k.peak)}</span>
                   </li>
                 );
               })}
@@ -419,11 +596,15 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
         </>
       ) : undefined;
       charts.push(
-        <section className="panel chart-panel" id="chart-disk" key="disk">
+        <section className="panel chart-panel chart-panel-wide" id="chart-disk" key="disk">
           <header className="panel-head">
             <div>
               <h2>Disk space · /</h2>
-              <p className="quiet">On APFS, free space is shared across volumes, and used includes reserved space.</p>
+              <p className="quiet">
+                {isMacOs(caps)
+                  ? "On APFS, free space is shared across volumes, and used includes reserved space."
+                  : "Space available to unprivileged users on /. Filesystem reserved blocks are excluded from available space."}
+              </p>
             </div>
           </header>
           {free !== null && total ? (
@@ -445,7 +626,18 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             {...common}
             id="disk"
             name={`Disk space available, ${range.name}`}
-            series={[{ key: "free", label: "Available", points: freePoints, tone: "s3", form: "area", format: (v) => bytes(v) }]}
+            series={[
+              {
+                key: "free",
+                label: "Available",
+                points: freePoints,
+                tone: "s3",
+                form: "area",
+                format: (v) => bytes(v),
+                now: free === null ? "–" : bytes(free),
+                lockedPoint: lockedOf(HOST.diskFree),
+              },
+            ]}
             axis={diskAxis}
             height={120}
             summary={diskSummary}
@@ -455,40 +647,123 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
     }
   }
 
-  const inspect =
+  // Build both desktop single-row inspect readout and phone in-flow inspect panel from the same locked/hovered bucket.
+  const inspectData =
     cursor && history
       ? (() => {
+          const bucketMs = cursor.pinned && locked ? locked.bucketMs : (cursor.bucketMs ?? history.bucket_ms);
+          const half = bucketMs / 2;
+          const fmt = bucketMs < 60_000 ? timeWithSeconds : time;
+          if (cursor.empty) {
+            return { empty: true as const, timeLabel: fmt(cursor.t) };
+          }
           const reach = (history.bucket_ms * 3) / 4;
-          const v = (id: string) => nearest(p(id), cursor.t, reach)?.v;
-          const t = nearest(p(HOST.cpu), cursor.t, reach)?.t ?? cursor.t;
-          const half = history.bucket_ms / 2;
-          const fmt = history.bucket_ms < 60_000 ? timeWithSeconds : time;
-          const item = (name: string, value: number | undefined, f: (v: number) => string) => (
-            <span key={name}>
-              {name} <b>{value === undefined ? "–" : f(value)}</b>
-            </span>
-          );
-          return (
-            <span className="inspect figures">
-              <span className="inspect-time">
-                {fmt(t - half)}–{fmt(t + half)}
-              </span>
-              {item("CPU", v(HOST.cpu), pct)}
-              {item("Load", v(HOST.load1), load)}
-              {item("Memory", v(HOST.memoryUsed), gib)}
-              {item("Swap", v(HOST.swapUsed), gib)}
-              {item("↓", v(HOST.rx), rate)}
-              {item("↑", v(HOST.tx), rate)}
-              {item("Read", v(HOST.read), rate)}
-              {item("Write", v(HOST.write), rate)}
-              {item(agentLabel, v(HOST.agents), count)}
-            </span>
-          );
+          const pt = (id: string) => (cursor.pinned && locked ? locked.points[id] ?? null : nearest(p(id), cursor.t, reach));
+          const cpuPt = pt(HOST.cpu);
+          const l1Pt = pt(HOST.load1);
+          const l5Pt = pt(HOST.load5);
+          const memPt = pt(HOST.memoryUsed);
+          const swapPt = pt(HOST.swapUsed);
+          const rxPt = pt(HOST.rx);
+          const txPt = pt(HOST.tx);
+          const rdPt = pt(HOST.read);
+          const wrPt = pt(HOST.write);
+          const agPt = pt(HOST.agents);
+          const anchor = cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? agPt;
+          if (!anchor) return { empty: true as const, timeLabel: fmt(cursor.t) };
+          const spanLabel = `${fmt(anchor.t - half)}–${fmt(anchor.t + half)}`;
+          const countFmt = (v: number) => (Number.isInteger(v) ? String(v) : `avg ${v.toFixed(1)}`);
+          return {
+            empty: false as const,
+            spanLabel,
+            samples: anchor.n,
+            cpuPt,
+            l1Pt,
+            l5Pt,
+            memPt,
+            swapPt,
+            rxPt,
+            txPt,
+            rdPt,
+            wrPt,
+            agPt,
+            countFmt,
+          };
         })()
-      : undefined;
+      : null;
 
-  const topKinds = stack.ranked.slice(0, 2).map((k) => `${label(k.c)} ${k.now}`);
-  const more = stack.ranked.length - 2;
+  const inspect = inspectData
+    ? inspectData.empty
+      ? <span className="inspect figures"><span className="inspect-time">No readings at {inspectData.timeLabel}</span></span>
+      : (
+          <span className="inspect figures">
+            <span className="inspect-time">Avg {inspectData.spanLabel}</span>
+            <span>CPU <b>{inspectData.cpuPt ? pct(inspectData.cpuPt.v) : "–"}</b></span>
+            <span>Load 1m <b>{inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"}</b> · 5m <b>{inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"}</b></span>
+            <span>RAM <b>{inspectData.memPt ? gib(inspectData.memPt.v) : "–"}</b></span>
+            <span>Swap <b>{inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}</b></span>
+            <span>↓ <b>{inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"}</b></span>
+            <span>↑ <b>{inspectData.txPt ? rate(inspectData.txPt.v) : "–"}</b></span>
+            <span>Read <b>{inspectData.rdPt ? rate(inspectData.rdPt.v) : "–"}</b></span>
+            <span>Write <b>{inspectData.wrPt ? rate(inspectData.wrPt.v) : "–"}</b></span>
+            <span>{agentLabel} <b>{inspectData.agPt ? inspectData.countFmt(inspectData.agPt.v) : "–"}</b></span>
+          </span>
+        )
+    : undefined;
+
+  const inspectPanel = inspectData
+    ? inspectData.empty
+      ? <span className="figures">No readings at {inspectData.timeLabel}.</span>
+      : (
+          <div className="inspect-grid figures">
+            <div className="inspect-grid-head">
+              <span className="inspect-time">Avg {inspectData.spanLabel}</span>
+              <span className="quiet small">
+                Average of {inspectData.samples} {inspectData.samples === 1 ? "reading" : "readings"}
+              </span>
+            </div>
+            <dl className="inspect-cells">
+              <div>
+                <dt>CPU</dt>
+                <dd>
+                  {inspectData.cpuPt ? pct1(inspectData.cpuPt.v) : "–"}
+                  {inspectData.cpuPt && inspectData.cpuPt.n > 1 && inspectData.cpuPt.max > inspectData.cpuPt.min && (
+                    <span className="quiet small"> ({pct(inspectData.cpuPt.min)}–{pct(inspectData.cpuPt.max)})</span>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Load 1m / 5m</dt>
+                <dd>
+                  {inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"} / {inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"}
+                </dd>
+              </div>
+              <div>
+                <dt>RAM / Swap</dt>
+                <dd>
+                  {inspectData.memPt ? gib(inspectData.memPt.v) : "–"} · {inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}
+                </dd>
+              </div>
+              <div>
+                <dt>Net ↓ / ↑</dt>
+                <dd>
+                  {inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"} / {inspectData.txPt ? rate(inspectData.txPt.v) : "–"}
+                </dd>
+              </div>
+              <div>
+                <dt>Disk R / W</dt>
+                <dd>
+                  {inspectData.rdPt ? rate(inspectData.rdPt.v) : "–"} / {inspectData.wrPt ? rate(inspectData.wrPt.v) : "–"}
+                </dd>
+              </div>
+              <div>
+                <dt>{agentLabel}</dt>
+                <dd>{inspectData.agPt ? inspectData.countFmt(inspectData.agPt.v) : "–"}</dd>
+              </div>
+            </dl>
+          </div>
+        )
+    : undefined;
 
   return (
     <div className={`host${live ? "" : " stale"}${historyFailed && history ? " paused-history" : ""}`}>
@@ -500,8 +775,9 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
         failed={historyFailed}
         loadedAt={historyAt}
         inspect={inspect}
+        inspectPanel={inspectPanel}
         pinned={!!cursor?.pinned}
-        onLive={() => setCursor(null)}
+        onLive={() => handleCursor(null)}
       />
       {live && <Verdict list={list} />}
       <div className="summary-row">
@@ -509,43 +785,47 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
           <Tile
             id="cpu"
             title="CPU"
-            level={worse(status("cpu"), status("load"))}
+            borderLevel={worse(status("cpu"), status("load"))}
+            headLevel={status("cpu")}
             valueLevel={status("cpu")}
             value={cpu === null ? "–" : pct(cpu)}
+            unit="now"
             lines={[
-              l1 !== null ? `Load ${load(l1)} · ${l5 === null ? "–" : load(l5)} · ${l15 === null ? "–" : load(l15)}` : "",
+              l1 !== null ? `Load 1/5/15m: ${load(l1)} · ${l5 === null ? "–" : load(l5)} · ${l15 === null ? "–" : load(l15)}` : "",
               ratio !== null ? (
                 <>
-                  {ratio.toFixed(1)}× {n} cores <Mark level={status("load")} />
+                  5m load {ratio.toFixed(1)}× of {n} cores <Mark level={status("load")} />
                 </>
               ) : direction ? (
                 `Load ${direction}`
               ) : (
                 ""
               ),
+              cpuNote ?? (live && health.cpu.status === "ready" && health.cpu.mean !== null ? `5m avg ${pct(health.cpu.mean)}` : ""),
             ].filter(Boolean)}
-            trend={lastHour && <MiniTrend points={recentPoints(HOST.cpu)} window={lastHour} max={100} tone="s1" />}
+            trend={tileWin && <MiniTrend points={tilePoints(HOST.cpu)} window={tileWin} max={100} tone="s1" caption="1 h" />}
             onOpen={() => scroll("chart-cpu")}
           />
         )}
         {caps.has(HOST.memory) && (
           <Tile
             id="memory"
-            title="Memory"
-            level={worse(status("memory"), status("swap"))}
+            title="RAM"
+            borderLevel={worse(status("memory"), status("swap"))}
+            headLevel={status("memory")}
             valueLevel={status("memory")}
             value={memory === null ? "–" : pct(memory)}
             lines={[
               memUsed !== null && memTotal ? `${gib(memUsed)} of ${gib(memTotal)}` : "",
               swapUsed !== null && swapTotal ? (
                 <>
-                  Swap {gib(swapUsed)} · {pct(swap!)} <Mark level={status("swap")} />
+                  Swap {pct(swap!)} ({gib(swapUsed)}) <Mark level={status("swap")} />
                 </>
               ) : (
                 ""
               ),
             ].filter(Boolean)}
-            trend={lastHour && <MiniTrend points={recentPoints(HOST.memory)} window={lastHour} max={100} tone="s3" />}
+            trend={tileWin && <MiniTrend points={tilePoints(HOST.memory)} window={tileWin} max={100} tone="s3" caption="1 h" />}
             onOpen={() => scroll("chart-memory")}
           />
         )}
@@ -553,7 +833,8 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
           <Tile
             id="disk"
             title="Disk /"
-            level={status("disk")}
+            borderLevel={status("disk")}
+            headLevel={status("disk")}
             valueLevel={status("disk")}
             value={pct(used)}
             unit="used"
@@ -584,7 +865,6 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
                 : "",
               diskRates && !(rd === null && wr === null) ? `Disk write ${wr === null ? "–" : rate(wr)}` : "",
             ].filter(Boolean)}
-            trend={lastHour && <MiniTrend points={recentPoints(HOST.rx)} window={lastHour} max={Math.max(1, peak(recentPoints(HOST.rx)))} tone="s1" />}
             onOpen={() => scroll("chart-network")}
           />
         )}
@@ -595,7 +875,16 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             value={typeof agents.value === "number" ? String(agents.value) : "–"}
             lines={[topKinds.join(" · ") + (more > 0 ? ` · +${more} more` : ""), "Processes, not sessions"].filter(Boolean)}
             trend={
-              lastHour && <MiniTrend points={recentPoints(HOST.agents)} window={lastHour} max={Math.max(2, peak(recentPoints(HOST.agents)))} tone="s2" form="step" />
+              tileWin && (
+                <MiniTrend
+                  points={tilePoints(HOST.agents)}
+                  window={tileWin}
+                  max={Math.max(2, peak(tilePoints(HOST.agents)))}
+                  tone="s2"
+                  form="step"
+                  caption="1 h"
+                />
+              )
             }
             onOpen={() => scroll("chart-agents")}
           />
@@ -607,9 +896,9 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
         <p className="quiet">{historyFailed ? "The history could not be loaded. Trying again." : "Loading history…"}</p>
       )}
       <p className="quiet small thresholds">
-        Thresholds: disk {THRESHOLDS.disk.warn}% / {THRESHOLDS.disk.crit}% used · memory {THRESHOLDS.memory.warn}% /{" "}
+        Thresholds: disk {THRESHOLDS.disk.warn}% / {THRESHOLDS.disk.crit}% used · RAM {THRESHOLDS.memory.warn}% /{" "}
         {THRESHOLDS.memory.crit}% · swap {THRESHOLDS.swap.warn}% / {THRESHOLDS.swap.crit}% in use · CPU {THRESHOLDS.cpu.warn}% /{" "}
-        {THRESHOLDS.cpu.crit}% over 5 min · load {THRESHOLDS.load.warn}× / {THRESHOLDS.load.crit}× cores (high / critical).
+        {THRESHOLDS.cpu.crit}% over 5 min · 5m load {THRESHOLDS.load.warn}× / {THRESHOLDS.load.crit}× cores (high / critical).
       </p>
     </div>
   );

@@ -182,6 +182,11 @@ function f(value: number): string {
   return value.toFixed(1);
 }
 
+/** Align `to` to a stable clock boundary of `bucketMs` so completed buckets never drift across polls. */
+export function alignedTo(now: number, bucketMs: number): number {
+  return Math.ceil(now / bucketMs) * bucketMs;
+}
+
 /** The point closest in time to `t`, if one is within `reach` ms. */
 export function nearest(points: Point[], t: number, reach: number): Point | null {
   let best: Point | null = null;

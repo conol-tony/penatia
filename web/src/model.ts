@@ -3,7 +3,7 @@
 
 import type { Capability, Device, Endpoint, Scalar } from "./api";
 import { bytes, withUnit } from "./format";
-import { consumed, deviceSignals, hostCapabilities, isHost, offenders } from "./host";
+import { type HostHealth, consumed, hostCapabilities, isHost, offenders, signals } from "./host";
 
 export const CAP = {
   power: "0x0006/0x0000",
@@ -122,11 +122,12 @@ export function presentation(device: Device) {
   return { ac, sensor, battery, host: host !== null, other };
 }
 
-/** Everything that needs a person, worst first. Host readings count when they cross a threshold. */
-export function warnings(device: Device, cpuMean: number | null = null) {
+/** Everything that needs a person, worst first. Host readings use the shared evaluated health. */
+export function warnings(device: Device, health?: HostHealth) {
   const alerts = new Set<string>();
   if (isHost(device)) {
-    for (const s of offenders(deviceSignals(device.id, hostCapabilities(device), cpuMean))) alerts.add(s.phrase);
+    const list = health ? health.signals : signals(hostCapabilities(device), null);
+    for (const s of offenders(list)) alerts.add(s.phrase);
   }
   if (device.lifecycle !== "ready" && device.lifecycle !== "unavailable") alerts.add(device.lifecycle);
   for (const e of device.endpoints) {

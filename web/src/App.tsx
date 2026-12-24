@@ -4,8 +4,9 @@ import { Battery } from "./Battery";
 import { AcPanel } from "./AcPanel";
 import { Activity } from "./Activity";
 import { ApiError, api, type Device, type Capability } from "./api";
-import { nearest } from "./chart";
+import { alignedTo, nearest } from "./chart";
 import { ClimateHistory, ClimateNow } from "./Climate";
+import type { ClimatePointSet } from "./ClimateChart";
 import { Connect } from "./Connect";
 import { ago, bytes, fixed, percent, time, timeWithSeconds } from "./format";
 import { useNow, usePoll } from "./hooks";
@@ -13,20 +14,26 @@ import { CAP, capabilities, display, findCapability, label, numeric, presentatio
 import { EndpointPanel } from "./EndpointPanel";
 import {
   AGENT_PREFIX,
+  CPU_BUCKET_MS,
   HOST,
+  type HostHealth,
+  LEVEL_WORD,
   agentKinds,
-  deviceSignals,
+  cpuCoverageLabel,
   diskUsedPercent,
+  evaluateCpuWindow,
+  evaluateHostHealth,
   hostCapabilities,
   identity,
   isHost,
+  loadRatio,
   offenders,
   reading,
-  recentMean,
   signal,
   swapPercent,
   worst,
 } from "./host";
+import { useHostHealth } from "./hostHealth";
 import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostView";
 import { type Cursor, MiniTrend } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
@@ -85,22 +92,17 @@ function writable(device: Device) {
   return capabilities(device).some((c) => c.writable);
 }
 
+function fallbackHealth(device: Device, now: number): HostHealth {
+  const cpu = evaluateCpuWindow(undefined, 0, 0, CPU_BUCKET_MS, null, now);
+  return evaluateHostHealth(hostCapabilities(device), cpu, undefined, now).health;
+}
+
 function Dashboard(props: { token: string; onForget: () => void; onUnauthorized: () => void }) {
   const { token, onUnauthorized } = props;
   const now = useNow();
   const registry = usePoll("devices", 4000, (signal) => api.devices(token, signal));
   const provisioning = useProvisioning(token);
   const [hash, setHash] = useState(location.hash);
-  const [cpuMeans, setCpuMeans] = useState<Record<number, number | null>>({});
-
-  const reportCpuMean = useCallback((deviceId: number, mean: number | null) => {
-    setCpuMeans((prev) => {
-      const prevVal = prev[deviceId] ?? null;
-      if (prevVal === mean) return prev;
-      if (prevVal !== null && mean !== null && Math.abs(prevVal - mean) < 0.05) return prev;
-      return { ...prev, [deviceId]: mean };
-    });
-  }, []);
 
   useEffect(() => {
     const navigate = () => {
@@ -119,6 +121,10 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const selected = devices?.find((d) => String(d.id) === id);
   const failed = registry.error !== undefined;
   const link = failed ? "offline" : devices ? "live" : "connecting";
+  const hostHealth = useHostHealth(token, devices, !failed, now);
+  const healthOf = (d: Device): HostHealth | undefined =>
+    isHost(d) ? (hostHealth[d.id] ?? fallbackHealth(d, now)) : undefined;
+
   useEffect(() => {
     document.title = `${selected?.name ?? "Overview"} · Penatia`;
   }, [selected?.name]);
@@ -201,15 +207,16 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           <div className="rail-label">
             Devices <span>{devices?.length}</span>
           </div>
-          {devices?.map((device) => (
-            <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
-              <span
-                className={`link-dot ${dotOf(device, !failed, cpuMeans[device.id] ?? null)}`}
-                title={availability[device.availability]}
-              />
-              <span>{device.name}</span>
-            </a>
-          ))}
+          {devices?.map((device) => {
+            const h = healthOf(device);
+            const desc = statusDescription(device, !failed, h);
+            return (
+              <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
+                <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-label={desc} />
+                <span>{device.name}</span>
+              </a>
+            );
+          })}
         </nav>
         <div className="switcher-row">
           <a href="#/" className="switcher-home" aria-current={!id ? "page" : undefined}>
@@ -220,7 +227,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <summary aria-label="Choose a device">
                 {selected ? (
                   <>
-                    <span className={`link-dot ${dotOf(selected, !failed, cpuMeans[selected.id] ?? null)}`} aria-hidden="true" />
+                    <span className={`link-dot ${dotOf(selected, !failed, healthOf(selected))}`} aria-hidden="true" />
                     <span className="switcher-name">{selected.name}</span>
                   </>
                 ) : (
@@ -231,13 +238,16 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 </svg>
               </summary>
               <div className="switcher-list">
-                {devices.map((device) => (
-                  <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
-                    <span className={`link-dot ${dotOf(device, !failed, cpuMeans[device.id] ?? null)}`} aria-hidden="true" />
-                    <span>{device.name}</span>
-                    <span className="quiet small">{failed ? "Unknown" : availability[device.availability]}</span>
-                  </a>
-                ))}
+                {devices.map((device) => {
+                  const h = healthOf(device);
+                  return (
+                    <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
+                      <span className={`link-dot ${dotOf(device, !failed, h)}`} aria-hidden="true" />
+                      <span>{device.name}</span>
+                      <span className="quiet small">{statusDescription(device, !failed, h)}</span>
+                    </a>
+                  );
+                })}
               </div>
             </details>
           )}
@@ -262,8 +272,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               now={now}
               connected={!failed}
               token={token}
-              cpuMeans={cpuMeans}
-              onCpuMean={reportCpuMean}
+              healthOf={healthOf}
               discovery={
                 discoveryActive(provisioning, devices, !failed) && (
                   <Provisioning
@@ -283,9 +292,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               token={token}
               now={now}
               connected={!failed}
+              health={healthOf(selected)}
               reload={registry.reload}
               onUnauthorized={onUnauthorized}
-              onCpuMean={reportCpuMean}
               settings={<DeviceSettings state={provisioning} device={selected} token={token} reload={registry.reload} />}
             />
           ) : (
@@ -309,15 +318,36 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   );
 }
 
-function dotOf(device: Device, connected: boolean, cpuMean: number | null = null) {
+function dotOf(device: Device, connected: boolean, health?: HostHealth) {
   if (!connected) return "unknown";
   if (device.availability !== "available") return device.availability;
-  return isHost(device) ? hostLevel(device, cpuMean) : warnings(device).length ? "warn" : "available";
+  if (isHost(device)) {
+    const bad = offenders(health?.signals ?? []);
+    return bad[0]?.level ?? "available";
+  }
+  return warnings(device).length ? "warn" : "available";
 }
 
-function hostLevel(device: Device, cpuMean: number | null = null) {
-  const bad = offenders(deviceSignals(device.id, hostCapabilities(device), cpuMean));
-  return bad[0]?.level ?? "available";
+/** Connectivity plus severity in words so status never relies on dot colour alone. */
+function statusDescription(device: Device, connected: boolean, health?: HostHealth): string {
+  if (!connected) return "Unknown";
+  if (device.availability !== "available") return availability[device.availability];
+  if (isHost(device)) {
+    const bad = offenders(health?.signals ?? []);
+    if (bad.length) return `Online · ${LEVEL_WORD[bad[0]!.level]}`;
+    return health?.canClaimHealthy ? "Online · Healthy" : "Online";
+  }
+  return warnings(device).length ? "Online · Attention" : "Online";
+}
+
+function severityRank(device: Device, connected: boolean, health?: HostHealth): number {
+  if (!connected) return 3;
+  if (device.availability === "unavailable") return 0;
+  if (isHost(device)) {
+    const w = worst(health?.signals ?? []);
+    return w === "crit" ? 1 : w === "warn" ? 2 : 4;
+  }
+  return warnings(device).length ? 2 : device.availability === "unknown" ? 3 : 4;
 }
 
 function latestReport(device: Device) {
@@ -372,28 +402,34 @@ function Overview(props: {
   now: number;
   connected: boolean;
   token: string;
-  cpuMeans: Record<number, number | null>;
-  onCpuMean: (deviceId: number, mean: number | null) => void;
+  healthOf: (d: Device) => HostHealth | undefined;
   discovery: ReactNode;
 }) {
-  const { devices, now, connected, cpuMeans } = props;
-  const reasons = devices
+  const { devices, now, connected, healthOf } = props;
+  const sorted = [...devices].sort(
+    (a, b) =>
+      severityRank(a, connected, healthOf(a)) - severityRank(b, connected, healthOf(b)) ||
+      a.name.localeCompare(b.name),
+  );
+  const reasons = sorted
     .map((d) => {
-      const cpuMean = cpuMeans[d.id] ?? null;
+      const h = healthOf(d);
       const why =
         d.availability === "unavailable"
-          ? [`Offline since ${latestReport(d) ? time(latestReport(d)) : "first start"}`, ...warnings(d, cpuMean)]
+          ? [`Offline since ${latestReport(d) ? time(latestReport(d)) : "first start"}`, ...warnings(d, h)]
           : d.availability === "unknown"
             ? ["Waiting for the first report"]
-            : warnings(d, cpuMean);
+            : warnings(d, h);
       const sev: "crit" | "warn" =
-        d.availability === "unavailable" ||
-        (isHost(d) && worst(deviceSignals(d.id, hostCapabilities(d), cpuMean)) === "crit")
-          ? "crit"
-          : "warn";
+        d.availability === "unavailable" || (isHost(d) && worst(h?.signals ?? []) === "crit") ? "crit" : "warn";
       return { d, why, sev };
     })
     .filter((r) => r.why.length);
+  const allHealthy =
+    connected &&
+    reasons.length === 0 &&
+    devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
+
   return (
     <>
       <header className="page-title">
@@ -404,7 +440,9 @@ function Overview(props: {
             {connected &&
               (reasons.length
                 ? ` · ${reasons.length} ${reasons.length === 1 ? "needs" : "need"} attention`
-                : " · all healthy")}
+                : allHealthy
+                  ? " · all healthy"
+                  : "")}
           </p>
         </div>
       </header>
@@ -419,7 +457,7 @@ function Overview(props: {
       )}
       {props.discovery}
       <div className="tiles">
-        {devices.map((device) =>
+        {sorted.map((device) =>
           isHost(device) ? (
             <HostTile
               key={device.id}
@@ -427,7 +465,7 @@ function Overview(props: {
               now={now}
               connected={connected}
               token={props.token}
-              onCpuMean={props.onCpuMean}
+              health={healthOf(device)!}
             />
           ) : (
             <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
@@ -464,29 +502,27 @@ function HostTile({
   now,
   connected,
   token,
-  onCpuMean,
+  health,
 }: {
   device: Device;
   now: number;
   connected: boolean;
   token: string;
-  onCpuMean: (deviceId: number, mean: number | null) => void;
+  health: HostHealth;
 }) {
   const caps = hostCapabilities(device);
   const ids = [HOST.cpu, HOST.memory, HOST.agents].filter((id) => caps.has(id));
   const history = usePoll(`tile:${device.id}`, 30_000, (signal) => {
-    const to = Date.now();
+    const to = alignedTo(Date.now(), 60_000);
     return api.telemetry(token, device.id, ids, to - HOUR.ms, to, 60, signal);
   }).data;
   const live = connected && device.availability === "available";
-  const cpuMean = history && Date.now() - history.to < 120_000 ? recentMean(points(history, HOST.cpu), 5 * 60_000) : null;
-  useEffect(() => {
-    onCpuMean(device.id, cpuMean);
-  }, [device.id, cpuMean, onCpuMean]);
-  const list = deviceSignals(device.id, caps, cpuMean);
+  const list = health.signals;
   const level = (key: Parameters<typeof signal>[1]) => (live ? signal(list, key)?.level : undefined);
   const w = history && windowOf(history);
   const cpu = reading(caps, HOST.cpu);
+  const ratio = loadRatio(caps);
+  const cpuNote = live ? cpuCoverageLabel(health.cpu) : null;
   const memory = reading(caps, HOST.memory);
   const used = diskUsedPercent(caps);
   const free = reading(caps, HOST.diskFree);
@@ -494,8 +530,7 @@ function HostTile({
   const agents = caps.get(HOST.agents);
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
-    .sort((a, b) => (b.value as number) - (a.value as number));
-  const worse = (a?: string, b?: string) => (a === "crit" || b === "crit" ? "crit" : a === "warn" || b === "warn" ? "warn" : undefined);
+    .sort((a, b) => (b.value as number) - (a.value as number) || label(a).localeCompare(label(b)));
   return (
     <TileFrame device={device} now={now} connected={connected} stale={!live} footer={<span>{identity(caps)}</span>}>
       {live ? (
@@ -512,17 +547,29 @@ function HostTile({
               <span>CPU</span> <Mark level={level("cpu")} />
             </dt>
             <dd>{percent(cpu)}</dd>
-            {w && <MiniTrend points={points(history, HOST.cpu)} window={w} max={100} tone="s1" />}
+            {ratio !== null ? (
+              <span className="cell-line">
+                5m load {ratio.toFixed(1)}× <Mark level={level("load")} />
+              </span>
+            ) : (
+              cpuNote && <span className="cell-line">{cpuNote}</span>
+            )}
+            {ratio !== null && cpuNote && <span className="cell-line">{cpuNote}</span>}
+            {w && <MiniTrend points={points(history, HOST.cpu)} window={w} max={100} tone="s1" caption="1 h" />}
           </div>
         )}
         {memory !== null && (
           <div>
             <dt>
-              <span>Memory</span> <Mark level={worse(level("memory"), level("swap")) as never} />
+              <span>RAM</span> <Mark level={level("memory")} />
             </dt>
             <dd>{percent(memory)}</dd>
-            {swap !== null && <span className="cell-line">Swap {percent(swap)} in use</span>}
-            {w && <MiniTrend points={points(history, HOST.memory)} window={w} max={100} tone="s3" />}
+            {swap !== null && (
+              <span className="cell-line">
+                Swap {percent(swap)} <Mark level={level("swap")} />
+              </span>
+            )}
+            {w && <MiniTrend points={points(history, HOST.memory)} window={w} max={100} tone="s3" caption="1 h" />}
           </div>
         )}
         {used !== null && (
@@ -544,7 +591,7 @@ function HostTile({
             <dt>{label(agents)}</dt>
             <dd>{display(agents)}</dd>
             <span
-              className="cell-line"
+              className="cell-line cell-line-wrap"
               title={kinds.map((c) => `${label(c)} ${c.value}`).join(" · ") || undefined}
             >
               {kinds
@@ -560,6 +607,7 @@ function HostTile({
                 max={Math.max(2, ...points(history, HOST.agents).map((p) => p.max))}
                 tone="s2"
                 form="step"
+                caption="1 h"
               />
             )}
           </div>
@@ -585,7 +633,7 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
   const latest = latestReport(device);
   const history = usePoll(`tile:${device.id}`, 30_000, async (signal) => {
     if (!sensor) return undefined;
-    const to = Date.now();
+    const to = alignedTo(Date.now(), 60_000);
     return api.telemetry(token, device.id, [CAP.temperature, CAP.humidity], to - HOUR.ms, to, 60, signal);
   }).data;
   const w = history && windowOf(history);
@@ -622,7 +670,11 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
               <dd>{display(c)}</dd>
               {c.fidelity === "assumed" && <span className="cell-line">{assumedNote(c, latest, now)}</span>}
               {w && sensor && (c.id === CAP.temperature || c.id === CAP.humidity) && (
-                <ClimateTrend points={points(history, c.id)} window={w} tone={c.id === CAP.temperature ? "temperature" : "humidity"} />
+                <ClimateTrend
+                  points={points(history, c.id)}
+                  window={w}
+                  tone={c.id === CAP.temperature ? "temperature" : "humidity"}
+                />
               )}
             </div>
           ))}
@@ -652,7 +704,7 @@ function ClimateTrend({ points: list, window: w, tone }: { points: ReturnType<ty
   const hi = Math.max(...list.map((p) => p.max));
   const floor = list.length ? Math.floor(lo - Math.max(1, hi - lo)) : 0;
   const shifted = list.map((p) => ({ ...p, v: p.v - floor, min: p.min - floor, max: p.max - floor }));
-  return <MiniTrend points={shifted} window={w} max={Math.max(2, hi - floor + Math.max(1, hi - lo))} tone={tone} />;
+  return <MiniTrend points={shifted} window={w} max={Math.max(2, hi - floor + Math.max(1, hi - lo))} tone={tone} caption="1 h" />;
 }
 
 function initialRange(device: number): Range {
@@ -665,18 +717,22 @@ function DevicePage(props: {
   token: string;
   now: number;
   connected: boolean;
+  health?: HostHealth;
   reload: () => void;
   onUnauthorized: () => void;
-  onCpuMean: (deviceId: number, mean: number | null) => void;
   settings: ReactNode;
 }) {
-  const { device, token, now, onCpuMean } = props;
+  const { device, token, now, health } = props;
   const { sensor, battery, ac, host, other } = presentation(device);
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
   const [range, setRange] = useState<Range>(() => initialRange(device.id));
   const [climateCursor, setClimateCursor] = useState<Cursor | null>(null);
-  useEffect(() => setClimateCursor(null), [range.key]);
+  const [climateLocked, setClimateLocked] = useState<{ t: number; bucketMs: number; set: ClimatePointSet } | null>(null);
+  useEffect(() => {
+    setClimateCursor(null);
+    setClimateLocked(null);
+  }, [range.key]);
 
   const caps = hostCapabilities(device);
   const series = other
@@ -691,11 +747,21 @@ function DevicePage(props: {
     );
   }
   const ids = [...new Set(series)].filter((id) => !host || caps.has(id) || !id.startsWith("x.host."));
+  const bucketMs = range.ms / range.buckets;
   const telemetry = usePoll(`telemetry:${device.id}:${range.key}:${ids.join(",")}`, 10_000, async (signal) => {
     if (!ids.length) return undefined;
-    const to = Date.now();
+    const to = alignedTo(Date.now(), bucketMs);
     return api.telemetry(token, device.id, ids, to - range.ms, to, range.buckets, signal);
   });
+
+  // Dedicated 1-hour mini-trend fetch for host summary tiles, independent of chart range tabs.
+  const tileIds = host ? [HOST.cpu, HOST.memory, HOST.agents].filter((id) => caps.has(id)) : [];
+  const hostTileHistory = usePoll(`host-tile:${device.id}:${tileIds.join(",")}`, 30_000, async (signal) => {
+    if (!host || !tileIds.length) return undefined;
+    const to = alignedTo(Date.now(), 60_000);
+    return api.telemetry(token, device.id, tileIds, to - HOUR.ms, to, 60, signal);
+  }).data;
+
   const commands = writable(device);
   const audit = usePoll(`audit:${device.id}`, 10_000, async (signal) => (commands ? api.audit(token, device.id, signal) : []));
   const pickRange = (next: Range) => {
@@ -716,47 +782,113 @@ function DevicePage(props: {
   const failed = telemetry.error !== undefined;
   const ident = host ? identity(caps) : [device.vendor, device.model].filter(Boolean).join(" ") || device.plugin.split("@")[0];
 
-  const hostCpuMean =
-    host && history && Date.now() - history.to < 120_000 ? recentMean(points(history, HOST.cpu), 5 * 60_000) : null;
-  useEffect(() => {
-    if (host) onCpuMean(device.id, hostCpuMean);
-  }, [host, device.id, hostCpuMean, onCpuMean]);
-  const hostSignalList = host ? deviceSignals(device.id, caps, hostCpuMean) : [];
-
   const sensorHistory =
     sensor && history ? { ...history, series: history.series.filter((s) => s.endpoint === sensor.number) } : undefined;
-  const climateInspect =
+
+  const handleClimateCursor = useCallback(
+    (next: Cursor | null) => {
+      setClimateCursor(next);
+      if (!next || !next.pinned || next.empty || !sensorHistory) {
+        setClimateLocked(null);
+        return;
+      }
+      const reach = sensorHistory.bucket_ms * 0.75;
+      const set: ClimatePointSet = {
+        t: nearest(points(sensorHistory, CAP.temperature), next.t, reach),
+        h: nearest(points(sensorHistory, CAP.humidity), next.t, reach),
+        p: nearest(points(sensorHistory, CAP.pressure), next.t, reach),
+      };
+      setClimateLocked({ t: next.t, bucketMs: next.bucketMs ?? sensorHistory.bucket_ms, set });
+    },
+    [sensorHistory],
+  );
+
+  const climateInspectData =
     sensor && climateCursor && sensorHistory
       ? (() => {
+          const effBucket = climateCursor.pinned && climateLocked ? climateLocked.bucketMs : (climateCursor.bucketMs ?? sensorHistory.bucket_ms);
+          const half = effBucket / 2;
+          const fmt = effBucket < 60_000 ? timeWithSeconds : time;
+          if (climateCursor.empty) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
           const reach = sensorHistory.bucket_ms * 0.75;
-          const pt = (cap: string) => nearest(points(sensorHistory, cap), climateCursor.t, reach);
-          const tp = pt(CAP.temperature);
-          const hp = pt(CAP.humidity);
-          const pp = pt(CAP.pressure);
-          const shown = tp ?? hp;
-          if (!shown) return undefined;
-          const half = sensorHistory.bucket_ms / 2;
-          const fmt = sensorHistory.bucket_ms < 60_000 ? timeWithSeconds : time;
-          return (
-            <span className="inspect figures">
-              <span className="inspect-time">
-                {fmt(shown.t - half)}–{fmt(shown.t + half)}
-              </span>
-              <span>
-                Temperature <b>{tp ? `${fixed(tp.v)}\u00a0°C` : "–"}</b>
-              </span>
-              <span>
-                Humidity <b>{hp ? `${fixed(hp.v)}%` : "–"}</b>
-              </span>
-              {pp && (
-                <span>
-                  Pressure <b>{`${fixed(pp.v)}\u00a0hPa`}</b>
-                </span>
-              )}
-            </span>
-          );
+          const set: ClimatePointSet =
+            climateCursor.pinned && climateLocked
+              ? climateLocked.set
+              : {
+                  t: nearest(points(sensorHistory, CAP.temperature), climateCursor.t, reach),
+                  h: nearest(points(sensorHistory, CAP.humidity), climateCursor.t, reach),
+                  p: nearest(points(sensorHistory, CAP.pressure), climateCursor.t, reach),
+                };
+          const shown = set.t ?? set.h;
+          if (!shown) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
+          return {
+            empty: false as const,
+            spanLabel: `${fmt(shown.t - half)}–${fmt(shown.t + half)}`,
+            samples: shown.n,
+            set,
+          };
         })()
-      : undefined;
+      : null;
+
+  const climateInspect = climateInspectData
+    ? climateInspectData.empty
+      ? <span className="inspect figures"><span className="inspect-time">No readings at {climateInspectData.timeLabel}</span></span>
+      : (
+          <span className="inspect figures">
+            <span className="inspect-time">Avg {climateInspectData.spanLabel}</span>
+            <span>Temperature <b>{climateInspectData.set.t ? `${fixed(climateInspectData.set.t.v)}\u00a0°C` : "–"}</b></span>
+            <span>Humidity <b>{climateInspectData.set.h ? `${fixed(climateInspectData.set.h.v)}%` : "–"}</b></span>
+            {climateInspectData.set.p && (
+              <span>Pressure <b>{`${fixed(climateInspectData.set.p.v)}\u00a0hPa`}</b></span>
+            )}
+          </span>
+        )
+    : undefined;
+
+  const climateInspectPanel = climateInspectData
+    ? climateInspectData.empty
+      ? <span className="figures">No readings at {climateInspectData.timeLabel}.</span>
+      : (
+          <div className="inspect-grid figures">
+            <div className="inspect-grid-head">
+              <span className="inspect-time">Avg {climateInspectData.spanLabel}</span>
+              <span className="quiet small">
+                Average of {climateInspectData.samples} {climateInspectData.samples === 1 ? "reading" : "readings"}
+              </span>
+            </div>
+            <dl className="inspect-cells">
+              <div>
+                <dt>Temperature</dt>
+                <dd>
+                  {climateInspectData.set.t ? `${fixed(climateInspectData.set.t.v)}\u00a0°C` : "–"}
+                  {climateInspectData.set.t && climateInspectData.set.t.n > 1 && climateInspectData.set.t.max > climateInspectData.set.t.min && (
+                    <span className="quiet small"> ({fixed(climateInspectData.set.t.min)}–{fixed(climateInspectData.set.t.max)} °C)</span>
+                  )}
+                </dd>
+              </div>
+              <div>
+                <dt>Humidity</dt>
+                <dd>
+                  {climateInspectData.set.h ? `${fixed(climateInspectData.set.h.v)}%` : "–"}
+                  {climateInspectData.set.h && climateInspectData.set.h.n > 1 && climateInspectData.set.h.max > climateInspectData.set.h.min && (
+                    <span className="quiet small"> ({fixed(climateInspectData.set.h.min)}–{fixed(climateInspectData.set.h.max)}%)</span>
+                  )}
+                </dd>
+              </div>
+              {climateInspectData.set.p && (
+                <div>
+                  <dt>Pressure</dt>
+                  <dd>{`${fixed(climateInspectData.set.p.v)}\u00a0hPa`}</dd>
+                </div>
+              )}
+            </dl>
+          </div>
+        )
+    : undefined;
+
+  const headerCpuNote = host && live && health && offenders(health.signals).length === 0 && !health.canClaimHealthy
+    ? cpuCoverageLabel(health.cpu)
+    : null;
 
   return (
     <>
@@ -769,7 +901,8 @@ function DevicePage(props: {
             connected={props.connected}
             extra={
               <>
-                {host && live && offenders(hostSignalList).length === 0 && <span className="healthy">✓ Healthy</span>}
+                {host && live && health?.canClaimHealthy && <span className="healthy">✓ Healthy</span>}
+                {headerCpuNote && <span className="quiet">{headerCpuNote}</span>}
                 {battery && <Battery sensor={battery} live={live} />}
               </>
             }
@@ -787,16 +920,17 @@ function DevicePage(props: {
         </p>
       )}
       {!capabilities(device).length && <p className="notice">No visible capabilities.</p>}
-      {host ? (
+      {host && health ? (
         <HostView
           device={device}
           history={history}
+          tileHistory={hostTileHistory}
           historyFailed={failed}
           historyAt={telemetry.at}
           range={range}
           onRange={pickRange}
           live={live}
-          signalList={hostSignalList}
+          health={health}
         />
       ) : (
         ids.length > 0 && (
@@ -808,8 +942,9 @@ function DevicePage(props: {
             failed={failed}
             loadedAt={telemetry.at}
             inspect={climateInspect}
+            inspectPanel={climateInspectPanel}
             pinned={!!climateCursor?.pinned}
-            onLive={() => setClimateCursor(null)}
+            onLive={() => handleClimateCursor(null)}
           />
         )
       )}
@@ -822,12 +957,14 @@ function DevicePage(props: {
         )}
         {sensor && (
           <ClimateHistory
+            sensor={sensor}
             telemetry={sensorHistory}
             telemetryFailed={failed}
             range={range}
             live={live}
             cursor={climateCursor}
-            onCursor={setClimateCursor}
+            onCursor={handleClimateCursor}
+            lockedAt={climateCursor?.pinned ? climateLocked?.set : undefined}
           />
         )}
         {other.map((endpoint) => (

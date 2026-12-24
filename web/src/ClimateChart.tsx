@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Point, Telemetry } from "./api";
 import { type XY, alignedAxis, band, curve, extent, nearest, segments, timeTicks } from "./chart";
 import { dayAndTime, fixed, time, timeWithSeconds } from "./format";
@@ -8,6 +8,12 @@ import type { Cursor } from "./TimeChart";
 
 const MARGIN_TOP = { top: 10, right: 12, bottom: 10, left: 60 };
 const MARGIN_BOTTOM = { top: 10, right: 12, bottom: 26, left: 60 };
+
+export interface ClimatePointSet {
+  t: Point | null;
+  h: Point | null;
+  p: Point | null;
+}
 
 interface Props {
   data: Telemetry | undefined;
@@ -19,8 +25,13 @@ interface Props {
   rangeKey: string;
   /** The readings are current: mark the newest point. */
   live: boolean;
+  /** Live readings from the room sensor so strip legends match Room climate when not inspecting. */
+  nowTemp?: number | null;
+  nowHum?: number | null;
   cursor: Cursor | null;
   onCursor: (cursor: Cursor | null) => void;
+  /** Frozen points for a pinned cursor so refreshes never drift the inspected interval. */
+  lockedAt?: ClimatePointSet | null;
   historyStart: number | null;
 }
 
@@ -34,8 +45,21 @@ function spreadText(points: Point[], unit: string): string {
   return `min ${fixed(r[0])} · max ${fixed(r[1])}${unit}`;
 }
 
-export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor, onCursor, historyStart }: Props) {
+export function ClimateChart({
+  data,
+  loading,
+  rangeName,
+  rangeKey,
+  live,
+  nowTemp,
+  nowHum,
+  cursor,
+  onCursor,
+  lockedAt,
+  historyStart,
+}: Props) {
   const frame = useRef<HTMLDivElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
   const narrow = width > 0 && width < 520;
   const topHeight = narrow ? 112 : 132;
@@ -104,22 +128,51 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
   }, [data, width, topHeight, bottomHeight, temperature, humidity]);
 
   const empty = !!data && temperature.length === 0 && humidity.length === 0;
+  const effectiveBucketMs = cursor?.pinned && cursor.bucketMs ? cursor.bucketMs : (data?.bucket_ms ?? 30_000);
   const reach = data ? data.bucket_ms * 0.75 : 0;
-  const at =
+  const at: ClimatePointSet | null =
     cursor === null
       ? null
-      : {
-          t: nearest(temperature, cursor.t, reach),
-          h: nearest(humidity, cursor.t, reach),
-          p: nearest(pressure, cursor.t, reach),
-        };
+      : cursor.empty
+        ? { t: null, h: null, p: null }
+        : cursor.pinned && lockedAt
+          ? lockedAt
+          : {
+              t: nearest(temperature, cursor.t, reach),
+              h: nearest(humidity, cursor.t, reach),
+              p: nearest(pressure, cursor.t, reach),
+            };
   const shown = at && (at.t ?? at.h);
+  const showDesktopTooltip = !narrow && !!plot && !!data && !!shown && !!at;
+
+  const [tipLeft, setTipLeft] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (!showDesktopTooltip || !plot || !shown || !tipRef.current) {
+      setTipLeft(null);
+      return;
+    }
+    const tipWidth = tipRef.current.offsetWidth || 195;
+    const anchorX = plot.x(shown.t);
+    const fitsRight = anchorX + 14 + tipWidth <= width - 6;
+    const raw = fitsRight ? anchorX + 14 : anchorX - 14 - tipWidth;
+    setTipLeft(Math.max(plot.left, Math.min(raw, width - tipWidth - 6)));
+  }, [showDesktopTooltip, plot, shown, width]);
 
   const pick = (event: PointerEvent<SVGRectElement>, pin: boolean, source: string) => {
     if (!plot || !data) return;
     const box = event.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
-    onCursor({ t: data.from + ratio * (data.to - data.from), pinned: pin, source });
+    const t = data.from + ratio * (data.to - data.from);
+    if (pin) {
+      const hit = nearest(temperature, t, reach) ?? nearest(humidity, t, reach);
+      if (hit) {
+        onCursor({ t: hit.t, pinned: true, source, empty: false, bucketMs: data.bucket_ms });
+      } else {
+        onCursor({ t, pinned: true, source, empty: true, bucketMs: data.bucket_ms });
+      }
+      return;
+    }
+    onCursor({ t, pinned: false, source, empty: false, bucketMs: data.bucket_ms });
   };
 
   const move = (event: PointerEvent<SVGRectElement>, source: string) => {
@@ -130,28 +183,37 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
   // Arrow keys walk bucket by bucket along the readings, for people not using a pointer.
   const key = (event: KeyboardEvent<HTMLDivElement>) => {
     const line = temperature.length ? temperature : humidity;
-    if (!line.length) return;
+    if (!line.length || !data) return;
     if (event.key === "Escape") return onCursor(null);
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (!step) return;
     event.preventDefault();
-    const current = cursor === null ? line.length : line.findIndex((p) => p === nearest(line, cursor.t, Infinity));
+    const current = cursor === null || cursor.empty ? line.length : line.findIndex((p) => p === nearest(line, cursor.t, Infinity));
     const next = Math.min(line.length - 1, Math.max(0, current + step));
-    onCursor({ t: line[next]!.t, pinned: true, source: "climate" });
+    onCursor({ t: line[next]!.t, pinned: true, source: "climate", empty: false, bucketMs: data.bucket_ms });
   };
 
   const latestT = temperature[temperature.length - 1];
   const latestH = humidity[humidity.length - 1];
   const label =
     `Temperature and humidity, ${rangeName}.` +
-    (latestT ? ` Temperature ${fixed(latestT.v)} degrees Celsius.` : "") +
-    (latestH ? ` Humidity ${fixed(latestH.v)} percent.` : "") +
+    (nowTemp !== null && nowTemp !== undefined
+      ? ` Temperature ${fixed(nowTemp)} degrees Celsius.`
+      : latestT
+        ? ` Temperature ${fixed(latestT.v)} degrees Celsius.`
+        : "") +
+    (nowHum !== null && nowHum !== undefined
+      ? ` Humidity ${fixed(nowHum)} percent.`
+      : latestH
+        ? ` Humidity ${fixed(latestH.v)} percent.`
+        : "") +
     " Use the left and right arrow keys to read values, Escape to return to live.";
-  const precise = data ? data.bucket_ms < 60_000 : false;
+  const precise = effectiveBucketMs < 60_000;
   const start = data && historyStart !== null && historyStart > data.from + data.bucket_ms * 2 ? historyStart : null;
 
-  const shownT = cursor ? at?.t : latestT;
-  const shownH = cursor ? at?.h : latestH;
+  const displayT = cursor ? (at?.t ? `${fixed(at.t.v)}\u00a0°C` : "–") : nowTemp !== null && nowTemp !== undefined ? `${fixed(nowTemp)}\u00a0°C` : latestT ? `${fixed(latestT.v)}\u00a0°C` : "–";
+  const displayH = cursor ? (at?.h ? `${fixed(at.h.v)}%` : "–") : nowHum !== null && nowHum !== undefined ? `${fixed(nowHum)}%` : latestH ? `${fixed(latestH.v)}%` : "–";
+  const basis = cursor ? "Avg" : nowTemp !== undefined || nowHum !== undefined ? (live ? "Now" : "Last") : "Last avg";
 
   return (
     <div
@@ -169,7 +231,8 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
           <span className="strip-title">
             <span className="swatch swatch-temperature" />
             Temperature
-            <b className="figures">{shownT ? `${fixed(shownT.v)}\u00a0°C` : "–"}</b>
+            <b className="figures">{displayT}</b>
+            <span className="legend-basis quiet">{basis}</span>
           </span>
           <span className="quiet small figures">
             {cursor && at?.t && at.t.n > 1 && at.t.max > at.t.min
@@ -188,9 +251,11 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
                     width={Math.max(0, plot.x(start) - plot.left)}
                     height={plot.tBottom - plot.tTop}
                   />
-                  <text x={plot.x(start) - 6} y={plot.tTop + 13} textAnchor="end">
-                    {plot.x(start) - plot.left > 120 ? `History starts ${time(start)}` : ""}
-                  </text>
+                  {plot.x(start) - plot.left > 120 && (
+                    <text x={plot.x(start) - 6} y={plot.tTop + 13} textAnchor="end">
+                      History starts {time(start)}
+                    </text>
+                  )}
                 </g>
               )}
               {plot.tAxis.ticks.map((tick, i) => (
@@ -221,7 +286,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
               {live && !shown && latestT && (
                 <circle className="now now-temperature" cx={plot.x(latestT.t)} cy={plot.yT(latestT.v)} r="3" />
               )}
-              {shown && (
+              {shown && shown.t >= data.from && shown.t <= data.to && (
                 <g>
                   <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.tTop} y2={plot.tBottom} />
                   {at.t && <circle className="marker dot-temperature" cx={plot.x(at.t.t)} cy={plot.yT(at.t.v)} r="4" />}
@@ -249,7 +314,8 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
           <span className="strip-title">
             <span className="swatch swatch-humidity" />
             Humidity
-            <b className="figures">{shownH ? `${fixed(shownH.v)}%` : "–"}</b>
+            <b className="figures">{displayH}</b>
+            <span className="legend-basis quiet">{basis}</span>
           </span>
           <span className="quiet small figures">
             {cursor && at?.h && at.h.n > 1 && at.h.max > at.h.min
@@ -306,7 +372,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
               {live && !shown && latestH && (
                 <circle className="now now-humidity" cx={plot.x(latestH.t)} cy={plot.yH(latestH.v)} r="3" />
               )}
-              {shown && (
+              {shown && shown.t >= data.from && shown.t <= data.to && (
                 <g>
                   <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.hTop} y2={plot.hBottom} />
                   {at.h && <circle className="marker dot-humidity" cx={plot.x(at.h.t)} cy={plot.yH(at.h.v)} r="4" />}
@@ -329,15 +395,19 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
         </div>
       </div>
 
-      {plot && data && shown && at && (
+      {showDesktopTooltip && plot && data && shown && at && (
         <div
-          className={`tooltip ${plot.x(shown.t) > width * 0.58 ? "tooltip-left" : ""}`}
-          style={{ left: plot.x(shown.t), top: cursor?.source === "humidity" ? topHeight + 36 : 28 }}
+          ref={tipRef}
+          className="tooltip"
+          style={{
+            left: tipLeft ?? Math.max(plot.left, Math.min(plot.x(shown.t) + 14, width - 200)),
+            top: cursor?.source === "humidity" ? topHeight + 36 : 28,
+          }}
           role="status"
         >
           <div className="tooltip-time">
-            {(precise ? timeWithSeconds : time)(shown.t - data.bucket_ms / 2)}–
-            {(precise ? timeWithSeconds : time)(shown.t + data.bucket_ms / 2)}
+            {(precise ? timeWithSeconds : time)(shown.t - effectiveBucketMs / 2)}–
+            {(precise ? timeWithSeconds : time)(shown.t + effectiveBucketMs / 2)}
           </div>
           <div className="tooltip-row">
             <span className="swatch swatch-temperature" />

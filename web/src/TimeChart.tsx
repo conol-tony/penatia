@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, type ReactNode, useMemo, useRef } from "react";
+import { type KeyboardEvent, type PointerEvent, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Point } from "./api";
 import { type XY, band, nearest, polyline, segments, steps, timeTicks } from "./chart";
 import { dayAndTime, time, timeWithSeconds } from "./format";
@@ -9,6 +9,10 @@ export interface Cursor {
   t: number;
   pinned: boolean;
   source: string;
+  /** True when the user tapped/clicked a region with no populated bucket. */
+  empty?: boolean;
+  /** Frozen bucket width when pinned so interval bounds never drift across polls. */
+  bucketMs?: number;
 }
 
 export interface Window {
@@ -16,6 +20,8 @@ export interface Window {
   to: number;
   bucketMs: number;
 }
+
+export type StrokePattern = "solid" | "long-dash" | "dot";
 
 export interface ChartSeries {
   key: string;
@@ -26,12 +32,15 @@ export interface ChartSeries {
   form?: "area" | "line" | "step";
   /** 1 is the strongest stroke, 3 the faintest. */
   weight?: 1 | 2 | 3;
+  pattern?: StrokePattern;
   dashed?: boolean;
   /** Draw the bucket min–max behind the mean. */
   band?: boolean;
   format: (v: number) => string;
-  /** The current reading, for the legend when nothing is inspected. */
+  /** Current live reading for the legend when not inspecting. */
   now?: string;
+  /** Frozen point when cursor is pinned so refreshes do not alter the inspected reading. */
+  lockedPoint?: Point | null;
 }
 
 export interface ValueAxis {
@@ -56,19 +65,28 @@ interface Props {
   historyStart: number | null;
   /** "min 14% · avg 41% · max 100%", for the whole window. */
   summary?: ReactNode;
-  /** Hide the legend: one-series charts whose title already names it. */
+  /** Hide the legend: stacked charts whose breakdown carries the legend. */
   legend?: boolean;
+  /** Live vs stale context for labeling the legend ("Now" vs "Last" vs "Avg"). */
+  live?: boolean;
 }
 
 const MARGIN = { top: 10, right: 12, bottom: 24, left: 64 };
 
+function strokePattern(s: ChartSeries): StrokePattern {
+  return s.pattern ?? (s.dashed ? "dot" : "solid");
+}
+
 export function TimeChart(props: Props) {
   const { window: w, series, axis, cursor, onCursor, id } = props;
   const frame = useRef<HTMLDivElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
   const height = props.height ?? 180;
-  const half = w.bucketMs / 2;
+  const effectiveBucketMs = cursor?.pinned && cursor.bucketMs ? cursor.bucketMs : w.bucketMs;
+  const half = effectiveBucketMs / 2;
   const reach = w.bucketMs * 0.75;
+  const compact = width > 0 && width < 520;
 
   const plot = useMemo(() => {
     if (width === 0) return null;
@@ -90,14 +108,18 @@ export function TimeChart(props: Props) {
         if (props.stacked) {
           const upper: XY[] = run.map((p) => [x(p.t), y((stack.get(p.t) ?? 0) + p.v)]);
           const lower: XY[] = run.map((p) => [x(p.t), y(stack.get(p.t) ?? 0)]);
-          const halfPx = x(w.from + half) - x(w.from);
+          const halfPx = x(w.from + w.bucketMs / 2) - x(w.from);
           return { fill: band(upper, lower, halfPx), line: steps(upper, halfPx), spread: "" };
         }
         const xy: XY[] = run.map((p) => [x(p.t), y(p.v)]);
-        const halfPx = x(w.from + half) - x(w.from);
+        const halfPx = x(w.from + w.bucketMs / 2) - x(w.from);
         const line = s.form === "step" ? steps(xy, halfPx) : run.length === 1 ? `M${xy[0]![0] - 1.5},${xy[0]![1]}h3` : polyline(xy);
         const spread = s.band
-          ? band(run.map((p) => [x(p.t), y(p.max)] as XY), run.map((p) => [x(p.t), y(p.min)] as XY), s.form === "step" ? halfPx : undefined)
+          ? band(
+              run.map((p) => [x(p.t), y(p.max)] as XY),
+              run.map((p) => [x(p.t), y(p.min)] as XY),
+              s.form === "step" ? halfPx : undefined,
+            )
           : "";
         return { line, spread, fill: s.form === "area" ? polyArea(xy, bottom) : "" };
       });
@@ -105,17 +127,44 @@ export function TimeChart(props: Props) {
       return { s, runs };
     });
     return { left, right, top, bottom, x, y, times, drawn };
-  }, [width, height, w.from, w.to, w.bucketMs, series, axis.max, props.stacked, half]);
+  }, [width, height, w.from, w.to, w.bucketMs, series, axis.max, props.stacked]);
 
   const empty = series.every((s) => s.points.length === 0);
-  const at = cursor ? series.map((s) => nearest(s.points, cursor.t, reach)) : null;
+  const at = cursor
+    ? cursor.empty
+      ? series.map(() => null)
+      : series.map((s) => (cursor.pinned && s.lockedPoint !== undefined ? s.lockedPoint : nearest(s.points, cursor.t, reach)))
+    : null;
   const shown = at?.find((p) => p) ?? null;
-  const own = cursor?.source === id && shown;
+  const own = !compact && cursor?.source === id && shown;
+
+  const [tipLeft, setTipLeft] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (!plot || !own || !shown || !tipRef.current) {
+      setTipLeft(null);
+      return;
+    }
+    const tipWidth = tipRef.current.offsetWidth || 190;
+    const anchorX = plot.x(shown.t);
+    const fitsRight = anchorX + 14 + tipWidth <= width - 6;
+    const raw = fitsRight ? anchorX + 14 : anchorX - 14 - tipWidth;
+    setTipLeft(Math.max(plot.left, Math.min(raw, width - tipWidth - 6)));
+  }, [plot, own, shown, width]);
 
   const pick = (event: PointerEvent<SVGRectElement>, pin: boolean) => {
     const box = event.currentTarget.getBoundingClientRect();
     const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
-    onCursor({ t: w.from + ratio * (w.to - w.from), pinned: pin, source: id });
+    const t = w.from + ratio * (w.to - w.from);
+    if (pin) {
+      const hit = series.map((s) => nearest(s.points, t, reach)).find((p) => p);
+      if (hit) {
+        onCursor({ t: hit.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs });
+      } else {
+        onCursor({ t, pinned: true, source: id, empty: true, bucketMs: w.bucketMs });
+      }
+      return;
+    }
+    onCursor({ t, pinned: false, source: id, empty: false, bucketMs: w.bucketMs });
   };
   const move = (event: PointerEvent<SVGRectElement>) => {
     // A drag keeps reading; a pinned cursor otherwise stays where it was put.
@@ -130,37 +179,70 @@ export function TimeChart(props: Props) {
     const step = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
     if (!step || !line.length) return;
     event.preventDefault();
-    const current = cursor ? line.indexOf(nearest(line, cursor.t, Infinity)!) : line.length;
+    const current = cursor && !cursor.empty ? line.indexOf(nearest(line, cursor.t, Infinity)!) : line.length;
     const next = Math.min(line.length - 1, Math.max(0, current + step));
-    onCursor({ t: line[next]!.t, pinned: true, source: id });
+    onCursor({ t: line[next]!.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs });
   };
 
   const latest = series.map((s) => s.points[s.points.length - 1]);
   const describe =
     `${props.name}.` +
     series
-      .map((s, i) => (latest[i] ? ` ${s.label} ${s.now ?? s.format(latest[i]!.v)}.` : ""))
+      .map((s, i) => (s.now ? ` ${s.label} ${s.now}.` : latest[i] ? ` ${s.label} ${s.format(latest[i]!.v)}.` : ""))
       .join("") +
     " Use the left and right arrow keys to read values, Escape to return to live.";
-  const precise = w.bucketMs < 60_000;
+  const precise = effectiveBucketMs < 60_000;
   const start = props.historyStart !== null && props.historyStart > w.from + w.bucketMs * 2 ? props.historyStart : null;
+  const hasAnyNow = series.some((s) => s.now !== undefined);
+  const legendBasis = cursor ? "Avg" : hasAnyNow ? (props.live === false ? "Last" : "Now") : "Last avg";
+  const hasSpreadBand = series.some((s) => s.band && s.points.some((p) => p.max > p.min));
+
+  // Position reference-line labels so neither curves nor "History starts" strike through them.
+  const placeRule = (rule: { value: number; label: string }) => {
+    if (!plot) return null;
+    const ry = plot.y(rule.value);
+    const labelW = rule.label.length * 7.2 + 10;
+    const rightZoneFrom = w.from + (w.to - w.from) * 0.65;
+    const leftZoneTo = w.from + (w.to - w.from) * 0.35;
+    const crowded = (fromT: number, toT: number) =>
+      series.some((s) =>
+        s.points.some((p) => p.t >= fromT && p.t <= toT && Math.abs(plot.y(p.v) - ry) < 16),
+      );
+    const startX = start !== null ? plot.x(start) : null;
+    const historyNearRight = startX !== null && plot.right - startX < labelW + 24;
+    const putLeft = !historyNearRight && startX === null && crowded(rightZoneFrom, w.to) && !crowded(w.from, leftZoneTo);
+    const below = ry < plot.top + 16;
+    const textY = below ? ry + 13 : ry - 5;
+    const x = putLeft ? plot.left + 6 : plot.right - 6;
+    const anchor: "start" | "end" = putLeft ? "start" : "end";
+    const bgX = putLeft ? x - 4 : x - labelW + 4;
+    return { ry, x, textY, anchor, bgX, bgY: textY - 11, bgW: labelW };
+  };
 
   return (
     <div className="timechart">
       {props.legend !== false && (
-        <ul className="legend">
-          {series.map((s, i) => {
-            const p = at?.[i];
-            const value = cursor ? (p ? s.format(p.v) : "–") : (s.now ?? (latest[i] ? s.format(latest[i]!.v) : "–"));
-            return (
-              <li key={s.key} className={`w${s.weight ?? 1}`}>
-                <span className={`swatch tone-${s.tone}${s.dashed ? " swatch-dashed" : ""}`} />
-                <span>{s.label}</span>
-                <b className="figures">{value}</b>
-              </li>
-            );
-          })}
-        </ul>
+        <div className="legend-row">
+          <ul className="legend">
+            {series.map((s, i) => {
+              const p = at?.[i];
+              const pat = strokePattern(s);
+              const value = cursor
+                ? p
+                  ? s.format(p.v)
+                  : "–"
+                : (s.now ?? (latest[i] ? s.format(latest[i]!.v) : "–"));
+              return (
+                <li key={s.key} className={`w${s.weight ?? 1}`}>
+                  <span className={`swatch tone-${s.tone} swatch-${pat}`} />
+                  <span>{s.label}</span>
+                  <b className="figures">{value}</b>
+                </li>
+              );
+            })}
+          </ul>
+          <span className="legend-basis quiet">{legendBasis}</span>
+        </div>
       )}
       <div
         className="chart"
@@ -176,17 +258,19 @@ export function TimeChart(props: Props) {
             {start !== null && (
               <g className="no-history">
                 <rect x={plot.left} y={plot.top} width={Math.max(0, plot.x(start) - plot.left)} height={plot.bottom - plot.top} />
-                <text
-                  x={plot.x(start) - 6}
-                  y={
-                    props.rules?.some((r) => plot.y(r.value) < plot.top + 14) && plot.right - plot.x(start) < 130
-                      ? plot.top + 26
-                      : plot.top + 13
-                  }
-                  textAnchor="end"
-                >
-                  {plot.x(start) - plot.left > 120 ? `History starts ${time(start)}` : ""}
-                </text>
+                {plot.x(start) - plot.left > 120 && (
+                  <text
+                    x={plot.x(start) - 6}
+                    y={
+                      props.rules?.some((r) => plot.y(r.value) < plot.top + 16) && plot.right - plot.x(start) < 150
+                        ? plot.top + 28
+                        : plot.top + 13
+                    }
+                    textAnchor="end"
+                  >
+                    History starts {time(start)}
+                  </text>
+                )}
               </g>
             )}
             {axis.ticks.map((tick, i) => (
@@ -208,30 +292,32 @@ export function TimeChart(props: Props) {
               </g>
             ))}
             <g className="curves">
-              {plot.drawn.map(({ s, runs }) =>
-                runs.map((run, i) => (
+              {plot.drawn.map(({ s, runs }) => {
+                const pat = strokePattern(s);
+                return runs.map((run, i) => (
                   <g key={`${s.key}${i}`} className={`tone-${s.tone} w${s.weight ?? 1}`}>
                     {run.spread && <path d={run.spread} className="spread" />}
                     {run.fill && <path d={run.fill} className={props.stacked ? "stacked" : "fill"} />}
-                    <path d={run.line} className={`line${s.dashed ? " dashed" : ""}`} />
+                    <path d={run.line} className={`line pat-${pat}`} />
                   </g>
-                )),
-              )}
+                ));
+              })}
             </g>
             {!empty &&
               props.rules?.map((rule) => {
-                const ry = plot.y(rule.value);
-                const below = ry < plot.top + 14;
+                const placed = placeRule(rule);
+                if (!placed) return null;
                 return (
                   <g key={rule.label} className="rule">
-                    <line x1={plot.left} x2={plot.right} y1={ry} y2={ry} />
-                    <text x={plot.right - 4} y={below ? ry + 13 : ry - 5} textAnchor="end">
+                    <line x1={plot.left} x2={plot.right} y1={placed.ry} y2={placed.ry} />
+                    <rect className="rule-bg" x={placed.bgX} y={placed.bgY} width={placed.bgW} height={14} rx={3} />
+                    <text x={placed.x} y={placed.textY} textAnchor={placed.anchor}>
                       {rule.label}
                     </text>
                   </g>
                 );
               })}
-            {shown && (
+            {shown && shown.t >= w.from && shown.t <= w.to && (
               <g>
                 <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.top} y2={plot.bottom} />
                 {!props.stacked &&
@@ -256,7 +342,11 @@ export function TimeChart(props: Props) {
           </svg>
         )}
         {plot && own && shown && at && (
-          <div className={`tooltip ${plot.x(shown.t) > width * 0.58 ? "tooltip-left" : ""}`} style={{ left: plot.x(shown.t) }}>
+          <div
+            ref={tipRef}
+            className="tooltip"
+            style={{ left: tipLeft ?? Math.max(plot.left, Math.min(plot.x(shown.t) + 14, width - 200)) }}
+          >
             <div className="tooltip-time">
               {(precise ? timeWithSeconds : time)(shown.t - half)}–{(precise ? timeWithSeconds : time)(shown.t + half)}
             </div>
@@ -264,7 +354,7 @@ export function TimeChart(props: Props) {
               const p = at[i];
               return (
                 <div className="tooltip-row" key={s.key}>
-                  <span className={`swatch tone-${s.tone}`} />
+                  <span className={`swatch tone-${s.tone} swatch-${strokePattern(s)}`} />
                   <span>{s.label}</span>
                   <b>{p ? s.format(p.v) : "–"}</b>
                   {p && p.n > 1 && p.max > p.min && (
@@ -277,7 +367,7 @@ export function TimeChart(props: Props) {
             })}
             <div className="tooltip-note">
               Average of {shown.n} {shown.n === 1 ? "reading" : "readings"}
-              {series.some((s, i) => s.band && at[i] && at[i]!.max > at[i]!.min) ? ", with range" : ""}
+              {series.some((s, i) => s.band && at[i] && at[i]!.max > at[i]!.min) ? ", with min–max range" : ""}
             </div>
           </div>
         )}
@@ -288,7 +378,13 @@ export function TimeChart(props: Props) {
           </div>
         )}
       </div>
-      {props.summary && <p className="chart-summary figures">{props.summary}</p>}
+      {(props.summary || hasSpreadBand) && (
+        <p className="chart-summary figures">
+          {props.summary}
+          {props.summary && hasSpreadBand && " · "}
+          {hasSpreadBand && "Shaded band: interval min–max"}
+        </p>
+      )}
     </div>
   );
 }
@@ -300,21 +396,31 @@ function polyArea(xy: XY[], bottom: number): string {
   return `${polyline(xy)}L${last[0].toFixed(1)},${bottom}L${first[0].toFixed(1)},${bottom}Z`;
 }
 
-/** A 1-hour trace on a fixed scale, for summaries. The numbers next to it carry the meaning. */
-export function MiniTrend({ points, window: w, max, tone, form }: {
+/** A 1-hour trace on a fixed scale, for summaries. Carries its own duration caption. */
+export function MiniTrend({
+  points,
+  window: w,
+  max,
+  tone,
+  form,
+  caption,
+}: {
   points: Point[];
   window: Window;
   max: number;
   tone: string;
   form?: "line" | "step";
+  caption?: string;
 }) {
   const frame = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
-  const height = 32;
+  const height = 28;
   const x = (t: number) => ((t - w.from) / (w.to - w.from)) * width;
   const y = (v: number) => height - 1 - (Math.min(Math.max(v, 0), max) / (max || 1)) * (height - 3);
   const runs = width ? segments(points, w.bucketMs).map((run) => run.map((p) => [x(p.t), y(p.v)] as XY)) : [];
   const halfPx = (w.bucketMs / (w.to - w.from)) * width * 0.5;
+  const spanMs = points.length >= 2 ? points[points.length - 1]!.t - points[0]!.t : 0;
+  const note = points.length === 0 || (spanMs < 10 * 60_000 && w.to - w.from >= 30 * 60_000) ? "collecting" : caption;
   return (
     <div className={`minitrend tone-${tone}`} ref={frame} aria-hidden="true">
       <svg width={width} height={height}>
@@ -322,10 +428,20 @@ export function MiniTrend({ points, window: w, max, tone, form }: {
         {runs.map((xy, i) => (
           <g key={i}>
             {form !== "step" && <path className="fill" d={polyArea(xy, height)} />}
-            <path className="line" d={form === "step" ? steps(xy, halfPx) : xy.length === 1 ? `M${xy[0]![0] - 1.5},${xy[0]![1]}h3` : polyline(xy)} />
+            <path
+              className="line"
+              d={
+                form === "step"
+                  ? steps(xy, halfPx)
+                  : xy.length === 1
+                    ? `M${xy[0]![0] - 1.5},${xy[0]![1]}h3`
+                    : polyline(xy)
+              }
+            />
           </g>
         ))}
       </svg>
+      {note && <span className="minitrend-caption figures">{note}</span>}
     </div>
   );
 }

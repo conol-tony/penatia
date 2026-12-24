@@ -187,10 +187,15 @@ export function Provisioning({
     return (
       <details className="discovery-idle">
         <summary>
-          Add device <span className="quiet">· Listening · {discovered.length} found</span>
+          Add device{" "}
+          <span className="quiet">
+            {connected ? `· Listening · ${discovered.length} found` : "· Discovery paused"}
+          </span>
         </summary>
         <p className="quiet small">
-          Start the agent on a computer, or put a remote in pairing mode, and it appears here. {INSTRUCTIONS}
+          {connected
+            ? `Start the agent on a computer, or put a remote in pairing mode, and it appears here. ${INSTRUCTIONS}`
+            : "Discovery pauses while the gateway is unreachable and resumes automatically once reconnected."}
         </p>
       </details>
     );

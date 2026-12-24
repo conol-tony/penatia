@@ -1,5 +1,5 @@
 // The computer page's model: which readings exist, what is healthy, and how
-// to say it. Thresholds and hysteresis live here and nowhere else.
+// to say it. Thresholds, coverage rules and hysteresis live here and nowhere else.
 
 import type { Capability, Device, Point } from "./api";
 import { bytes, percent } from "./format";
@@ -28,6 +28,16 @@ export const HOST = {
 } as const;
 
 export const AGENT_PREFIX = "x.host.agents-";
+
+/** Dedicated trailing five-minute CPU evaluation parameters, independent of chart range. */
+export const CPU_WINDOW_MS = 300_000;
+export const CPU_BUCKET_MS = 10_000;
+export const CPU_BUCKETS = 30;
+/** Require at least 4 of 5 minutes (80%) populated before issuing a 5-min CPU verdict. */
+export const CPU_MIN_COVERAGE_MS = 240_000;
+/** Expire cached CPU window if no successful fetch for 45 s or newest sample older than 90 s. */
+export const CPU_FETCH_TTL_MS = 45_000;
+export const CPU_SAMPLE_TTL_MS = 90_000;
 
 /**
  * The agent may report its logical CPU count, CPU model and OS version.
@@ -70,6 +80,31 @@ export interface Signal {
   phrase: string;
 }
 
+export type CpuCoverageStatus = "ready" | "partial" | "collecting" | "unavailable";
+
+export interface CpuWindowState {
+  status: CpuCoverageStatus;
+  /** Sample-weighted mean over the trailing 300 s window when points exist. */
+  mean: number | null;
+  /** Populated duration inside the 300 s window, in ms. */
+  coveredMs: number;
+  /** Latest sample bucket midpoint, or null if no points. */
+  lastSampleAt: number | null;
+  /** When this window was last successfully fetched from the gateway. */
+  fetchedAt: number | null;
+  samples: number;
+}
+
+export interface HostHealth {
+  signals: Signal[];
+  cpu: CpuWindowState;
+  /** True only when CPU 5-min history is ready (not partial/collecting/stale) and no signal is elevated. */
+  canClaimHealthy: boolean;
+  evaluatedAt: number;
+}
+
+export type HysteresisMemory = Partial<Record<SignalKey, Level>>;
+
 export function hostCapabilities(device: Device): Map<string, Capability> {
   const map = new Map<string, Capability>();
   for (const e of device.endpoints) for (const c of e.capabilities) if (c.id.startsWith("x.host.")) map.set(c.id, c);
@@ -111,6 +146,27 @@ export function agentKinds(caps: Map<string, Capability>): Capability[] {
   return [...caps.values()].filter((c) => c.id.startsWith(AGENT_PREFIX));
 }
 
+/** Persistent colour token per coding-agent kind so rank changes never recolour history. */
+const KIND_TONE: Record<string, string> = {
+  "x.host.agents-claude": "s1",
+  "x.host.agents-codex": "s2",
+  "x.host.agents-cursor-agent": "s3",
+  "x.host.agents-agy": "s4",
+  "x.host.agents-opencode": "s5",
+  "x.host.agents-grok": "s6",
+  "x.host.agents-gemini": "s6",
+  "x.host.agents-aider": "s6",
+};
+const FALLBACK_TONES = ["s1", "s2", "s3", "s4", "s5", "s6"];
+
+export function agentTone(id: string): string {
+  const mapped = KIND_TONE[id];
+  if (mapped) return mapped;
+  let h = 0;
+  for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
+  return FALLBACK_TONES[h % FALLBACK_TONES.length]!;
+}
+
 /**
  * Evaluate a reading against its warn/crit thresholds using hysteresis so
  * values hovering near a boundary (e.g. a disk at 94.8–95.1%) do not flap.
@@ -127,19 +183,56 @@ export function levelWithHysteresis(value: number, t: Threshold, previous?: Leve
   return value >= t.crit ? "crit" : value >= t.warn ? "warn" : "ok";
 }
 
-/** Mean of the readings in the last `ms` of a series. */
-export function recentMean(points: Point[], ms: number): number | null {
-  const last = points[points.length - 1];
-  if (!last) return null;
+/**
+ * Evaluate a dedicated trailing 300 s CPU telemetry response.
+ * Only buckets whose midpoints fall strictly inside [to - 300 s, to] count,
+ * weighted by sample count. Coverage below 4 min reports "partial" / "collecting".
+ */
+export function evaluateCpuWindow(
+  points: Point[] | undefined,
+  from: number,
+  to: number,
+  bucketMs: number,
+  fetchedAt: number | null,
+  now: number,
+): CpuWindowState {
+  if (fetchedAt === null || now - fetchedAt > CPU_FETCH_TTL_MS) {
+    return { status: "unavailable", mean: null, coveredMs: 0, lastSampleAt: null, fetchedAt, samples: 0 };
+  }
+  if (!points || points.length === 0) {
+    return { status: "collecting", mean: null, coveredMs: 0, lastSampleAt: null, fetchedAt, samples: 0 };
+  }
+  const cutoff = Math.max(from, to - CPU_WINDOW_MS);
   let sum = 0;
-  let n = 0;
+  let samples = 0;
+  let populated = 0;
+  let lastSampleAt: number | null = null;
   for (const p of points) {
-    if (p.t >= last.t - ms) {
+    if (p.t >= cutoff && p.t <= to && p.n > 0) {
       sum += p.v * p.n;
-      n += p.n;
+      samples += p.n;
+      populated++;
+      if (lastSampleAt === null || p.t > lastSampleAt) lastSampleAt = p.t;
     }
   }
-  return n ? sum / n : null;
+  if (!samples || lastSampleAt === null) {
+    return { status: "collecting", mean: null, coveredMs: 0, lastSampleAt: null, fetchedAt, samples: 0 };
+  }
+  if (now - lastSampleAt > CPU_SAMPLE_TTL_MS) {
+    return { status: "unavailable", mean: null, coveredMs: 0, lastSampleAt, fetchedAt, samples };
+  }
+  const mean = sum / samples;
+  const coveredMs = Math.min(CPU_WINDOW_MS, populated * bucketMs);
+  const status: CpuCoverageStatus = coveredMs >= CPU_MIN_COVERAGE_MS ? "ready" : "partial";
+  return { status, mean, coveredMs, lastSampleAt, fetchedAt, samples };
+}
+
+export function cpuCoverageLabel(cpu: CpuWindowState): string | null {
+  if (cpu.status === "ready") return null;
+  if (cpu.status === "collecting") return "Collecting CPU history";
+  if (cpu.status === "unavailable") return "CPU history unavailable";
+  const mins = Math.max(1, Math.round(cpu.coveredMs / 60_000));
+  return `Partial · ${mins} min`;
 }
 
 export function diskUsedPercent(caps: Map<string, Capability>): number | null {
@@ -160,12 +253,9 @@ export function loadRatio(caps: Map<string, Capability>): number | null {
   return load !== null && n ? load / n : null;
 }
 
-export type HysteresisMemory = Partial<Record<SignalKey, Level>>;
-
 /**
- * Every signal that has the readings it needs. CPU is judged on its
- * five-minute mean, so it only counts when history is at hand; load uses the
- * five-minute average the OS already smooths, and only with a core count.
+ * Pure signal evaluation against hysteresis memory.
+ * CPU only produces a 5-min alert when the dedicated 300 s window is ready.
  */
 export function signals(
   caps: Map<string, Capability>,
@@ -186,7 +276,7 @@ export function signals(
     out.push({
       key: "memory",
       level: levelWithHysteresis(memory, THRESHOLDS.memory, previous?.memory),
-      phrase: `Memory ${percent(memory)} used`,
+      phrase: `RAM ${percent(memory)} used`,
     });
   }
   const swap = swapPercent(caps);
@@ -202,7 +292,7 @@ export function signals(
     out.push({
       key: "load",
       level: levelWithHysteresis(ratio, THRESHOLDS.load, previous?.load),
-      phrase: `Load ${ratio.toFixed(1)}× cores`,
+      phrase: `5 min load ${ratio.toFixed(1)}× cores`,
     });
   }
   if (cpuMean !== null) {
@@ -215,24 +305,26 @@ export function signals(
   return out;
 }
 
-const held = new Map<number, HysteresisMemory>();
-
-/** Evaluate signals for a device and persist hysteresis state across polls. */
-export function deviceSignals(
-  deviceId: number,
+/**
+ * Pure evaluation of a host's health and updated hysteresis state.
+ * Call once per new observation (outside render) so every view shares one result.
+ */
+export function evaluateHostHealth(
   caps: Map<string, Capability>,
-  cpuMean: number | null = null,
-): Signal[] {
-  const prev = held.get(deviceId);
-  const list = signals(caps, cpuMean, prev);
-  const next: HysteresisMemory = { ...prev };
-  for (const s of list) next[s.key] = s.level;
-  held.set(deviceId, next);
-  return list;
-}
-
-export function resetHysteresis() {
-  held.clear();
+  cpu: CpuWindowState,
+  previous: HysteresisMemory | undefined,
+  now: number,
+): { health: HostHealth; nextLevels: HysteresisMemory } {
+  const readyCpuMean = cpu.status === "ready" ? cpu.mean : null;
+  const list = signals(caps, readyCpuMean, previous);
+  const nextLevels: HysteresisMemory = { ...previous };
+  for (const s of list) nextLevels[s.key] = s.level;
+  const hasCpuCap = caps.has(HOST.cpu);
+  const canClaimHealthy = (!hasCpuCap || cpu.status === "ready") && offenders(list).length === 0;
+  return {
+    health: { signals: list, cpu, canClaimHealthy, evaluatedAt: now },
+    nextLevels,
+  };
 }
 
 const RANK: Record<Level, number> = { crit: 0, warn: 1, ok: 2 };
@@ -254,18 +346,47 @@ export function signal(list: Signal[], key: SignalKey): Signal | undefined {
   return list.find((s) => s.key === key);
 }
 
-/** Show the identity reported by the host, including optional text fields. */
+/** Headline for the verdict banner; avoid claiming active pressure from allocated swap alone. */
+export function verdictHeadline(bad: Signal[]): string {
+  if (!bad.length) return "";
+  const top = worst(bad);
+  if (top === "crit") {
+    const onlySwapCrit = bad.every((s) => s.level !== "crit" || s.key === "swap");
+    return onlySwapCrit ? "High swap allocation" : "Under pressure";
+  }
+  return "Running high";
+}
+
+/** Tidy raw CPU brand strings like "13th Gen Intel(R) Core(TM) i5-13420H" → "Intel Core i5-13420H". */
+export function cleanCpuModel(raw: string): string {
+  return raw
+    .replace(/\((?:R|TM|C)\)|[®™]/gi, "")
+    .replace(/^\d+(?:st|nd|rd|th)\s+Gen\s+/i, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function osVersion(caps: Map<string, Capability>): string | null {
+  return text(caps.get(HOST.osVersion) ?? [...caps.values()].find((c) => OS_VERSION.test(c.id)));
+}
+
+export function isMacOs(caps: Map<string, Capability>): boolean {
+  const os = osVersion(caps);
+  return os !== null && /macOS|Darwin/i.test(os);
+}
+
+/** Show the identity reported by the host, including tidied CPU model and non-breaking OS version. */
 export function identity(caps: Map<string, Capability>): string {
   const parts: string[] = [];
-  const cpuModel = text(caps.get(HOST.cpuModel) ?? [...caps.values()].find((c) => CPU_MODEL.test(c.id)));
-  if (cpuModel) parts.push(cpuModel);
+  const rawModel = text(caps.get(HOST.cpuModel) ?? [...caps.values()].find((c) => CPU_MODEL.test(c.id)));
+  if (rawModel) parts.push(cleanCpuModel(rawModel));
   const n = cores(caps);
   if (n) parts.push(`${n} cores`);
   const memory = reading(caps, HOST.memoryTotal);
   if (memory) parts.push(`${bytes(memory, "B", true).replace(/\.0+(?=\u00a0)/, "")} RAM`);
   const disk = reading(caps, HOST.diskTotal);
   if (disk) parts.push(`${bytes(disk)} disk`);
-  const osVersion = text(caps.get(HOST.osVersion) ?? [...caps.values()].find((c) => OS_VERSION.test(c.id)));
-  if (osVersion) parts.push(osVersion);
+  const os = osVersion(caps);
+  if (os) parts.push(os.replace(/^(\S+)\s+(\d)/, "$1\u00a0$2"));
   return parts.join(" · ");
 }
