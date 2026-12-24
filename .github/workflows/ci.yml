@@ -35,7 +35,7 @@ jobs:
     env:
       PENATIA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/penatia
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # rust-toolchain.toml selects the channel, components and the wasm target.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -72,7 +72,7 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -86,7 +86,7 @@ jobs:
     name: dependency licences
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
@@ -110,7 +110,7 @@ jobs:
       PGPASSWORD: postgres
       PGDATABASE: penatia
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: apply
         run: |
           for f in migrations/0*.sql; do
