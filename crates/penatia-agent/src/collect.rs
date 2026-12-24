@@ -1,12 +1,11 @@
 use std::collections::HashMap;
-use std::ffi::OsString;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::Result;
-use penatia_plugin_host_monitor::{KINDS, Report};
-use sysinfo::{Networks, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System, UpdateKind};
+use penatia_plugin_host_monitor::Report;
+use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
 type Counters = HashMap<String, [u64; 2]>;
 
@@ -90,57 +89,6 @@ fn disks() -> Option<Counters> {
     (output.status.success() && !counters.is_empty()).then_some(counters)
 }
 
-fn basename(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
-}
-
-/// Only inspect executable and interpreter entry points. In particular a shell,
-/// editor, MCP helper or search mentioning an agent is not itself an agent.
-fn agent(name: &str, args: &[OsString]) -> Option<usize> {
-    let kind = |name: &str| KINDS.iter().position(|&k| k == name);
-    let mut argv = args.iter().map(|s| s.to_str().unwrap_or_default());
-    let exe = argv.next().unwrap_or(name);
-    if let Some(i) = kind(name).or_else(|| kind(basename(exe))) {
-        return Some(i);
-    }
-    let runtime = basename(exe);
-    if !matches!(
-        runtime,
-        "node" | "nodejs" | "bun" | "deno" | "python" | "python3"
-    ) && !runtime.starts_with("python3.")
-    {
-        return None;
-    }
-    // Skip runtime flags, but never scan arbitrary options, prompts or inline code.
-    let script = argv.find(|a| !a.starts_with("--") || matches!(*a, "--eval" | "--print"))?;
-    if script == "-m" && argv.next() == Some("aider") {
-        return kind("aider");
-    }
-    if script.starts_with('-') {
-        return None;
-    }
-    let file = basename(script);
-    let stem = file
-        .strip_suffix(".js")
-        .or_else(|| file.strip_suffix(".mjs"))
-        .unwrap_or(file);
-    if let Some(i) = kind(stem) {
-        return Some(i);
-    }
-    for (marker, kind_name) in [
-        ("/@anthropic-ai/claude-code/", "claude"),
-        ("/@openai/codex/", "codex"),
-        ("/@google/gemini-cli/", "gemini"),
-        ("/.grok/", "grok"),
-        ("/opencode-ai/", "opencode"),
-    ] {
-        if script.contains(marker) {
-            return kind(kind_name);
-        }
-    }
-    None
-}
-
 pub struct Collector {
     system: System,
     network: Networks,
@@ -201,16 +149,8 @@ impl Collector {
             true,
             ProcessRefreshKind::nothing()
                 .without_tasks()
-                .with_cmd(UpdateKind::OnlyIfNotSet),
+                .with_cmd(UpdateKind::Always),
         );
-        let mut agents = [0; KINDS.len()];
-        for p in sys.processes().values() {
-            if p.status() != ProcessStatus::Zombie
-                && let Some(i) = agent(p.name().to_str().unwrap_or_default(), p.cmd())
-            {
-                agents[i] += 1;
-            }
-        }
         Ok(Report {
             cpu: sys.global_cpu_usage().clamp(0.0, 100.0),
             load: [load.one, load.five, load.fifteen],
@@ -219,7 +159,7 @@ impl Collector {
             root: [fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize],
             network,
             disk,
-            agents,
+            agents: crate::agents::counts(sys.processes()),
         })
     }
 }
@@ -227,36 +167,6 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn names_and_entry_points_only() {
-        let classify = |name: &str, args: &[&str]| {
-            agent(name, &args.iter().map(OsString::from).collect::<Vec<_>>()).map(|i| KINDS[i])
-        };
-        for kind in KINDS {
-            assert_eq!(classify(kind, &[]), Some(kind));
-        }
-        assert_eq!(
-            classify(
-                "node",
-                &["node", "--flag", "/path/@google/gemini-cli/dist/index.js"]
-            ),
-            Some("gemini")
-        );
-        assert_eq!(
-            classify("python", &["python", "-m", "aider"]),
-            Some("aider")
-        );
-        assert_eq!(
-            classify("node", &["node", "/bin/codex.js", "claude"]),
-            Some("codex")
-        );
-        assert_eq!(classify("codex-code-mode-host", &[]), None);
-        assert_eq!(classify("Claude", &["/Applications/Claude"]), None);
-        assert_eq!(classify("zsh", &["zsh", "-c", "codex"]), None);
-        assert_eq!(classify("node", &["node", "helper.js", "codex"]), None);
-        assert_eq!(classify("node", &["node", "-e", "claude"]), None);
-    }
 
     #[test]
     fn parses_drive_counters_once() {
