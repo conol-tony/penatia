@@ -1,5 +1,9 @@
 //! Opt-in, counts-only Conol session telemetry (RFC 0004).
 mod files;
+mod readers;
+mod snapshot;
+
+pub use readers::Readers;
 
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
@@ -40,13 +44,9 @@ fn valid_profile(name: &str) -> bool {
 
 impl Binding {
     fn path(&self, home: &Path) -> PathBuf {
-        self.data_dir.clone().unwrap_or_else(|| {
-            let root = home.join(".conol");
-            match &self.profile {
-                None => root.join("engine"),
-                Some(name) => root.join(format!("engine-{name}")),
-            }
-        })
+        self.data_dir
+            .clone()
+            .unwrap_or_else(|| profile_path(home, self.profile.as_deref()))
     }
 
     fn parse(arg: &str) -> Result<(usize, Self)> {
@@ -74,6 +74,14 @@ impl Binding {
                 data_dir,
             },
         ))
+    }
+}
+
+fn profile_path(home: &Path, profile: Option<&str>) -> PathBuf {
+    let root = home.join(".conol");
+    match profile {
+        None => root.join("engine"),
+        Some(name) => root.join(format!("engine-{name}")),
     }
 }
 
@@ -115,9 +123,27 @@ impl Config {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             result => result.context("Expected a private 0600 conol.json")?,
         };
-        let map: Self = serde_json::from_slice(&bytes)?;
+        let map = Self::parse(&bytes)?;
         map.validate(home)?;
         Ok(Some(map))
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Self> {
+        // Derived structs also accept positional arrays. Require named fields
+        // for opt-in, then decode the original bytes to catch duplicate keys.
+        let value: serde_json::Value = serde_json::from_slice(bytes)?;
+        let slots = value["slots"]
+            .as_array()
+            .context("Expected a slots array")?;
+        for slot in slots.iter().filter(|slot| !slot.is_null()) {
+            ensure!(
+                slot.is_object()
+                    && slot["role"].is_string()
+                    && slot.get("dataDir").is_none_or(serde_json::Value::is_string),
+                "Expected a binding object with a role and optional dataDir"
+            );
+        }
+        Ok(serde_json::from_slice(bytes)?)
     }
 
     fn select(&mut self, home: &Path, args: &[String], profiles: &[Option<String>]) -> Result<()> {
@@ -187,7 +213,7 @@ pub fn setup(home: &Path, args: Vec<String>) -> Result<()> {
     for name in &profiles {
         let slot = map.slots.iter().position(|slot| {
             slot.as_ref()
-                .is_some_and(|b| b.profile == *name && b.data_dir.is_none())
+                .is_some_and(|b| b.path(home) == profile_path(home, name.as_deref()))
         });
         println!(
             "  {}  {}",
@@ -206,6 +232,22 @@ pub fn setup(home: &Path, args: Vec<String>) -> Result<()> {
             "No changes. Select up to three with --setup-conol SLOT:ROLE:PROFILE[:/absolute/dataDir] ..."
         );
     } else {
+        let observations = map.slots.each_ref().map(|slot| {
+            slot.as_ref()
+                .map(|binding| snapshot::Observation::read(&binding.path(home)))
+        });
+        ensure!(
+            !readers::duplicates(&observations).contains(&true),
+            "Duplicate Conol directory or worker UUID"
+        );
+        for (binding, observed) in map.slots.iter().zip(observations) {
+            if let (Some(binding), Some(data)) = (binding, observed) {
+                ensure!(
+                    !data.profile_mismatch(binding.profile.as_deref()),
+                    "Snapshot profile does not match binding"
+                );
+            }
+        }
         files::save(&dir, &serde_json::to_vec(&map)?)?;
         println!(
             "Saved conol.json. Restart the agent to send roles and counts in plaintext over P1."
@@ -224,8 +266,9 @@ mod tests {
     #[test]
     fn map_requires_three_typed_positions_and_distinct_roles_and_paths() {
         let home = Path::new("/home/test");
-        let valid = |value| {
-            serde_json::from_value::<Config>(value).is_ok_and(|map| map.validate(home).is_ok())
+        let valid = |value: serde_json::Value| {
+            Config::parse(&serde_json::to_vec(&value).unwrap())
+                .is_ok_and(|map| map.validate(home).is_ok())
         };
         let prod = json!({"profile":null,"role":"prod"});
         let custom = json!({"profile":"default","role":"default","dataDir":"/opt/engine"});
@@ -234,6 +277,8 @@ mod tests {
         assert!(!valid(json!({"v":1,"slots":[prod,null]})));
         assert!(!valid(json!({"v":1,"slots":[prod,null,null,null]})));
         for bad in [
+            json!([null, "dev", "/tmp/dev"]),
+            json!({"profile":"dev","role":"dev","dataDir":null}),
             json!({"role":"dev"}),
             json!({"profile":"dev","role":"private"}),
             json!({"profile":"dev","role":"prod"}),
