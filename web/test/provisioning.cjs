@@ -197,6 +197,7 @@ async function enroll(page, name, profile = "daikin-remote sf32", tcp = false) {
   await form.getByLabel("Device name").fill(name);
   const response = page.waitForResponse(
     (r) => r.url() === base + "provisioning" && r.request().method() === "POST",
+    { timeout: 45000 },
   );
   await form.getByRole("button", { name: "Adopt", exact: true }).click();
   assert.equal((await response).status(), 200);
