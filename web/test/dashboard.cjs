@@ -186,6 +186,212 @@ function history(params, device = fixture) {
   };
 }
 
+// RFC 0004: a computer that also shares Conol session counts, as the host guest reports them.
+const HARNESSES = ["claude", "codex", "cursor", "opencode", "agy", "other"];
+const ROLES = { prod: "Production", staging: "Staging", dev: "Development" };
+const STATES = { ok: "Running", offline: "Stopped", stale: "Out of date", missing: "Not found" };
+const conolHost = structuredClone({ ...computer, id: 99004, name: "Agent Mac", plugin: "dev.conol.host@agents" });
+const RFC_SLOTS = [["prod", "ok", [1, 2, 0, 0, 0, 0], 1, 4], ["staging", "offline"], null];
+
+/** Set the 27 x.conol.* values from wire slots. `null` clears them, as a disconnect or an older agent does. */
+function setConol(slots) {
+  const sum = (list) => list.reduce((a, b) => a + b, 0);
+  const list = slots || [null, null, null];
+  const known = list.some(Boolean) && list.every((s) => !s || s[1] === "ok" || s[1] === "offline");
+  const ok = list.filter((s) => s?.[1] === "ok");
+  const total = (pick) => (known ? sum(ok.map(pick)) : null);
+  const choices = (names) => Object.entries(names).map(([value, label]) => ({ value, label }));
+  const caps = [
+    ["working", total((s) => sum(s[2]))],
+    ["waiting", total((s) => s[3])],
+    ["idle", total((s) => s[4])],
+    ...HARNESSES.map((h, i) => [`working-${h}`, total((s) => s[2][i])]),
+    ...list.flatMap((s, i) => [
+      [`env${i}-working`, s?.[2] ? sum(s[2]) : null],
+      [`env${i}-waiting`, s?.[3] ?? null],
+      [`env${i}-idle`, s?.[4] ?? null],
+      [`env${i}-role`, s?.[0] ?? null, choices(ROLES)],
+      [`env${i}-state`, s?.[1] ?? null, choices(STATES)],
+      [`env${i}-by-agent`, s?.[2]?.join(",") ?? null],
+    ]),
+  ].map(([name, value, choices = []]) => ({
+    ...fixture.endpoints[0].capabilities[0],
+    id: "x.conol." + name, label: name, unit: null, value, choices, nullable: true,
+    type: /role|state|by-agent/.test(name) ? "text" : "int",
+  }));
+  const agents = conolHost.endpoints[4];
+  agents.capabilities = [...agents.capabilities.filter((c) => !c.id.startsWith("x.conol.")), ...caps];
+}
+setConol(RFC_SLOTS);
+
+// Peaks of the parts fall in different samples: Claude 2 and Codex 3, but never more than 4 together.
+const CONOL_POINTS = {
+  working: [2.5, 1, 4], waiting: [0.5, 0, 2], "working-claude": [1, 0, 2], "working-codex": [1.5, 1, 3],
+  "env0-working": [2.5, 1, 4], "env0-waiting": [0.5, 0, 2], "env1-working": [0, 0, 0], "env1-waiting": [0, 0, 0],
+};
+function conolHistory(params) {
+  const wanted = params.get("capabilities").split(",");
+  const base = history(params, { endpoints: computer.endpoints });
+  const gap = (i) => i < 10 || (i >= 40 && i < 50);
+  const buckets = Array.from({ length: Number(params.get("buckets")) }, (_, i) => i).filter((i) => !gap(i));
+  const series = wanted.filter((id) => id.startsWith("x.conol.")).map((id) => {
+    const [v, min, max] = CONOL_POINTS[id.slice(8)] || [0, 0, 0];
+    const never = id.startsWith("x.conol.env2-");
+    const points = never ? [] : buckets.map((i) => ({ t: base.from + base.bucket_ms * (i + 0.5), v, min, max, n: 5 }));
+    return { endpoint: 5, capability: id, unit: null, points };
+  });
+  return { ...base, series: [...base.series, ...series] };
+}
+
+async function runConol(browser) {
+  fs.mkdirSync(out, { recursive: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
+  page.setDefaultTimeout(12000);
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  let gateway = true;
+  await page.route("**/api/v1/**", (route) => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    if (!gateway) return route.abort("failed");
+    if (pathname.endsWith("/devices")) return route.fulfill({ json: { devices: [conolHost] } });
+    if (pathname.endsWith("/telemetry")) return route.fulfill({ json: conolHistory(searchParams) });
+    return route.abort();
+  });
+  await page.goto(process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/");
+  await page.locator("#token").fill("fixture");
+  await page.getByRole("button", { name: "Connect to gateway" }).click();
+
+  const cell = page.locator(".tile .cell-wide");
+  const lead = (root, text) => root.filter({ hasText: text }).waitFor();
+  const shot = async (name, width) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(300);
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflow");
+    await page.screenshot({ path: `${out}/${name}.png`, fullPage: true, animations: "disabled" });
+  };
+
+  // Overview, RFC example 1: production working, staging stopped.
+  await lead(cell, "3 working · 1 waiting");
+  assert.equal(await cell.locator("dd").innerText(), "3 working · 1 waiting");
+  assert.match(await cell.innerText(), /Coding agents[\s\S]*Staging stopped[\s\S]*Codex 2 · Claude Code 1/);
+  assert.doesNotMatch(await page.locator(".tile").innerText(), /idle|Agent CLIs/i);
+  await shot("conol-overview", 1440);
+  await shot("conol-overview-phone", 390);
+
+  // RFC example 2: a stale slot never yields a combined total.
+  setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
+  await lead(cell, "Staging unavailable");
+  assert.equal(await cell.locator("dd").innerText(), "Production 3 working · Staging unavailable");
+  assert.match(await cell.innerText(), /Production 1 waiting/);
+  setConol([["prod", "missing"], ["staging", "offline"], null]);
+  await lead(cell, "Production unavailable");
+  assert.doesNotMatch(await cell.innerText(), /\d+ working/);
+  setConol([["prod", "offline"], ["staging", "offline"], null]);
+  await lead(cell, "All configured engines stopped");
+  assert.equal(await cell.locator("dd").innerText(), "0 working");
+  await shot("conol-stopped", 320);
+
+  // Nothing configured, or an older agent: today's tile.
+  setConol(null);
+  await page.locator(".tile dt").getByText("Agent CLIs").waitFor();
+  assert.deepEqual(await page.locator(".tile dd").allTextContents(), ["37%", "54%", "96% used", "5"]);
+
+  // Detail page.
+  setConol(RFC_SLOTS);
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.evaluate((id) => (location.hash = `#/devices/${id}`), conolHost.id);
+  const panel = page.locator("#chart-conol");
+  const tile = page.locator(".summary-tile").last();
+  await panel.locator(".line").first().waitFor({ state: "attached" }); // a flat line has no height
+  await lead(tile, "3 working · 1 waiting");
+  assert.equal(await page.locator(".summary-tile").count(), 5);
+  assert.equal(await tile.locator(".summary-value").innerText(), "3 working · 1 waiting");
+  assert.match(await tile.innerText(), /Coding agents[\s\S]*Staging stopped/);
+  assert.equal(await page.locator(".endpoint").count(), 0, "every Conol reading is in the host view");
+  assert.match(await page.locator("#chart-agents").innerText(), /Agent CLIs[\s\S]*Codex\s+3/, "CLI processes stay below");
+  const rows = await panel.locator("tbody tr").allInnerTexts();
+  assert.match(rows[0], /Production\s+Codex 2 · Claude Code 1\s+3\s+1\s+4/);
+  assert.match(rows[1], /Staging\s+Stopped\s+–\s+–\s+–/);
+  assert.match(rows[2], /All\s+3\s+1\s+4/);
+
+  // All: working stacked by agent from zero, waiting as a line of its own.
+  const legend = panel.locator(".legend li");
+  assert.deepEqual((await legend.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Claude Code 1", "Codex 2", "Waiting 1"]);
+  assert.equal(await panel.locator(".legend-basis").innerText(), "Now");
+  assert.equal(await panel.locator(".tick").first().textContent(), "0");
+  assert.equal(await panel.locator(".rule, .rule-key").count(), 0, "session counts have no thresholds");
+  // Two agents, each in two runs: the gap stays blank. Waiting has no fill.
+  assert.equal(await panel.locator("path.stacked").count(), 4);
+  assert.equal(await panel.locator("path.line").count(), 6);
+  const baseline = await panel.locator(".grid-base").getAttribute("y1");
+  const top = await panel.locator(".grid").last().getAttribute("y1");
+  const waitingY = Number(/,([\d.]+)H/.exec(await panel.locator(".tone-waiting path.line").first().getAttribute("d"))[1]);
+  const max = Number(await panel.locator("svg > g > .tick").nth((await panel.locator(".grid").count()) - 1).textContent());
+  assert(Math.abs((baseline - waitingY) / (baseline - top) - 0.5 / max) < 0.01, "waiting is drawn from zero, not on the stack");
+  assert.match(await panel.locator(".chart-summary").innerText(), /Sampled peak 4 working · 2 waiting/, "never the sum of the parts' peaks");
+  await shot("conol-host", 1440);
+
+  // Shared inspection: fractional averages, and the scope's own series.
+  const hit = panel.locator("svg .hit");
+  await hit.scrollIntoViewIfNeeded();
+  let box = await hit.boundingBox();
+  await page.mouse.click(box.x + box.width * 0.7, box.y + box.height / 2);
+  const readout = page.locator(".toolbar-inspect-desktop");
+  await readout.waitFor();
+  assert.match(await readout.innerText(), /Working\s+2\.5\s*\(1–4\)[\s\S]*Waiting\s+0\.5\s*\(0–2\)[\s\S]*5 readings/);
+  assert.equal(await panel.locator(".legend-basis").innerText(), "Avg");
+  assert.match(await legend.nth(1).innerText(), /Codex\s+1\.5/);
+  assert.equal(await page.locator("#chart-cpu .crosshair").count(), 2, "one moment across every chart");
+  await page.locator(".toolbar-more").first().click();
+  assert.match(await page.locator(".inspect-more").innerText(), /Sessions working \/ waiting\s+2\.5 \/ 0\.5/);
+  await page.locator(".toolbar-live.desktop-live").click();
+  box = await hit.boundingBox();
+  await page.mouse.click(box.x + box.width * (45 / 120), box.y + box.height / 2);
+  await readout.getByText(/No readings at/).waitFor();
+  await page.locator(".toolbar-live.desktop-live").click();
+
+  // One environment: its working and waiting lines.
+  await panel.getByRole("button", { name: "Production" }).click();
+  assert.deepEqual((await legend.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Working 3", "Waiting 1"]);
+  assert.equal(await panel.locator("path.stacked").count(), 0);
+  assert.match(await panel.locator(".chart-summary").innerText(), /Sampled peak 4 working · 2 waiting/);
+  await panel.getByRole("button", { name: "Staging" }).click();
+  await panel.getByText("No sessions were working or waiting in this range.").waitFor();
+  assert.deepEqual((await legend.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Working –", "Waiting –"]);
+  await panel.getByRole("button", { name: "All" }).click();
+  await shot("conol-host-phone", 390);
+  await shot("conol-host-small", 320);
+  await page.setViewportSize({ width: 1440, height: 940 });
+
+  setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
+  await lead(tile, "Production 3 working · Staging unavailable");
+  await panel.getByText("Incomplete while an environment is unavailable").waitFor();
+  assert.match((await panel.locator("tbody tr").allInnerTexts())[1], /Staging\s+Unavailable · Out of date/);
+
+  // Gateway lost: cached values are not current, so they go. History stays.
+  gateway = false;
+  await panel.getByText("No current session counts").waitFor();
+  const offline = async () => {
+    assert.match(await tile.innerText(), /Agent CLIs/);
+    assert.equal(await panel.locator("tbody tr").count(), 0);
+    assert.equal(await panel.locator(".legend-basis").innerText(), "Last avg");
+    assert((await panel.locator("path.line").count()) > 0);
+    assert.equal(await page.locator(".readings code").filter({ hasText: "x.conol." }).count(), 0);
+  };
+  await offline();
+  gateway = true;
+  await lead(tile, "Staging unavailable");
+  // Computer lost: the guest has cleared the values.
+  conolHost.availability = "unavailable";
+  setConol(null);
+  await panel.getByText("No current session counts").waitFor();
+  await offline();
+  await shot("conol-offline", 1440);
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log("Passed Conol session totals, partial and stopped environments, chart scopes, inspection, gaps and disconnects");
+}
+
 async function run(browser) {
   fs.mkdirSync(out, { recursive: true });
   const page = await browser.newPage();
@@ -842,7 +1048,10 @@ async function run(browser) {
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
     console.log("Chrome", browser.version());
-    await run(browser);
+    // PENATIA_FIXTURE_SUITE=conol or =dashboard runs one of the two.
+    const suite = process.env.PENATIA_FIXTURE_SUITE;
+    if (suite !== "dashboard") await runConol(browser);
+    if (suite !== "conol") await run(browser);
   } finally {
     await browser.close();
   }
