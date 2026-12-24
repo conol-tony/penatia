@@ -6,6 +6,7 @@ members = [
     "crates/penatia-app-http",
     "crates/penatia-store",
     "crates/penatia",
+    "crates/penatia-wire",
     "plugins/daikin-remote",
     "plugins/test-fixture",
     "xtask",
@@ -23,6 +24,7 @@ publish = false
 # Hard constraint: every dependency is MIT, Apache-2.0 or BSD compatible.
 # `deny.toml` enforces it: `cargo deny check licenses`, also a CI job.
 [workspace.dependencies]
+penatia-wire = { path = "crates/penatia-wire" }
 penatia-core = { path = "crates/penatia-core" }
 penatia-plugin-host = { path = "crates/penatia-plugin-host" }
 penatia-app-http = { path = "crates/penatia-app-http" }

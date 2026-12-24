@@ -104,6 +104,9 @@ struct SessionConfig {
 #[serde(deny_unknown_fields)]
 struct PluginConfig {
     session: Option<SessionConfig>,
+    /// Additional template on the shared discovery listener. Never start a placeholder.
+    #[serde(default)]
+    enrollment_only: bool,
     /// The packaged `plugin.toml`; the component is next to it.
     manifest: PathBuf,
     /// The installed name. Defaults to the plugin id.
@@ -375,7 +378,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let plugins: Plugins = Arc::default();
     let mut catalog = HashMap::new();
     let mut provision = None;
-    for plugin in &config.plugins {
+    for plugin in config.plugins.iter().filter(|p| !p.enrollment_only) {
         if let Some(cfg) = &plugin.session
             && let Some(addr) = cfg.discovery
         {
@@ -383,14 +386,30 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                 bail!("only one discovery listener supported");
             }
             let (manifest, _, _) = load_package(&plugin.manifest)?;
-            if manifest.plugin.id != "dev.conol.daikin-remote"
+            if manifest.plugin.id != provision::BASE
                 || plugin.instance.is_some()
                 || !plugin.auto_adopt
                 || plugin.settings.get("board").map(String::as_str) != Some("sf32")
             {
                 bail!("discovery requires the Daikin SF32 auto-adopt template");
             }
+            let mut templates = HashMap::from([(manifest.plugin.id.clone(), plugin.clone())]);
             catalog.insert(manifest.plugin.id, manifest.capabilities);
+            for extra in config.plugins.iter().filter(|p| p.enrollment_only) {
+                let (manifest, _, _) = load_package(&extra.manifest)?;
+                if manifest.plugin.id != provision::HOST
+                    || extra.instance.is_some()
+                    || extra.session.is_some()
+                    || !extra.auto_adopt
+                    || templates.contains_key(&manifest.plugin.id)
+                {
+                    bail!("expected a unique host enrollment template");
+                }
+                let mut template = extra.clone();
+                template.session = Some(cfg.clone());
+                templates.insert(manifest.plugin.id.clone(), template);
+                catalog.insert(manifest.plugin.id, manifest.capabilities);
+            }
             provision = Some(
                 provision::Manager::start(
                     provision::Manager {
@@ -399,7 +418,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                         plugins: plugins.clone(),
                         runtime: plugin_runtime.clone(),
                         trusted: trusted.clone(),
-                        template: plugin.clone(),
+                        templates,
                         hub: session::Hub::bind(cfg.bind)?.0,
                         host: env(cfg.host_env.as_deref().context("missing host_env")?)?,
                         port: cfg.bind.port(),
@@ -429,6 +448,9 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
             .insert(name, running);
     }
 
+    if provision.is_none() && config.plugins.iter().any(|p| p.enrollment_only) {
+        bail!("enrollment templates require a discovery listener");
+    }
     tokio::spawn(telemetry_writer(core.clone(), store.clone()));
 
     let app = App {

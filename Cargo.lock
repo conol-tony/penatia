@@ -1286,16 +1286,13 @@ dependencies = [
  "anyhow",
  "clap",
  "hex",
- "hmac 0.13.0",
- "p256",
  "penatia-app-http",
  "penatia-core",
  "penatia-plugin-host",
  "penatia-store",
- "rand",
+ "penatia-wire",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "tokio",
  "toml",
  "tracing",
@@ -1342,8 +1339,8 @@ version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
- "hmac 0.13.0",
  "penatia-core",
+ "penatia-wire",
  "rand",
  "rustix",
  "serde",
@@ -1372,6 +1369,17 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tracing",
+]
+
+[[package]]
+name = "penatia-wire"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "hmac 0.13.0",
+ "p256",
+ "rand",
+ "sha2 0.11.3",
 ]
 
 [[package]]

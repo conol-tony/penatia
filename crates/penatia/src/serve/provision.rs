@@ -1,51 +1,76 @@
 //! A single actor orders UDP delivery, owner decisions and credential changes.
 use super::*;
-use hmac::{Hmac, KeyInit, Mac};
-use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint};
 use penatia_app_http::{Adoption, Enrollment, Provision, ProvisionResult};
 use penatia_store::Pairing;
+use penatia_wire::{self as wire, PublicKey, SecretKey, tag};
 use serde_json::json;
-use sha2::Sha256;
+
 use std::time::Instant;
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
 };
 
-const BASE: &str = "dev.conol.daikin-remote";
-const PROFILE: &str = "daikin-remote sf32 2";
+pub(super) const BASE: &str = "dev.conol.daikin-remote";
+pub(super) const HOST: &str = "dev.conol.host";
+
+#[derive(Clone, Copy)]
+struct Profile {
+    kind: &'static str,
+    model: &'static str,
+    plugin: &'static str,
+    label: &'static str,
+}
+
+const PROFILES: [Profile; 3] = [
+    Profile {
+        kind: "daikin-remote",
+        model: "sf32",
+        plugin: BASE,
+        label: "Daikin remote",
+    },
+    Profile {
+        kind: "host",
+        model: "macos",
+        plugin: HOST,
+        label: "Mac",
+    },
+    Profile {
+        kind: "host",
+        model: "linux",
+        plugin: HOST,
+        label: "Linux",
+    },
+];
 const TTL: Duration = Duration::from_secs(150);
 const MAX_CANDIDATES: usize = 64;
 
-fn mac(key: &[u8], data: &str) -> Hmac<Sha256> {
-    let mut h = Hmac::new_from_slice(key).expect("HMAC accepts any key size");
-    h.update(data.as_bytes());
-    h
-}
-fn tag(key: &str, data: &str) -> String {
-    hex::encode(mac(key.as_bytes(), data).finalize().into_bytes())
-}
-fn hex32(value: &str) -> bool {
-    value.len() == 32
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
-
 pub(super) struct Candidate {
+    profile: Profile,
     public_key: PublicKey,
     last: Instant,
 }
 
-fn announcement(packet: &str) -> Option<(&str, PublicKey)> {
-    let (id, rest) = packet.strip_prefix("PD2 ")?.split_once(' ')?;
-    let point = rest.strip_prefix(PROFILE)?.strip_prefix(' ')?;
-    if !hex32(id) || point.len() != 128 {
+fn announcement(packet: &str) -> Option<(&str, Candidate)> {
+    let mut parts = packet.strip_prefix("PD2 ")?.split(' ');
+    let (id, kind, model) = (parts.next()?, parts.next()?, parts.next()?);
+    let profile = *PROFILES
+        .iter()
+        .find(|p| p.kind == kind && p.model == model)?;
+    if !wire::is_hex(id, 32) || parts.next()? != "2" {
         return None;
     }
-    let mut encoded = [4u8; 65];
-    hex::decode_to_slice(point, &mut encoded[1..]).ok()?;
-    Some((id, PublicKey::from_sec1_bytes(&encoded).ok()?))
+    let public_key = wire::public_key(parts.next()?)?;
+    parts.next().is_none().then(|| {
+        (
+            id,
+            Candidate {
+                profile,
+                public_key,
+                last: Instant::now(),
+            },
+        )
+    })
 }
 
 fn issue(
@@ -57,33 +82,31 @@ fn issue(
 ) -> Result<Pairing, &'static str> {
     let id = request.id;
     let name = request.name.trim();
-    if !hex32(&id)
-        || request.kind != "daikin-remote"
+    let Profile {
+        kind,
+        model,
+        plugin,
+        label,
+    } = candidate.profile;
+    if !wire::is_hex(&id, 32)
+        || request.kind != kind
         || name.len() > 80
         || name.chars().any(char::is_control)
     {
         return Err("Invalid device, plugin or name");
     }
     // First controller wins. Ephemeral ECDH protects against passive listeners.
-    let public = private.public_key().to_encoded_point(false);
-    let point = hex::encode(&public.as_bytes()[1..]);
-    let body = format!("PG2 {id} {PROFILE} {host} {port} {point}");
-    let secret = diffie_hellman(
-        private.to_nonzero_scalar(),
-        candidate.public_key.as_affine(),
-    );
-    let mut extract = mac(id.as_bytes(), "");
-    extract.update(secret.raw_secret_bytes());
-    let prk = extract.finalize().into_bytes();
-    let key = hex::encode(mac(&prk, &format!("{body}\x01")).finalize().into_bytes());
+    let point = wire::point(&private);
+    let body = format!("PG2 {id} {kind} {model} 2 {host} {port} {point}");
+    let key = wire::credential(&private, &candidate.public_key, &id, &body);
     let signature = tag(&key, &body);
     let name = if name.is_empty() {
-        format!("Daikin remote {}", &id[..8])
+        format!("{label} {}", &id[..8])
     } else {
         name.to_owned()
     };
     Ok(Pairing {
-        instance: format!("{BASE}@{id}"),
+        instance: format!("{plugin}@{id}"),
         enrollment: id,
         name,
         credential: Some(key),
@@ -98,7 +121,7 @@ pub(super) struct Manager {
     pub plugins: Plugins,
     pub runtime: Arc<PluginRuntime>,
     pub trusted: TrustedKeys,
-    pub template: PluginConfig,
+    pub templates: HashMap<String, PluginConfig>,
     pub hub: session::Hub,
     pub host: String,
     pub port: u16,
@@ -108,14 +131,7 @@ pub(super) struct Manager {
 
 impl Manager {
     pub async fn start(mut self, addr: SocketAddr) -> Result<Provision> {
-        if self.host.is_empty()
-            || self.host.len() > 64
-            || !self
-                .host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
-            || self.port == 0
-        {
+        if !wire::valid_host(&self.host) || self.port == 0 {
             bail!("invalid advertised gateway");
         }
         let udp = UdpSocket::bind(addr).await?;
@@ -124,7 +140,7 @@ impl Manager {
             self.known.insert(row.enrollment.clone(), row);
         }
         if !self.known.contains_key("legacy")
-            && let Ok(key) = env(&self.template.session.as_ref().unwrap().key_env)
+            && let Ok(key) = env(&self.templates[BASE].session.as_ref().unwrap().key_env)
         {
             let legacy = Pairing {
                 enrollment: "legacy".into(),
@@ -169,18 +185,15 @@ impl Manager {
     }
 
     fn hear(&mut self, packet: &str) -> Option<String> {
-        let (id, public_key) = announcement(packet)?;
+        let (id, candidate) = announcement(packet)?;
+        if !self.templates.contains_key(candidate.profile.plugin) {
+            return None;
+        }
         if let Some(row) = self.known.get(id) {
             return row.delivery.clone();
         }
         if self.seen.len() < MAX_CANDIDATES || self.seen.contains_key(id) {
-            self.seen.insert(
-                id.into(),
-                Candidate {
-                    public_key,
-                    last: Instant::now(),
-                },
-            );
+            self.seen.insert(id.into(), candidate);
         }
         None
     }
@@ -190,7 +203,12 @@ impl Manager {
             self.hub.revoke(&row.enrollment, token.clone());
             return Ok(());
         }
-        let mut plugin = self.template.clone();
+        let base = row.instance.split('@').next().unwrap();
+        let mut plugin = self
+            .templates
+            .get(base)
+            .with_context(|| format!("missing enrollment template for {base}"))?
+            .clone();
         plugin.instance = Some(row.instance.clone());
         let listener = self.hub.register(
             &row.enrollment,
@@ -216,8 +234,8 @@ impl Manager {
             Enrollment::List => {
                 let discovered: Vec<_> = self
                     .seen
-                    .keys()
-                    .map(|id| json!({"id":id,"kind":"daikin-remote","model":"SF32","firmware":"2"}))
+                    .iter()
+                    .map(|(id, c)| json!({"id":id,"kind":c.profile.kind,"model":c.profile.model,"firmware":"2"}))
                     .collect();
                 let paired: Vec<_> = self
                     .known
@@ -231,9 +249,8 @@ impl Manager {
                 let candidate = self
                     .seen
                     .get(&request.id)
-                    .ok_or("Discovery expired. Check the remote")?;
-                let private = SecretKey::from_slice(&rand::random::<[u8; 32]>())
-                    .map_err(|_| "Could not generate adoption key")?;
+                    .ok_or("Discovery expired. Check the device")?;
+                let private = wire::ephemeral();
                 let row = issue(request, candidate, &self.host, self.port, private)?;
                 self.store
                     .approve(&row)
@@ -292,16 +309,30 @@ mod tests {
     fn adoption_vector_matches_sf32() {
         let id = "1".repeat(32);
         let point = "550f471003f3df97c3df506ac797f6721fb1a1fb7b8f6f83d224498a65c88e24136093d7012e509a73715cbd0b00a3cc0ff4b5c01b3ffa196ab1fb327036b8e6";
-        let packet = format!("PD2 {id} {PROFILE} {point}");
+        let packet = format!("PD2 {id} daikin-remote sf32 2 {point}");
         assert!(announcement(&packet.replace("sf32", "other")).is_none());
         assert!(announcement(&(packet.clone() + " extra")).is_none());
         assert!(announcement(&packet.replace("PD2", "PD1")).is_none());
         assert!(announcement(&packet.replace(point, &"0".repeat(128))).is_none());
-        let (_, public_key) = announcement(&packet).unwrap();
-        let candidate = Candidate {
-            public_key,
-            last: Instant::now(),
-        };
+        let (_, candidate) = announcement(&packet).unwrap();
+        let host = packet.replace("daikin-remote sf32", "host macos");
+        let (_, mac) = announcement(&host).unwrap();
+        assert!(announcement(&host.replace("macos", "linux")).is_some());
+        assert!(announcement(&host.replace("macos", "other")).is_none());
+        assert!(
+            issue(
+                Adoption {
+                    id: id.clone(),
+                    name: String::new(),
+                    kind: "daikin-remote".into()
+                },
+                &mac,
+                "192.0.2.1",
+                14626,
+                wire::ephemeral()
+            )
+            .is_err()
+        );
         let request = Adoption {
             id,
             name: String::new(),

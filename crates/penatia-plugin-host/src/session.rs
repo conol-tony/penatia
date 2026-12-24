@@ -6,12 +6,10 @@ use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::Sha256;
+use penatia_wire::{MAX_LINE, Mac, record as mac};
 
 use crate::io::{IoError, PortInput, PortSink, SerialBackend, SerialPort};
 
-const MAX_LINE: usize = 1024;
 const TICK: Duration = Duration::from_millis(50);
 pub const ENDPOINT: &str = "session://device";
 
@@ -219,13 +217,6 @@ struct Peer {
     nonces: String,
     tx: u32,
     rx: u32,
-}
-
-fn mac(key: &str, nonces: &str, dir: char, seq: u32, data: &[u8]) -> Hmac<Sha256> {
-    let mut h = Hmac::new_from_slice(key.as_bytes()).expect("HMAC accepts any key size");
-    h.update(format!("P1{dir}{nonces}{seq:08x}").as_bytes());
-    h.update(data);
-    h
 }
 
 impl Peer {
