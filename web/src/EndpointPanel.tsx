@@ -2,8 +2,11 @@ import { useState } from "react";
 import { ApiError, api, type Capability, type Device, type Endpoint, type Point, type Scalar, type Telemetry } from "./api";
 import { Sparkline } from "./ClimateChart";
 import { extent } from "./chart";
-import { ago, time, timeWithSeconds } from "./format";
+import { ago, timeWithSeconds } from "./format";
 import { display, label, numeric } from "./model";
+
+/** Older than its siblings by this much: say so. Fresh readings need no age; the page header has it. */
+const STALE_MS = 60_000;
 
 interface Props {
   device: Device;
@@ -37,12 +40,12 @@ function Trend({ c, endpoint, history, failed }: Pick<Props, "endpoint" | "histo
             <span>{timeWithSeconds(cursor.t)}</span>
             <span>Avg {display(c, cursor.v)}</span>
           </>
+        ) : display(c, range[0]) === display(c, range[1]) ? (
+          <span>Steady at {display(c, range[0])}</span>
         ) : (
-          <>
-            <span>{time(history.from)}</span>
-            <span>{display(c, range[0])} – {display(c, range[1])}</span>
-            <span>{time(history.to)}</span>
-          </>
+          <span>
+            min {display(c, range[0])} · max {display(c, range[1])}
+          </span>
         )}
       </div>
     </div>
@@ -108,6 +111,8 @@ export function EndpointPanel(props: Props) {
   const [sending, setSending] = useState<string>();
   const [message, setMessage] = useState("");
   const disabled = props.disabled || !!sending || endpoint.capabilities.some((c) => c.pending);
+  const assumed = endpoint.capabilities.some((c) => c.fidelity === "assumed");
+  const newest = endpoint.capabilities.reduce((t, c) => Math.max(t, c.reported_at ?? 0), 0);
 
   const send = async (c: Capability, next: Scalar) => {
     if (disabled || !c.can_set) return;
@@ -135,26 +140,31 @@ export function EndpointPanel(props: Props) {
     <section className="panel endpoint">
       <header className="panel-head">
         <div>
-          <h2>{endpoint.label || `Endpoint ${endpoint.number}`}</h2>
+          <h2 title={`Endpoint ${endpoint.number}`}>{endpoint.label || "Readings"}</h2>
           {endpoint.capabilities.some((c) => c.id === "x.host.agents") && (
             <p className="quiet">
               Top-level coding CLIs, including idle processes and Conol backends. Child workers and known helpers are excluded.
             </p>
           )}
+          {assumed && (
+            <p className="quiet">
+              <span className="tag tag-assumed">Assumed</span>
+              Marked values are the last command sent, not a reading.
+            </p>
+          )}
         </div>
-        <span className="quiet small">{endpoint.label && `Endpoint ${endpoint.number}`}</span>
       </header>
       <div className="metrics">
         {endpoint.capabilities.map((c) => (
           <div key={c.id} className="metric" aria-busy={sending === c.id || c.pending}>
             <div className="quiet" title={c.id}>
               {label(c)}
+              {assumed && c.fidelity === "assumed" && <span className="tag tag-assumed tag-inline">Assumed</span>}
             </div>
             <strong className="figures">{display(c)}</strong>
-            <p className="quiet small">
-              {c.fidelity === "assumed" ? "Assumed" : "Reported"} ·{" "}
-              {c.reported_at ? ago(c.reported_at, now) : "No reading"}
-            </p>
+            {(!c.reported_at || c.reported_at < newest - STALE_MS) && (
+              <p className="quiet small">{c.reported_at ? `Stale · ${ago(c.reported_at, now)}` : "No reading"}</p>
+            )}
             {numeric(c) && <Trend c={c} endpoint={endpoint} history={props.history} failed={props.failed} />}
             {c.can_set && <Control c={c} disabled={disabled} send={(value) => void send(c, value)} />}
           </div>

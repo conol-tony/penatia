@@ -175,19 +175,26 @@ A command goes: grant check → audit record in PostgreSQL → the plugin's
 
 Open [Overview](http://127.0.0.1:18080/#/) in the Compose stack and paste
 `PENATIA_OWNER_TOKEN` from `.env`. The browser saves it in local storage.
-Use **Forget token** to remove it.
+Use **Gateway → Sign out** to remove it.
 
-* **Overview** (`#/`) shows the online and attention counts, then a tile
-  for each visible device with its last report, warnings and key readings.
+* **Overview** (`#/`) counts devices and those that need attention, with
+  the reasons, then a tile for each device: its status, a one-line verdict
+  and key readings with one-hour trends.
 * **Device** (`#/devices/<id>`) opens from a tile or the device list.
   The Daikin page separates measured room climate from the AC settings
   the remote last sent. Infrared is one-way. A successful command confirms
-  transmission only. Other capabilities appear under their endpoint, with
-  numeric trends and controls where permitted.
-* Select **15 min**, **1 hour**, **6 hours** or **24 hours** for history.
-  **Recent activity** pairs commands with outcomes for this device.
-  If the gateway or device goes offline, the page keeps the last known
-  values visible and disables controls.
+  transmission only. A computer opens with a verdict that lists any
+  reading past its threshold, worst first, then CPU, memory, disk, I/O and
+  agent CLI summaries and six aligned history charts. Other capabilities
+  appear under their endpoint, with numeric trends and controls where
+  permitted.
+* Select **15 min**, **1 hour**, **6 hours** or **24 hours** in the sticky
+  toolbar; each device remembers its own range. Hover, tap or use the arrow
+  keys on a chart to read one moment across every chart; **Back to live**
+  or Escape returns. **Recent commands** pairs commands with outcomes and
+  appears only for devices that accept them. If the gateway or device goes
+  offline, values dim, the status shows the last update, and controls are
+  disabled. Identifiers and **Remove device** are under **Device settings**.
 
 The Docker build includes the UI. For local development with Node 22,
 run `npm ci` and `npm run dev` in `web/` to proxy API calls to Compose.

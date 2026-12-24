@@ -247,8 +247,14 @@ export function AcPanel({ device, ac, token, disabled, onSent, onUnauthorized }:
       </div>
 
       {features.length > 0 && (
-        <div className="control">
-          <div className="control-label">Extras</div>
+        <details className="control extras">
+          <summary className="control-label">
+            Extras
+            <span className="quiet">
+              {" · "}
+              {features.filter((f) => f.value === true).map((f) => label(f)).join(", ") || "none on"}
+            </span>
+          </summary>
           <div className="chips">
             {features.map((feature) => (
               <button
@@ -263,7 +269,7 @@ export function AcPanel({ device, ac, token, disabled, onSent, onUnauthorized }:
               </button>
             ))}
           </div>
-        </div>
+        </details>
       )}
 
       {problem && (

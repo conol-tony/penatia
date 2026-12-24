@@ -1,0 +1,619 @@
+import { type ReactNode, useState } from "react";
+import type { Capability, Device, Point, Telemetry } from "./api";
+import { zeroAxis } from "./chart";
+import { ago, bytes, byteTicks, percent, time, timeWithSeconds } from "./format";
+import {
+  HOST,
+  LEVEL_WORD,
+  type Level,
+  type Signal,
+  THRESHOLDS,
+  agentKinds,
+  cores,
+  diskUsedPercent,
+  hostCapabilities,
+  offenders,
+  reading,
+  recentMean,
+  signal,
+  signals,
+  swapPercent,
+  worst,
+} from "./host";
+import { display, label } from "./model";
+import { type ChartSeries, type Cursor, MiniTrend, TimeChart, type ValueAxis, type Window } from "./TimeChart";
+import { type Range, Toolbar, historyStart } from "./Toolbar";
+import { nearest } from "./chart";
+
+/** Status in a shape and a word as well as a colour. */
+export function Mark({ level, quiet }: { level: Level | undefined; quiet?: boolean }) {
+  if (!level || level === "ok") return null;
+  return (
+    <span className={`mark mark-${level}`}>
+      <span aria-hidden="true">{level === "crit" ? "●" : "▲"}</span>
+      {!quiet && ` ${LEVEL_WORD[level]}`}
+      {quiet && <span className="visually-hidden">{LEVEL_WORD[level]}</span>}
+    </span>
+  );
+}
+
+/** "Under pressure: Disk 96% full · Swap 81% in use", worst first. */
+export function Verdict({ list, compact }: { list: Signal[]; compact?: boolean }) {
+  const bad = offenders(list);
+  if (!bad.length) return null;
+  const level = worst(bad);
+  return (
+    <div className={`verdict verdict-${level}${compact ? " verdict-compact" : ""}`} role="status">
+      <span className="verdict-head">
+        <span aria-hidden="true">{level === "crit" ? "●" : "▲"}</span> {level === "crit" ? "Under pressure" : "Running high"}
+      </span>
+      <span className="verdict-items">
+        {bad.map((s, i) => (
+          <span key={s.key} className={`verdict-item level-${s.level}`}>
+            {i > 0 && <span className="sep"> · </span>}
+            {s.phrase}
+            <span className="visually-hidden"> ({LEVEL_WORD[s.level]})</span>
+          </span>
+        ))}
+      </span>
+    </div>
+  );
+}
+
+export function points(history: Telemetry | undefined, id: string): Point[] {
+  return history?.series.find((s) => s.capability === id)?.points ?? [];
+}
+
+export function windowOf(history: Telemetry): Window {
+  return { from: history.from, to: history.to, bucketMs: history.bucket_ms };
+}
+
+function stats(list: Point[]) {
+  if (!list.length) return null;
+  let min = Infinity;
+  let max = -Infinity;
+  let sum = 0;
+  let n = 0;
+  for (const p of list) {
+    min = Math.min(min, p.min);
+    max = Math.max(max, p.max);
+    sum += p.v * p.n;
+    n += p.n;
+  }
+  return { min, max, avg: sum / Math.max(1, n) };
+}
+
+function Summary({ list, format }: { list: Point[]; format: (v: number) => string }) {
+  const s = stats(list);
+  return s ? (
+    <>
+      min {format(s.min)} · avg {format(s.avg)} · max {format(s.max)}
+    </>
+  ) : null;
+}
+
+const pct = (v: number) => percent(v);
+const pct1 = (v: number) => percent(v, 1);
+const load = (v: number) => v.toFixed(1);
+const count = (v: number) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
+const gib = (v: number) => bytes(v, "B", true);
+const rate = (v: number) => bytes(v, "B/s");
+
+const PERCENT_AXIS: ValueAxis = { max: 100, ticks: [0, 25, 50, 75, 100], labels: ["0%", "25%", "50%", "75%", "100%"] };
+
+function byteAxis(max: number, unit: string, binary = false): ValueAxis {
+  const axis = zeroAxis(Math.max(max, binary ? 1024 ** 2 : 1000), { base: binary ? 1024 : 1000 });
+  return { max: axis.hi, ticks: axis.ticks, labels: byteTicks(axis.ticks, unit, binary) };
+}
+
+function countAxis(max: number): ValueAxis {
+  const axis = zeroAxis(Math.max(max, 2), { integer: true });
+  return { max: axis.hi, ticks: axis.ticks, labels: axis.ticks.map(String) };
+}
+
+function peak(...lists: Point[][]): number {
+  return Math.max(0, ...lists.flatMap((l) => l.map((p) => p.max)));
+}
+
+function Tile(props: {
+  id: string;
+  title: string;
+  /** The tile's worst signal: border and mark. */
+  level?: Level;
+  /** The headline value's own signal, which can be milder than the tile's. */
+  valueLevel?: Level;
+  value: ReactNode;
+  unit?: string;
+  lines: ReactNode[];
+  trend?: ReactNode;
+  onOpen: () => void;
+}) {
+  return (
+    <button type="button" className={`summary-tile level-${props.level ?? "ok"}`} onClick={props.onOpen} aria-describedby={undefined}>
+      <span className="summary-head">
+        <span className="summary-title">{props.title}</span>
+        <Mark level={props.level} />
+      </span>
+      <span className={`summary-value figures level-${props.valueLevel ?? "ok"}`}>
+        {props.value}
+        {props.unit && <span className="summary-unit">{props.unit}</span>}
+      </span>
+      {props.lines.map((line, i) => (
+        <span key={i} className="summary-line figures">
+          {line}
+        </span>
+      ))}
+      {props.trend}
+    </button>
+  );
+}
+
+const TONES = ["s1", "s2", "s3", "s4", "s5"];
+
+/** Kinds by size, largest at the bottom of the stack; after five, the rest are "Other". */
+function agentStack(kinds: Capability[], history: Telemetry | undefined) {
+  const ranked = kinds
+    .map((c) => ({ c, points: points(history, c.id), now: typeof c.value === "number" ? c.value : 0 }))
+    .map((k) => ({ ...k, peak: peak(k.points) }))
+    .sort((a, b) => b.now - a.now || b.peak - a.peak);
+  const active = ranked.filter((k) => k.peak > 0 || k.now > 0);
+  const idle = ranked.filter((k) => !(k.peak > 0 || k.now > 0));
+  const shown = active.slice(0, 5);
+  const rest = active.slice(5);
+  const series: ChartSeries[] = shown.map((k, i) => ({
+    key: k.c.id,
+    label: label(k.c),
+    points: k.points,
+    tone: TONES[i]!,
+    format: count,
+    now: String(k.now),
+  }));
+  if (rest.length) {
+    const sum = new Map<number, Point>();
+    for (const k of rest)
+      for (const p of k.points) {
+        const s = sum.get(p.t);
+        sum.set(p.t, s ? { ...s, v: s.v + p.v, min: s.min + p.min, max: s.max + p.max } : { ...p });
+      }
+    series.push({
+      key: "other",
+      label: "Other",
+      points: [...sum.values()].sort((a, b) => a.t - b.t),
+      tone: "other",
+      format: count,
+      now: String(rest.reduce((n, k) => n + k.now, 0)),
+    });
+  }
+  return { ranked: active, idle, series };
+}
+
+interface Props {
+  device: Device;
+  history: Telemetry | undefined;
+  historyFailed: boolean;
+  historyAt: number | undefined;
+  range: Range;
+  onRange: (range: Range) => void;
+  /** The device and gateway are both online: values are current. */
+  live: boolean;
+}
+
+export function HostView({ device, history, historyFailed, historyAt, range, onRange, live }: Props) {
+  const [cursor, setCursor] = useState<Cursor | null>(null);
+  const caps = hostCapabilities(device);
+  const get = (id: string) => reading(caps, id);
+  const p = (id: string) => points(history, id);
+  const n = cores(caps);
+  const recent = history && Date.now() - history.to < 120_000 ? recentMean(p(HOST.cpu), 5 * 60_000) : null;
+  const list = signals(caps, recent);
+  const status = (key: Signal["key"]) => (live ? signal(list, key)?.level : undefined);
+  const scroll = (id: string) => document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "start" });
+  const kinds = agentKinds(caps);
+  const agents = caps.get(HOST.agents);
+  const agentLabel = agents ? label(agents) : "Agent CLIs";
+  const stack = agentStack(kinds, history);
+
+  const cpu = get(HOST.cpu);
+  const [l1, l5, l15] = [get(HOST.load1), get(HOST.load5), get(HOST.load15)];
+  const memory = get(HOST.memory);
+  const [memUsed, memTotal] = [get(HOST.memoryUsed), get(HOST.memoryTotal)];
+  const [swapUsed, swapTotal] = [get(HOST.swapUsed), get(HOST.swapTotal)];
+  const [free, total] = [get(HOST.diskFree), get(HOST.diskTotal)];
+  const used = diskUsedPercent(caps);
+  const swap = swapPercent(caps);
+  const [rx, tx, rd, wr] = [get(HOST.rx), get(HOST.tx), get(HOST.read), get(HOST.write)];
+  const diskRates = caps.has(HOST.read) || caps.has(HOST.write);
+  const ratio = l5 !== null && n ? l5 / n : null;
+  const direction = l1 !== null && l15 !== null && l15 > 0 ? (l1 / l15 > 1.1 ? "rising" : l1 / l15 < 0.9 ? "falling" : "steady") : null;
+  const worse = (a?: Level, b?: Level): Level | undefined => (a === "crit" || b === "crit" ? "crit" : a === "warn" || b === "warn" ? "warn" : a ?? b);
+  const hour = history ? windowOf(history) : null;
+  const start = historyStart(history);
+
+  const charts: ReactNode[] = [];
+  if (history && hour) {
+    const common = { window: hour, cursor, onCursor: setCursor, historyStart: start };
+    charts.push(
+      <section className="panel chart-panel" id="chart-cpu" key="cpu">
+        <header className="panel-head">
+          <div>
+            <h2>CPU and load</h2>
+            <p className="quiet">
+              CPU busy across all cores. Load counts runnable work and has no unit
+              {n ? `; the line marks ${n} logical CPUs.` : "; this agent does not report its CPU count yet."}
+            </p>
+          </div>
+        </header>
+        <TimeChart
+          {...common}
+          id="cpu"
+          name={`CPU busy, ${range.name}`}
+          series={[{ key: "cpu", label: "CPU busy", points: p(HOST.cpu), tone: "s1", form: "area", band: true, format: pct1, now: cpu === null ? undefined : pct1(cpu) }]}
+          axis={PERCENT_AXIS}
+          height={150}
+          summary={<Summary list={p(HOST.cpu)} format={pct} />}
+        />
+        <TimeChart
+          {...common}
+          id="load"
+          name={`Load average, ${range.name}`}
+          series={[
+            { key: "l1", label: "1 min", points: p(HOST.load1), tone: "s2", weight: 1, format: load },
+            { key: "l5", label: "5 min", points: p(HOST.load5), tone: "s2", weight: 2, format: load },
+            { key: "l15", label: "15 min", points: p(HOST.load15), tone: "s2", weight: 3, dashed: true, format: load },
+          ]}
+          axis={(() => {
+            const a = zeroAxis(Math.max(peak(p(HOST.load1), p(HOST.load5), p(HOST.load15)), n ? n * 1.5 : 1));
+            return { max: a.hi, ticks: a.ticks, labels: a.ticks.map(String) };
+          })()}
+          rules={n ? [{ value: n, label: `${n} cores` }] : undefined}
+          height={130}
+        />
+      </section>,
+    );
+    if (caps.has(HOST.memoryUsed) || caps.has(HOST.swapUsed)) {
+      charts.push(
+        <section className="panel chart-panel" id="chart-memory" key="memory">
+          <header className="panel-head">
+            <div>
+              <h2>Memory and swap</h2>
+              <p className="quiet">Swap in use is space paged out at some point. It does not show current paging.</p>
+            </div>
+          </header>
+          <TimeChart
+            {...common}
+            id="memory"
+            name={`Memory used, ${range.name}`}
+            series={[{ key: "mem", label: "Memory used", points: p(HOST.memoryUsed), tone: "s3", form: "area", band: true, format: gib }]}
+            axis={byteAxis(Math.max(memTotal ?? 0, peak(p(HOST.memoryUsed))), "B", true)}
+            rules={memTotal ? [{ value: memTotal, label: `${gib(memTotal)} installed` }] : undefined}
+            height={150}
+            summary={<Summary list={p(HOST.memoryUsed)} format={gib} />}
+          />
+          <TimeChart
+            {...common}
+            id="swap"
+            name={`Swap in use, ${range.name}`}
+            series={[{ key: "swap", label: "Swap in use", points: p(HOST.swapUsed), tone: "s4", form: "area", format: gib }]}
+            axis={byteAxis(Math.max(swapTotal ?? 0, peak(p(HOST.swapUsed))), "B", true)}
+            rules={swapTotal ? [{ value: swapTotal, label: `${gib(swapTotal)} swap` }] : undefined}
+            height={110}
+          />
+        </section>,
+      );
+    }
+    if (caps.has(HOST.rx) || caps.has(HOST.tx)) {
+      charts.push(
+        <section className="panel chart-panel" id="chart-network" key="network">
+          <header className="panel-head">
+            <div>
+              <h2>Network</h2>
+              <p className="quiet">All interfaces except loopback. Tunnels and bridges can count twice.</p>
+            </div>
+          </header>
+          <TimeChart
+            {...common}
+            id="network"
+            name={`Network throughput, ${range.name}`}
+            series={[
+              { key: "rx", label: "Receive", points: p(HOST.rx), tone: "s1", format: rate, band: true },
+              { key: "tx", label: "Send", points: p(HOST.tx), tone: "s5", format: rate },
+            ]}
+            axis={byteAxis(peak(p(HOST.rx), p(HOST.tx)), "B/s")}
+            height={170}
+          />
+        </section>,
+      );
+    }
+    if (diskRates) {
+      const unavailable = caps.get(HOST.read)?.value === null && !p(HOST.read).length;
+      charts.push(
+        <section className="panel chart-panel" id="chart-io" key="io">
+          <header className="panel-head">
+            <div>
+              <h2>Disk throughput · all drives</h2>
+              <p className="quiet">
+                {unavailable ? "This machine does not expose disk counters." : "Bytes read and written across every drive, not just /."}
+              </p>
+            </div>
+          </header>
+          <TimeChart
+            {...common}
+            id="io"
+            name={`Disk throughput, ${range.name}`}
+            series={[
+              { key: "read", label: "Read", points: p(HOST.read), tone: "s3", format: rate, band: true },
+              { key: "write", label: "Write", points: p(HOST.write), tone: "s4", format: rate },
+            ]}
+            axis={byteAxis(peak(p(HOST.read), p(HOST.write)), "B/s")}
+            height={170}
+          />
+        </section>,
+      );
+    }
+    if (agents || kinds.length) {
+      const top = Math.max(1, ...stack.ranked.map((k) => Math.max(k.now, k.peak)));
+      charts.push(
+        <section className="panel chart-panel chart-agents" id="chart-agents" key="agents">
+          <header className="panel-head">
+            <div>
+              <h2>{agentLabel}</h2>
+              <p className="quiet">
+                Top-level coding CLIs, including idle processes and Conol backends. Child workers and known helpers are excluded.
+              </p>
+            </div>
+          </header>
+          <div className="agents-body">
+            <TimeChart
+              {...common}
+              id="agents"
+              name={`${agentLabel} by kind, ${range.name}`}
+              series={stack.series}
+              stacked
+              legend={false}
+              axis={countAxis(peak(p(HOST.agents)) || stack.series.reduce((s, k) => s + peak(k.points), 0))}
+              height={170}
+              summary={<>Interval averages, stacked by kind. <Summary list={p(HOST.agents)} format={count} /></>}
+            />
+            <ol className="ranked">
+              {stack.ranked.map((k, i) => {
+                const at = cursor ? nearest(k.points, cursor.t, (history.bucket_ms * 3) / 4) : null;
+                const value = cursor ? (at ? count(at.v) : "–") : String(k.now);
+                return (
+                  <li key={k.c.id}>
+                    <span className={`swatch tone-${i < 5 ? TONES[i] : "other"}`} />
+                    <span className="ranked-name">{label(k.c)}</span>
+                    <b className="figures">{value}</b>
+                    <span className="ranked-bar" aria-hidden="true">
+                      <span style={{ width: `${(k.now / top) * 100}%` }} />
+                    </span>
+                    <span className="quiet small figures">peak {count(k.peak)}</span>
+                  </li>
+                );
+              })}
+              {stack.idle.length > 0 && (
+                <li className="ranked-idle quiet small">Not running: {stack.idle.map((k) => label(k.c)).join(", ")}</li>
+              )}
+            </ol>
+          </div>
+        </section>,
+      );
+    }
+    if (caps.has(HOST.diskFree)) {
+      charts.push(
+        <section className="panel chart-panel" id="chart-disk" key="disk">
+          <header className="panel-head">
+            <div>
+              <h2>Disk space · /</h2>
+              <p className="quiet">On APFS, free space is shared across volumes, and used includes reserved space.</p>
+            </div>
+          </header>
+          {free !== null && total ? (
+            <div className={`capacity level-${status("disk") ?? "ok"}`}>
+              <div className="capacity-bar" role="img" aria-label={`${percent(used!, 1)} of ${bytes(total)} used`}>
+                <span style={{ width: `${used}%` }} />
+              </div>
+              <div className="capacity-legend figures">
+                <span>
+                  <b>{bytes(free)}</b> available of {bytes(total)}
+                </span>
+                <span>
+                  {percent(100 - used!, 1)} free <Mark level={status("disk")} />
+                </span>
+              </div>
+            </div>
+          ) : null}
+          <TimeChart
+            {...common}
+            id="disk"
+            name={`Disk space available, ${range.name}`}
+            series={[{ key: "free", label: "Available", points: p(HOST.diskFree), tone: "s3", form: "area", format: (v) => bytes(v) }]}
+            axis={byteAxis(peak(p(HOST.diskFree)) * 1.25, "B")}
+            height={120}
+          />
+        </section>,
+      );
+    }
+  }
+
+  const inspect =
+    cursor && history
+      ? (() => {
+          const reach = (history.bucket_ms * 3) / 4;
+          const v = (id: string) => nearest(p(id), cursor.t, reach)?.v;
+          const t = nearest(p(HOST.cpu), cursor.t, reach)?.t ?? cursor.t;
+          const half = history.bucket_ms / 2;
+          const fmt = history.to - history.from <= 20 * 60_000 ? timeWithSeconds : time;
+          const item = (name: string, value: number | undefined, f: (v: number) => string) => (
+            <span key={name}>
+              {name} <b>{value === undefined ? "–" : f(value)}</b>
+            </span>
+          );
+          return (
+            <span className="inspect figures">
+              <span className="inspect-time">
+                {fmt(t - half)}–{fmt(t + half)}
+              </span>
+              {item("CPU", v(HOST.cpu), pct)}
+              {item("Load", v(HOST.load1), load)}
+              {item("Memory", v(HOST.memoryUsed), gib)}
+              {item("Swap", v(HOST.swapUsed), gib)}
+              {item("↓", v(HOST.rx), rate)}
+              {item("↑", v(HOST.tx), rate)}
+              {item("Read", v(HOST.read), rate)}
+              {item("Write", v(HOST.write), rate)}
+              {item(agentLabel, v(HOST.agents), count)}
+            </span>
+          );
+        })()
+      : undefined;
+
+  const topKinds = stack.ranked.slice(0, 2).map((k) => `${label(k.c)} ${k.now}`);
+  const more = stack.ranked.length - 2;
+
+  return (
+    <div className={`host${live ? "" : " stale"}${historyFailed && history ? " paused-history" : ""}`}>
+      <Toolbar
+        range={range}
+        onRange={onRange}
+        history={history}
+        primary={p(HOST.cpu)}
+        failed={historyFailed}
+        loadedAt={historyAt}
+        inspect={inspect}
+        onLive={() => setCursor(null)}
+      />
+      {live && <Verdict list={list} />}
+      <div className="summary-row">
+        {caps.has(HOST.cpu) && (
+          <Tile
+            id="cpu"
+            title="CPU"
+            level={worse(status("cpu"), status("load"))}
+            valueLevel={status("cpu")}
+            value={cpu === null ? "–" : pct(cpu)}
+            lines={[
+              l1 !== null ? `Load ${load(l1)} · ${l5 === null ? "–" : load(l5)} · ${l15 === null ? "–" : load(l15)}` : "",
+              ratio !== null ? (
+                <>
+                  {ratio.toFixed(1)}× {n} cores <Mark level={status("load")} quiet />
+                </>
+              ) : direction ? (
+                `Load ${direction}`
+              ) : (
+                ""
+              ),
+            ].filter(Boolean)}
+            trend={hour && <MiniTrend points={p(HOST.cpu)} window={hour} max={100} tone="s1" />}
+            onOpen={() => scroll("chart-cpu")}
+          />
+        )}
+        {caps.has(HOST.memory) && (
+          <Tile
+            id="memory"
+            title="Memory"
+            level={worse(status("memory"), status("swap"))}
+            valueLevel={status("memory")}
+            value={memory === null ? "–" : pct(memory)}
+            lines={[
+              memUsed !== null && memTotal ? `${gib(memUsed)} of ${gib(memTotal)}` : "",
+              swapUsed !== null && swapTotal ? (
+                <>
+                  Swap {gib(swapUsed)} · {pct(swap!)} <Mark level={status("swap")} quiet />
+                </>
+              ) : (
+                ""
+              ),
+            ].filter(Boolean)}
+            trend={hour && <MiniTrend points={p(HOST.memory)} window={hour} max={100} tone="s3" />}
+            onOpen={() => scroll("chart-memory")}
+          />
+        )}
+        {used !== null && (
+          <Tile
+            id="disk"
+            title="Disk /"
+            level={status("disk")}
+            valueLevel={status("disk")}
+            value={pct(used)}
+            unit="used"
+            lines={[`${bytes(free!)} available`, `of ${bytes(total!)} · ${percent(100 - used, 1)} free`]}
+            trend={
+              <span className={`capacity-bar capacity-mini level-${status("disk") ?? "ok"}`} aria-hidden="true">
+                <span style={{ width: `${used}%` }} />
+              </span>
+            }
+            onOpen={() => scroll("chart-disk")}
+          />
+        )}
+        {(rx !== null || tx !== null) && (
+          <Tile
+            id="io"
+            title="Network & disk I/O"
+            value={
+              <span className="summary-pair">
+                <span>↓ {rx === null ? "–" : rate(rx)}</span>
+                <span>↑ {tx === null ? "–" : rate(tx)}</span>
+              </span>
+            }
+            lines={[
+              diskRates
+                ? rd === null && wr === null
+                  ? "Disk counters unavailable"
+                  : `Disk read ${rd === null ? "–" : rate(rd)}`
+                : "",
+              diskRates && !(rd === null && wr === null) ? `Disk write ${wr === null ? "–" : rate(wr)}` : "",
+            ].filter(Boolean)}
+            trend={hour && <MiniTrend points={p(HOST.rx)} window={hour} max={Math.max(1, peak(p(HOST.rx)))} tone="s1" />}
+            onOpen={() => scroll("chart-network")}
+          />
+        )}
+        {agents && (
+          <Tile
+            id="agents"
+            title={agentLabel}
+            value={typeof agents.value === "number" ? String(agents.value) : "–"}
+            lines={[topKinds.join(" · ") + (more > 0 ? ` · +${more} more` : ""), "Processes, not sessions"].filter(Boolean)}
+            trend={
+              hour && <MiniTrend points={p(HOST.agents)} window={hour} max={Math.max(2, peak(p(HOST.agents)))} tone="s2" form="step" />
+            }
+            onOpen={() => scroll("chart-agents")}
+          />
+        )}
+      </div>
+      {history ? (
+        <div className="chart-grid">{charts}</div>
+      ) : (
+        <p className="quiet">{historyFailed ? "The history could not be loaded. Trying again." : "Loading history…"}</p>
+      )}
+      <p className="quiet small thresholds">
+        Thresholds: disk {THRESHOLDS.disk.warn}% / {THRESHOLDS.disk.crit}% used · memory {THRESHOLDS.memory.warn}% /{" "}
+        {THRESHOLDS.memory.crit}% · swap {THRESHOLDS.swap.warn}% / {THRESHOLDS.swap.crit}% in use · CPU {THRESHOLDS.cpu.warn}% /{" "}
+        {THRESHOLDS.cpu.crit}% over 5 min · load {THRESHOLDS.load.warn}× / {THRESHOLDS.load.crit}× cores (high / critical).
+      </p>
+    </div>
+  );
+}
+
+/** Every reading, with its id and age, for when the summary is not enough. */
+export function AllReadings({ device, now }: { device: Device; now: number }) {
+  const all = device.endpoints.flatMap((e) => e.capabilities.map((c) => ({ e, c })));
+  return (
+    <details className="panel readings">
+      <summary>All readings ({all.length})</summary>
+      <table>
+        <tbody>
+          {all.map(({ e, c }) => (
+            <tr key={`${e.number}/${c.id}`}>
+              <th scope="row">{label(c)}</th>
+              <td className="figures">{display(c)}</td>
+              <td className="quiet figures">{c.reported_at ? ago(c.reported_at, now) : "No reading"}</td>
+              <td className="quiet small">
+                <code>{c.id}</code>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </details>
+  );
+}

@@ -117,8 +117,16 @@ pressure. Swap usage alone cannot show current paging.
 
 The host guest declares five stable endpoints. The table omits the
 `x.host.` prefix. The API stores bytes and bytes per second. The dashboard
-uses decimal multiples (1 GB = 10⁹ bytes) and shows bucket averages with
-min/max ranges. Hover over a trend for the time and average.
+shows memory and swap in binary multiples (1 GiB = 2³⁰ bytes), as the OS
+does, and disk sizes and rates in decimal ones (1 GB = 10⁹ bytes). Charts
+show interval averages with a min/max band. Inspect a moment to see the
+interval, its range and how many readings it holds.
+
+The computer page marks readings High or Critical at these thresholds,
+defined in `web/src/host.ts`: disk used 85% / 95%, memory used 80% / 90%,
+swap in use 25% / 75% of swap total, CPU 80% / 95% averaged over five
+minutes, and five-minute load 1× / 2× the logical CPU count. Load is only
+judged when the agent reports that count; the dashboard never guesses it.
 
 | Endpoint | Metrics | Meaning |
 | --- | --- | --- |

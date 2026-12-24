@@ -2,6 +2,8 @@
 // cluster/attribute pairs, or namespaced extensions.
 
 import type { Capability, Device, Endpoint, Scalar } from "./api";
+import { bytes, withUnit } from "./format";
+import { consumed, hostCapabilities, isHost, offenders, signals } from "./host";
 
 export const CAP = {
   power: "0x0006/0x0000",
@@ -18,8 +20,6 @@ export const CAP = {
   batteryMv: "x.daikin.battery-mv",
   chargeState: "x.daikin.charge-state",
 } as const;
-
-export const hostSummary = ["x.host.cpu-percent", "x.host.memory-percent", "x.host.disk-free", "x.host.agents"];
 
 export const featureIds = [
   CAP.fanQuiet,
@@ -44,24 +44,27 @@ export function label(c: Capability) {
   return c.label || c.id;
 }
 
+/** Memory and swap are counted in powers of two, as every OS tool shows them. */
+export function binaryBytes(c: Pick<Capability, "id">) {
+  return /^x\.host\.(memory|swap)-/.test(c.id);
+}
+
 export function display(c: Capability, value = c.value): string {
   const choice = c.choices.find((option) => option.value === value);
   if (choice) return choice.label;
-  if (value === null) return c.nullable && c.reported_at !== null ? "Unset" : "—";
+  if (value === null) {
+    if (c.reported_at === null) return "—";
+    // A read-only reading that is null was not measurable; a setting is cleared.
+    return c.nullable ? (c.writable ? "Unset" : "Unavailable") : "—";
+  }
   if (typeof value === "boolean") return value ? "On" : "Off";
   if (typeof value === "number") {
-    if (c.unit === "B" || c.unit === "B/s") {
-      const scale = value >= 1e12 ? 4 : value >= 1e9 ? 3 : value >= 1e6 ? 2 : value >= 1e3 ? 1 : 0;
-      const amount = value / 1000 ** scale;
-      const prefix = ["", "k", "M", "G", "T"][scale];
-      return `${Number(amount.toFixed(amount < 10 ? 2 : 1))}\u00a0${prefix}${c.unit}`;
-    }
-    if (c.id.startsWith("x.host.")) {
-      return `${Number(value.toFixed(c.unit === "%" ? 1 : 2))}${c.unit ?? ""}`;
-    }
+    if (c.unit === "B" || c.unit === "B/s") return bytes(value, c.unit, binaryBytes(c));
+    if (c.type === "int") return withUnit(String(Math.round(value)), c.unit);
+    if (c.id.startsWith("x.host.")) return withUnit(value.toFixed(1), c.unit);
   }
   const text = typeof value === "number" ? String(Number(value.toPrecision(6))) : value;
-  return c.unit ? `${text}\u00a0${c.unit}` : text;
+  return withUnit(text, c.unit);
 }
 
 export function numeric(c: Capability) {
@@ -94,6 +97,7 @@ export function presentation(device: Device) {
       }),
   );
   const battery = device.endpoints.find((e) => findCapability(e, CAP.batteryPercent));
+  const host = isHost(device) ? consumed(hostCapabilities(device)) : null;
   const other = device.endpoints
     .map((e) => ({
       ...e,
@@ -108,15 +112,18 @@ export function presentation(device: Device) {
         if (e === sensor && climate.includes(c.id)) return false;
         if (e === battery && (c.id === CAP.batteryPercent || c.id === CAP.chargeState || c.id === CAP.batteryMv))
           return false;
+        if (host?.has(c.id)) return false;
         return true;
       }),
     }))
     .filter((e) => e.capabilities.length);
-  return { ac, sensor, battery, other };
+  return { ac, sensor, battery, host: host !== null, other };
 }
 
+/** Everything that needs a person, worst first. Host readings count when they cross a threshold. */
 export function warnings(device: Device) {
   const alerts = new Set<string>();
+  if (isHost(device)) for (const s of offenders(signals(hostCapabilities(device)))) alerts.add(s.phrase);
   if (device.lifecycle !== "ready" && device.lifecycle !== "unavailable") alerts.add(device.lifecycle);
   for (const e of device.endpoints) {
     for (const c of e.capabilities) {

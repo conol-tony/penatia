@@ -1,27 +1,9 @@
+import type { ReactNode } from "react";
 import type { Endpoint, Point, Telemetry } from "./api";
-import { ClimateChart, Sparkline } from "./ClimateChart";
+import { ClimateChart } from "./ClimateChart";
 import { ago, fixed } from "./format";
 import { CAP, asNumber, findCapability } from "./model";
-
-export const RANGES = [
-  { key: "15m", label: "15 min", name: "last 15 minutes", ms: 15 * 60_000, buckets: 90 },
-  { key: "1h", label: "1 hour", name: "last hour", ms: 60 * 60_000, buckets: 120 },
-  { key: "6h", label: "6 hours", name: "last 6 hours", ms: 6 * 60 * 60_000, buckets: 180 },
-  { key: "24h", label: "24 hours", name: "last 24 hours", ms: 24 * 60 * 60_000, buckets: 240 },
-] as const;
-
-export type Range = (typeof RANGES)[number];
-
-interface Props {
-  sensor: Endpoint;
-  telemetry: Telemetry | undefined;
-  telemetryFailed: boolean;
-  range: Range;
-  onRange: (range: Range) => void;
-  now: number;
-  /** The device and gateway are online. */
-  live: boolean;
-}
+import type { Range } from "./Toolbar";
 
 function spread(points: Point[]): { low: number; high: number } | null {
   if (!points.length) return null;
@@ -31,44 +13,64 @@ function spread(points: Point[]): { low: number; high: number } | null {
   };
 }
 
-function Readout(props: {
-  tone: "temperature" | "humidity";
+const RANGE_WORD: Record<string, string> = { "15m": "15 min", "1h": "Last hour", "6h": "6 hours", "24h": "24 hours" };
+
+/** Label, a large value with a small muted unit, and one secondary line. */
+export function Readout(props: {
+  tone?: "temperature" | "humidity";
   label: string;
-  value: number | null;
+  value: string | null;
   unit: string;
-  points: Point[];
-  loading: boolean;
+  detail?: ReactNode;
+  stale?: boolean;
 }) {
-  const range = spread(props.points);
   return (
-    <div className={`readout readout-${props.tone}`}>
+    <div className={`readout${props.tone ? ` readout-${props.tone}` : ""}${props.stale ? " readout-stale" : ""}`}>
       <div className="readout-label">
-        <span className={`swatch swatch-${props.tone}`} />
+        {props.tone && <span className={`swatch tone-${props.tone}`} />}
         {props.label}
       </div>
       <div className="readout-value">
-        {props.loading ? <span className="skeleton skeleton-number" /> : <span className="num">{fixed(props.value)}</span>}
-        <span className="readout-unit">{props.unit}</span>
+        {props.value === null ? <span className="skeleton skeleton-number" /> : <span className="figures">{props.value}</span>}
+        <span className={`readout-unit${props.unit === "%" ? " readout-unit-tight" : ""}`}>{props.unit}</span>
       </div>
-      <div className="readout-range figures">
-        {range ? `${fixed(range.low)} to ${fixed(range.high)} in range` : "\u00a0"}
-      </div>
+      <div className="readout-range figures">{props.detail || "\u00a0"}</div>
     </div>
   );
 }
 
-export function Climate({ sensor, telemetry, telemetryFailed, range, onRange, now, live }: Props) {
+const points = (telemetry: Telemetry | undefined, id: string) =>
+  telemetry?.series.find((s) => s.capability === id)?.points ?? [];
+
+function window(range: Range, list: Point[], unit: string) {
+  const r = spread(list);
+  return r ? (
+    <>
+      <span className="range-word">{RANGE_WORD[range.key]} · </span>min {fixed(r.low)} · max {fixed(r.high)}
+      {unit}
+    </>
+  ) : (
+    ""
+  );
+}
+
+/** The measured room: what is true now. */
+export function ClimateNow({ sensor, telemetry, range, now, live }: {
+  sensor: Endpoint;
+  telemetry: Telemetry | undefined;
+  range: Range;
+  now: number;
+  live: boolean;
+}) {
   const temperature = findCapability(sensor, CAP.temperature);
   const humidity = findCapability(sensor, CAP.humidity);
   const pressure = findCapability(sensor, CAP.pressure);
-  const points = (id: string) => telemetry?.series.find((s) => s.capability === id)?.points ?? [];
-  const pressurePoints = points(CAP.pressure);
-  const pressureRange = spread(pressurePoints);
   const readAt = temperature?.reported_at ?? null;
-  const loading = sensor === undefined;
-
+  const t = asNumber(temperature?.value);
+  const h = asNumber(humidity?.value);
+  const p = asNumber(pressure?.value);
   return (
-    <section className="panel climate" aria-labelledby="climate-title">
+    <section className="panel climate-now" aria-labelledby="climate-title">
       <header className="panel-head">
         <div>
           <h2 id="climate-title">Room climate</h2>
@@ -78,79 +80,59 @@ export function Climate({ sensor, telemetry, telemetryFailed, range, onRange, no
             {readAt ? `, read ${ago(readAt, now)}` : ""}
           </p>
         </div>
-        <RangeTabs range={range} onRange={onRange} />
       </header>
-
       <div className="readouts">
         <Readout
           tone="temperature"
           label="Temperature"
-          value={asNumber(temperature?.value)}
+          value={t === null ? null : fixed(t)}
           unit="°C"
-          points={points(CAP.temperature)}
-          loading={loading}
+          detail={window(range, points(telemetry, CAP.temperature), " °C")}
+          stale={!live}
         />
         <Readout
           tone="humidity"
           label="Humidity"
-          value={asNumber(humidity?.value)}
+          value={h === null ? null : fixed(h)}
           unit="%"
-          points={points(CAP.humidity)}
-          loading={loading}
+          detail={window(range, points(telemetry, CAP.humidity), "%")}
+          stale={!live}
         />
+        {p !== null && (
+          <Readout label="Pressure" value={fixed(p)} unit="hPa" detail={window(range, points(telemetry, CAP.pressure), " hPa")} stale={!live} />
+        )}
       </div>
+    </section>
+  );
+}
 
+/** How the room got here: the history for the toolbar's range. */
+export function ClimateHistory({ telemetry, telemetryFailed, range, live }: {
+  telemetry: Telemetry | undefined;
+  telemetryFailed: boolean;
+  range: Range;
+  live: boolean;
+}) {
+  return (
+    <section className="panel climate" aria-labelledby="climate-history-title">
+      <header className="panel-head">
+        <div>
+          <h2 id="climate-history-title">Climate history</h2>
+          <p className="quiet">Interval averages. Hover, tap or use the arrow keys to read a moment.</p>
+        </div>
+      </header>
       <ClimateChart
         data={telemetry}
         loading={telemetry === undefined && !telemetryFailed}
         rangeName={range.name}
         rangeKey={range.key}
-        live={live}
+        live={live && !telemetryFailed}
       />
       {telemetry === undefined && telemetryFailed && (
         <p className="notice notice-inline" role="status">
           The history could not be loaded. Trying again.
         </p>
       )}
-
-      <div className="pressure">
-        <div className="pressure-label">
-          <span className="swatch swatch-pressure" />
-          Pressure
-        </div>
-        {telemetry ? (
-          <Sparkline points={pressurePoints} from={telemetry.from} to={telemetry.to} bucketMs={telemetry.bucket_ms} />
-        ) : (
-          <div className="sparkline" />
-        )}
-        <div className="pressure-value">
-          <span className="num">{fixed(asNumber(pressure?.value))}</span> hPa
-          {pressureRange && (
-            <span className="quiet figures">
-              {" "}
-              {fixed(pressureRange.low)} to {fixed(pressureRange.high)}
-            </span>
-          )}
-        </div>
-      </div>
     </section>
-  );
-}
-
-export function RangeTabs({ range, onRange }: Pick<Props, "range" | "onRange">) {
-  return (
-    <div className="tabs" role="group" aria-label="Time range">
-      {RANGES.map((option) => (
-        <button
-          key={option.key}
-          type="button"
-          className="tab"
-          aria-pressed={option.key === range.key}
-          onClick={() => onRange(option)}
-        >
-          {option.label}
-        </button>
-      ))}
-    </div>
   );
 }

@@ -63,13 +63,42 @@ export function timeTicks(from: number, to: number, width: number, spacing = 84)
   return ticks;
 }
 
-/** Runs of consecutive buckets. A missing bucket breaks the line: no data is not a slope. */
+/**
+ * A zero-based axis with round steps that holds `max`. Byte axes step in
+ * 1-2-5 multiples of their prefix, counts in whole numbers.
+ */
+export function zeroAxis(max: number, opts: { intervals?: number; integer?: boolean; base?: number } = {}): Axis {
+  const intervals = opts.intervals ?? 4;
+  const base = opts.base ?? 1000;
+  let unit = 1;
+  if (opts.base) while (max / unit >= base) unit *= base;
+  const raw = Math.max(max / unit, opts.integer ? 1 : 1e-9) / intervals;
+  const magnitude = 10 ** Math.floor(Math.log10(raw));
+  // Binary sizes divide by eight more often than by ten: 0, 8, 16, 24, 32 GiB.
+  const multiples = base === 1024 ? [1, 2, 4, 8, 10] : [1, 2, 2.5, 5, 10];
+  let step = multiples.map((m) => m * magnitude).find((s) => s >= raw * 0.999)! * unit;
+  if (opts.integer) step = Math.max(1, Math.ceil(step));
+  return axis(0, step, Math.max(1, Math.ceil(max / step - 1e-9)));
+}
+
+/** Typical spacing between neighbouring readings. */
+function spacing(points: Point[]): number {
+  const gaps = points.slice(1).map((p, i) => p.t - points[i]!.t).sort((a, b) => a - b);
+  return gaps.length ? gaps[Math.floor(gaps.length / 2)]! : 0;
+}
+
+/**
+ * Runs of consecutive buckets. A missing bucket breaks the line: no data is
+ * not a slope. A series that reports less often than once per bucket only
+ * breaks where its own rhythm does.
+ */
 export function segments(points: Point[], bucketMs: number): Point[][] {
   const runs: Point[][] = [];
   let run: Point[] = [];
+  const limit = Math.max(bucketMs * 1.5, spacing(points) * 2.5);
   for (const point of points) {
     const last = run[run.length - 1];
-    if (last && point.t - last.t > bucketMs * 2.5) {
+    if (last && point.t - last.t > limit) {
       runs.push(run);
       run = [];
     }
@@ -122,6 +151,30 @@ export function area(points: XY[], baseline: number): string {
   const first = points[0]!;
   const last = points[points.length - 1]!;
   return `${curve(points)}L${f(last[0])},${f(baseline)}L${f(first[0])},${f(baseline)}Z`;
+}
+
+/** Straight segments: sampled rates have no shape between samples. */
+export function polyline(points: XY[]): string {
+  return points.map(([x, y], i) => `${i ? "L" : "M"}${f(x)},${f(y)}`).join("");
+}
+
+/** Flat across each bucket, for counts that change in whole steps. */
+export function steps(points: XY[], half: number): string {
+  return points
+    .map(([x, y], i) => `${i ? "L" : "M"}${f(x - half)},${f(y)}H${f(x + half)}`)
+    .join("");
+}
+
+/** The band between two edges that share their x positions (max forward, min back). */
+export function band(upper: XY[], lower: XY[], stepHalf?: number): string {
+  if (upper.length === 0) return "";
+  const edge = (points: XY[]) => (stepHalf === undefined ? polyline(points) : steps(points, stepHalf));
+  const back = [...lower].reverse();
+  const backPath =
+    stepHalf === undefined
+      ? back.map(([x, y]) => `L${f(x)},${f(y)}`).join("")
+      : back.map(([x, y]) => `L${f(x + stepHalf)},${f(y)}H${f(x - stepHalf)}`).join("");
+  return `${edge(upper)}${backPath}Z`;
 }
 
 function f(value: number): string {

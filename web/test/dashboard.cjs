@@ -55,17 +55,24 @@ const computer = {
   name: "Build machine",
   model: "Penatia Agent",
   plugin: "dev.conol.host@test",
+  // The full shape the host plugin declares, plus the CPU count newer agents report.
   endpoints: [
-    ["Processor", ["cpu-percent", "CPU", 37.18, "%"], ["load-1", "Load · 1 min", 1.5]],
-    ["Memory and swap", ["memory-percent", "Memory", 54.3, "%"], ["memory-used", "Memory used", 18e9, "B"]],
-    ["Network and disk I/O", ["network-rx", "Network receive", 1360000, "B/s"], ["disk-write", "Disk write", 25000, "B/s"]],
-    ["Root volume · /", ["disk-free", "Disk free", 842e9, "B"]],
-    ["Coding agent processes", ["agents", "Agent CLIs", 5], ["agents-codex", "Codex", 3]],
+    ["Processor", ["cpu-percent", "CPU", 37.18, "%"], ["load-1", "Load · 1 min", 9.5], ["load-5", "Load · 5 min", 8.2],
+      ["load-15", "Load · 15 min", 7.1], ["cpu-count", "Logical CPUs", 8]],
+    ["Memory and swap", ["memory-percent", "Memory", 54.3, "%"], ["memory-used", "Memory used", 18.66e9, "B"],
+      ["memory-total", "Memory total", 34359738368, "B"], ["swap-used", "Swap used", 6.5 * 2 ** 30, "B"],
+      ["swap-total", "Swap total", 8 * 2 ** 30, "B"]],
+    ["Network and disk I/O", ["network-rx", "Network receive", 1360000, "B/s"], ["network-tx", "Network send", 41000, "B/s"],
+      ["disk-read", "Disk read", 999999, "B/s"], ["disk-write", "Disk write", 25000, "B/s"]],
+    ["Root volume · /", ["disk-free", "Disk free", 40e9, "B"], ["disk-used", "Disk used", 954.6e9, "B"],
+      ["disk-total", "Disk total", 994.6e9, "B"]],
+    ["Coding agent processes", ["agents", "Agent CLIs", 5], ["agents-claude", "Claude", 2], ["agents-codex", "Codex", 3],
+      ["agents-gemini", "Gemini", 0], ["agents-aider", "Aider", 0]],
   ].map(([label, ...metrics], index) => ({
     number: index + 1, label, device_type: null,
     capabilities: metrics.map(([name, label, value, unit]) => ({
       ...fixture.endpoints[0].capabilities[0], id: "x.host." + name, label, value,
-      type: name.startsWith("agents") ? "int" : "float", unit: unit || null,
+      type: name.startsWith("agents") || name === "cpu-count" ? "int" : "float", unit: unit || null,
     })),
   })),
 };
@@ -148,7 +155,13 @@ async function run(browser) {
   await page.getByRole("button", { name: "Connect to gateway" }).click();
   await page.locator(".tile").first().waitFor();
   const open = async (name) => {
-    await page.locator("nav a").filter({ hasText: name }).first().click();
+    const id = name === "Overview" ? null : await page.evaluate(async (name) => {
+      const devices = await (await fetch("/api/v1/devices", {
+        headers: { Authorization: "Bearer " + localStorage.getItem("penatia.token") },
+      })).json();
+      return devices.devices.find((d) => d.name.startsWith(name)).id;
+    }, name);
+    await page.evaluate((id) => (location.hash = id ? `#/devices/${id}` : "#/"), id);
     // The old device can still have matching trends until hashchange renders.
     await page.locator("main h1").filter({ hasText: name }).waitFor();
   };
@@ -175,22 +188,46 @@ async function run(browser) {
   if (owner) await open("Overview");
   const tile = page.locator(".tile").filter({ hasText: computer.name });
   await tile.waitFor();
-  assert.deepEqual(await tile.locator("dd").allTextContents(), ["37.2%", "54.3%", "842\u00a0GB", "5"]);
+  assert.deepEqual(await tile.locator("dd").allTextContents(), ["37%", "54%", "96% used", "5"]);
+  assert.match(await tile.locator(".verdict").innerText(), /Disk 96% full[^·]*· Swap 81% in use[^·]*· Load 1\.0× cores/);
+  assert.match(await page.locator(".page-title").innerText(), owner ? /needs? attention/ : /1 needs attention/);
   await open(computer.name);
-  await page.locator(".trend .line").first().waitFor();
-  assert.equal(await page.locator(".trend").count(), 9);
+  await page.locator(".timechart .line").first().waitFor();
+  const host = await page.locator("main").innerText();
+  assert.equal(await page.locator(".summary-tile").count(), 5);
+  assert.equal(await page.locator(".chart-panel").count(), 6);
   assert.equal(await page.locator(".generic-controls").count(), 0);
-  assert.match(await page.locator("main").innerText(), /1.36\sMB\/s/);
-  assert.match(await page.locator("main").innerText(), /Top-level coding CLIs/);
-  assert.match(await page.locator("main").innerText(), /Agent CLIs\s+5/);
-  assert.match(await page.locator("main").innerText(), /Codex\s+3/);
-  await page.locator(".trend svg").first().hover();
-  await page.getByText(/Avg /).first().waitFor();
+  assert.equal(await page.locator(".endpoint").count(), 0, "every host reading is in the host view");
+  assert.match(await page.locator(".verdict").innerText(), /Under pressure\s+Disk 96% full[^·]*· Swap 81% in use[^·]*· Load 1\.0× cores/);
+  assert.match(host, /8 cores · 32\sGiB RAM · 995\sGB disk/);
+  assert.match(host, /17\.4\sGiB of 32\.0\sGiB/);
+  assert.match(host, /1\.0× 8 cores/);
+  assert.match(host, /↓ 1\.36\sMB\/s/);
+  assert.match(host, /Disk read 1\.00\sMB\/s/, "the prefix is chosen after rounding");
+  assert.match(host, /40\.0\sGB available/);
+  assert.match(host, /Top-level coding CLIs/);
+  assert.match(host, /Agent CLIs\s+5/);
+  assert.match(host, /Codex\s+3/);
+  assert.match(host, /Not running: Gemini, Aider/);
+  assert.doesNotMatch(host, /Endpoint \d|Reported ·/);
+  assert.match(await page.locator("#chart-cpu").innerText(), /8 cores/);
+  await page.locator("#chart-cpu .chart").first().hover();
+  await page.locator(".tooltip").getByText(/Average of/).waitFor();
+  assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+%[\s\S]*Agent CLIs\s+\d/);
+  assert.equal(await page.locator(".marker").count() >= 6, true, "one cursor across every chart");
+  await page.locator("#chart-cpu .chart").first().click();
+  await page.mouse.move(0, 0);
+  await page.getByRole("button", { name: "Back to live" }).waitFor();
+  await page.keyboard.press("ArrowLeft");
+  await page.getByRole("button", { name: "Back to live" }).click();
+  assert.equal(await page.locator(".tooltip").count(), 0);
   await capture("host", desktop);
+  await capture("host-phone", phone);
   await capture("host-small", { width: 320, height: 720 });
-  console.log("Passed host summary, byte units, process counts and nine read-only trends");
+  console.log("Passed host verdict, summary tiles, six charts, shared cursor, units and process counts");
   await open(fixture.name);
   await page.locator(".trend .line").first().waitFor();
+  assert.match(await page.locator("main").innerText(), /Recent commands/);
   const trends = page.locator(".trend");
   assert.equal(await trends.count(), 2);
   assert.notEqual(await trends.first().innerText(), await trends.last().innerText());
@@ -222,12 +259,13 @@ async function run(browser) {
     choices: [{ value: "tripped", label: "Overload", warning: true }],
   });
   fixture.availability = "unavailable";
-  await page.getByText(/Device offline/).waitFor();
+  await page.getByText(/Device offline.*Controls are disabled/).waitFor();
   assert.equal(await page.locator("fieldset button:enabled").count(), 0);
   await capture("offline", phone);
   await open("Overview");
   await page.locator(".tile").filter({ hasText: "Offline" }).waitFor();
-  await page.getByText("Protection · Overload").waitFor();
+  await page.locator(".tile").getByText("Protection · Overload").waitFor();
+  await page.locator(".attention").getByText(/Offline since .*Protection · Overload/).waitFor();
   await capture("offline-overview", desktop);
   fixture.availability = "available";
   fixture.endpoints[1].capabilities.pop();

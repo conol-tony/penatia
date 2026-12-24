@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from "react";
 import { api, ApiError, type Candidate, type Device, type Pairing } from "./api";
-import { usePoll } from "./hooks";
+import { type Polled, usePoll } from "./hooks";
 
 interface Actions {
   token: string;
@@ -41,7 +41,7 @@ function Adoption({ candidate, token, reload }: Actions & { candidate: Candidate
       </div>
       <label>
         Device name
-        <input name="name" maxLength={80} defaultValue={candidate.hostname || name + " " + candidate.id.slice(0, 8)} />
+        <input name="name" maxLength={80} defaultValue={candidate.hostname || name} />
       </label>
       <button className="button button-primary" disabled={busy}>
         {busy ? "Adopting…" : "Adopt"}
@@ -75,7 +75,7 @@ function Removal({ pairing, token, reload }: Actions & { pairing: Pairing }) {
       <div>
         <strong>{pairing.name}</strong>
         <p className="quiet small">
-          {pairing.id === "legacy" ? "USB provisioned" : "Device " + pairing.id.slice(0, 8)}
+          {pairing.id === "legacy" ? "USB provisioned" : "ID " + pairing.id.slice(0, 8)}
         </p>
       </div>
       {confirm ? (
@@ -102,45 +102,92 @@ function Removal({ pairing, token, reload }: Actions & { pairing: Pairing }) {
   );
 }
 
-export function Provisioning({
-  token,
-  devices,
-  selected,
-  reload,
-}: Actions & { devices: Device[]; selected?: Device }) {
-  const state = usePoll("provisioning", 4000, (signal) => api.provisioning(token, signal));
-  if (state.error instanceof ApiError && [401, 403, 404].includes(state.error.status)) return null;
-  if (!state.data) return null;
-  const actions = {
-    token,
-    reload: () => {
-      state.reload();
-      reload();
-    },
-  };
-  const { paired, discovered } = state.data;
-  if (selected) {
-    const pairing = paired.find((p) => p.instance === selected.plugin);
-    return (
-      pairing && (
-        <section className="panel provisioning">
-          <h2>Gateway access</h2>
-          <Removal key={pairing.id} pairing={pairing} {...actions} />
-        </section>
-      )
-    );
-  }
-  const waiting = paired.filter((p) => {
+export type ProvisioningState = Polled<{ discovered: Candidate[]; paired: Pairing[] }>;
+
+export function useProvisioning(token: string): ProvisioningState {
+  return usePoll("provisioning", 4000, (signal) => api.provisioning(token, signal));
+}
+
+const hidden = (state: ProvisioningState) =>
+  state.error instanceof ApiError && [401, 403, 404].includes(state.error.status);
+
+function waitingFor(state: ProvisioningState, devices: Device[]) {
+  return (state.data?.paired ?? []).filter((p) => {
     if (p.id === "legacy") return false;
     const device = devices.find((d) => d.plugin === p.instance);
     return !device || device.availability === "unknown";
   });
+}
+
+/** Something to act on: a candidate, a pairing in progress, an error, or no devices yet. */
+export function discoveryActive(state: ProvisioningState, devices: Device[]) {
+  if (hidden(state) || !state.data) return false;
+  return !devices.length || state.data.discovered.length > 0 || waitingFor(state, devices).length > 0 || state.error !== undefined;
+}
+
+/** Device settings: identifiers and revocation, out of the way of monitoring. */
+export function DeviceSettings({ state, device, token, reload }: Actions & { state: ProvisioningState; device: Device }) {
+  if (hidden(state) || !state.data) return null;
+  const pairing = state.data.paired.find((p) => p.instance === device.plugin);
+  const actions = { token, reload: () => (state.reload(), reload()) };
+  return (
+    <details className="panel provisioning settings">
+      <summary>Device settings</summary>
+      <dl className="identifiers figures">
+        <div>
+          <dt>Device</dt>
+          <dd>{device.id}</dd>
+        </div>
+        {pairing && pairing.id !== "legacy" && (
+          <div>
+            <dt>{device.plugin.startsWith("dev.conol.host@") ? "Agent ID" : "Pairing ID"}</dt>
+            <dd>
+              <code>{pairing.id.slice(0, 8)}</code>
+            </dd>
+          </div>
+        )}
+        <div>
+          <dt>Plugin</dt>
+          <dd>
+            <code>{device.plugin.split("@")[0]}</code>
+          </dd>
+        </div>
+        {(device.model || device.vendor) && (
+          <div>
+            <dt>Model</dt>
+            <dd>{[device.vendor, device.model].filter(Boolean).join(" ")}</dd>
+          </div>
+        )}
+      </dl>
+      {pairing && <Removal key={pairing.id} pairing={pairing} {...actions} />}
+    </details>
+  );
+}
+
+const INSTRUCTIONS =
+  "Adopt only devices you recognize. Names are unverified. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.";
+
+export function Provisioning({ state, devices, token, reload }: Actions & { state: ProvisioningState; devices: Device[] }) {
+  if (hidden(state) || !state.data) return null;
+  const actions = { token, reload: () => (state.reload(), reload()) };
+  const { discovered } = state.data;
+  const waiting = waitingFor(state, devices);
+  if (!discoveryActive(state, devices)) {
+    return (
+      <details className="discovery-idle">
+        <summary>
+          Add device <span className="quiet">· Listening · {discovered.length} found</span>
+        </summary>
+        <p className="quiet small">
+          Start the agent on a computer, or put a remote in pairing mode, and it appears here. {INSTRUCTIONS}
+        </p>
+      </details>
+    );
+  }
   return (
     <section className="panel provisioning">
       <h2>Discovered devices</h2>
-      <p className="quiet">
-        Adopt only devices you recognize. Names are unverified. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.
-      </p>
+      <p className="quiet">{INSTRUCTIONS}</p>
       {state.error ? (
         <p role="alert">Discovery unavailable. Retrying…</p>
       ) : (

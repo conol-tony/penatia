@@ -1,11 +1,11 @@
 import { type KeyboardEvent, type PointerEvent, useMemo, useRef, useState } from "react";
 import type { Point, Telemetry } from "./api";
 import { type XY, alignedAxis, area, curve, extent, nearest, segments, timeTicks } from "./chart";
-import { fixed, time, timeWithSeconds } from "./format";
+import { dayAndTime, fixed, time, timeWithSeconds } from "./format";
 import { useWidth } from "./hooks";
 import { CAP } from "./model";
 
-const MARGIN = { top: 12, right: 44, bottom: 28, left: 44 };
+const MARGIN = { top: 22, right: 44, bottom: 28, left: 44 };
 
 interface Props {
   data: Telemetry | undefined;
@@ -128,10 +128,6 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
               <stop offset="0" className="stop-temperature" stopOpacity="0.26" />
               <stop offset="1" className="stop-temperature" stopOpacity="0" />
             </linearGradient>
-            <linearGradient id="fill-humidity" x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0" className="stop-humidity" stopOpacity="0.16" />
-              <stop offset="1" className="stop-humidity" stopOpacity="0" />
-            </linearGradient>
             <clipPath id="plot-area">
               <rect x={plot.left} y={plot.top - 4} width={plot.right - plot.left} height={plot.bottom - plot.top + 4} />
             </clipPath>
@@ -140,6 +136,16 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
           {plot.gridY.map((y, i) => (
             <line key={i} className={i === 0 ? "grid grid-base" : "grid"} x1={plot.left} x2={plot.right} y1={y} y2={y} />
           ))}
+          {!empty && (
+            <>
+              <text className="tick tick-temperature axis-unit" x={plot.left - 8} y={plot.top - 12} textAnchor="end">
+                °C
+              </text>
+              <text className="tick tick-humidity axis-unit" x={plot.right + 8} y={plot.top - 12}>
+                % RH
+              </text>
+            </>
+          )}
           {!empty &&
             plot.tAxis.ticks.map((tick, i) => (
               <text key={tick} className="tick tick-temperature" x={plot.left - 8} y={plot.gridY[i]} dy="0.32em" textAnchor="end">
@@ -152,11 +158,14 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
                 {tick.toFixed(plot.hAxis.step < 1 ? 1 : 0)}
               </text>
             ))}
-          {plot.times.map((t) => (
+          {plot.times.map((t, i) => (
             <g key={t}>
               <line className="grid-time" x1={plot.x(t)} x2={plot.x(t)} y1={plot.bottom} y2={plot.bottom + 4} />
               <text className="tick" x={plot.x(t)} y={plot.bottom + 18} textAnchor="middle">
-                {time(t)}
+                {data.to - data.from >= 6 * 3_600_000 &&
+                (i === 0 || new Date(plot.times[i - 1]!).getDate() !== new Date(t).getDate())
+                  ? dayAndTime(t)
+                  : time(t)}
               </text>
             </g>
           ))}
@@ -164,7 +173,6 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
           <g key={rangeKey} className="curves" clipPath="url(#plot-area)">
             {plot.humidity.map((run, i) => (
               <g key={`h${i}`}>
-                <path d={run.fill} fill="url(#fill-humidity)" />
                 <path d={run.line} className="line line-humidity" />
                 {run.single && <circle cx={run.single[0]} cy={run.single[1]} r="2" className="dot-humidity" />}
               </g>
@@ -206,13 +214,15 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
         </svg>
       )}
 
-      {plot && shown && at && (
+      {plot && data && shown && at && (
         <div
           className={`tooltip ${plot.x(shown.t) > width * 0.58 ? "tooltip-left" : ""}`}
           style={{ left: plot.x(shown.t) }}
           role="status"
         >
-          <div className="tooltip-time">{precise ? timeWithSeconds(shown.t) : time(shown.t)}</div>
+          <div className="tooltip-time">
+            {(precise ? timeWithSeconds : time)(shown.t - data.bucket_ms / 2)}–{(precise ? timeWithSeconds : time)(shown.t + data.bucket_ms / 2)}
+          </div>
           <div className="tooltip-row">
             <span className="swatch swatch-temperature" />
             <span>Temperature</span>
@@ -221,7 +231,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
           <div className="tooltip-row">
             <span className="swatch swatch-humidity" />
             <span>Humidity</span>
-            <b>{fixed(at.h?.v)} %</b>
+            <b>{fixed(at.h?.v)}%</b>
           </div>
           {at.p && (
             <div className="tooltip-row tooltip-quiet">
@@ -230,6 +240,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
               <b>{fixed(at.p.v)} hPa</b>
             </div>
           )}
+          <div className="tooltip-note">Interval averages</div>
         </div>
       )}
 

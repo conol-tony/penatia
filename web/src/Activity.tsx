@@ -70,8 +70,8 @@ export function Activity({
     <section className="panel activity" aria-labelledby="activity-title">
       <header className="panel-head">
         <div>
-          <h2 id="activity-title">Recent activity</h2>
-          <p className="quiet">Commands, from the audit log.</p>
+          <h2 id="activity-title">Recent commands</h2>
+          <p className="quiet">The last six from the audit log, whatever the time range.</p>
         </div>
       </header>
       {records === undefined && !failed && (
