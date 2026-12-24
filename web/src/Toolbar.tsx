@@ -78,19 +78,37 @@ export function Toolbar(props: Props) {
   // so a single low phone tap that creates the dock can never activate More readings or Back to live.
   const moreArmed = useRef(false);
   const liveArmed = useRef(false);
+  const lastPositionedPin = useRef<string | null>(null);
+  const prevMoreOpen = useRef(false);
+
+  const hasInspect = Boolean(props.inspect);
+  const hasInspectMore = Boolean(props.inspectMore);
+  const hasInspectPanel = Boolean(props.inspectPanel);
 
   useEffect(() => {
-    if (!props.inspect || !props.inspectMore) setMoreOpen(false);
-  }, [props.inspect, props.inspectMore]);
+    if (!hasInspect || !hasInspectMore) setMoreOpen(false);
+  }, [hasInspect, hasInspectMore]);
 
   useEffect(() => {
     moreArmed.current = false;
     liveArmed.current = false;
   }, [props.pinned, props.pinnedAt]);
 
-  // On phone, scroll just enough so the tapped plot stays visible between the sticky toolbar and fixed bottom dock.
+  // On phone, position the tapped plot once on a new pin or explicit dock expansion so it
+  // clears the fixed bottom dock without interfering with subsequent manual scrolling.
   useLayoutEffect(() => {
-    if (!props.pinned || !props.inspectPanel || !props.inspectSource) return;
+    if (!props.pinned || !hasInspectPanel || !props.inspectSource) {
+      lastPositionedPin.current = null;
+      prevMoreOpen.current = moreOpen;
+      return;
+    }
+    const pinKey = `${props.pinnedAt ?? 0}:${props.inspectSource}`;
+    const isNewPin = lastPositionedPin.current !== pinKey;
+    const isExpanding = !prevMoreOpen.current && moreOpen;
+    prevMoreOpen.current = moreOpen;
+    if (!isNewPin && !isExpanding) return;
+    lastPositionedPin.current = pinKey;
+
     if (window.innerWidth > 767) return;
     const dock = dockRef.current;
     if (!dock) return;
@@ -101,16 +119,16 @@ export function Toolbar(props: Props) {
     const topSafe = (tbRect ? tbRect.bottom : 87) + 12;
     const bottomSafe = dockRect.top - 12;
     const plotRect = plot.getBoundingClientRect();
-    if (plotRect.bottom > bottomSafe) {
+    if (plotRect.bottom > bottomSafe && plotRect.top < window.innerHeight) {
       const needed = plotRect.bottom - bottomSafe;
       const roomAbove = Math.max(0, plotRect.top - topSafe);
       const delta = Math.min(needed, roomAbove);
       if (delta > 2) window.scrollBy({ top: Math.ceil(delta), behavior: "instant" });
-    } else if (plotRect.top < topSafe) {
+    } else if (isNewPin && plotRect.top < topSafe) {
       const delta = plotRect.top - topSafe;
       if (delta < -2) window.scrollBy({ top: Math.floor(delta), behavior: "instant" });
     }
-  }, [props.pinned, props.pinnedAt, props.inspectPanel, props.inspectSource, moreOpen]);
+  }, [props.pinned, props.pinnedAt, props.inspectSource, hasInspectPanel, moreOpen]);
 
   const intervals = history ? Math.round((history.to - history.from) / history.bucket_ms) : 0;
   const start = historyStart(history);
@@ -128,7 +146,6 @@ export function Toolbar(props: Props) {
     moreArmed.current = false;
     // Pointer click (detail > 0) must originate from a fresh pointerdown on this button.
     if (e.detail !== 0 && !armed) return;
-    if (e.detail !== 0 && !armed && props.pinnedAt !== undefined && performance.now() - props.pinnedAt < 400) return;
     setMoreOpen((v) => !v);
   };
 

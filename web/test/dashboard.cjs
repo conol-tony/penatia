@@ -677,6 +677,45 @@ async function run(browser) {
       await tpage.waitForTimeout(200);
     }
 
+    // R5-01: Manual scrolling while pinned must stay where released across clock ticks (never snap back to pinned plot).
+    {
+      const netPlot = tpage.locator('[data-chart-id="network"]').first();
+      await netPlot.scrollIntoViewIfNeeded();
+      await tpage.waitForTimeout(200);
+      const nb = await tpage.locator('[data-chart-id="network"] svg .hit').first().boundingBox();
+      await tpage.touchscreen.tap(Math.round(nb.x + nb.width * 0.5), Math.round(nb.y + nb.height * 0.5));
+      await tpage.locator(".inspect-panel").waitFor();
+      const pinnedLabel = await tpage.locator(".inspect-panel .inspect-time").innerText();
+      // Swipe up twice (matching Astra R5-01) and verify scroll advances and holds across >2 clock ticks.
+      const swipeUp = async () => {
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 181, y: 620, id: 2 }] });
+        for (let step = 1; step <= 8; step++) {
+          await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 181, y: 620 - step * 55, id: 2 }] });
+          await tpage.waitForTimeout(18);
+        }
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+        await tpage.waitForTimeout(250);
+      };
+      const startY = await tpage.evaluate(() => window.scrollY);
+      await swipeUp();
+      await swipeUp();
+      const releasedY = await tpage.evaluate(() => window.scrollY);
+      assert(releasedY > startY + 250, `R5-01: pinned swipe must advance scroll (${startY} -> ${releasedY})`);
+      await tpage.waitForTimeout(2600);
+      const heldY = await tpage.evaluate(() => window.scrollY);
+      assert(Math.abs(heldY - releasedY) <= 4, `R5-01: scroll snapped back across clock ticks (${releasedY} -> ${heldY})`);
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, "R5-01: dock must persist during manual scroll");
+      assert.equal(await tpage.locator(".inspect-panel .inspect-time").innerText(), pinnedLabel, "R5-01: pinned interval must persist");
+      // Scroll back up to CPU and confirm it also stays put across clock ticks.
+      await tpage.locator("#chart-cpu").scrollIntoViewIfNeeded();
+      await tpage.waitForTimeout(200);
+      const cpuY = await tpage.evaluate(() => window.scrollY);
+      await tpage.waitForTimeout(2200);
+      assert(Math.abs((await tpage.evaluate(() => window.scrollY)) - cpuY) <= 4, "R5-01: scrolled-to CPU view must stay put while Network stays pinned");
+      await tpage.locator(".inspect-panel .toolbar-live").tap();
+      await tpage.waitForTimeout(200);
+    }
+
     // R4-02: Phone device picker must never overlap device name with long status ("Online · CPU history unavailable") at 390px or 320px.
     for (const width of [390, 320]) {
       await tpage.setViewportSize({ width, height: 844 });
@@ -709,6 +748,13 @@ async function run(browser) {
       await tpage.touchscreen.tap(Math.round(chBox.x + chBox.width * 0.5), Math.round(chBox.y + chBox.height * 0.5));
       await tpage.waitForTimeout(550);
       assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, "R3-02: Daikin touch tap must hold pin");
+      // R5-01 on climate history: manual scroll while pinned stays where released across clock ticks.
+      await tpage.evaluate(() => window.scrollBy(0, 260));
+      await tpage.waitForTimeout(150);
+      const climReleasedY = await tpage.evaluate(() => window.scrollY);
+      await tpage.waitForTimeout(2300);
+      assert(Math.abs((await tpage.evaluate(() => window.scrollY)) - climReleasedY) <= 4, "R5-01: Daikin pinned scroll must stay put across clock ticks");
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true);
       await tpage.locator(".inspect-panel .toolbar-live").tap();
       await tpage.waitForTimeout(200);
       assert.equal(await tpage.locator(".inspect-panel").count(), 0, "R3-02: Daikin Back to live must unpin");
