@@ -16,6 +16,8 @@ stubbed.
 
 ```
 crates/
+  penatia-agent/        macOS and Linux computer monitor.
+  penatia-wire/         shared provisioning and session authentication.
   penatia-core/         the kernel: registry, state machine, ingest, scheduler,
                         event bus, grants, audit. No transport, UI or protocol.
   penatia-plugin-host/  Wasmtime Component Model host: manifest, install checks,
@@ -30,6 +32,7 @@ wit/plugin.wit          the plugin contract (RFC 0003).
 plugins/
   daikin-remote/        first device plugin: Daikin ARC466A41 IR remote emulator
                         over host.serial.
+  host/                 read-only computer metrics over device sessions.
   test-fixture/         a misbehaving plugin the host tests load.
 migrations/             SQL for database `penatia`, schemas `app` and `telemetry`.
 xtask/                  builds plugin crates into Wasm components.
@@ -58,14 +61,14 @@ PENATIA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15433/penatia \
 cargo xtask plugins         # package the plugins into target/plugins/
 ```
 
-The plugin-host tests compile `plugins/daikin-remote` and `plugins/test-fixture`
+The plugin-host tests compile `plugins/host`, `plugins/daikin-remote` and `plugins/test-fixture`
 to real Wasm components and run them in Wasmtime, so the first `cargo test`
 takes a few minutes.
 
 ## Run with Docker
 
-The whole service — PostgreSQL and the gateway, with the daikin-remote plugin
-loaded — on one machine:
+The whole service — PostgreSQL and the gateway, with the daikin-remote and host
+plugins installed — on one machine:
 
 ```sh
 cp .env.example .env               # generate passwords and token with openssl rand -hex 24
@@ -75,6 +78,20 @@ docker compose up -d --build       # API on http://127.0.0.1:18080
 At start the gateway applies the migrations, seeds the `owner` principal and
 its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
+
+### Monitor a Mac or Linux computer
+
+Use the gateway and UDP discovery relay described below. On the machine
+to monitor run `cargo build --release --locked -p penatia-agent`, then
+`target/release/penatia-agent`. Match the log ID in **Overview → Discovered
+devices**, enter a name and click **Adopt** on a trusted LAN. No setup code or
+owner token is needed on the computer.
+
+The tile shows CPU, memory, free disk space and coding agent processes.
+Open it for six-second readings and history including load averages, swap,
+root volume capacity, network and disk rates, and counts by agent kind.
+For startup at login, see [macOS LaunchAgent and Linux systemd user
+installation](docs/host-monitoring.md).
 
 ### Adopt a WiFi remote
 
@@ -180,7 +197,7 @@ env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
 ```
 
-The live check reads the gateway alongside a simulated dual outlet. Both
+The live check reads the gateway alongside a simulated computer and dual outlet. Both
 runs intercept all API writes. They check separate histories for identical
 capability IDs on two endpoints, command targets and value types, offline
 and recovery states, a removed device, 36 devices and an empty registry.

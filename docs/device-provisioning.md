@@ -1,5 +1,18 @@
 # Device adoption, version 2
 
+## Supported profiles
+
+| Kind | Model | Version | Installed plugin |
+| --- | --- | --- | --- |
+| daikin-remote | sf32 | 2 | dev.conol.daikin-remote |
+| host | macos | 2 | dev.conol.host |
+| host | linux | 2 | dev.conol.host |
+
+For [computers](host-monitoring.md), run the agent and match the ID in
+its log. Use the same Adopt button and removal flow below. In both PD2
+and PG2 replace `daikin-remote sf32` with `host macos` or `host linux`.
+The relay must recognize the profile too.
+
 ## Owner flow
 
 1. Join WiFi on the remote. The SF32 shows **Ready to adopt** and the
@@ -77,14 +90,14 @@ An announcement only enters a bounded cache (64 candidates, 150 seconds).
 The dashboard polls `GET /api/v1/provisioning` for discovered and paired
 entries. `POST /api/v1/provisioning` accepts the full `id`, `kind` and
 optional `name`. Penatia matches the announced kind, model and version
-against its installed Daikin template. It stores the name, unique plugin
+against its installed templates. It stores the name, unique plugin
 instance, enrollment, credential and delivery packet in PostgreSQL.
 The next announcement receives that packet. Retries survive packet loss
 and gateway restart. If the board reboots before delivery, remove the
 pending entry and adopt the new ID.
 
 The host starts an isolated instance of the verified Wasm package.
-The plugin declares its remote and endpoints through the core with the
+The plugin declares its device and endpoints through the core with the
 chosen name. The listener routes P1 by authenticated enrollment. Future
 models need an explicit profile mapping, installed package and settings.
 A device cannot supply a plugin path.

@@ -1,0 +1,11 @@
+[Unit]
+Description=Penatia computer monitor
+
+[Service]
+ExecStart=%h/.local/bin/penatia-agent
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

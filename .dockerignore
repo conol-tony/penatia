@@ -5,3 +5,6 @@ target
 web/node_modules
 web/dist
 docs/screenshots
+
+# Local checkouts and their build outputs live below the deployed repo.
+.conol

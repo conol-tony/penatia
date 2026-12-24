@@ -27,7 +27,7 @@ jobs:
       - name: test
         run: cargo test --workspace --locked
       - name: build
-        run: cargo build --release --locked -p penatia
+        run: cargo build --release --locked -p penatia -p penatia-agent
       - name: build plugins
         run: cargo xtask plugins
 
@@ -36,7 +36,7 @@ jobs:
           set -euo pipefail
           name="penatia-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu"
           mkdir -p "dist/${name}"
-          cp target/release/penatia LICENSE README.md "dist/${name}/"
+          cp target/release/penatia target/release/penatia-agent deploy/penatia-agent.service LICENSE README.md "dist/${name}/"
           cp -r migrations "dist/${name}/migrations"
           # Portable, unsigned .wasm components. Signing is the publisher's
           # step and is not automated here: there is no key in CI.
