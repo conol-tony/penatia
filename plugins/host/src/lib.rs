@@ -1,5 +1,6 @@
 //! The native agent serializes the same report type the Wasm guest decodes.
 use serde::{Deserialize, Serialize};
+use std::num::NonZeroU32;
 
 #[cfg(target_arch = "wasm32")]
 mod guest;
@@ -19,6 +20,10 @@ pub const KINDS: [&str; 8] = [
 #[derive(Default, Serialize, Deserialize)]
 pub struct Report {
     pub cpu: f32,
+    /// Older agents omit the logical CPU count and identity fields.
+    pub cpu_count: Option<NonZeroU32>,
+    pub cpu_model: Option<String>,
+    pub os_version: Option<String>,
     pub load: [f64; 3],
     /// Used and total bytes.
     pub memory: [u64; 2],
@@ -48,6 +53,22 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logical_cpu_count_is_optional_but_positive() {
+        let mut report = serde_json::json!({
+            "cpu": 10, "load": [1, 2, 3], "memory": [3, 4], "swap": [0, 0],
+            "root": [5, 8], "network": [1, 2], "disk": null, "agents": [0, 0, 0, 0, 0, 0, 0, 0]
+        });
+        let parse = |r: &serde_json::Value| Report::parse(&serde_json::to_vec(r).unwrap());
+        assert_eq!(parse(&report).unwrap().cpu_count, None);
+        report["cpu_count"] = 8.into();
+        assert_eq!(parse(&report).unwrap().cpu_count.unwrap().get(), 8);
+        for invalid in [0.into(), (-1).into(), 1.5.into(), "8".into()] {
+            report["cpu_count"] = invalid;
+            assert!(parse(&report).is_none());
+        }
+    }
 
     #[test]
     fn rejects_partial_and_impossible_reports() {

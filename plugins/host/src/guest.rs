@@ -18,6 +18,7 @@ thread_local! {
 struct Metric {
     name: String,
     unit: Option<&'static str>,
+    value_type: ValueType,
     value: Value,
 }
 
@@ -33,14 +34,14 @@ impl Metric {
         }
         CapabilityDecl {
             id: self.id(),
-            value_type: if matches!(self.value, Value::Integer(_)) {
-                ValueType::Integer
-            } else {
-                ValueType::Number
-            },
+            value_type: self.value_type,
             access,
             unit: self.unit.map(str::to_owned),
-            min: Some(0.0),
+            min: match self.value_type {
+                ValueType::Text => None,
+                _ if self.name == "cpu-count" => Some(1.0),
+                _ => Some(0.0),
+            },
             max: (self.unit == Some("%")).then_some(100.0),
             fidelity: Fidelity::Reported,
         }
@@ -51,6 +52,7 @@ fn number(name: &str, unit: &'static str, value: f64) -> Metric {
     Metric {
         name: name.into(),
         unit: (!unit.is_empty()).then_some(unit),
+        value_type: ValueType::Number,
         value: Value::Number(value),
     }
 }
@@ -59,7 +61,17 @@ fn count(name: String, value: i64) -> Metric {
     Metric {
         name,
         unit: None,
+        value_type: ValueType::Integer,
         value: Value::Integer(value),
+    }
+}
+
+fn text(name: &str, value: Option<&str>) -> Metric {
+    Metric {
+        name: name.into(),
+        unit: None,
+        value_type: ValueType::Text,
+        value: value.map_or(Value::Null, |s| Value::Text(s.to_owned())),
     }
 }
 
@@ -78,6 +90,7 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
     let disk_rate = |name: &str, i: usize| Metric {
         name: name.into(),
         unit: Some("B/s"),
+        value_type: ValueType::Number,
         value: r
             .disk
             .map_or(Value::Null, |rates| Value::Number(rates[i] as f64)),
@@ -91,6 +104,16 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
                 number("load-1", "", r.load[0]),
                 number("load-5", "", r.load[1]),
                 number("load-15", "", r.load[2]),
+                Metric {
+                    name: "cpu-count".into(),
+                    unit: None,
+                    value_type: ValueType::Integer,
+                    value: r
+                        .cpu_count
+                        .map_or(Value::Null, |n| Value::Integer(n.get().into())),
+                },
+                text("cpu-model", r.cpu_model.as_deref()),
+                text("os-version", r.os_version.as_deref()),
             ],
         ),
         (

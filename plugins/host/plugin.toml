@@ -18,6 +18,9 @@ deadline_ms = 200
 "x.host.load-1" = { label = "Load · 1 min" }
 "x.host.load-5" = { label = "Load · 5 min" }
 "x.host.load-15" = { label = "Load · 15 min" }
+"x.host.cpu-count" = { label = "Logical CPUs" }
+"x.host.cpu-model" = { label = "CPU model" }
+"x.host.os-version" = { label = "OS version" }
 "x.host.memory-percent" = { label = "Memory" }
 "x.host.memory-used" = { label = "Memory used" }
 "x.host.memory-total" = { label = "Memory total" }

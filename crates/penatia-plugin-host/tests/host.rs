@@ -3,7 +3,7 @@ mod common;
 use penatia_core::Core;
 use penatia_plugin_host::{
     HostConfig, PluginRuntime, bridge,
-    types::{Access, BytesIn, CapabilityId, Effect, Event, Value},
+    types::{Access, BytesIn, CapabilityId, Effect, Event, Value, ValueType},
 };
 
 #[test]
@@ -42,10 +42,27 @@ fn host_session_declares_read_only_metrics_and_recovers() {
         })
     };
     assert!(instance.on_event(&input(1, "{}")).unwrap().value.is_empty());
-    let report = r#"{"cpu":9,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[100,200],"disk":[1,2],"load":[1,2,3],"agents":[1,2,0,0,1,0,0,0]}"#;
-    let effects = instance.on_event(&input(1, report)).unwrap().value;
+    let legacy = r#"{"cpu":9,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[100,200],"disk":[1,2],"load":[1,2,3],"agents":[1,2,0,0,1,0,0,0]}"#;
+    let old = instance.on_event(&input(1, legacy)).unwrap().value;
+    assert_eq!(bridge::apply_effects(&mut core, plugin, &old, 1000), 0);
+    assert_eq!(core.telemetry_mut().drain(100).len(), 25);
+    let processor = host.endpoints.iter().find(|e| e.number == 1).unwrap();
+    let count = processor
+        .capabilities
+        .iter()
+        .find(|c| matches!(&c.id, CapabilityId::Extension(id) if id == "x.host.cpu-count"))
+        .unwrap();
+    assert!(matches!(count.value_type, ValueType::Integer));
+    assert!(count.access.contains(Access::NULLABLE));
+    assert_eq!(count.unit, None);
+    assert_eq!(count.min, Some(1.0));
+    let report = legacy.replace(
+        r#""cpu":9"#,
+        r#""cpu":9,"cpu_count":8,"cpu_model":"Example CPU","os_version":"Linux 1""#,
+    );
+    let effects = instance.on_event(&input(1, &report)).unwrap().value;
     assert_eq!(bridge::apply_effects(&mut core, plugin, &effects, 1000), 0);
-    assert_eq!(core.telemetry_mut().len(), 25);
+    assert_eq!(core.telemetry_mut().len(), 26);
     let reading = |id: &str| {
         effects.iter().find_map(|effect| match effect {
             Effect::Observe(o) if matches!(&o.capability, CapabilityId::Extension(name) if name == id) => {
@@ -54,6 +71,12 @@ fn host_session_declares_read_only_metrics_and_recovers() {
             _ => None,
         })
     };
+    assert!(matches!(
+        reading("x.host.cpu-count"),
+        Some(Value::Integer(8))
+    ));
+    assert!(matches!(reading("x.host.cpu-model"), Some(Value::Text(s)) if s == "Example CPU"));
+    assert!(matches!(reading("x.host.os-version"), Some(Value::Text(s)) if s == "Linux 1"));
     assert!(matches!(reading("x.host.agents"), Some(Value::Integer(4))));
     assert!(matches!(
         reading("x.host.memory-percent"),
@@ -64,7 +87,7 @@ fn host_session_declares_read_only_metrics_and_recovers() {
     assert_eq!(wire.opened().len(), 2);
     assert!(
         !instance
-            .on_event(&input(2, report))
+            .on_event(&input(2, &report))
             .unwrap()
             .value
             .is_empty()

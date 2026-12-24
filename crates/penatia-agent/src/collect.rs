@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::num::NonZeroU32;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 use std::time::Instant;
@@ -89,7 +90,16 @@ fn disks() -> Option<Counters> {
     (output.status.success() && !counters.is_empty()).then_some(counters)
 }
 
+// Bound even JSON-escaped identity strings within the P1 line budget.
+fn identity(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && value.len() <= 80 && !value.contains(char::is_control))
+        .then(|| value.to_owned())
+}
+
 pub struct Collector {
+    cpu_model: Option<String>,
+    os_version: Option<String>,
     system: System,
     network: Networks,
     previous: Instant,
@@ -118,6 +128,8 @@ impl Collector {
         let mut network = Networks::new();
         let net_bytes = network_bytes(&mut network);
         Self {
+            cpu_model: system.cpus().first().and_then(|cpu| identity(cpu.brand())),
+            os_version: System::long_os_version().as_deref().and_then(identity),
             system,
             network,
             net_bytes,
@@ -153,6 +165,9 @@ impl Collector {
         );
         Ok(Report {
             cpu: sys.global_cpu_usage().clamp(0.0, 100.0),
+            cpu_count: NonZeroU32::new(u32::try_from(sys.cpus().len())?),
+            cpu_model: self.cpu_model.clone(),
+            os_version: self.os_version.clone(),
             load: [load.one, load.five, load.fifteen],
             memory: [sys.used_memory(), sys.total_memory()],
             swap: [sys.used_swap(), sys.total_swap()],
@@ -167,6 +182,42 @@ impl Collector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_logical_cpus_on_every_sample() {
+        let mut collector = Collector::new();
+        let logical = collector.system.cpus().len();
+        assert!(logical > 0);
+        for _ in 0..2 {
+            let sample = collector.sample().unwrap();
+            let wire = serde_json::to_vec(&sample).unwrap();
+            let report = Report::parse(&wire).unwrap();
+            assert_eq!(report.cpu_count.unwrap().get() as usize, logical);
+            assert_eq!(report.cpu_model, collector.cpu_model);
+            assert_eq!(report.os_version, collector.os_version);
+        }
+    }
+
+    #[test]
+    fn identity_fits_signed_report_even_with_json_escaping() {
+        assert_eq!(identity("  "), None);
+        assert_eq!(identity(&"x".repeat(81)), None);
+        assert_eq!(identity("line\nbreak"), None);
+        let report = Report {
+            cpu: 100.0,
+            cpu_count: NonZeroU32::new(u32::MAX),
+            cpu_model: identity(&"\"".repeat(80)),
+            os_version: identity(&"\\".repeat(80)),
+            load: [f64::MAX; 3],
+            memory: [u64::MAX; 2],
+            swap: [u64::MAX; 2],
+            root: [u64::MAX; 2],
+            network: [u64::MAX; 2],
+            disk: Some([u64::MAX; 2]),
+            agents: [u32::MAX; 8],
+        };
+        assert!(serde_json::to_vec(&report).unwrap().len() + 66 <= penatia_wire::MAX_LINE);
+    }
 
     #[test]
     fn parses_drive_counters_once() {
