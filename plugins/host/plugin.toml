@@ -7,7 +7,7 @@ wasm = "host.wasm"
 serial = ["session://device"]
 
 [provides]
-extensions = ["x.host.*"]
+extensions = ["x.host.*", "x.conol.*"]
 
 [limits]
 memory_mb = 16
@@ -42,3 +42,90 @@ deadline_ms = 200
 "x.host.agents-agy" = { label = "Antigravity" }
 "x.host.agents-gemini" = { label = "Gemini" }
 "x.host.agents-aider" = { label = "Aider" }
+"x.conol.working" = { label = "Sessions working" }
+"x.conol.waiting" = { label = "Sessions waiting" }
+"x.conol.idle" = { label = "Sessions idle" }
+"x.conol.working-claude" = { label = "Working · Claude Code" }
+"x.conol.working-codex" = { label = "Working · Codex" }
+"x.conol.working-cursor" = { label = "Working · Grok Build" }
+"x.conol.working-opencode" = { label = "Working · OpenCode" }
+"x.conol.working-agy" = { label = "Working · Antigravity" }
+"x.conol.working-other" = { label = "Working · Other" }
+"x.conol.env0-working" = { label = "Environment 1 · working" }
+"x.conol.env0-waiting" = { label = "Environment 1 · waiting" }
+"x.conol.env0-idle" = { label = "Environment 1 · idle" }
+"x.conol.env0-by-agent" = { label = "Environment 1 · working by agent" }
+"x.conol.env1-working" = { label = "Environment 2 · working" }
+"x.conol.env1-waiting" = { label = "Environment 2 · waiting" }
+"x.conol.env1-idle" = { label = "Environment 2 · idle" }
+"x.conol.env1-by-agent" = { label = "Environment 2 · working by agent" }
+"x.conol.env2-working" = { label = "Environment 3 · working" }
+"x.conol.env2-waiting" = { label = "Environment 3 · waiting" }
+"x.conol.env2-idle" = { label = "Environment 3 · idle" }
+"x.conol.env2-by-agent" = { label = "Environment 3 · working by agent" }
+
+[capabilities."x.conol.env0-role"]
+label = "Environment 1 · role"
+choices = [
+  { value = "default", label = "Unprofiled" },
+  { value = "prod", label = "Production" },
+  { value = "staging", label = "Staging" },
+  { value = "dev", label = "Development" },
+  { value = "test", label = "Test" },
+  { value = "other", label = "Other" },
+]
+
+[capabilities."x.conol.env0-state"]
+label = "Environment 1 · state"
+choices = [
+  { value = "ok", label = "Running" },
+  { value = "offline", label = "Stopped" },
+  { value = "missing", label = "Not found" },
+  { value = "unknown", label = "No snapshot" },
+  { value = "stale", label = "Out of date" },
+  { value = "invalid", label = "Unreadable" },
+]
+
+[capabilities."x.conol.env1-role"]
+label = "Environment 2 · role"
+choices = [
+  { value = "default", label = "Unprofiled" },
+  { value = "prod", label = "Production" },
+  { value = "staging", label = "Staging" },
+  { value = "dev", label = "Development" },
+  { value = "test", label = "Test" },
+  { value = "other", label = "Other" },
+]
+
+[capabilities."x.conol.env1-state"]
+label = "Environment 2 · state"
+choices = [
+  { value = "ok", label = "Running" },
+  { value = "offline", label = "Stopped" },
+  { value = "missing", label = "Not found" },
+  { value = "unknown", label = "No snapshot" },
+  { value = "stale", label = "Out of date" },
+  { value = "invalid", label = "Unreadable" },
+]
+
+[capabilities."x.conol.env2-role"]
+label = "Environment 3 · role"
+choices = [
+  { value = "default", label = "Unprofiled" },
+  { value = "prod", label = "Production" },
+  { value = "staging", label = "Staging" },
+  { value = "dev", label = "Development" },
+  { value = "test", label = "Test" },
+  { value = "other", label = "Other" },
+]
+
+[capabilities."x.conol.env2-state"]
+label = "Environment 3 · state"
+choices = [
+  { value = "ok", label = "Running" },
+  { value = "offline", label = "Stopped" },
+  { value = "missing", label = "Not found" },
+  { value = "unknown", label = "No snapshot" },
+  { value = "stale", label = "Out of date" },
+  { value = "invalid", label = "Unreadable" },
+]

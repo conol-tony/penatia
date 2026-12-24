@@ -1,5 +1,6 @@
 #![allow(unsafe_code)] // generated WIT bindings
 
+use super::conol::{self, ConolReportV1, Counts, HARNESSES, SLOTS};
 use super::{KINDS, Report};
 use std::cell::Cell;
 
@@ -10,12 +11,19 @@ use penatia::plugin::{serial, timer};
 
 const DEVICE: &str = "host";
 const WATCHDOG: u32 = 1;
+const CONOL_WATCHDOG: u32 = 2;
+/// Each record type is stale after this long without a valid one.
+const EXPIRY_MS: u32 = 25_000;
+const AGENTS_ENDPOINT: u16 = 5;
 
 thread_local! {
     static PORT: Cell<Option<u32>> = const { Cell::new(None) };
+    /// Conol values were reported since they were last cleared.
+    static CONOL_SET: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Metric {
+    space: &'static str,
     name: String,
     unit: Option<&'static str>,
     value_type: ValueType,
@@ -24,7 +32,7 @@ struct Metric {
 
 impl Metric {
     fn id(&self) -> CapabilityId {
-        CapabilityId::Extension(format!("x.host.{}", self.name))
+        CapabilityId::Extension(format!("x.{}.{}", self.space, self.name))
     }
 
     fn declare(&self) -> CapabilityDecl {
@@ -50,6 +58,7 @@ impl Metric {
 
 fn number(name: &str, unit: &'static str, value: f64) -> Metric {
     Metric {
+        space: "host",
         name: name.into(),
         unit: (!unit.is_empty()).then_some(unit),
         value_type: ValueType::Number,
@@ -59,6 +68,7 @@ fn number(name: &str, unit: &'static str, value: f64) -> Metric {
 
 fn count(name: String, value: i64) -> Metric {
     Metric {
+        space: "host",
         name,
         unit: None,
         value_type: ValueType::Integer,
@@ -68,6 +78,7 @@ fn count(name: String, value: i64) -> Metric {
 
 fn text(name: &str, value: Option<&str>) -> Metric {
     Metric {
+        space: "host",
         name: name.into(),
         unit: None,
         value_type: ValueType::Text,
@@ -88,6 +99,7 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
         agents.push(count(format!("agents-{kind}"), n.into()));
     }
     let disk_rate = |name: &str, i: usize| Metric {
+        space: "host",
         name: name.into(),
         unit: Some("B/s"),
         value_type: ValueType::Number,
@@ -105,6 +117,7 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
                 number("load-5", "", r.load[1]),
                 number("load-15", "", r.load[2]),
                 Metric {
+                    space: "host",
                     name: "cpu-count".into(),
                     unit: None,
                     value_type: ValueType::Integer,
@@ -150,8 +163,87 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
                 number("disk-total", "B", capacity as f64),
             ],
         ),
-        (5, "Coding agent processes", agents),
+        (AGENTS_ENDPOINT, "Coding agent processes", agents),
     ]
+}
+
+// Declared with, and cleared by, `None`: every value is then null. They extend
+// the agents endpoint because a paired device never gains a new endpoint.
+fn conol_metrics(report: Option<&ConolReportV1>) -> Vec<Metric> {
+    let metric = |name: String, value_type, value: Option<Value>| Metric {
+        space: "conol",
+        name,
+        unit: None,
+        value_type,
+        value: value.unwrap_or(Value::Null),
+    };
+    let number = |name: String, n: Option<u32>| {
+        metric(
+            name,
+            ValueType::Integer,
+            n.map(|n| Value::Integer(n.into())),
+        )
+    };
+    let working = |c: Counts| c.working.iter().sum();
+
+    let total = report.and_then(ConolReportV1::totals);
+    let mut metrics = vec![
+        number("working".into(), total.map(working)),
+        number("waiting".into(), total.map(|c| c.waiting)),
+        number("idle".into(), total.map(|c| c.idle)),
+    ];
+    for (i, harness) in HARNESSES.into_iter().enumerate() {
+        let n = total.map(|c| c.working[i]);
+        metrics.push(number(format!("working-{harness}"), n));
+    }
+    for i in 0..SLOTS {
+        let slot = report.and_then(|r| r.slots[i]);
+        let counts = slot.and_then(|s| s.counts);
+        let by_agent = counts.map(|c| c.working.map(|n| n.to_string()).join(","));
+        let text = |name: &str, value: Option<String>| {
+            metric(
+                format!("env{i}-{name}"),
+                ValueType::Text,
+                value.map(Value::Text),
+            )
+        };
+        metrics.extend([
+            number(format!("env{i}-working"), counts.map(working)),
+            number(format!("env{i}-waiting"), counts.map(|c| c.waiting)),
+            number(format!("env{i}-idle"), counts.map(|c| c.idle)),
+            text("role", slot.map(|s| s.role.into())),
+            text("state", slot.map(|s| s.state.into())),
+            text("by-agent", by_agent),
+        ]);
+    }
+    metrics
+}
+
+fn observe(endpoint: u16, m: Metric) -> Effect {
+    Effect::Observe(Observation {
+        device: DEVICE.into(),
+        endpoint,
+        capability: m.id(),
+        value: m.value,
+        at_unix_ms: None,
+    })
+}
+
+fn observe_conol(report: Option<&ConolReportV1>) -> Vec<Effect> {
+    CONOL_SET.set(report.is_some());
+    conol_metrics(report)
+        .into_iter()
+        .map(|m| observe(AGENTS_ENDPOINT, m))
+        .collect()
+}
+
+/// The computer is gone, and the session counts with it.
+fn offline() -> Vec<Effect> {
+    let mut effects = vec![availability(false)];
+    if CONOL_SET.get() {
+        effects.extend(observe_conol(None));
+    }
+    effects
 }
 
 fn availability(available: bool) -> Effect {
@@ -163,6 +255,9 @@ fn availability(available: bool) -> Effect {
 
 fn open() -> Result<(), Error> {
     PORT.set(Some(serial::open("session://device", 0)?));
+    // Values left by an instance that failed are cleared even if this agent
+    // never sends a Conol record.
+    timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
     Ok(())
 }
 
@@ -172,11 +267,16 @@ impl Guest for Host {
         open()?;
         let endpoints = groups(&Report::default())
             .into_iter()
-            .map(|(number, label, metrics)| EndpointDecl {
-                number,
-                label: label.into(),
-                device_type: None,
-                capabilities: metrics.iter().map(Metric::declare).collect(),
+            .map(|(number, label, mut metrics)| {
+                if number == AGENTS_ENDPOINT {
+                    metrics.extend(conol_metrics(None));
+                }
+                EndpointDecl {
+                    number,
+                    label: label.into(),
+                    device_type: None,
+                    capabilities: metrics.iter().map(Metric::declare).collect(),
+                }
             })
             .collect();
         Ok(InitResult {
@@ -194,30 +294,32 @@ impl Guest for Host {
         // The P1 backend delivers one authenticated, length-bounded line per event.
         match event {
             Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => {
+                if let Some(record) = conol::envelope(&rx.data) {
+                    let report = ConolReportV1::decode(&record);
+                    if report.is_some() {
+                        timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
+                    } else {
+                        timer::cancel(CONOL_WATCHDOG);
+                    }
+                    return Ok(observe_conol(report.as_ref()));
+                }
                 let Some(report) = Report::parse(&rx.data) else {
                     return Ok(vec![]);
                 };
-                timer::set(WATCHDOG, 25_000, false);
+                timer::set(WATCHDOG, EXPIRY_MS, false);
                 let mut effects = vec![availability(true)];
                 for (endpoint, _, metrics) in groups(&report) {
-                    for m in metrics {
-                        effects.push(Effect::Observe(Observation {
-                            device: DEVICE.into(),
-                            endpoint,
-                            capability: m.id(),
-                            value: m.value,
-                            at_unix_ms: None,
-                        }));
-                    }
+                    effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
                 }
                 Ok(effects)
             }
             Event::SerialClosed(handle) if Some(handle) == PORT.get() => {
                 Self::teardown()?;
                 open()?;
-                Ok(vec![availability(false)])
+                Ok(offline())
             }
-            Event::Timer(WATCHDOG) => Ok(vec![availability(false)]),
+            Event::Timer(WATCHDOG) => Ok(offline()),
+            Event::Timer(CONOL_WATCHDOG) => Ok(observe_conol(None)),
             _ => Ok(vec![]),
         }
     }
@@ -228,6 +330,7 @@ impl Guest for Host {
 
     fn teardown() -> Result<(), Error> {
         timer::cancel(WATCHDOG);
+        timer::cancel(CONOL_WATCHDOG);
         if let Some(handle) = PORT.take() {
             serial::close(handle);
         }
