@@ -227,6 +227,9 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
   const direction = l1 !== null && l15 !== null && l15 > 0 ? (l1 / l15 > 1.1 ? "rising" : l1 / l15 < 0.9 ? "falling" : "steady") : null;
   const worse = (a?: Level, b?: Level): Level | undefined => (a === "crit" || b === "crit" ? "crit" : a === "warn" || b === "warn" ? "warn" : a ?? b);
   const hour = history ? windowOf(history) : null;
+  // Summary tiles always show the last hour, whatever the charts' range.
+  const lastHour = history ? { ...windowOf(history), from: Math.max(history.from, history.to - 3_600_000) } : null;
+  const recentPoints = (id: string) => (lastHour ? p(id).filter((pt) => pt.t >= lastHour.from) : []);
   const start = historyStart(history);
 
   const charts: ReactNode[] = [];
@@ -503,7 +506,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
                 ""
               ),
             ].filter(Boolean)}
-            trend={hour && <MiniTrend points={p(HOST.cpu)} window={hour} max={100} tone="s1" />}
+            trend={lastHour && <MiniTrend points={recentPoints(HOST.cpu)} window={lastHour} max={100} tone="s1" />}
             onOpen={() => scroll("chart-cpu")}
           />
         )}
@@ -524,7 +527,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
                 ""
               ),
             ].filter(Boolean)}
-            trend={hour && <MiniTrend points={p(HOST.memory)} window={hour} max={100} tone="s3" />}
+            trend={lastHour && <MiniTrend points={recentPoints(HOST.memory)} window={lastHour} max={100} tone="s3" />}
             onOpen={() => scroll("chart-memory")}
           />
         )}
@@ -563,7 +566,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
                 : "",
               diskRates && !(rd === null && wr === null) ? `Disk write ${wr === null ? "–" : rate(wr)}` : "",
             ].filter(Boolean)}
-            trend={hour && <MiniTrend points={p(HOST.rx)} window={hour} max={Math.max(1, peak(p(HOST.rx)))} tone="s1" />}
+            trend={lastHour && <MiniTrend points={recentPoints(HOST.rx)} window={lastHour} max={Math.max(1, peak(recentPoints(HOST.rx)))} tone="s1" />}
             onOpen={() => scroll("chart-network")}
           />
         )}
@@ -574,7 +577,7 @@ export function HostView({ device, history, historyFailed, historyAt, range, onR
             value={typeof agents.value === "number" ? String(agents.value) : "–"}
             lines={[topKinds.join(" · ") + (more > 0 ? ` · +${more} more` : ""), "Processes, not sessions"].filter(Boolean)}
             trend={
-              hour && <MiniTrend points={p(HOST.agents)} window={hour} max={Math.max(2, peak(p(HOST.agents)))} tone="s2" form="step" />
+              lastHour && <MiniTrend points={recentPoints(HOST.agents)} window={lastHour} max={Math.max(2, peak(recentPoints(HOST.agents)))} tone="s2" form="step" />
             }
             onOpen={() => scroll("chart-agents")}
           />

@@ -67,7 +67,7 @@ export function Toolbar(props: Props) {
         {props.inspect ? (
           <>
             {props.inspect}
-            <button type="button" className="button button-quiet" onClick={props.onLive}>
+            <button type="button" className="link" onClick={props.onLive}>
               Back to live
             </button>
           </>
