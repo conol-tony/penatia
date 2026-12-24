@@ -12,6 +12,12 @@ of what a gateway needs around that path is still missing: see
 [`docs/SKELETON.md`](docs/SKELETON.md) for exactly what runs and what is
 stubbed.
 
+## The name
+
+**Penatia** is pronounced *puh-NAY-shuh* (/pəˈneɪʃə/), with the stress on the middle syllable.
+
+The name is a Latium-style variant of **Penates**, the Roman household gods who lived with the family and answered only to it (DR-0005). That is the brand story: the household gods of your home — every device, every agent, entirely yours.
+
 ## Layout
 
 ```
