@@ -247,7 +247,14 @@ impl<'a> Session<'a> {
         self.exchange(&format!("hello {}", self.gateway.id))
     }
 
-    pub fn exchange(&mut self, data: &str) -> Result<Reply> {
+    pub fn report(&mut self, host: &str, conol: Option<&str>) -> Result<Reply> {
+        match (self.exchange(host)?, conol) {
+            (Reply::Accepted, Some(record)) => self.exchange(record),
+            (reply, _) => Ok(reply),
+        }
+    }
+
+    fn exchange(&mut self, data: &str) -> Result<Reply> {
         ensure!(
             data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
             "Invalid report size"
@@ -371,7 +378,8 @@ mod tests {
 
     #[test]
     fn persistent_session_rejects_replay_and_checks_revocation() {
-        for mode in ["leave", "replay", "removed", "forged"] {
+        const CONOL: &str = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
+        for mode in ["leave", "replay", "removed", "forged", "conol", "legacy"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let gateway = Gateway {
                 key: "a".repeat(64),
@@ -402,12 +410,20 @@ mod tests {
                     return;
                 }
                 writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
-                for seq in 1..=2 {
-                    assert_eq!(line(&mut r).unwrap(), sign('D', seq, "{}"));
-                    let response = if seq == 1 || mode == "replay" {
-                        sign('G', 1, ".")
+                let last = if mode == "legacy" { 3 } else { 2 };
+                for seq in 1..=last {
+                    let data = if seq == 2 && matches!(mode, "conol" | "legacy") {
+                        CONOL
                     } else {
-                        sign('G', 2, "leave")
+                        "{}"
+                    };
+                    assert_eq!(line(&mut r).unwrap(), sign('D', seq, data));
+                    let response = if mode == "replay" {
+                        sign('G', 1, ".")
+                    } else if seq < last {
+                        sign('G', seq, ".")
+                    } else {
+                        sign('G', seq, "leave")
                     };
                     writeln!(r.get_mut(), "{response}").unwrap();
                 }
@@ -416,10 +432,20 @@ mod tests {
             match mode {
                 "removed" => assert!(matches!(s.hello(), Ok(Reply::Removed))),
                 "forged" => assert!(s.hello().is_err()),
+                "conol" | "legacy" => {
+                    assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+                    let reply = s.report("{}", Some(CONOL)).unwrap();
+                    if mode == "legacy" {
+                        assert!(matches!(reply, Reply::Accepted));
+                        assert!(matches!(s.report("{}", Some(CONOL)), Ok(Reply::Removed)));
+                    } else {
+                        assert!(matches!(reply, Reply::Removed));
+                    }
+                }
                 _ => {
                     assert!(matches!(s.hello(), Ok(Reply::Accepted)));
-                    assert!(matches!(s.exchange("{}"), Ok(Reply::Accepted)));
-                    let result = s.exchange("{}");
+                    assert!(matches!(s.report("{}", None), Ok(Reply::Accepted)));
+                    let result = s.report("{}", Some(CONOL));
                     if mode == "replay" {
                         assert!(result.is_err())
                     } else {
