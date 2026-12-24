@@ -265,7 +265,7 @@ async function runConol(browser) {
   const lead = (root, text) => root.filter({ hasText: text }).waitFor();
   const shot = async (name, width) => {
     await page.setViewportSize({ width, height: 900 });
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(650); // curves draw in
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflow");
     await page.screenshot({ path: `${out}/${name}.png`, fullPage: true, animations: "disabled" });
   };
@@ -516,6 +516,7 @@ async function run(browser) {
   console.log(await page.locator("main").innerText());
   await capture("overview", desktop);
   await capture("overview-phone", phone);
+  await page.setViewportSize(desktop); // hover tooltips do not exist at phone width
   if (owner) {
     await open("Daikin remote");
     await page.locator(".climate .line").first().waitFor();
