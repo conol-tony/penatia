@@ -29,7 +29,7 @@ impl Metric {
     fn declare(&self) -> CapabilityDecl {
         let mut access = Access::READABLE | Access::REPORTABLE;
         if matches!(self.value, Value::Null) {
-            access |= Access::NULLABLE;
+            access = access | Access::NULLABLE;
         }
         CapabilityDecl {
             id: self.id(),
@@ -47,7 +47,7 @@ impl Metric {
     }
 }
 
-fn number(name: &str, unit: &str, value: f64) -> Metric {
+fn number(name: &str, unit: &'static str, value: f64) -> Metric {
     Metric {
         name: name.into(),
         unit: (!unit.is_empty()).then_some(unit),

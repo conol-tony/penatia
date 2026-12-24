@@ -1,0 +1,24 @@
+[package]
+name = "penatia-agent"
+description = "Computer monitoring device for Penatia."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+hex.workspace = true
+penatia-wire.workspace = true
+penatia-plugin-host-monitor = { path = "../../plugins/host" }
+rand.workspace = true
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
+
+[lints]
+workspace = true

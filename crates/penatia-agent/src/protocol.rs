@@ -1,0 +1,302 @@
+use std::io::{BufRead, BufReader, Write};
+use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use penatia_wire::{self as wire, Mac};
+use serde::{Deserialize, Serialize};
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+const MODEL: &str = std::env::consts::OS;
+
+#[derive(Serialize, Deserialize)]
+pub struct Gateway {
+    pub id: String,
+    host: String,
+    port: u16,
+    key: String,
+}
+
+impl Gateway {
+    pub fn valid(&self) -> bool {
+        wire::is_hex(&self.id, 32)
+            && wire::valid_host(&self.host)
+            && self.port != 0
+            && wire::is_hex(&self.key, 64)
+    }
+
+    pub fn connect(&self) -> Result<Session<'_>> {
+        let mut last = None;
+        for addr in (self.host.as_str(), self.port).to_socket_addrs()? {
+            match TcpStream::connect_timeout(&addr, TIMEOUT) {
+                Ok(socket) => return Session::new(self, socket),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.context("No gateway address")?.into())
+    }
+}
+
+struct Discovery {
+    id: String,
+    private: wire::SecretKey,
+}
+
+impl Discovery {
+    fn new() -> Self {
+        Self {
+            id: nonce(),
+            private: wire::ephemeral(),
+        }
+    }
+
+    fn announcement(&self) -> String {
+        format!(
+            "PD2 {} host {MODEL} 2 {}",
+            self.id,
+            wire::point(&self.private)
+        )
+    }
+
+    fn accept(&self, packet: &str) -> Option<Gateway> {
+        let (body, tag) = packet.rsplit_once(' ')?;
+        let prefix = format!("PG2 {} host {MODEL} 2 ", self.id);
+        let mut fields = body.strip_prefix(&prefix)?.split(' ');
+        let host = fields.next()?;
+        let port = fields.next()?;
+        if !wire::valid_host(host) || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let port = port.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let peer = wire::public_key(fields.next()?)?;
+        if fields.next().is_some() {
+            return None;
+        }
+        let key = wire::credential(&self.private, &peer, &self.id, body);
+        wire::verified(&key, body, tag).then(|| Gateway {
+            id: self.id.clone(),
+            host: host.into(),
+            port,
+            key,
+        })
+    }
+}
+
+pub fn discover() -> Result<Gateway> {
+    let device = Discovery::new();
+    eprintln!("Ready to adopt · {} · {MODEL}", &device.id[..8]);
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+    socket.set_broadcast(true)?;
+    let packet = device.announcement();
+    let mut buf = [0; 384];
+    loop {
+        // Keep the same enrollment ID across lost broadcasts and Wi-Fi changes.
+        if let Err(e) = socket.send_to(packet.as_bytes(), (Ipv4Addr::BROADCAST, 14627)) {
+            eprintln!("Discovery: {e}");
+        }
+        let until = Instant::now() + TIMEOUT;
+        while let Some(left) = until.checked_duration_since(Instant::now()) {
+            socket.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+            let Ok((n, _)) = socket.recv_from(&mut buf) else {
+                break;
+            };
+            if n < buf.len()
+                && let Ok(text) = std::str::from_utf8(&buf[..n])
+                && let Some(gateway) = device.accept(text)
+            {
+                return Ok(gateway);
+            }
+        }
+    }
+}
+
+fn nonce() -> String {
+    hex::encode(rand::random::<[u8; 16]>())
+}
+
+fn line(reader: &mut BufReader<TcpStream>) -> Result<String> {
+    let until = Instant::now() + TIMEOUT;
+    let mut line = Vec::new();
+    loop {
+        ensure!(Instant::now() < until, "Gateway timed out");
+        let chunk = reader.fill_buf()?;
+        ensure!(!chunk.is_empty(), "Gateway disconnected");
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let n = end.unwrap_or(chunk.len());
+        ensure!(line.len() + n <= wire::MAX_LINE, "Oversized record");
+        line.extend_from_slice(&chunk[..n]);
+        reader.consume(n + usize::from(end.is_some()));
+        if end.is_some() {
+            return Ok(String::from_utf8(line)?);
+        }
+    }
+}
+
+pub enum Reply {
+    Accepted,
+    Removed,
+}
+
+pub struct Session<'a> {
+    gateway: &'a Gateway,
+    reader: BufReader<TcpStream>,
+    nonces: String,
+    // Read-only sessions have exactly one reply per request.
+    seq: u32,
+}
+
+impl<'a> Session<'a> {
+    fn new(gateway: &'a Gateway, socket: TcpStream) -> Result<Self> {
+        socket.set_read_timeout(Some(TIMEOUT))?;
+        socket.set_write_timeout(Some(TIMEOUT))?;
+        socket.set_nodelay(true)?;
+        let mut reader = BufReader::new(socket);
+        let challenge = line(&mut reader)?;
+        ensure!(wire::is_hex(&challenge, 32), "Invalid gateway challenge");
+        let device = nonce();
+        writeln!(reader.get_mut(), "{device}")?;
+        Ok(Self {
+            gateway,
+            reader,
+            nonces: challenge + &device,
+            seq: 0,
+        })
+    }
+
+    pub fn hello(&mut self) -> Result<Reply> {
+        self.exchange(&format!("hello {}", self.gateway.id))
+    }
+
+    pub fn exchange(&mut self, data: &str) -> Result<Reply> {
+        ensure!(
+            data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
+            "Invalid report size"
+        );
+        let key = &self.gateway.key;
+        let tag = wire::record(key, &self.nonces, 'D', self.seq, data.as_bytes())
+            .finalize()
+            .into_bytes();
+        writeln!(self.reader.get_mut(), "{} {data}", hex::encode(tag))?;
+        let response = line(&mut self.reader)?;
+        let (tag, body) = response.split_once(' ').context("Invalid gateway reply")?;
+        if self.seq == 0 && tag == "removed" {
+            ensure!(
+                wire::verified(key, &format!("remove {}", self.gateway.id), body),
+                "Invalid release token"
+            );
+            return Ok(Reply::Removed);
+        }
+        ensure!(
+            wire::is_hex(tag, 64)
+                && wire::record(key, &self.nonces, 'G', self.seq, body.as_bytes())
+                    .verify_slice(&hex::decode(tag)?)
+                    .is_ok(),
+            "Gateway authentication failed"
+        );
+        match (self.seq, body) {
+            (0, "ready") => (),
+            (0, _) => bail!("Expected ready"),
+            (_, "leave") => return Ok(Reply::Removed),
+            (_, ".") => (),
+            _ => bail!("Expected acknowledgement"),
+        }
+        self.seq = self.seq.checked_add(1).context("Session complete")?;
+        Ok(Reply::Accepted)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{net::TcpListener, thread};
+
+    #[test]
+    fn offer_is_bound_to_identity_profile_and_destination() {
+        let d = Discovery::new();
+        let private = wire::ephemeral();
+        let peer = wire::public_key(d.announcement().split(' ').next_back().unwrap()).unwrap();
+        let offer = |model: &str, host: &str, port: u16| {
+            let b = format!(
+                "PG2 {} host {model} 2 {host} {port} {}",
+                d.id,
+                wire::point(&private)
+            );
+            let key = wire::credential(&private, &peer, &d.id, &b);
+            (format!("{b} {}", wire::tag(&key, &b)), key)
+        };
+        let (packet, key) = offer(MODEL, "gateway", 14626);
+        let gateway = d.accept(&packet).unwrap();
+        assert!(gateway.valid() && gateway.key == key);
+        assert!(Discovery::new().accept(&packet).is_none());
+        assert!(d.accept(&packet.replace("gateway", "other")).is_none());
+        assert!(d.accept(&offer("sf32", "gateway", 14626).0).is_none());
+        assert!(d.accept(&offer(MODEL, "bad/name", 14626).0).is_none());
+        assert!(d.accept(&offer(MODEL, "gateway", 0).0).is_none());
+        assert!(d.accept(&(packet + "\n")).is_none());
+    }
+
+    #[test]
+    fn persistent_session_rejects_replay_and_checks_revocation() {
+        for mode in ["leave", "replay", "removed", "forged"] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let gateway = Gateway {
+                key: "a".repeat(64),
+                id: "b".repeat(32),
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+            };
+            let server = thread::spawn(move || {
+                let mut r = BufReader::new(listener.accept().unwrap().0);
+                r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+                let challenge = nonce();
+                writeln!(r.get_mut(), "{challenge}").unwrap();
+                let nonces = challenge + &line(&mut r).unwrap();
+                let key = "a".repeat(64);
+                let sign = |dir: char, seq: u32, body: &str| {
+                    let tag = wire::tag(&key, &format!("P1{dir}{nonces}{seq:08x}{body}"));
+                    format!("{tag} {body}")
+                };
+                let id = "b".repeat(32);
+                assert_eq!(line(&mut r).unwrap(), sign('D', 0, &format!("hello {id}")));
+                if matches!(mode, "removed" | "forged") {
+                    let token = if mode == "forged" {
+                        "0".repeat(64)
+                    } else {
+                        wire::tag(&key, &format!("remove {id}"))
+                    };
+                    writeln!(r.get_mut(), "removed {token}").unwrap();
+                    return;
+                }
+                writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
+                for seq in 1..=2 {
+                    assert_eq!(line(&mut r).unwrap(), sign('D', seq, "{}"));
+                    let response = if seq == 1 || mode == "replay" {
+                        sign('G', 1, ".")
+                    } else {
+                        sign('G', 2, "leave")
+                    };
+                    writeln!(r.get_mut(), "{response}").unwrap();
+                }
+            });
+            let mut s = gateway.connect().unwrap();
+            match mode {
+                "removed" => assert!(matches!(s.hello(), Ok(Reply::Removed))),
+                "forged" => assert!(s.hello().is_err()),
+                _ => {
+                    assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+                    assert!(matches!(s.exchange("{}"), Ok(Reply::Accepted)));
+                    let result = s.exchange("{}");
+                    if mode == "replay" {
+                        assert!(result.is_err())
+                    } else {
+                        assert!(matches!(result, Ok(Reply::Removed)))
+                    }
+                }
+            }
+            server.join().unwrap();
+        }
+    }
+}
