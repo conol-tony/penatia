@@ -79,6 +79,8 @@ interface Props {
   lockedPartialThrough?: number | null;
   /** Quiet inline note inside the plot when observed data is all zero (not missing history). */
   zeroNote?: string;
+  /** Replaces "No readings in this range" when the chart has no points. */
+  emptyNote?: { head: string; detail: string };
 }
 
 const MARGIN = { top: 10, right: 12, bottom: 24, left: 64 };
@@ -166,9 +168,9 @@ export function TimeChart(props: Props) {
 
   const empty = series.every((s) => s.points.length === 0);
   const at = cursor
-    ? cursor.empty
-      ? series.map(() => null)
-      : series.map((s) => (cursor.pinned && s.lockedPoint !== undefined ? s.lockedPoint : nearest(s.points, cursor.t, reach)))
+    ? series.map((s) =>
+        cursor.pinned && s.lockedPoint !== undefined ? s.lockedPoint : cursor.empty ? null : nearest(s.points, cursor.t, reach),
+      )
     : null;
   const shown = at?.find((p) => p) ?? null;
   const own = cursor?.source === id && !cursor.pinned && shown;
@@ -191,7 +193,9 @@ export function TimeChart(props: Props) {
       if (hit) {
         onCursor({ t: hit.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       } else {
-        onCursor({ t, pinned: true, source: id, empty: true, bucketMs: w.bucketMs, pinnedAt: performance.now() });
+        // Pin the bucket itself, so every series and scope can be read at the same interval.
+        const bucket = w.from + (Math.floor((t - w.from) / w.bucketMs) + 0.5) * w.bucketMs;
+        onCursor({ t: bucket, pinned: true, source: id, empty: true, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       }
       return;
     }
@@ -426,8 +430,8 @@ export function TimeChart(props: Props) {
         )}
         {empty ? (
           <div className="chart-empty">
-            <p>No readings in this range.</p>
-            <p className="quiet">Try a longer time range.</p>
+            <p>{props.emptyNote?.head ?? "No readings in this range."}</p>
+            <p className="quiet">{props.emptyNote?.detail ?? "Try a longer time range."}</p>
           </div>
         ) : (
           props.zeroNote && (

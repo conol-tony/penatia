@@ -73,9 +73,10 @@ export function environments(caps: Map<string, Capability>): Environment[] {
   });
 }
 
-function byAgent(value: unknown): string {
+/** "Codex 2 · Claude Code 1" from the gateway's per-agent vector, or "None working". */
+export function byAgent(value: unknown): string {
   if (typeof value !== "string") return "";
-  return ranked(value.split(",").map(Number));
+  return ranked(value.split(",").map(Number)) || "None working";
 }
 
 function ranked(counts: (number | null)[]): string {
@@ -86,9 +87,18 @@ function ranked(counts: (number | null)[]): string {
     .join(" · ");
 }
 
+/** One headline line: an environment's role and its counts, or the combined counts alone. */
+export interface Line {
+  role?: string;
+  /** "3 working", "1 waiting"; each kept whole when the line wraps. */
+  counts: string[];
+  /** The environment cannot be read: its counts are unknown, not zero. */
+  unavailable?: boolean;
+}
+
 export interface Summary {
-  /** "3 working", "1 waiting"; or one phrase for each environment when a total is not known. */
-  lead: string[];
+  /** The combined counts, or one line for each environment when a total is not known. */
+  lead: Line[];
   /** Quiet facts below: "Staging stopped". */
   notes: string[];
   /** Working sessions by agent. Empty without a complete total. */
@@ -101,24 +111,28 @@ export function summarize(caps: Map<string, Capability>): Summary | null {
   if (!envs.length) return null;
   const stopped = envs.filter((e) => e.state === "stopped").map((e) => `${e.role} stopped`);
   if (stopped.length === envs.length) {
-    return { lead: ["0 working"], notes: ["All configured engines stopped"], agents: "" };
+    return { lead: [{ counts: ["0 working"] }], notes: ["All configured engines stopped"], agents: "" };
   }
   const working = reading(caps, CONOL.working);
   const waiting = reading(caps, CONOL.waiting);
   if (working !== null && waiting !== null) {
     return {
-      lead: [`${working} working`, `${waiting} waiting`],
+      lead: [{ counts: [`${working} working`, `${waiting} waiting`] }],
       notes: stopped,
       agents: ranked(HARNESSES.map((h) => reading(caps, h.id))),
     };
   }
-  const ok = envs.filter((e) => e.state === "ok");
   return {
     lead: [
-      ...ok.map((e) => `${e.role} ${e.working ?? "–"} working`),
-      ...envs.filter((e) => e.state === "unavailable").map((e) => `${e.role} unavailable`),
+      ...envs
+        .filter((e) => e.state === "ok")
+        .map((e) => ({
+          role: e.role,
+          counts: [`${e.working ?? "–"} working`, ...(e.waiting ? [`${e.waiting} waiting`] : [])],
+        })),
+      ...envs.filter((e) => e.state === "unavailable").map((e) => ({ role: e.role, counts: ["unavailable"], unavailable: true })),
     ],
-    notes: [...ok.filter((e) => e.waiting).map((e) => `${e.role} ${e.waiting} waiting`), ...stopped],
+    notes: stopped,
     agents: "",
   };
 }

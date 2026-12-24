@@ -1,9 +1,9 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { Capability, Device, Point, Telemetry } from "./api";
 import { nearest, zeroAxis } from "./chart";
-import { CONOL, CONOL_SERIES, SLOTS, type Scope, environments, scopeIds, sessions, summarize } from "./conol";
+import { CONOL, CONOL_SERIES, SLOTS, type Scope, byAgent, environments, scopeIds, sessions, summarize } from "./conol";
 import { ConolPanel, Lead } from "./ConolPanel";
-import { ago, bytes, byteTicks, percent, time, timeWithSeconds } from "./format";
+import { ago, bytes, byteTicks, percent } from "./format";
 import {
   HOST,
   type HostHealth,
@@ -240,7 +240,8 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
   const handleCursor = useCallback(
     (next: Cursor | null) => {
       setCursor(next);
-      if (!next || !next.pinned || next.empty || !history) {
+      // An empty pin is frozen too: another scope may have readings in the same bucket.
+      if (!next || !next.pinned || !history) {
         setLocked(null);
         return;
       }
@@ -600,7 +601,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             <div>
               <h2>{agentLabel}</h2>
               <p className="quiet">
-                Top-level coding CLIs, including idle processes and Conol backends. Child workers and known helpers are excluded.
+                {conol && "Processes, not sessions. "}Top-level coding CLIs, including idle processes and Conol backends. Child workers and known helpers are excluded.
               </p>
             </div>
           </header>
@@ -624,10 +625,10 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             <ol className="ranked">
               {stack.ranked.map((k) => {
                 const at = cursor
-                  ? cursor.empty
-                    ? null
-                    : cursor.pinned && locked
-                      ? locked.points[k.c.id] ?? null
+                  ? cursor.pinned && locked
+                    ? locked.points[k.c.id] ?? null
+                    : cursor.empty
+                      ? null
                       : nearest(k.points, cursor.t, (history.bucket_ms * 3) / 4)
                   : null;
                 const numericValue = cursor ? (at ? at.v : 0) : k.now;
@@ -718,9 +719,9 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
     cursor && history
       ? (() => {
           const bucketMs = cursor.pinned && locked ? locked.bucketMs : (cursor.bucketMs ?? history.bucket_ms);
-          const fmt = bucketMs < 60_000 ? timeWithSeconds : time;
-          if (cursor.empty) {
-            return { empty: true as const, timeLabel: fmt(cursor.t) };
+          // A session pin is judged by the selected scope, which can change after pinning.
+          if (cursor.empty && cursor.source !== "conol") {
+            return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span };
           }
           const reach = (history.bucket_ms * 3) / 4;
           const pt = (id: string) => (cursor.pinned && locked ? locked.points[id] ?? null : nearest(p(id), cursor.t, reach));
@@ -758,14 +759,14 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
               case "agents":
                 return agPt;
               case "conol":
-                return workingPt;
+                return workingPt ?? waitingPt;
               default:
                 return null;
             }
           })();
           // Session counts have real gaps: never describe one with another reading's samples.
           const anchor = source === "conol" ? primaryAnchor : primaryAnchor ?? cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? diskPt ?? agPt;
-          if (!anchor) return { empty: true as const, timeLabel: fmt(cursor.t) };
+          if (!anchor) return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span };
           const partialRef = cursor.pinned && locked ? locked.partialThrough : historyAt;
           const interval = formatBucketSpan(anchor.t, bucketMs, partialRef);
           const countFmt = (v: number) => (Number.isInteger(v) ? String(v) : `avg ${v.toFixed(1)}`);
@@ -867,7 +868,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 
   const inspect = inspectData
     ? inspectData.empty
-      ? <span className="inspect figures"><span className="inspect-time">No readings at {inspectData.timeLabel}</span></span>
+      ? <span className="inspect figures"><span className="inspect-time">No readings for {inspectData.timeLabel}</span></span>
       : (
           <span className="inspect figures">
             <span className="inspect-time">
@@ -961,7 +962,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 
   const inspectPanel = inspectData
     ? inspectData.empty
-      ? <span className="figures">No readings at {inspectData.timeLabel}.</span>
+      ? <span className="figures">No readings for {inspectData.timeLabel}.</span>
       : (
           <div className="inspect-grid figures">
             <div className="inspect-grid-head">
@@ -995,6 +996,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         onRange={onRange}
         history={history}
         primary={p(HOST.cpu)}
+        primaryLabel="CPU"
         failed={historyFailed}
         loadedAt={historyAt}
         inspect={inspect}
@@ -1105,7 +1107,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             title="Coding agents"
             value={
               <span className="summary-sessions">
-                <Lead parts={conol.lead} />
+                <Lead lines={conol.lead} />
               </span>
             }
             lines={[conol.notes.join(" · "), conol.agents].filter(Boolean)}
@@ -1115,7 +1117,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
                   points={tilePoints(CONOL.working)}
                   window={tileWin}
                   max={Math.max(2, peak(tilePoints(CONOL.working)))}
-                  tone="s2"
+                  tone="other"
                   form="step"
                   caption="1 h"
                 />
@@ -1162,10 +1164,22 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 
 /** Every reading, with its id and age, for when the summary is not enough. */
 export function AllReadings({ device, now, live }: { device: Device; now: number; live: boolean }) {
-  const conol = live && environments(hostCapabilities(device)).length > 0;
-  const all = device.endpoints.flatMap((e) =>
+  const configured = live ? environments(hostCapabilities(device)) : [];
+  const conol = configured.length > 0;
+  const raw = device.endpoints.flatMap((e) =>
     e.capabilities.filter((c) => conol || !c.id.startsWith("x.conol.")).map((c) => ({ e, c })),
   );
+  // undefined: not an environment reading; null: a slot nothing is bound to.
+  const envOf = (id: string) => {
+    const slot = /^x\.conol\.env(\d)-/.exec(id)?.[1];
+    return slot === undefined ? undefined : configured.find((env) => env.slot === Number(slot)) ?? null;
+  };
+  const all = raw.filter(({ c }) => envOf(c.id) !== null);
+  const name = (c: Capability) => {
+    const env = envOf(c.id);
+    return env ? label(c).replace(/^Environment \d+/, env.role) : label(c);
+  };
+  const value = (c: Capability) => (c.id.endsWith("-by-agent") && c.value !== null ? byAgent(c.value) : display(c));
   return (
     <details className="panel readings">
       <summary>All readings ({all.length})</summary>
@@ -1173,8 +1187,8 @@ export function AllReadings({ device, now, live }: { device: Device; now: number
         <tbody>
           {all.map(({ e, c }) => (
             <tr key={`${e.number}/${c.id}`}>
-              <th scope="row">{label(c)}</th>
-              <td className="figures">{display(c)}</td>
+              <th scope="row">{name(c)}</th>
+              <td className="figures">{value(c)}</td>
               <td className="quiet figures">{c.reported_at ? ago(c.reported_at, now) : "No reading"}</td>
               <td className="quiet small">
                 <code>{c.id}</code>
@@ -1183,6 +1197,23 @@ export function AllReadings({ device, now, live }: { device: Device; now: number
           ))}
         </tbody>
       </table>
+      {conol && (
+        <details className="readings-raw">
+          <summary>Raw values ({raw.length}), including unused environment slots</summary>
+          <table>
+            <tbody>
+              {raw.map(({ e, c }) => (
+                <tr key={`${e.number}/${c.id}`}>
+                  <td className="small">
+                    <code>{c.id}</code>
+                  </td>
+                  <td className="figures small">{c.value === null ? "null" : String(c.value)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
     </details>
   );
 }

@@ -46,6 +46,8 @@ interface Props {
   history: Telemetry | undefined;
   /** The series that best shows how much of the window has data. */
   primary: Point[];
+  /** Names the primary series when other charts on the page have their own coverage: "CPU". */
+  primaryLabel?: string;
   failed: boolean;
   /** When the history last loaded, for "History paused". */
   loadedAt: number | undefined;
@@ -167,7 +169,7 @@ export function Toolbar(props: Props) {
                 <span className="paused figures">{pauseText}</span>
               ) : history ? (
                 <span className="quiet figures toolbar-coverage">
-                  {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
+                  {duration(history.bucket_ms)} averages · {props.primaryLabel && `${props.primaryLabel} `}{props.primary.length} of {intervals} intervals with data
                   {late && ` · history starts ${time(start!)}`}
                   {shorter && (
                     <>

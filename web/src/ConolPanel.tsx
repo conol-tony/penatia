@@ -1,18 +1,32 @@
 import { Fragment, type ReactNode } from "react";
 import type { Capability, Point } from "./api";
-import { CONOL, type Environment, HARNESSES, type Scope, scopeIds, sessions } from "./conol";
+import { CONOL, type Environment, HARNESSES, type Line, type Scope, scopeIds, sessions } from "./conol";
 import { reading } from "./host";
 import { type ChartSeries, type Cursor, TimeChart, type ValueAxis, type Window } from "./TimeChart";
 
-/** "3 working · 1 waiting", breaking only between phrases. */
-export function Lead({ parts }: { parts: string[] }) {
+/**
+ * "3 working · 1 waiting", or one line per environment. Lines break between
+ * the role and its counts and between counts, never inside "3 working", and a
+ * separator stays at the end of the phrase before it.
+ */
+export function Lead({ lines }: { lines: Line[] }) {
+  const counts = (list: string[]) =>
+    list.map((part, i) => (
+      <Fragment key={part}>
+        {i > 0 && " "}
+        <span className="phrase">
+          {part}
+          {i < list.length - 1 && " ·"}
+        </span>
+      </Fragment>
+    ));
+  if (lines.length === 1 && !lines[0]!.role) return <>{counts(lines[0]!.counts)}</>;
   return (
     <>
-      {parts.map((part, i) => (
-        <Fragment key={part}>
-          {i > 0 && " · "}
-          <span className="phrase">{part}</span>
-        </Fragment>
+      {lines.map((line) => (
+        <span key={line.role} className={`lead-line${line.unavailable ? " lead-unavailable" : ""}`}>
+          {line.role} {counts(line.counts)}
+        </span>
       ))}
     </>
   );
@@ -69,7 +83,33 @@ export function ConolPanel(props: Props) {
   const series = stacked
     ? [...active.map((h) => line(h.id, h.label, h.tone)), waitingLine]
     : [line(ids.working, "Working", "s1"), waitingLine];
-  const quiet = working.length > 0 && peak(working) === 0 && peak(waiting) === 0;
+
+  // Coverage of this scope's own buckets: CPU coverage says nothing about sessions.
+  const { from, to, bucketMs } = props.chart.window;
+  const intervals = Math.round((to - from) / bucketMs);
+  const inWindow = (list: Point[]) => list.filter((p) => p.t >= from && p.t <= to);
+  const reportedIn = (id: { working: string; waiting: string }) =>
+    new Set([...inWindow(points(id.working)), ...inWindow(points(id.waiting))].map((p) => Math.floor((p.t - from) / bucketMs))).size;
+  const reported = reportedIn(ids);
+  const quiet = reported > 0 && peak(working) === 0 && peak(waiting) === 0;
+  const activeNow = props.chart.live && ((reading(caps, ids.working) ?? 0) > 0 || (reading(caps, ids.waiting) ?? 0) > 0);
+  const withHistory = props.scopes.filter((s) => s.scope !== "all" && reportedIn(scopeIds(s.scope)) > 0).map((s) => s.label);
+  const down = envs.filter((e) => e.state === "unavailable").map((e) => e.role);
+  const firsts = [working[0]?.t, waiting[0]?.t].filter((t): t is number => t !== undefined);
+  const historyStart = firsts.length ? Math.min(...firsts) - bucketMs / 2 : null;
+
+  const coverage = [`${scope === "all" ? "All engines" : scopeLabel} · ${reported} of ${intervals} intervals reported.`];
+  if (quiet) coverage.push(activeNow ? "Current activity has not reached the history yet." : reported < intervals ? "No activity in those samples." : "");
+  else if (reported > 0 && reported < intervals)
+    coverage.push(
+      scope === "all" && down.length
+        ? `Combined counts stop while ${down.join(" and ")} ${down.length > 1 ? "are" : "is"} unavailable.`
+        : "Blank stretches had no report.",
+    );
+  const emptyNote =
+    scope === "all" && withHistory.length && props.scopes.length > 2
+      ? { head: "Combined history unavailable.", detail: `Select ${withHistory.join(" or ")} to see its readings.` }
+      : { head: "No session history in this range.", detail: "Try a longer time range." };
 
   return (
     <section className="panel chart-panel chart-panel-wide" id="chart-conol">
@@ -78,31 +118,37 @@ export function ConolPanel(props: Props) {
           <h2>Coding agents</h2>
           <p className="quiet">Conol sessions with a turn in progress, and those waiting on a person.</p>
         </div>
-        <div className="chips" role="group" aria-label="Environment">
-          {props.scopes.map((s) => (
-            <button
-              key={s.scope}
-              type="button"
-              className="chip"
-              aria-pressed={s.scope === scope}
-              onClick={() => props.onScope(s.scope)}
-            >
-              {s.label}
-            </button>
-          ))}
-        </div>
+        {props.scopes.length > 2 && (
+          <div className="chips" role="group" aria-label="Environment">
+            {props.scopes.map((s) => (
+              <button
+                key={s.scope}
+                type="button"
+                className="chip"
+                aria-pressed={s.scope === scope}
+                onClick={() => props.onScope(s.scope)}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        )}
       </header>
+      <p className="quiet small figures conol-coverage">{coverage.filter(Boolean).join(" ")}</p>
       <TimeChart
         {...props.chart}
+        historyStart={historyStart}
         id="conol"
         name={`${scope === "all" ? "Conol" : scopeLabel} sessions, ${props.rangeName}`}
         series={series}
         stacked={stacked}
         axis={props.axis(Math.max(peak(working), peak(waiting)))}
         height={170}
-        zeroNote={quiet ? "No sessions were working or waiting in this range." : undefined}
+        zeroNote={quiet && !activeNow ? "No activity recorded in sampled intervals." : undefined}
+        emptyNote={emptyNote}
         summary={
-          working.length > 0 && (
+          working.length > 0 &&
+          !quiet && (
             <>
               Interval averages{stacked && ", working stacked by agent"}. Sampled peak {peak(working)} working ·{" "}
               {peak(waiting)} waiting

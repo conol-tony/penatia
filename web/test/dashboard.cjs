@@ -216,7 +216,8 @@ function setConol(slots) {
     ]),
   ].map(([name, value, choices = []]) => ({
     ...fixture.endpoints[0].capabilities[0],
-    id: "x.conol." + name, label: name, unit: null, value, choices, nullable: true,
+    id: "x.conol." + name, unit: null, value, choices, nullable: true,
+    label: name.replace(/^env(\d)-(.*)$/, (_, n, k) => `Environment ${+n + 1} · ${k === "by-agent" ? "working by agent" : k}`),
     type: /role|state|by-agent/.test(name) ? "text" : "int",
   }));
   const agents = conolHost.endpoints[4];
@@ -229,19 +230,185 @@ const CONOL_POINTS = {
   working: [2.5, 1, 4], waiting: [0.5, 0, 2], "working-claude": [1, 0, 2], "working-codex": [1.5, 1, 3],
   "env0-working": [2.5, 1, 4], "env0-waiting": [0.5, 0, 2], "env1-working": [0, 0, 0], "env1-waiting": [0, 0, 0],
 };
+/**
+ * Session history modes. CPU always covers every bucket, so session coverage must come from the session series.
+ * - "gaps": two blank stretches in every series.
+ * - "zeroGap": the combined and Staging series report only the first two buckets, both zero; Production reports all.
+ * - "noCombined": no combined or Staging history; Production reports all.
+ * - "zero": every series reports zero in every bucket.
+ * - "staleTail": the combined and Staging series stop at 80%; Production carries on.
+ */
+let conolMode = "gaps";
+let telemetryRequests = 0;
 function conolHistory(params) {
   const wanted = params.get("capabilities").split(",");
+  if (wanted.includes("x.conol.env0-working")) telemetryRequests++;
   const base = history(params, { endpoints: computer.endpoints });
-  const gap = (i) => i < 10 || (i >= 40 && i < 50);
-  const buckets = Array.from({ length: Number(params.get("buckets")) }, (_, i) => i).filter((i) => !gap(i));
+  const n = Number(params.get("buckets"));
+  const has = (id, i) => {
+    const production = id.startsWith("x.conol.env0-");
+    if (conolMode === "gaps") return !(i < 10 || (i >= 40 && i < 50));
+    if (conolMode === "zeroGap") return production || i < 2;
+    if (conolMode === "noCombined") return production;
+    if (conolMode === "staleTail") return production || i < n * 0.8;
+    return true;
+  };
   const series = wanted.filter((id) => id.startsWith("x.conol.")).map((id) => {
-    const [v, min, max] = CONOL_POINTS[id.slice(8)] || [0, 0, 0];
+    const quiet = conolMode === "zero" || (conolMode === "zeroGap" && !id.startsWith("x.conol.env0-"));
+    const [v, min, max] = quiet ? [0, 0, 0] : CONOL_POINTS[id.slice(8)] || [0, 0, 0];
     const never = id.startsWith("x.conol.env2-");
-    const points = never ? [] : buckets.map((i) => ({ t: base.from + base.bucket_ms * (i + 0.5), v, min, max, n: 5 }));
+    const points = never
+      ? []
+      : Array.from({ length: n }, (_, i) => i)
+          .filter((i) => has(id, i))
+          .map((i) => ({ t: base.from + base.bucket_ms * (i + 0.5), v, min, max, n: 5 }));
     return { endpoint: 5, capability: id, unit: null, points };
   });
   return { ...base, series: [...base.series, ...series] };
 }
+
+/** Coverage claims (R7-01), pinned gaps across scopes (R7-02), tile fit (R7-03) and readings (R7-05). */
+async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
+  const refresh = async () => {
+    const before = telemetryRequests;
+    while (telemetryRequests <= before) await page.waitForTimeout(250);
+    await page.waitForTimeout(600);
+  };
+  const scope = (name) => panel.getByRole("button", { name, exact: true }).click();
+  const plotted = panel.locator(".chart-zero-note, .chart-empty");
+
+  // Two zero buckets with full CPU coverage: a claim about two samples, never about the range.
+  conolMode = "zeroGap";
+  setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
+  await scope("All");
+  await refresh();
+  await panel.getByText("All engines · 2 of 120 intervals reported. No activity in those samples.").waitFor();
+  assert.match(await page.locator(".toolbar-coverage").innerText(), /CPU 120 of 120 intervals/);
+  assert.equal(await plotted.innerText(), "No activity recorded in sampled intervals.");
+  assert.doesNotMatch(await panel.innerText(), /in this range|Sampled peak 0/);
+  await scope("Production");
+  assert.equal(await coverage(), "Production · 120 of 120 intervals reported.");
+  assert.equal(await plotted.count(), 0);
+  await scope("All");
+  await page.getByRole("button", { name: "24 hours" }).click();
+  await panel.getByText("All engines · 2 of 240 intervals reported. No activity in those samples.").waitFor();
+  await shot("conol-r7-zero-gap-24h", 1440);
+  await page.setViewportSize({ width: 1440, height: 940 });
+  await page.getByRole("button", { name: "1 hour" }).click();
+
+  // No combined history while one environment is healthy.
+  conolMode = "noCombined";
+  await refresh();
+  assert.equal(await coverage(), "All engines · 0 of 120 intervals reported.");
+  assert.match(await plotted.innerText(), /Combined history unavailable\.\s+Select Production to see its readings\./);
+
+  // Every bucket reported and all zero; then the same history while work has just started.
+  conolMode = "zero";
+  setConol([["prod", "ok", [0, 0, 0, 0, 0, 0], 0, 2], ["staging", "offline"], null]);
+  await refresh();
+  await lead(tile, "0 working · 0 waiting");
+  assert.equal(await coverage(), "All engines · 120 of 120 intervals reported.");
+  assert.equal(await plotted.innerText(), "No activity recorded in sampled intervals.");
+  setConol(RFC_SLOTS);
+  await lead(tile, "3 working · 1 waiting");
+  assert.equal(await coverage(), "All engines · 120 of 120 intervals reported. Current activity has not reached the history yet.");
+  assert.equal(await plotted.count(), 0, "no quiet claim while sessions are working now");
+
+  // A pinned gap in All is a bucket: Production has readings there, and they stay through a refresh.
+  conolMode = "staleTail";
+  setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
+  await refresh();
+  const readout = page.locator(".toolbar-inspect-desktop");
+  const hit = panel.locator("svg .hit");
+  await hit.scrollIntoViewIfNeeded();
+  const box = await hit.boundingBox();
+  await page.mouse.click(box.x + box.width * 0.9, box.y + box.height / 2);
+  await readout.getByText(/No readings for \d/).waitFor();
+  const gapTime = (await readout.innerText()).replace("No readings for ", "");
+  const populated = new RegExp(`Avg ${gapTime}[\\s\\S]*Production Working\\s+2\\.5\\s*\\(1–4\\)[\\s\\S]*Waiting\\s+0\\.5[\\s\\S]*5 readings`);
+  await scope("Production");
+  assert.match(await readout.innerText(), populated);
+  assert.deepEqual((await panel.locator(".legend li").allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Working 2.5", "Waiting 0.5"]);
+  await refresh();
+  assert.match(await readout.innerText(), populated, "the pinned bucket survives a refresh");
+  await scope("All");
+  assert.equal(await readout.innerText(), `No readings for ${gapTime}`);
+  await scope("Production");
+  assert.match(await readout.innerText(), populated);
+  // The other direction: pinned with readings in Production, then a scope without them.
+  await page.locator(".toolbar-live.desktop-live").click();
+  await page.mouse.click(box.x + box.width * 0.95, box.y + box.height / 2);
+  await readout.getByText(/Production Working/).waitFor();
+  await scope("All");
+  await readout.getByText(/No readings for \d/).waitFor();
+  await page.locator(".toolbar-live.desktop-live").click();
+
+  // Touch: the same switch from a tapped gap.
+  const phone = await browser.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  phone.setDefaultTimeout(30000);
+  await phone.route("**/api/v1/**", api);
+  await phone.goto(process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/");
+  await phone.locator("#token").fill("fixture");
+  await phone.getByRole("button", { name: "Connect to gateway" }).click();
+  await phone.locator(".tile").first().waitFor();
+  await phone.evaluate((id) => (location.hash = `#/devices/${id}`), conolHost.id);
+  const phonePanel = phone.locator("#chart-conol");
+  const phoneHit = phonePanel.locator("svg .hit");
+  await phoneHit.scrollIntoViewIfNeeded();
+  await phone.waitForTimeout(500);
+  const pbox = await phoneHit.boundingBox();
+  await phone.touchscreen.tap(pbox.x + pbox.width * 0.9, pbox.y + pbox.height / 2);
+  const dock = phone.locator(".inspect-panel");
+  await dock.getByText(/No readings for \d/).waitFor();
+  await phonePanel.getByRole("button", { name: "Production", exact: true }).tap();
+  await dock.getByText(/Production Working/).waitFor();
+  assert.match(await dock.innerText(), /Average of 5 readings[\s\S]*Production Working\s+2\.5 \(1–4\)\s+Waiting\s+0\.5/);
+  await phone.screenshot({ path: `${out}/conol-r7-gap-production-phone.png`, animations: "disabled" });
+  await phonePanel.getByRole("button", { name: "All", exact: true }).tap();
+  await dock.getByText(/No readings for \d/).waitFor();
+  await phone.close();
+
+  // R7-03: headlines stay inside the tile content box, one line per environment, no line opening with "·".
+  conolMode = "gaps";
+  setConol([RFC_SLOTS[0], ["staging", "missing"], ["dev", "stale"]]);
+  await lead(tile, "Development unavailable");
+  for (const width of [1024, 1280, 1440, 1680]) {
+    await page.setViewportSize({ width, height: 900 });
+    await page.waitForTimeout(300);
+    const fit = await page.evaluate(() => {
+      const value = document.querySelector(".summary-tile .summary-sessions");
+      const tileBox = value.closest(".summary-tile");
+      const right = tileBox.getBoundingClientRect().right - parseFloat(getComputedStyle(tileBox).paddingRight);
+      const range = document.createRange();
+      range.selectNodeContents(value);
+      const textRight = Math.max(...[...range.getClientRects()].map((r) => r.right));
+      return { over: textRight - right, lines: value.innerText.split("\n") };
+    });
+    assert(fit.over <= 0.5, `${width}px: the headline overflows its tile by ${fit.over}px`);
+    assert(fit.lines.every((l) => !l.trim().startsWith("·")), `${width}px: a line starts with a separator`);
+  }
+  await shot("conol-r7-tile-fit", 1440);
+  await page.setViewportSize({ width: 1440, height: 940 });
+
+  // R7-05: named breakdowns, roles in place of slot numbers, unbound slots only under Raw values.
+  setConol([RFC_SLOTS[0], ["staging", "offline"], null]);
+  await tile.locator(".summary-value").filter({ hasText: /^3 working · 1 waiting$/ }).waitFor();
+  await page.locator("details.readings > summary").click();
+  const table = page.locator("details.readings > table");
+  assert.match(await table.innerText(), /Production · working by agent\s+Codex 2 · Claude Code 1/);
+  assert.match(await table.innerText(), /Staging · working by agent/);
+  assert.equal(await table.locator("code").filter({ hasText: "x.conol.env2-" }).count(), 0);
+  assert.doesNotMatch(await table.innerText(), /1,2,0,0,0,0/);
+  await page.locator(".readings-raw > summary").click();
+  assert.match(await page.locator(".readings-raw").innerText(), /x\.conol\.env0-by-agent\s+1,2,0,0,0,0/);
+  assert.equal(await page.locator(".readings-raw code").filter({ hasText: "x.conol.env2-" }).count(), 6);
+  await page.locator("details.readings > summary").click();
+  conolMode = "gaps";
+  setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
+  await lead(tile, "Staging unavailable");
+  console.log("Passed Conol session coverage, pinned gaps across scopes, headline fit, phone layout and named readings");
+}
+const lead = (root, text) => root.filter({ hasText: text }).waitFor();
 
 async function runConol(browser) {
   fs.mkdirSync(out, { recursive: true });
@@ -250,13 +417,14 @@ async function runConol(browser) {
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   let gateway = true;
-  await page.route("**/api/v1/**", (route) => {
+  const api = (route) => {
     const { pathname, searchParams } = new URL(route.request().url());
     if (!gateway) return route.abort("failed");
     if (pathname.endsWith("/devices")) return route.fulfill({ json: { devices: [conolHost] } });
     if (pathname.endsWith("/telemetry")) return route.fulfill({ json: conolHistory(searchParams) });
     return route.abort();
-  });
+  };
+  await page.route("**/api/v1/**", api);
   await page.goto(process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/");
   await page.locator("#token").fill("fixture");
   await page.getByRole("button", { name: "Connect to gateway" }).click();
@@ -277,12 +445,23 @@ async function runConol(browser) {
   assert.doesNotMatch(await page.locator(".tile").innerText(), /idle|Agent CLIs/i);
   await shot("conol-overview", 1440);
   await shot("conol-overview-phone", 390);
+  // R7-04: Disk spans the phone row, so the session headline and breakdown fit the first screen.
+  const phoneFit = await page.evaluate(() => {
+    const disk = document.querySelector(".tile .cell-disk").getBoundingClientRect();
+    const cells = document.querySelector(".tile .host-cells").getBoundingClientRect();
+    const agents = [...document.querySelectorAll(".tile .cell-wide .cell-line")].pop().getBoundingClientRect();
+    return { diskWidth: disk.width, cellsWidth: cells.width, agentsBottom: agents.bottom };
+  });
+  assert(phoneFit.diskWidth > phoneFit.cellsWidth - 2, "Disk spans both phone columns");
+  assert(phoneFit.agentsBottom <= 844, `session breakdown below the phone fold: ${phoneFit.agentsBottom}`);
+  await page.setViewportSize({ width: 1440, height: 940 });
 
   // RFC example 2: a stale slot never yields a combined total.
   setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
   await lead(cell, "Staging unavailable");
-  assert.equal(await cell.locator("dd").innerText(), "Production 3 working · Staging unavailable");
-  assert.match(await cell.innerText(), /Production 1 waiting/);
+  // One line per environment; waiting stays in the headline; unknown is not styled as a count.
+  assert.equal(await cell.locator("dd").innerText(), "Production 3 working · 1 waiting\nStaging unavailable");
+  assert.equal(await cell.locator(".lead-unavailable").innerText(), "Staging unavailable");
   setConol([["prod", "missing"], ["staging", "offline"], null]);
   await lead(cell, "Production unavailable");
   assert.doesNotMatch(await cell.innerText(), /\d+ working/);
@@ -331,6 +510,10 @@ async function runConol(browser) {
   assert.match(await panel.locator(".chart-summary").innerText(), /Sampled peak 4 working · 2 waiting/, "never the sum of the parts' peaks");
   await shot("conol-host", 1440);
 
+  const coverage = () => panel.locator(".conol-coverage").innerText();
+  assert.equal(await coverage(), "All engines · 100 of 120 intervals reported. Blank stretches had no report.");
+  assert.match(await page.locator(".toolbar-coverage").innerText(), /CPU 120 of 120 intervals with data/);
+
   // Shared inspection: fractional averages, and the scope's own series.
   const hit = panel.locator("svg .hit");
   await hit.scrollIntoViewIfNeeded();
@@ -347,7 +530,7 @@ async function runConol(browser) {
   await page.locator(".toolbar-live.desktop-live").click();
   box = await hit.boundingBox();
   await page.mouse.click(box.x + box.width * (45 / 120), box.y + box.height / 2);
-  await readout.getByText(/No readings at/).waitFor();
+  await readout.getByText(/No readings for \d/).waitFor();
   await page.locator(".toolbar-live.desktop-live").click();
 
   // One environment: its working and waiting lines.
@@ -356,7 +539,8 @@ async function runConol(browser) {
   assert.equal(await panel.locator("path.stacked").count(), 0);
   assert.match(await panel.locator(".chart-summary").innerText(), /Sampled peak 4 working · 2 waiting/);
   await panel.getByRole("button", { name: "Staging" }).click();
-  await panel.getByText("No sessions were working or waiting in this range.").waitFor();
+  await panel.getByText("No activity recorded in sampled intervals.").waitFor();
+  assert.equal(await coverage(), "Staging · 100 of 120 intervals reported. No activity in those samples.");
   assert.deepEqual((await legend.allInnerTexts()).map((t) => t.replace(/\s+/g, " ").trim()), ["Working –", "Waiting –"]);
   await panel.getByRole("button", { name: "All" }).click();
   await shot("conol-host-phone", 390);
@@ -364,9 +548,12 @@ async function runConol(browser) {
   await page.setViewportSize({ width: 1440, height: 940 });
 
   setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
-  await lead(tile, "Production 3 working · Staging unavailable");
+  await lead(tile, "Staging unavailable");
+  assert.equal(await tile.locator(".summary-value").innerText(), "Production 3 working · 1 waiting\nStaging unavailable");
   await panel.getByText("Incomplete while an environment is unavailable").waitFor();
   assert.match((await panel.locator("tbody tr").allInnerTexts())[1], /Staging\s+Unavailable · Out of date/);
+
+  await conolRound7(page, panel, tile, coverage, shot, api, browser);
 
   // Gateway lost: cached values are not current, so they go. History stays.
   gateway = false;
@@ -696,7 +883,7 @@ async function run(browser) {
   const cpuHit = page.locator("#chart-cpu .chart svg .hit").first();
   const cpuBox = await cpuHit.boundingBox();
   await page.mouse.click(cpuBox.x + 2, cpuBox.y + cpuBox.height / 2);
-  await page.locator(".toolbar-inspect-desktop").getByText(/No readings at/).waitFor();
+  await page.locator(".toolbar-inspect-desktop").getByText(/No readings for \d/).waitFor();
   await page.locator(".toolbar-live.desktop-live").click();
 
   // R3-04 + R4-03: Unequal sample counts (CPU n=5, Network RX n=2 / TX n=4, Disk R n=3 / W n=6, Disk free n=3) at 1440, 1024, and 390.

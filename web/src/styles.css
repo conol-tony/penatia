@@ -560,6 +560,7 @@ button:disabled {
 }
 
 .chip {
+  min-width: 44px;
   padding: 6px 12px;
   border-radius: 999px;
   font-size: var(--fs-13);
@@ -1377,6 +1378,10 @@ input[aria-invalid="true"] {
 .summary-line { font-size: var(--fs-13); color: var(--muted); line-height: 1.35; overflow-wrap: break-word; }
 .summary-sessions { display: block; font-size: var(--fs-18); line-height: 1.35; padding: 2px 0 3px; white-space: normal; letter-spacing: 0; }
 .phrase { white-space: nowrap; }
+.lead-line { display: block; }
+.lead-unavailable { color: var(--muted); font-weight: 400; }
+.lead-unavailable .phrase { font-style: italic; }
+.conol-coverage { margin: 0 0 8px; }
 .summary-tile .minitrend, .summary-tile .capacity-mini { margin-top: auto; padding-top: 8px; }
 
 .minitrend { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
@@ -1477,6 +1482,7 @@ input[aria-invalid="true"] {
 .readings table { width: 100%; border-collapse: collapse; font-size: var(--fs-13); }
 .readings th, .readings td { text-align: left; padding: 6px 20px; border-top: 1px solid var(--line-soft); font-weight: 400; }
 .readings td:nth-child(2) { white-space: nowrap; }
+.readings-raw summary { font-weight: 400; color: var(--muted); }
 
 /* ---- stale ------------------------------------------------------------- */
 
@@ -1621,6 +1627,11 @@ input[aria-invalid="true"] {
   .summary-tile .minitrend { display: none; }
   .summary-tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
   .host-cells { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; row-gap: 16px !important; }
+  /* Disk as one compact row so the session headline stays on the first screen. */
+  .tile .host-cells-conol .cell-disk { grid-column: 1 / -1; flex-direction: row; flex-wrap: wrap; align-items: baseline; column-gap: 10px; }
+  .tile .host-cells-conol .cell-disk dt { flex: 0 0 auto; }
+  .tile .host-cells-conol .cell-disk dd { font-size: var(--fs-18); }
+  .tile .host-cells-conol .cell-disk .capacity-mini { flex: 1 1 100%; margin-bottom: 0; }
   .verdict { padding: 10px 12px; font-size: var(--fs-13); margin-bottom: 12px; }
   .readouts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
   .readouts .readout-value { font-size: var(--fs-24); }

@@ -591,7 +591,7 @@ function HostTile({
           </div>
         )}
         {used !== null && (
-          <div>
+          <div className="cell-disk">
             <dt>
               <span>Disk /</span> <Mark level={level("disk")} />
             </dt>
@@ -608,7 +608,7 @@ function HostTile({
           <div className="cell-wide">
             <dt>Coding agents</dt>
             <dd>
-              <Lead parts={conol.lead} />
+              <Lead lines={conol.lead} />
             </dd>
             {conol.notes.length > 0 && <span className="cell-line cell-line-wrap">{conol.notes.join(" · ")}</span>}
             {conol.agents && <span className="cell-line cell-line-wrap">{conol.agents}</span>}
@@ -617,7 +617,7 @@ function HostTile({
                 points={points(history, CONOL.working)}
                 window={w}
                 max={Math.max(2, ...points(history, CONOL.working).map((p) => p.max))}
-                tone="s2"
+                tone="other"
                 form="step"
                 caption="1 h"
               />
