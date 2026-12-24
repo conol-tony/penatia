@@ -20,7 +20,7 @@ jobs:
     # natively avoids a cross toolchain. glibc, not musl (DR-0003).
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
 
