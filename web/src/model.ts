@@ -61,7 +61,9 @@ export function display(c: Capability, value = c.value): string {
   if (typeof value === "number") {
     if (c.unit === "B" || c.unit === "B/s") return bytes(value, c.unit, binaryBytes(c));
     if (c.type === "int") return withUnit(String(Math.round(value)), c.unit);
-    if (c.id.startsWith("x.host.")) return withUnit(value.toFixed(1), c.unit);
+    if (c.id.startsWith("x.host.") || c.unit === "°C" || c.unit === "%" || c.unit === "hPa") {
+      return withUnit(value.toFixed(1), c.unit);
+    }
   }
   const text = typeof value === "number" ? String(Number(value.toPrecision(6))) : value;
   return withUnit(text, c.unit);

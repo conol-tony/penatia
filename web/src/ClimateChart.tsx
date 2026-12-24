@@ -345,7 +345,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
             <b>{at.t ? `${fixed(at.t.v)}\u00a0°C` : "–"}</b>
             {at.t && at.t.n > 1 && at.t.max > at.t.min && (
               <span className="tooltip-range">
-                {fixed(at.t.min)}–{fixed(at.t.max)}\u00a0°C
+                {`${fixed(at.t.min)}–${fixed(at.t.max)}\u00a0°C`}
               </span>
             )}
           </div>
@@ -363,7 +363,7 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live, cursor,
             <div className="tooltip-row tooltip-quiet">
               <span className="swatch swatch-pressure" />
               <span>Pressure</span>
-              <b>{fixed(at.p.v)}\u00a0hPa</b>
+              <b>{`${fixed(at.p.v)}\u00a0hPa`}</b>
             </div>
           )}
           <div className="tooltip-note">

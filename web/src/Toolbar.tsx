@@ -86,9 +86,12 @@ export function Toolbar(props: Props) {
             {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
             {late && ` · history starts ${time(start!)}`}
             {shorter && (
-              <button type="button" className="link" onClick={() => props.onRange(shorter)}>
-                Show {shorter.label}
-              </button>
+              <>
+                {" · "}
+                <button type="button" className="link" onClick={() => props.onRange(shorter)}>
+                  Show {shorter.label}
+                </button>
+              </>
             )}
           </span>
         ) : (

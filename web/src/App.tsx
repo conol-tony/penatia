@@ -750,7 +750,7 @@ function DevicePage(props: {
               </span>
               {pp && (
                 <span>
-                  Pressure <b>{fixed(pp.v)}\u00a0hPa</b>
+                  Pressure <b>{`${fixed(pp.v)}\u00a0hPa`}</b>
                 </span>
               )}
             </span>
