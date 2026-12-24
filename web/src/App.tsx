@@ -243,8 +243,10 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                   return (
                     <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
                       <span className={`link-dot ${dotOf(device, !failed, h)}`} aria-hidden="true" />
-                      <span>{device.name}</span>
-                      <span className="quiet small">{statusDescription(device, !failed, h)}</span>
+                      <span className="switcher-item-text">
+                        <span className="switcher-item-name">{device.name}</span>
+                        <span className="switcher-item-status quiet small">{statusDescription(device, !failed, h)}</span>
+                      </span>
                     </a>
                   );
                 })}
@@ -971,6 +973,7 @@ function DevicePage(props: {
             inspectPanel={climateInspectPanel}
             pinned={!!climateCursor?.pinned}
             pinnedAt={climateCursor?.pinnedAt}
+            inspectSource={climateCursor?.source}
             onLive={() => handleClimateCursor(null)}
           />
         )

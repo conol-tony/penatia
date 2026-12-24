@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useState } from "react";
+import { type MouseEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Point, Telemetry } from "./api";
 import { time, timeWithSeconds } from "./format";
 
@@ -59,6 +59,8 @@ interface Props {
   pinned?: boolean;
   /** Timestamp of when the pin was committed, to ignore synthetic post-tap clicks. */
   pinnedAt?: number;
+  /** Chart id (`data-chart-id`) currently being inspected so phone dock keeps it visible. */
+  inspectSource?: string;
   onLive?: () => void;
 }
 
@@ -71,9 +73,44 @@ interface Props {
 export function Toolbar(props: Props) {
   const { history, range } = props;
   const [moreOpen, setMoreOpen] = useState(false);
+  const dockRef = useRef<HTMLDivElement>(null);
+  // Each dock action requires a fresh pointerdown after mount (or keyboard detail === 0),
+  // so a single low phone tap that creates the dock can never activate More readings or Back to live.
+  const moreArmed = useRef(false);
+  const liveArmed = useRef(false);
+
   useEffect(() => {
     if (!props.inspect || !props.inspectMore) setMoreOpen(false);
   }, [props.inspect, props.inspectMore]);
+
+  useEffect(() => {
+    moreArmed.current = false;
+    liveArmed.current = false;
+  }, [props.pinned, props.pinnedAt]);
+
+  // On phone, scroll just enough so the tapped plot stays visible between the sticky toolbar and fixed bottom dock.
+  useLayoutEffect(() => {
+    if (!props.pinned || !props.inspectPanel || !props.inspectSource) return;
+    if (window.innerWidth > 767) return;
+    const dock = dockRef.current;
+    if (!dock) return;
+    const plot = document.querySelector(`[data-chart-id="${props.inspectSource}"]`);
+    if (!plot) return;
+    const dockRect = dock.getBoundingClientRect();
+    const tbRect = document.querySelector(".toolbar-wrap")?.getBoundingClientRect();
+    const topSafe = (tbRect ? tbRect.bottom : 87) + 12;
+    const bottomSafe = dockRect.top - 12;
+    const plotRect = plot.getBoundingClientRect();
+    if (plotRect.bottom > bottomSafe) {
+      const needed = plotRect.bottom - bottomSafe;
+      const roomAbove = Math.max(0, plotRect.top - topSafe);
+      const delta = Math.min(needed, roomAbove);
+      if (delta > 2) window.scrollBy({ top: Math.ceil(delta), behavior: "instant" });
+    } else if (plotRect.top < topSafe) {
+      const delta = plotRect.top - topSafe;
+      if (delta < -2) window.scrollBy({ top: Math.floor(delta), behavior: "instant" });
+    }
+  }, [props.pinned, props.pinnedAt, props.inspectPanel, props.inspectSource, moreOpen]);
 
   const intervals = history ? Math.round((history.to - history.from) / history.bucket_ms) : 0;
   const start = historyStart(history);
@@ -86,9 +123,19 @@ export function Toolbar(props: Props) {
         ? "History unavailable · retrying"
         : null;
 
-  const handleBackToLive = () => {
-    // Guard against a synthetic click generated from the same touch gesture that just pinned.
-    if (props.pinnedAt !== undefined && performance.now() - props.pinnedAt < 400) return;
+  const handleToggleMore = (e: MouseEvent<HTMLButtonElement>) => {
+    const armed = moreArmed.current;
+    moreArmed.current = false;
+    // Pointer click (detail > 0) must originate from a fresh pointerdown on this button.
+    if (e.detail !== 0 && !armed) return;
+    if (e.detail !== 0 && !armed && props.pinnedAt !== undefined && performance.now() - props.pinnedAt < 400) return;
+    setMoreOpen((v) => !v);
+  };
+
+  const handleBackToLive = (e: MouseEvent<HTMLButtonElement>) => {
+    const armed = liveArmed.current;
+    liveArmed.current = false;
+    if (e.detail !== 0 && !armed) return;
     props.onLive?.();
   };
 
@@ -120,18 +167,37 @@ export function Toolbar(props: Props) {
             </div>
           </div>
           <div className="toolbar-controls">
-            {props.inspect && props.inspectMore && (
+            {props.inspect && !props.pinned && props.inspectMore && (
+              <span className="quiet small toolbar-pin-hint desktop-live">Click to pin</span>
+            )}
+            {props.pinned && props.inspect && props.inspectMore && (
               <button
                 type="button"
                 className="button button-quiet toolbar-more desktop-live"
                 aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((v) => !v)}
+                onPointerDown={() => {
+                  moreArmed.current = true;
+                }}
+                onPointerCancel={() => {
+                  moreArmed.current = false;
+                }}
+                onClick={handleToggleMore}
               >
                 {moreOpen ? "Less" : "More readings"}
               </button>
             )}
             {props.pinned && props.onLive && (
-              <button type="button" className="button button-quiet toolbar-live desktop-live" onClick={handleBackToLive}>
+              <button
+                type="button"
+                className="button button-quiet toolbar-live desktop-live"
+                onPointerDown={() => {
+                  liveArmed.current = true;
+                }}
+                onPointerCancel={() => {
+                  liveArmed.current = false;
+                }}
+                onClick={handleBackToLive}
+              >
                 Back to live
               </button>
             )}
@@ -143,14 +209,14 @@ export function Toolbar(props: Props) {
             {pauseText}
           </p>
         )}
-        {moreOpen && props.inspect && props.inspectMore && (
+        {moreOpen && props.pinned && props.inspect && props.inspectMore && (
           <div className="inspect-more" role="region" aria-label="All readings at inspected interval">
             {props.inspectMore}
           </div>
         )}
       </div>
       {props.inspectPanel && (
-        <div className="inspect-panel" role="status" aria-live="polite">
+        <div className="inspect-panel" ref={dockRef} role="status" aria-live="polite">
           {pauseText && <p className="paused small figures">{pauseText}</p>}
           <div className="inspect-panel-body">{props.inspectPanel}</div>
           {moreOpen && props.inspectMore && (
@@ -164,13 +230,29 @@ export function Toolbar(props: Props) {
                 type="button"
                 className="button button-quiet toolbar-more"
                 aria-expanded={moreOpen}
-                onClick={() => setMoreOpen((v) => !v)}
+                onPointerDown={() => {
+                  moreArmed.current = true;
+                }}
+                onPointerCancel={() => {
+                  moreArmed.current = false;
+                }}
+                onClick={handleToggleMore}
               >
                 {moreOpen ? "Less" : "More readings"}
               </button>
             )}
             {props.pinned && props.onLive && (
-              <button type="button" className="button button-quiet toolbar-live" onClick={handleBackToLive}>
+              <button
+                type="button"
+                className="button button-quiet toolbar-live"
+                onPointerDown={() => {
+                  liveArmed.current = true;
+                }}
+                onPointerCancel={() => {
+                  liveArmed.current = false;
+                }}
+                onClick={handleBackToLive}
+              >
                 Back to live
               </button>
             )}

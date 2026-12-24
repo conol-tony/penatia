@@ -161,7 +161,15 @@ function history(params, device = fixture) {
               continue;
             }
             if (c.id === "x.host.network-tx") {
-              pts.push({ t, v: 95_000, min: 20_000, max: 210_000, n: 2 });
+              pts.push({ t, v: 95_000, min: 20_000, max: 210_000, n: 4 });
+              continue;
+            }
+            if (c.id === "x.host.disk-read") {
+              pts.push({ t, v: 12_000_000, min: 2_000_000, max: 24_000_000, n: 3 });
+              continue;
+            }
+            if (c.id === "x.host.disk-write") {
+              pts.push({ t, v: 1_500_000, min: 300_000, max: 4_000_000, n: 6 });
               continue;
             }
             if (c.id === "x.host.disk-free") {
@@ -449,9 +457,12 @@ async function run(browser) {
   assert.equal(await page.locator("#chart-cpu .rule text").count(), 0, "R3-07: reference labels live in legend, never overlapping data");
   // R2-03: Chart legends show "Now" when live.
   assert.match(await page.locator("#chart-cpu .legend-basis").first().innerText(), /Now/);
+  // R4-05: On transient desktop hover, show "Click to pin" and do not render unreachable "More readings" button until pinned.
   await page.locator("#chart-cpu .chart").first().hover();
   await page.locator(".tooltip").getByText(/Average of/).waitFor();
   assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+\.\d%[\s\S]*Load 5m[\s\S]*reading/);
+  assert.equal(await page.locator(".toolbar-more:visible").count(), 0, "R4-05: More readings must not appear on transient hover");
+  assert.match(await page.locator(".toolbar-pin-hint").innerText(), /Click to pin/);
   assert.equal(await page.locator(".marker").count() >= 6, true, "one cursor across every chart");
   // R2-04: Pin survives refresh unchanged & paused banner stays visible while pinned; desktop tooltip hides on pin so plot stays clear.
   await page.locator("#chart-cpu .chart").first().click();
@@ -481,10 +492,22 @@ async function run(browser) {
   await page.locator(".toolbar-inspect-desktop").getByText(/No readings at/).waitFor();
   await page.locator(".toolbar-live.desktop-live").click();
 
-  // R3-04: Unequal sample counts (CPU n=5, Network RX/TX n=2, Disk free n=3) at 1440, 1024, and 390.
+  // R3-04 + R4-03: Unequal sample counts (CPU n=5, Network RX n=2 / TX n=4, Disk R n=3 / W n=6, Disk free n=3) at 1440, 1024, and 390.
   unequalNetworkSamples = true;
   await page.getByRole("button", { name: "15 min" }).click();
   await page.waitForTimeout(450);
+  // R4-03: Desktop hover tooltips report per-series counts when series disagree (never contradicting the toolbar).
+  for (const [sel, expectedNote] of [
+    ["#chart-network .chart", /Receive: 2 · Send: 4 readings/],
+    ["#chart-io .chart", /Read: 3 · Write: 6 readings/],
+  ]) {
+    const ch = page.locator(sel).first();
+    await ch.scrollIntoViewIfNeeded();
+    await ch.hover();
+    await page.locator(`${sel} .tooltip`).waitFor();
+    assert.match(await page.locator(`${sel} .tooltip-note`).innerText(), expectedNote, `R4-03 tooltip mismatch on ${sel}`);
+    await page.mouse.move(0, 0);
+  }
   for (const vp of [desktop, { width: 1024, height: 768 }, phone]) {
     await page.setViewportSize(vp);
     await page.waitForTimeout(300);
@@ -496,7 +519,7 @@ async function run(browser) {
     await readout.waitFor();
     const netText = await readout.innerText();
     assert.match(netText, /Receive[\s\S]*2\.40\s*MB\/s[\s\S]*Send[\s\S]*95\.0\s*kB\/s/, `R3-04 network lead failed at ${vp.width}`);
-    assert.match(netText, /2 readings/, `R3-04 must report network's own sample count (2, not CPU's 5) at ${vp.width}`);
+    assert.match(netText, /↓ 2 · ↑ 4 readings/, `R3-04 must report paired network sample counts (2 / 4, not CPU's 5) at ${vp.width}`);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     const diskHit = page.locator("#chart-disk .chart svg .hit").first();
     await diskHit.scrollIntoViewIfNeeded();
@@ -609,6 +632,72 @@ async function run(browser) {
     await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
     await tpage.waitForTimeout(250);
     assert.equal(await tpage.locator(".inspect-panel").count(), 0, "R3-02: vertical swipe must scroll without pinning");
+    // R4-01: Single low tap over dock button positions ((138,805) = More readings, (270,810) = Back to live) must keep More collapsed, keep pin active, and scroll plot clear of dock.
+    for (const chartId of ["network", "cpu", "io"]) {
+      const plotEl = tpage.locator(`[data-chart-id="${chartId}"]`).first();
+      await plotEl.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        // Position the plot right at the bottom band (y ~ 695..831) matching Astra R4-01.
+        window.scrollBy(0, rect.bottom - 830);
+      });
+      await tpage.waitForTimeout(200);
+      const lowHit = tpage.locator(`[data-chart-id="${chartId}"] svg .hit`).first();
+      const lb = await lowHit.boundingBox();
+      assert(lb && lb.y + lb.height >= 760, `R4-01 setup failed to place ${chartId} in bottom band`);
+      // Tap over More readings button x=138, y inside plot bottom band (805 clamped to hit box)
+      const tapY = Math.min(Math.round(lb.y + lb.height - 8), 805);
+      await tpage.touchscreen.tap(138, tapY);
+      await tpage.waitForTimeout(550);
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, `R4-01: ${chartId} low tap at (138,${tapY}) must pin`);
+      assert.equal(await tpage.locator(".inspect-more-dock").count(), 0, `R4-01: ${chartId} single low tap must NOT open More readings`);
+      const afterPlot = await tpage.locator(`[data-chart-id="${chartId}"]`).first().boundingBox();
+      const afterDock = await tpage.locator(".inspect-panel").boundingBox();
+      const afterTb = await tpage.locator(".toolbar-wrap").boundingBox();
+      assert(afterPlot.y + afterPlot.height <= afterDock.y + 1, `R4-01: ${chartId} plot (${Math.round(afterPlot.y + afterPlot.height)}) must stay visible above dock (${Math.round(afterDock.y)})`);
+      assert(afterPlot.y >= afterTb.y + afterTb.height - 1, `R4-01: ${chartId} plot top must stay below sticky toolbar`);
+      // Deliberate second tap on More readings opens it, and Back to live exits cleanly.
+      await tpage.locator(".inspect-panel .toolbar-more").tap();
+      await tpage.locator(".inspect-more-dock").waitFor();
+      await tpage.locator(".inspect-panel .toolbar-live").tap();
+      await tpage.waitForTimeout(200);
+      assert.equal(await tpage.locator(".inspect-panel").count(), 0);
+      // Also test low tap over Back to live x=270.
+      await plotEl.evaluate((el) => {
+        const rect = el.getBoundingClientRect();
+        window.scrollBy(0, rect.bottom - 830);
+      });
+      await tpage.waitForTimeout(200);
+      const lb2 = await lowHit.boundingBox();
+      const tapY2 = Math.min(Math.round(lb2.y + lb2.height - 8), 810);
+      await tpage.touchscreen.tap(270, tapY2);
+      await tpage.waitForTimeout(550);
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, `R4-01: ${chartId} low tap at (270,${tapY2}) must not self-cancel`);
+      assert.equal(await tpage.locator(".inspect-more-dock").count(), 0);
+      await tpage.locator(".inspect-panel .toolbar-live").tap();
+      await tpage.waitForTimeout(200);
+    }
+
+    // R4-02: Phone device picker must never overlap device name with long status ("Online · CPU history unavailable") at 390px or 320px.
+    for (const width of [390, 320]) {
+      await tpage.setViewportSize({ width, height: 844 });
+      await tpage.evaluate(() => window.scrollTo(0, 0));
+      await tpage.locator(".switcher summary").tap();
+      await tpage.locator(".switcher-list").waitFor();
+      const overlaps = await tpage.locator(".switcher-list a").evaluateAll((links) =>
+        links.filter((a) => {
+          const name = a.querySelector(".switcher-item-name")?.getBoundingClientRect();
+          const status = a.querySelector(".switcher-item-status")?.getBoundingClientRect();
+          if (!name || !status) return true;
+          const horizOverlap = name.left < status.right && status.left < name.right;
+          const vertOverlap = name.top < status.bottom - 1 && status.top < name.bottom - 1;
+          return horizOverlap && vertOverlap;
+        }).length,
+      );
+      assert.equal(overlaps, 0, `R4-02: phone picker overlapped name and status at ${width}px`);
+      await tpage.locator(".switcher summary").tap();
+    }
+    await tpage.setViewportSize(phone);
+
     if (owner) {
       await tpage.evaluate(() => (location.hash = "#/"));
       await tpage.locator(".tile").filter({ hasText: "Daikin remote" }).tap();

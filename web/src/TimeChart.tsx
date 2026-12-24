@@ -260,6 +260,28 @@ export function TimeChart(props: Props) {
   const hasSpreadBand = series.some((s) => s.band && s.points.some((p) => p.max > p.min));
   const partialThrough = cursor?.pinned && props.lockedPartialThrough !== undefined ? props.lockedPartialThrough : props.fetchedAt;
   const tipInterval = shown ? formatBucketSpan(shown.t, effectiveBucketMs, partialThrough) : null;
+  const tipSampleNote = (() => {
+    if (!shown || !at) return "";
+    const present = series.map((s, i) => ({ s, p: at[i] })).filter((x): x is { s: ChartSeries; p: Point } => !!x.p);
+    const distinct = new Set(present.map((x) => x.p.n));
+    if (distinct.size <= 1) {
+      return `Average of ${shown.n} ${shown.n === 1 ? "reading" : "readings"}`;
+    }
+    return `${present.map((x) => `${x.s.label}: ${x.p.n}`).join(" · ")} readings`;
+  })();
+  const startTextY = (() => {
+    if (!plot) return 23;
+    let y = plot.top + 13;
+    if (!empty && props.rules) {
+      for (const rule of props.rules) {
+        const ry = plot.y(rule.value);
+        if (ry >= plot.top - 2 && ry <= y + 6) {
+          y = Math.min(plot.bottom - 6, Math.round(ry) + 14);
+        }
+      }
+    }
+    return y;
+  })();
 
   return (
     <div className="timechart">
@@ -295,6 +317,7 @@ export function TimeChart(props: Props) {
       )}
       <div
         className="chart"
+        data-chart-id={id}
         ref={frame}
         style={{ height }}
         tabIndex={0}
@@ -308,7 +331,7 @@ export function TimeChart(props: Props) {
               <g className="no-history">
                 <rect x={plot.left} y={plot.top} width={Math.max(0, plot.x(start) - plot.left)} height={plot.bottom - plot.top} />
                 {plot.x(start) - plot.left > 120 && (
-                  <text x={plot.x(start) - 6} y={plot.top + 13} textAnchor="end">
+                  <text x={plot.x(start) - 6} y={startTextY} textAnchor="end">
                     History starts {time(start)}
                   </text>
                 )}
@@ -395,9 +418,7 @@ export function TimeChart(props: Props) {
                 </div>
               );
             })}
-            <div className="tooltip-note">
-              Average of {shown.n} {shown.n === 1 ? "reading" : "readings"}
-            </div>
+            <div className="tooltip-note">{tipSampleNote}</div>
           </div>
         )}
         {empty ? (

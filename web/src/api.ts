@@ -117,12 +117,15 @@ function withDeadline(parent: AbortSignal | null | undefined, timeoutMs: number)
 async function request<T>(token: string, path: string, init: RequestInit = {}, timeoutMs = 35_000): Promise<T> {
   const deadline = withDeadline(init.signal, timeoutMs);
   let response: Response;
+  let rawText = "";
   try {
     response = await fetch(path, {
       ...init,
       headers: { ...init.headers, Authorization: `Bearer ${token}` },
       signal: deadline.signal,
     });
+    // Keep cancellation and the per-request deadline active through body consumption.
+    rawText = await response.text();
   } catch (cause) {
     if (init.signal?.aborted) throw cause;
     throw new ApiError(0, "The gateway cannot be reached.");
@@ -130,10 +133,12 @@ async function request<T>(token: string, path: string, init: RequestInit = {}, t
     deadline.clear();
   }
   let body: unknown = null;
-  try {
-    body = await response.json();
-  } catch {
-    // An empty or non-JSON body: the status says enough.
+  if (rawText) {
+    try {
+      body = JSON.parse(rawText);
+    } catch {
+      // A non-JSON body: the status says enough.
+    }
   }
   // A command that failed at the device answers 502 with a full result.
   if (response.ok || (body !== null && typeof body === "object" && "status" in body)) {

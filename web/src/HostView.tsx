@@ -944,6 +944,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         inspectPanel={inspectPanel}
         pinned={!!cursor?.pinned}
         pinnedAt={cursor?.pinnedAt}
+        inspectSource={cursor?.source}
         onLive={() => handleCursor(null)}
       />
       {live && <Verdict list={list} />}

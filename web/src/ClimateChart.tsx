@@ -287,7 +287,7 @@ export function ClimateChart({
               : spreadText(temperature, "\u00a0°C")}
           </span>
         </div>
-        <div className="strip-plot" style={{ height: topHeight }}>
+        <div className="strip-plot" data-chart-id="temperature" style={{ height: topHeight }}>
           {plot && data && (
             <svg width={width} height={topHeight} aria-hidden="true">
               {start !== null && (
@@ -372,7 +372,7 @@ export function ClimateChart({
               : spreadText(humidity, "%")}
           </span>
         </div>
-        <div className="strip-plot" style={{ height: bottomHeight }}>
+        <div className="strip-plot" data-chart-id="humidity" style={{ height: bottomHeight }}>
           {plot && data && (
             <svg width={width} height={bottomHeight} aria-hidden="true">
               {start !== null && (
@@ -478,7 +478,9 @@ export function ClimateChart({
             </div>
           )}
           <div className="tooltip-note">
-            Average of {shown.n} {shown.n === 1 ? "reading" : "readings"}
+            {at.t && at.h && at.t.n !== at.h.n
+              ? `Temperature: ${at.t.n} · Humidity: ${at.h.n} readings`
+              : `Average of ${shown.n} ${shown.n === 1 ? "reading" : "readings"}`}
           </div>
         </div>
       )}
