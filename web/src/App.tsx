@@ -8,6 +8,8 @@ import { alignedTo, nearest } from "./chart";
 import { ClimateHistory, ClimateNow } from "./Climate";
 import type { ClimatePointSet } from "./ClimateChart";
 import { Connect } from "./Connect";
+import { CONOL, CONOL_SERIES, summarize } from "./conol";
+import { Lead } from "./ConolPanel";
 import { ago, bytes, fixed, percent, time, timeWithSeconds } from "./format";
 import { useNow, usePoll } from "./hooks";
 import { CAP, capabilities, display, findCapability, label, numeric, presentation, warnings } from "./model";
@@ -355,7 +357,10 @@ function severityRank(device: Device, connected: boolean, health?: HostHealth): 
 }
 
 function latestReport(device: Device) {
-  return capabilities(device).reduce((last, c) => Math.max(last, c.reported_at ?? 0), 0);
+  // Clearing the Conol counts stamps them too, and that is not a report.
+  return capabilities(device)
+    .filter((c) => !c.id.startsWith("x.conol."))
+    .reduce((last, c) => Math.max(last, c.reported_at ?? 0), 0);
 }
 
 /** Connectivity and freshness, once per device. */
@@ -515,7 +520,7 @@ function HostTile({
   health: HostHealth;
 }) {
   const caps = hostCapabilities(device);
-  const ids = [HOST.cpu, HOST.memory, HOST.agents].filter((id) => caps.has(id));
+  const ids = [HOST.cpu, HOST.memory, HOST.agents, CONOL.working].filter((id) => caps.has(id));
   const history = usePoll(`tile:${device.id}`, 30_000, (signal) => {
     const to = alignedTo(Date.now(), 60_000);
     return api.telemetry(token, device.id, ids, to - HOUR.ms, to, 60, signal);
@@ -532,6 +537,7 @@ function HostTile({
   const free = reading(caps, HOST.diskFree);
   const swap = swapPercent(caps);
   const agents = caps.get(HOST.agents);
+  const conol = live ? summarize(caps) : null;
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
     .sort((a, b) => (b.value as number) - (a.value as number) || label(a).localeCompare(label(b)));
@@ -544,7 +550,7 @@ function HostTile({
           {device.availability === "unavailable" ? "Offline. Last known values below." : "Values may be out of date."}
         </p>
       )}
-      <dl className="host-cells">
+      <dl className={`host-cells${conol ? " host-cells-conol" : ""}`}>
         {cpu !== null && (
           <div>
             <dt>
@@ -598,7 +604,27 @@ function HostTile({
             </span>
           </div>
         )}
-        {agents && (
+        {conol && (
+          <div className="cell-wide">
+            <dt>Coding agents</dt>
+            <dd>
+              <Lead parts={conol.lead} />
+            </dd>
+            {conol.notes.length > 0 && <span className="cell-line cell-line-wrap">{conol.notes.join(" · ")}</span>}
+            {conol.agents && <span className="cell-line cell-line-wrap">{conol.agents}</span>}
+            {w && (
+              <MiniTrend
+                points={points(history, CONOL.working)}
+                window={w}
+                max={Math.max(2, ...points(history, CONOL.working).map((p) => p.max))}
+                tone="s2"
+                form="step"
+                caption="1 h"
+              />
+            )}
+          </div>
+        )}
+        {agents && !conol && (
           <div>
             <dt>{label(agents)}</dt>
             <dd>{display(agents)}</dd>
@@ -761,6 +787,7 @@ function DevicePage(props: {
     series.push(
       ...[HOST.cpu, HOST.load1, HOST.load5, HOST.load15, HOST.memory, HOST.memoryUsed, HOST.swapUsed, HOST.rx, HOST.tx, HOST.read, HOST.write, HOST.diskFree, HOST.agents],
       ...[...caps.keys()].filter((id) => id.startsWith(AGENT_PREFIX)),
+      ...CONOL_SERIES.filter((id) => caps.has(id)),
     );
   }
   const ids = [...new Set(series)].filter((id) => !host || caps.has(id) || !id.startsWith("x.host."));
@@ -772,7 +799,7 @@ function DevicePage(props: {
   });
 
   // Dedicated 1-hour mini-trend fetch for host summary tiles, independent of chart range tabs.
-  const tileIds = host ? [HOST.cpu, HOST.memory, HOST.agents].filter((id) => caps.has(id)) : [];
+  const tileIds = host ? [HOST.cpu, HOST.memory, HOST.agents, CONOL.working].filter((id) => caps.has(id)) : [];
   const hostTileHistory = usePoll(`host-tile:${device.id}:${tileIds.join(",")}`, 30_000, async (signal) => {
     if (!host || !tileIds.length) return undefined;
     const to = alignedTo(Date.now(), 60_000);
@@ -1006,7 +1033,7 @@ function DevicePage(props: {
           <Activity device={device} records={audit.data} failed={audit.error !== undefined} loadedAt={audit.at} now={now} />
         )}
       </div>
-      {host && <AllReadings device={device} now={now} />}
+      {host && <AllReadings device={device} now={now} live={live} />}
       {props.settings}
     </>
   );

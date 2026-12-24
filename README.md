@@ -191,7 +191,9 @@ Use **Gateway → Sign out** to remove it.
   the remote last sent. Infrared is one-way. A successful command confirms
   transmission only. A computer opens with a verdict that lists any
   reading past its threshold, worst first, then CPU, memory, disk, I/O and
-  agent CLI summaries and six aligned history charts. Other capabilities
+  agent CLI summaries and six aligned history charts. A computer that shares
+  [Conol session counts](docs/host-monitoring.md#conol-sessions) leads with
+  them instead, here and on the Overview. Other capabilities
   appear under their endpoint, with numeric trends and controls where
   permitted.
 * Select **15 min**, **1 hour**, **6 hours** or **24 hours** in the sticky
@@ -217,6 +219,10 @@ npm install --prefix web --no-save --package-lock=false playwright@1.63.0
 env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
 ```
+
+`PENATIA_FIXTURE_URL` points the fixture at another server, such as
+`npm run preview` in `web/`. `PENATIA_FIXTURE_SUITE=conol` checks only the Conol
+session views and `=dashboard` everything else. Both run by default.
 
 The live check reads the gateway alongside a simulated computer and dual outlet. Both
 runs intercept all API writes. They check separate histories for identical

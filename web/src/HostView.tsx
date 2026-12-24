@@ -1,6 +1,8 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import type { Capability, Device, Point, Telemetry } from "./api";
 import { nearest, zeroAxis } from "./chart";
+import { CONOL, CONOL_SERIES, SLOTS, type Scope, environments, scopeIds, sessions, summarize } from "./conol";
+import { ConolPanel, Lead } from "./ConolPanel";
 import { ago, bytes, byteTicks, percent, time, timeWithSeconds } from "./format";
 import {
   HOST,
@@ -223,6 +225,7 @@ interface Props {
 export function HostView({ device, history, tileHistory, historyFailed, historyAt, range, onRange, live, health }: Props) {
   const [cursor, setCursor] = useState<Cursor | null>(null);
   const [locked, setLocked] = useState<PinnedSnapshot | null>(null);
+  const [picked, setPicked] = useState<Scope>("all");
 
   useEffect(() => {
     setCursor(null);
@@ -257,6 +260,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         HOST.diskFree,
         HOST.agents,
         ...kinds.map((k) => k.id),
+        ...CONOL_SERIES,
       ];
       for (const id of ids) snap[id] = nearest(points(history, id), next.t, reach);
       const effBucket = next.bucketMs ?? history.bucket_ms;
@@ -273,6 +277,19 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
   const agents = caps.get(HOST.agents);
   const agentLabel = agents ? label(agents) : "Agent CLIs";
   const stack = agentStack(kinds, history);
+
+  // Counts are hidden while they are not current. Their history stays.
+  const configured = environments(caps);
+  const envs = live ? configured : [];
+  const conol = live ? summarize(caps) : null;
+  const scopes: { scope: Scope; label: string }[] = [
+    { scope: "all", label: "All" },
+    ...SLOTS.flatMap((slot) => {
+      const role = configured.find((e) => e.slot === slot)?.role;
+      return role || p(scopeIds(slot).working).length ? [{ scope: slot, label: role ?? `Environment ${slot + 1}` }] : [];
+    }),
+  ];
+  const scope = scopes.some((s) => s.scope === picked) ? picked : "all";
 
   const cpu = get(HOST.cpu);
   const [l1, l5, l15] = [get(HOST.load1), get(HOST.load5), get(HOST.load15)];
@@ -535,6 +552,24 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         </section>,
       );
     }
+    if (scopes.length > 1) {
+      charts.push(
+        <ConolPanel
+          key="conol"
+          caps={caps}
+          envs={envs}
+          scope={scope}
+          scopes={scopes}
+          onScope={setPicked}
+          points={p}
+          lockedOf={lockedOf}
+          peak={peak}
+          axis={countAxis}
+          rangeName={range.name}
+          chart={common}
+        />,
+      );
+    }
     if (agents || kinds.length) {
       const top = Math.max(1, ...stack.ranked.map((k) => Math.max(k.now, k.peak)));
       const lockedStackSeries = stack.series.map((s) => ({
@@ -701,6 +736,8 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
           const wrPt = pt(HOST.write);
           const diskPt = pt(HOST.diskFree);
           const agPt = pt(HOST.agents);
+          const workingPt = pt(scopeIds(scope).working);
+          const waitingPt = pt(scopeIds(scope).waiting);
           const source = cursor.source;
           const primaryAnchor = (() => {
             switch (source) {
@@ -720,11 +757,14 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
                 return diskPt;
               case "agents":
                 return agPt;
+              case "conol":
+                return workingPt;
               default:
                 return null;
             }
           })();
-          const anchor = primaryAnchor ?? cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? diskPt ?? agPt;
+          // Session counts have real gaps: never describe one with another reading's samples.
+          const anchor = source === "conol" ? primaryAnchor : primaryAnchor ?? cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? diskPt ?? agPt;
           if (!anchor) return { empty: true as const, timeLabel: fmt(cursor.t) };
           const partialRef = cursor.pinned && locked ? locked.partialThrough : historyAt;
           const interval = formatBucketSpan(anchor.t, bucketMs, partialRef);
@@ -782,6 +822,13 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
                 return [{ label: "Disk / available", value: diskPt ? bytes(diskPt.v) : "–", range: spreadStr(diskPt, (v) => bytes(v)) }];
               case "agents":
                 return [{ label: agentLabel, value: agPt ? countFmt(agPt.v) : "–", range: spreadStr(agPt, count) }];
+              case "conol": {
+                const prefix = scope === "all" ? "" : `${scopes.find((s) => s.scope === scope)?.label} `;
+                return [
+                  { label: `${prefix}Working`, value: workingPt ? sessions(workingPt.v) : "–", range: spreadStr(workingPt, sessions) },
+                  { label: "Waiting", value: waitingPt ? sessions(waitingPt.v) : "–", range: spreadStr(waitingPt, sessions) },
+                ];
+              }
               default:
                 return [
                   { label: "CPU", value: cpuPt ? pct1(cpuPt.v) : "–", range: spreadStr(cpuPt, pct) },
@@ -810,6 +857,8 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             wrPt,
             diskPt,
             agPt,
+            allWorkingPt: pt(CONOL.working),
+            allWaitingPt: pt(CONOL.waiting),
             countFmt,
             spreadStr,
           };
@@ -889,6 +938,15 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
               {inspectData.spreadStr(inspectData.diskPt, (v) => bytes(v)) && (
                 <span className="quiet small"> ({inspectData.spreadStr(inspectData.diskPt, (v) => bytes(v))})</span>
               )}
+            </dd>
+          </div>
+        )}
+        {scopes.length > 1 && (
+          <div>
+            <dt>Sessions working / waiting</dt>
+            <dd>
+              {inspectData.allWorkingPt ? sessions(inspectData.allWorkingPt.v) : "–"} /{" "}
+              {inspectData.allWaitingPt ? sessions(inspectData.allWaitingPt.v) : "–"}
             </dd>
           </div>
         )}
@@ -1041,7 +1099,32 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             onOpen={() => scroll("chart-network")}
           />
         )}
-        {agents && (
+        {conol && (
+          <Tile
+            id="conol"
+            title="Coding agents"
+            value={
+              <span className="summary-sessions">
+                <Lead parts={conol.lead} />
+              </span>
+            }
+            lines={[conol.notes.join(" · "), conol.agents].filter(Boolean)}
+            trend={
+              tileWin && (
+                <MiniTrend
+                  points={tilePoints(CONOL.working)}
+                  window={tileWin}
+                  max={Math.max(2, peak(tilePoints(CONOL.working)))}
+                  tone="s2"
+                  form="step"
+                  caption="1 h"
+                />
+              )
+            }
+            onOpen={() => scroll("chart-conol")}
+          />
+        )}
+        {agents && !conol && (
           <Tile
             id="agents"
             title={agentLabel}
@@ -1078,8 +1161,11 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 }
 
 /** Every reading, with its id and age, for when the summary is not enough. */
-export function AllReadings({ device, now }: { device: Device; now: number }) {
-  const all = device.endpoints.flatMap((e) => e.capabilities.map((c) => ({ e, c })));
+export function AllReadings({ device, now, live }: { device: Device; now: number; live: boolean }) {
+  const conol = live && environments(hostCapabilities(device)).length > 0;
+  const all = device.endpoints.flatMap((e) =>
+    e.capabilities.filter((c) => conol || !c.id.startsWith("x.conol.")).map((c) => ({ e, c })),
+  );
   return (
     <details className="panel readings">
       <summary>All readings ({all.length})</summary>

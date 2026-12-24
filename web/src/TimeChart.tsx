@@ -36,6 +36,8 @@ export interface ChartSeries {
   weight?: 1 | 2 | 3;
   pattern?: StrokePattern;
   dashed?: boolean;
+  /** In a stacked chart, draw this series from zero instead of on the stack. */
+  overlay?: boolean;
   /** Draw the bucket min–max behind the mean. */
   band?: boolean;
   format: (v: number) => string;
@@ -136,8 +138,9 @@ export function TimeChart(props: Props) {
     });
     const stack = new Map<number, number>();
     const drawn = series.map((s) => {
+      const onStack = props.stacked && !s.overlay;
       const runs = segments(s.points, w.bucketMs).map((run) => {
-        if (props.stacked) {
+        if (onStack) {
           const upper: XY[] = run.map((p) => [x(p.t), y((stack.get(p.t) ?? 0) + p.v)]);
           const lower: XY[] = run.map((p) => [x(p.t), y(stack.get(p.t) ?? 0)]);
           const halfPx = x(w.from + w.bucketMs / 2) - x(w.from);
@@ -155,7 +158,7 @@ export function TimeChart(props: Props) {
           : "";
         return { line, spread, fill: s.form === "area" ? polyArea(xy, bottom) : "" };
       });
-      if (props.stacked) for (const p of s.points) stack.set(p.t, (stack.get(p.t) ?? 0) + p.v);
+      if (onStack) for (const p of s.points) stack.set(p.t, (stack.get(p.t) ?? 0) + p.v);
       return { s, runs };
     });
     return { left, right, top, bottom, x, y, times, drawn };

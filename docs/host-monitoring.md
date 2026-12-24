@@ -148,6 +148,9 @@ judged when the agent reports that count; the dashboard never guesses it.
 | 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
 | 5 Coding agent processes | `agents`, `agents-<kind>` | Top-level coding CLI processes, total and by kind |
 
+Endpoint 5 also declares the `x.conol.*` readings described under
+[Conol sessions](#conol-sessions).
+
 The first version tracks only / and aggregate CPU. On APFS, free space
 is shared across volumes. Used includes reserved space and space taken
 by sibling volumes. Network totals exclude loopback and include virtual
@@ -182,6 +185,46 @@ Only aggregate counts leave the host. Restricted process visibility, renamed
 binaries, new CLI options and reparented processes can affect this estimate.
 Older agents included some helpers. Upgrading preserves the metric IDs and
 historical readings, so a step down in a chart can reflect the upgrade.
+
+### Conol sessions
+
+A computer can also share how many Conol sessions are **working** (a turn in
+progress), **waiting** on a person or **idle**. The counts come from Conol's
+own engines, for up to three environments, and are separate from the CLI
+process counts. Sharing is opt-in on the agent. Without it, all `x.conol.*`
+readings stay null and the dashboard shows Agent CLIs as before.
+
+The agent sends a second record after the host report is acknowledged:
+
+```json
+{"conol":{"v":1,"e":[["prod","ok",[1,2,0,0,0,0],1,4],["staging","offline"],null]}}
+```
+
+`e` always has three slots. Each is `null` (not configured), `[role, state]` or
+`[role, "ok", [working by agent], waiting, idle]`. The agent order is claude,
+codex, cursor (Grok Build), opencode, agy, other. Counts are 0–9,999. Roles are
+`default`, `prod`, `staging`, `dev`, `test` and `other`, each used once at most.
+States other than `ok` are `offline`, `missing`, `unknown`, `stale` and
+`invalid`. No session names, prompts, models or paths are sent. Like all
+telemetry, the counts are plaintext on the LAN.
+
+| Capability (`x.conol.`) | Meaning |
+| --- | --- |
+| `working`, `waiting`, `idle` | Totals over every configured environment |
+| `working-<agent>` | Working total for each of the six agents |
+| `env<N>-working`, `-waiting`, `-idle` | Counts for slot 0, 1 or 2 |
+| `env<N>-role`, `-state`, `-by-agent` | Text: role, state and the six working counts |
+
+A stopped (`offline`) environment adds zero to the totals. If any configured
+environment is `missing`, `unknown`, `stale` or `invalid`, every total is null
+and the dashboard shows each environment on its own. Text and nulls have no
+history. Two running environments add 216,000 samples per day, three 259,200.
+
+Conol and host records update only their own readings, and each expires after
+25 seconds without a valid one. An invalid Conol record clears the Conol
+readings alone. A host timeout or disconnect clears them too. Paired computers
+gain the readings without re-adoption and keep their IDs and history. Older
+gateways acknowledge and ignore the record.
 
 ## Device contract and recovery
 

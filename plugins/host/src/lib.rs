@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
+pub mod conol;
 #[cfg(target_arch = "wasm32")]
 mod guest;
 
