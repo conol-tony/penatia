@@ -143,7 +143,7 @@ export function ClimateChart({
               p: nearest(pressure, cursor.t, reach),
             };
   const shown = at && (at.t ?? at.h);
-  const showDesktopTooltip = !narrow && !!plot && !!data && !!shown && !!at;
+  const showDesktopTooltip = !!plot && !!data && !!shown && !!at;
 
   const [tipLeft, setTipLeft] = useState<number | null>(null);
   useLayoutEffect(() => {

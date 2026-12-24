@@ -351,7 +351,7 @@ async function run(browser) {
   assert.match(host, /Top-level coding CLIs/);
   assert.match(host, /Agent CLIs\s+5/);
   assert.match(host, /Codex\s+3/);
-  assert.match(host, /Not running: Gemini, Aider/);
+  assert.match(host, /Not running: Aider, Gemini/);
   assert.doesNotMatch(host, /Endpoint \d|Reported ·/);
   assert.equal(await page.locator("#chart-cpu .rule text").textContent(), "8 cores");
   assert.equal(await page.locator("#chart-cpu .rule line").count(), 1);

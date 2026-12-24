@@ -195,11 +195,12 @@ export function evaluateCpuWindow(
   bucketMs: number,
   fetchedAt: number | null,
   now: number,
+  failed = false,
 ): CpuWindowState {
-  if (fetchedAt === null || now - fetchedAt > CPU_FETCH_TTL_MS) {
+  if (failed || (fetchedAt !== null && now - fetchedAt > CPU_FETCH_TTL_MS)) {
     return { status: "unavailable", mean: null, coveredMs: 0, lastSampleAt: null, fetchedAt, samples: 0 };
   }
-  if (!points || points.length === 0) {
+  if (fetchedAt === null || !points || points.length === 0) {
     return { status: "collecting", mean: null, coveredMs: 0, lastSampleAt: null, fetchedAt, samples: 0 };
   }
   const cutoff = Math.max(from, to - CPU_WINDOW_MS);

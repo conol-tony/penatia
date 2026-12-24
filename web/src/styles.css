@@ -1341,7 +1341,7 @@ input[aria-invalid="true"] {
 .summary-value { font-size: var(--fs-32); line-height: 1.2; font-weight: 550; letter-spacing: -0.02em; white-space: nowrap; }
 .summary-unit { font-size: var(--fs-15); color: var(--muted); font-weight: 400; margin-left: 5px; letter-spacing: 0; }
 .summary-pair { display: grid; font-size: var(--fs-18); line-height: 1.35; padding: 2px 0 3px; }
-.summary-line { font-size: var(--fs-13); color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.summary-line { font-size: var(--fs-13); color: var(--muted); line-height: 1.35; overflow-wrap: break-word; }
 .summary-tile .minitrend, .summary-tile .capacity-mini { margin-top: auto; padding-top: 8px; }
 
 .minitrend { display: flex; flex-direction: column; gap: 2px; min-width: 0; }

@@ -86,7 +86,6 @@ export function TimeChart(props: Props) {
   const effectiveBucketMs = cursor?.pinned && cursor.bucketMs ? cursor.bucketMs : w.bucketMs;
   const half = effectiveBucketMs / 2;
   const reach = w.bucketMs * 0.75;
-  const compact = width > 0 && width < 520;
 
   const plot = useMemo(() => {
     if (width === 0) return null;
@@ -136,7 +135,7 @@ export function TimeChart(props: Props) {
       : series.map((s) => (cursor.pinned && s.lockedPoint !== undefined ? s.lockedPoint : nearest(s.points, cursor.t, reach)))
     : null;
   const shown = at?.find((p) => p) ?? null;
-  const own = !compact && cursor?.source === id && shown;
+  const own = cursor?.source === id && shown;
 
   const [tipLeft, setTipLeft] = useState<number | null>(null);
   useLayoutEffect(() => {

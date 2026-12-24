@@ -36,6 +36,7 @@ export function useHostHealth(
   now: number,
 ): Record<number, HostHealth> {
   const [windows, setWindows] = useState<Record<number, RawCpuWindow>>({});
+  const [failedIds, setFailedIds] = useState<Record<number, boolean>>({});
   const [health, setHealth] = useState<Record<number, HostHealth>>({});
   const hysteresis = useRef(new Map<number, HysteresisMemory>());
   const lastObservation = useRef(new Map<number, string>());
@@ -73,6 +74,7 @@ export function useHostHealth(
               if (controller.signal.aborted) return;
               const pts = res.series.find((s) => s.capability === HOST.cpu)?.points ?? [];
               const fetchedAt = Date.now();
+              setFailedIds((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
               setWindows((prev) => ({
                 ...prev,
                 [id]: {
@@ -84,7 +86,8 @@ export function useHostHealth(
                 },
               }));
             } catch {
-              // Keep existing window (if any); TTL expiry marks it unavailable if failures persist.
+              // Keep existing window if fresh; if none ever succeeded, mark unavailable.
+              setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
             }
           }),
         );
@@ -137,9 +140,10 @@ export function useHostHealth(
     for (const d of hosts) {
       const caps = hostCapabilities(d);
       const raw = windows[d.id];
+      const failedWithoutData = !raw && (!!failedIds[d.id] || !connected);
       const cpuState = raw
         ? evaluateCpuWindow(raw.points, raw.from, raw.to, raw.bucketMs, raw.fetchedAt, evalNow)
-        : evaluateCpuWindow(undefined, 0, 0, CPU_BUCKET_MS, null, evalNow);
+        : evaluateCpuWindow(undefined, 0, 0, CPU_BUCKET_MS, null, evalNow, failedWithoutData);
 
       const expiredFlag =
         raw && (evalNow - raw.fetchedAt > CPU_FETCH_TTL_MS || (cpuState.lastSampleAt !== null && evalNow - cpuState.lastSampleAt > CPU_SAMPLE_TTL_MS))
@@ -182,7 +186,7 @@ export function useHostHealth(
       setHealth(nextHealth);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [devices, windows, expiryBucket]);
+  }, [devices, windows, failedIds, connected, expiryBucket]);
 
   return health;
 }
