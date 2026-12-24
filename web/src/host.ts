@@ -107,7 +107,7 @@ export type HysteresisMemory = Partial<Record<SignalKey, Level>>;
 
 export function hostCapabilities(device: Device): Map<string, Capability> {
   const map = new Map<string, Capability>();
-  for (const e of device.endpoints) for (const c of e.capabilities) if (c.id.startsWith("x.host.")) map.set(c.id, c);
+  for (const e of device.endpoints) for (const c of e.capabilities) if (/^x\.(host|conol)\./.test(c.id)) map.set(c.id, c);
   return map;
 }
 
@@ -135,7 +135,7 @@ export function cores(caps: Map<string, Capability>): number | null {
 export function consumed(caps: Map<string, Capability>): Set<string> {
   const ids = new Set<string>(Object.values(HOST));
   for (const id of caps.keys()) {
-    if (id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
+    if (id.startsWith("x.conol.") || id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
       ids.add(id);
     }
   }
