@@ -1,6 +1,7 @@
 //! One outbound, read-only device per computer.
 mod agents;
 mod collect;
+mod conol;
 mod protocol;
 
 use std::fs::{self, OpenOptions};
@@ -69,8 +70,14 @@ fn run(gateway: &Gateway, delay: &mut u64) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT]";
+    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
+        Some("--setup-conol") => {
+            return conol::setup(
+                &std::env::home_dir().context("No home directory")?,
+                args.collect(),
+            );
+        }
         Some("--sample") if args.next().is_none() => {
             let mut collector = Collector::new();
             sleep(Duration::from_secs(1));
