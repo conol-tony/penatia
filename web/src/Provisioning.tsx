@@ -36,12 +36,12 @@ function Adoption({ candidate, token, reload }: Actions & { candidate: Candidate
           {host ? "Computer" : "Remote"} <code>{candidate.id.slice(0, 8)}</code>
         </strong>
         <p className="quiet small">
-          {model} · {host ? "Host plugin" : "Daikin remote plugin"} · Protocol {candidate.firmware}
+          {candidate.source === "tcp" ? "Remote TCP" : "LAN"} · {model} · {host ? "Host plugin" : "Daikin remote plugin"} · Protocol {candidate.firmware}
         </p>
       </div>
       <label>
         Device name
-        <input name="name" maxLength={80} defaultValue={name + " " + candidate.id.slice(0, 8)} />
+        <input name="name" maxLength={80} defaultValue={candidate.hostname || name + " " + candidate.id.slice(0, 8)} />
       </label>
       <button className="button button-primary" disabled={busy}>
         {busy ? "Adopting…" : "Adopt"}
@@ -139,14 +139,14 @@ export function Provisioning({
     <section className="panel provisioning">
       <h2>Discovered devices</h2>
       <p className="quiet">
-        Adopt only devices you recognize on this network. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.
+        Adopt only devices you recognize. Names are unverified. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.
       </p>
       {state.error ? (
         <p role="alert">Discovery unavailable. Retrying…</p>
       ) : (
         !discovered.length && !waiting.length && (
           <p className="quiet small" role="status">
-            Listening for devices on this network…
+            Listening for LAN announcements and remote claims…
           </p>
         )
       )}

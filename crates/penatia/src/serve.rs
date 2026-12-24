@@ -410,6 +410,10 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                 templates.insert(manifest.plugin.id.clone(), template);
                 catalog.insert(manifest.plugin.id, manifest.capabilities);
             }
+            let (claims, pending) = tokio::sync::mpsc::channel(16);
+            let handler = Arc::new(move |line, stream| {
+                let _ = claims.try_send((line, stream));
+            });
             provision = Some(
                 provision::Manager::start(
                     provision::Manager {
@@ -419,13 +423,14 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                         runtime: plugin_runtime.clone(),
                         trusted: trusted.clone(),
                         templates,
-                        hub: session::Hub::bind(cfg.bind)?.0,
+                        hub: session::Hub::bind_with_claims(cfg.bind, Some(handler))?.0,
                         host: env(cfg.host_env.as_deref().context("missing host_env")?)?,
                         port: cfg.bind.port(),
                         known: HashMap::new(),
                         seen: HashMap::new(),
                     },
                     addr,
+                    pending,
                 )
                 .await?,
             );

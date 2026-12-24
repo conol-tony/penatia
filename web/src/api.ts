@@ -128,6 +128,8 @@ export interface Candidate {
   kind: string;
   model: string;
   firmware: string;
+  source?: "lan" | "tcp";
+  hostname?: string | null;
 }
 
 export interface Pairing {

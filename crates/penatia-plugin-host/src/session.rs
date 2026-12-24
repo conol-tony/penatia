@@ -32,8 +32,19 @@ enum Route {
 #[derive(Clone, Default)]
 pub struct Hub(Arc<Mutex<HashMap<String, Route>>>);
 
+/// Hand off a bounded, unauthenticated claim to the provisioning actor.
+/// The handshake worker never waits for the owner's decision.
+pub type ClaimHandler = Arc<dyn Fn(String, TcpStream) + Send + Sync>;
+
 impl Hub {
     pub fn bind(addr: SocketAddr) -> io::Result<(Self, SocketAddr)> {
+        Self::bind_with_claims(addr, None)
+    }
+
+    pub fn bind_with_claims(
+        addr: SocketAddr,
+        claims: Option<ClaimHandler>,
+    ) -> io::Result<(Self, SocketAddr)> {
         let socket = TcpListener::bind(addr)?;
         let local = socket.local_addr()?;
         socket.set_nonblocking(true)?;
@@ -49,9 +60,10 @@ impl Hub {
                             continue;
                         }
                         let count = busy.clone();
+                        let claims = claims.clone();
                         count.fetch_add(1, Ordering::Relaxed);
                         thread::spawn(move || {
-                            let _ = Hub(routes).route(stream);
+                            let _ = Hub(routes).route(stream, claims);
                             count.fetch_sub(1, Ordering::Relaxed);
                         });
                     } else {
@@ -102,13 +114,23 @@ impl Hub {
         }
     }
 
-    fn route(&self, stream: TcpStream) -> io::Result<()> {
+    fn route(&self, stream: TcpStream, claims: Option<ClaimHandler>) -> io::Result<()> {
         stream.set_nonblocking(false)?;
         stream.set_nodelay(true)?;
         stream.set_read_timeout(Some(TICK))?;
         stream.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut peer = Peer::new(stream);
-        let proof = peer.challenge()?;
+        let proof = match peer.challenge()? {
+            Handshake::Proof(proof) => proof,
+            Handshake::Claim(line) => {
+                if let Some(submit) = claims {
+                    let stream = peer.reader.into_inner();
+                    stream.set_nonblocking(true)?;
+                    submit(line, stream);
+                }
+                return Ok(());
+            }
+        };
         let body = proof.get(65..).ok_or(io::ErrorKind::InvalidData)?;
         let id = if body == b"hello" {
             "legacy"
@@ -210,6 +232,11 @@ impl SerialBackend for Listener {
     }
 }
 
+enum Handshake {
+    Proof(Vec<u8>),
+    Claim(String),
+}
+
 struct Peer {
     reader: BufReader<TcpStream>,
     partial: Vec<u8>,
@@ -264,7 +291,7 @@ impl Peer {
         }
     }
 
-    fn challenge(&mut self) -> io::Result<Vec<u8>> {
+    fn challenge(&mut self) -> io::Result<Handshake> {
         let until = Instant::now() + Duration::from_secs(5);
         writeln!(self.reader.get_mut(), "{}", self.nonces)?;
         let nonce = loop {
@@ -272,6 +299,11 @@ impl Peer {
                 break line;
             }
         };
+        if nonce.starts_with(b"PC2 ") {
+            return Ok(Handshake::Claim(
+                String::from_utf8(nonce).map_err(|_| io::ErrorKind::InvalidData)?,
+            ));
+        }
         if nonce.len() != 32 || !nonce.iter().all(u8::is_ascii_hexdigit) {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -281,7 +313,7 @@ impl Peer {
                 break line;
             }
         };
-        Ok(proof)
+        Ok(Handshake::Proof(proof))
     }
 
     fn verify<'b>(&mut self, record: &'b [u8]) -> io::Result<&'b [u8]> {

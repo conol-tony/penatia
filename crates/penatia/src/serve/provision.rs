@@ -5,7 +5,11 @@ use penatia_store::Pairing;
 use penatia_wire::{self as wire, PublicKey, SecretKey, tag};
 use serde_json::json;
 
-use std::time::Instant;
+use std::{
+    io::{ErrorKind, Write},
+    net::{IpAddr, TcpStream},
+    time::Instant,
+};
 use tokio::{
     net::UdpSocket,
     sync::{mpsc, oneshot},
@@ -45,14 +49,58 @@ const PROFILES: [Profile; 3] = [
 const TTL: Duration = Duration::from_secs(150);
 const MAX_CANDIDATES: usize = 64;
 
+const MAX_REMOTE: usize = 32;
+
+struct Remote {
+    stream: TcpStream,
+    hostname: String,
+    host: String,
+    port: u16,
+}
+
+impl Remote {
+    fn waiting(&self) -> bool {
+        // No more input is expected. EOF and unsolicited data cancel the claim.
+        matches!(self.stream.peek(&mut [0]), Err(e) if e.kind()==ErrorKind::WouldBlock)
+    }
+
+    fn deliver(mut self, packet: &str) {
+        // Nonblocking and bounded. The stored offer is retried on reconnect.
+        let _ = self.stream.write_all(format!("{packet}\n").as_bytes());
+    }
+}
+
+#[derive(Default)]
+struct ClaimLimit(HashMap<IpAddr, (Instant, u8)>);
+impl ClaimLimit {
+    fn allow(&mut self, ip: IpAddr) -> bool {
+        self.0
+            .retain(|_, (at, _)| at.elapsed() < Duration::from_secs(10));
+        if self.0.len() >= 128 && !self.0.contains_key(&ip) {
+            return false;
+        }
+        let (_, count) = self.0.entry(ip).or_insert_with(|| (Instant::now(), 0));
+        if *count >= 6 {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
 pub(super) struct Candidate {
+    remote: Option<Remote>,
     profile: Profile,
     public_key: PublicKey,
     last: Instant,
 }
 
 fn announcement(packet: &str) -> Option<(&str, Candidate)> {
-    let mut parts = packet.strip_prefix("PD2 ")?.split(' ');
+    profile_fields(packet.strip_prefix("PD2 ")?)
+}
+
+fn profile_fields(fields: &str) -> Option<(&str, Candidate)> {
+    let mut parts = fields.split(' ');
     let (id, kind, model) = (parts.next()?, parts.next()?, parts.next()?);
     let profile = *PROFILES
         .iter()
@@ -65,12 +113,35 @@ fn announcement(packet: &str) -> Option<(&str, Candidate)> {
         (
             id,
             Candidate {
+                remote: None,
                 profile,
                 public_key,
                 last: Instant::now(),
             },
         )
     })
+}
+
+fn claim(packet: &str, stream: TcpStream) -> Option<(&str, Candidate)> {
+    let (profile, target) = packet.strip_prefix("PC2 ")?.split_once(" via ")?;
+    let (id, mut candidate) = profile_fields(profile)?;
+    let (hostname, address) = target.split_once(' ')?;
+    let (host, port) = address.split_once(' ')?;
+    let port = port.parse::<u16>().ok()?;
+    if candidate.profile.plugin != HOST
+        || !wire::valid_host(hostname)
+        || !wire::valid_host(host)
+        || port == 0
+    {
+        return None;
+    }
+    candidate.remote = Some(Remote {
+        stream,
+        hostname: hostname.into(),
+        host: host.into(),
+        port,
+    });
+    Some((id, candidate))
 }
 
 fn issue(
@@ -96,6 +167,11 @@ fn issue(
         return Err("Invalid device, plugin or name");
     }
     // First controller wins. Ephemeral ECDH protects against passive listeners.
+    // A tunnel or port forward can present a different endpoint from our LAN address.
+    let (host, port) = candidate
+        .remote
+        .as_ref()
+        .map_or((host, port), |r| (r.host.as_str(), r.port));
     let point = wire::point(&private);
     let body = format!("PG2 {id} {kind} {model} 2 {host} {port} {point}");
     let key = wire::credential(&private, &candidate.public_key, &id, &body);
@@ -130,7 +206,11 @@ pub(super) struct Manager {
 }
 
 impl Manager {
-    pub async fn start(mut self, addr: SocketAddr) -> Result<Provision> {
+    pub async fn start(
+        mut self,
+        addr: SocketAddr,
+        mut pending: mpsc::Receiver<(String, TcpStream)>,
+    ) -> Result<Provision> {
         if !wire::valid_host(&self.host) || self.port == 0 {
             bail!("invalid advertised gateway");
         }
@@ -156,9 +236,19 @@ impl Manager {
         let (tx, mut rx) = mpsc::channel::<(Enrollment, oneshot::Sender<ProvisionResult>)>(16);
         tokio::spawn(async move {
             let mut buf = [0; 256];
+            let mut limit = ClaimLimit::default();
+            let mut expiry = tokio::time::interval(Duration::from_secs(5));
             loop {
-                self.seen.retain(|_, c| c.last.elapsed() < TTL);
                 tokio::select! {
+                    _ = expiry.tick() => self.expire(),
+                    Some((line,stream)) = pending.recv() => {
+                        if let Ok(peer) = stream.peer_addr() && limit.allow(peer.ip())
+                            && let Some((id,candidate)) = claim(&line,stream)
+                        {
+                            self.expire();
+                            self.remember(id,candidate);
+                        }
+                    }
                     msg = rx.recv() => {
                         let Some((action, reply)) = msg else { break };
                         let _ = reply.send(self.owner(action).await);
@@ -184,15 +274,44 @@ impl Manager {
         }))
     }
 
+    fn expire(&mut self) {
+        self.seen
+            .retain(|_, c| c.last.elapsed() < TTL && c.remote.as_ref().is_none_or(Remote::waiting));
+    }
+
     fn hear(&mut self, packet: &str) -> Option<String> {
         let (id, candidate) = announcement(packet)?;
+        self.remember(id, candidate)
+    }
+
+    fn remember(&mut self, id: &str, candidate: Candidate) -> Option<String> {
         if !self.templates.contains_key(candidate.profile.plugin) {
             return None;
         }
         if let Some(row) = self.known.get(id) {
+            if let Some(remote) = candidate.remote {
+                if let Some(packet) = &row.delivery {
+                    remote.deliver(packet);
+                }
+                return None;
+            }
             return row.delivery.clone();
         }
-        if self.seen.len() < MAX_CANDIDATES || self.seen.contains_key(id) {
+        if let Some(old) = self.seen.get_mut(id) {
+            // Only an identical UDP announcement may refresh a pending ID.
+            if old.remote.is_none()
+                && candidate.remote.is_none()
+                && old.profile.model == candidate.profile.model
+                && old.public_key == candidate.public_key
+            {
+                old.last = candidate.last;
+            }
+            return None;
+        }
+        if self.seen.len() < MAX_CANDIDATES
+            && (candidate.remote.is_none()
+                || self.seen.values().filter(|c| c.remote.is_some()).count() < MAX_REMOTE)
+        {
             self.seen.insert(id.into(), candidate);
         }
         None
@@ -229,13 +348,17 @@ impl Manager {
     }
 
     async fn owner(&mut self, action: Enrollment) -> ProvisionResult {
-        self.seen.retain(|_, c| c.last.elapsed() < TTL);
+        self.expire();
         match action {
             Enrollment::List => {
                 let discovered: Vec<_> = self
                     .seen
                     .iter()
-                    .map(|(id, c)| json!({"id":id,"kind":c.profile.kind,"model":c.profile.model,"firmware":"2"}))
+                    .map(|(id, c)| {
+                        json!({"id":id,"kind":c.profile.kind,"model":c.profile.model,"firmware":"2",
+                        "source": if c.remote.is_some() {"tcp"} else {"lan"},
+                        "hostname":c.remote.as_ref().map(|r| &r.hostname)})
+                    })
                     .collect();
                 let paired: Vec<_> = self
                     .known
@@ -257,7 +380,11 @@ impl Manager {
                     .await
                     .map_err(|_| "Could not store pairing")?;
                 let id = row.enrollment.clone();
-                self.seen.remove(&id);
+                if let Some(remote) = self.seen.remove(&id).and_then(|c| c.remote)
+                    && let Some(packet) = &row.delivery
+                {
+                    remote.deliver(packet);
+                }
                 let result = self.attach(&row).await;
                 self.known.insert(id.clone(), row);
                 if let Err(e) = result {
@@ -304,6 +431,19 @@ impl Manager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn limits_are_per_source_and_expire() {
+        let mut limits = ClaimLimit::default();
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        for _ in 0..6 {
+            assert!(limits.allow(ip));
+        }
+        assert!(!limits.allow(ip));
+        assert!(limits.allow(IpAddr::from([127, 0, 0, 2])));
+        limits.0.get_mut(&ip).unwrap().0 -= Duration::from_secs(11);
+        assert!(limits.allow(ip));
+    }
 
     #[test]
     fn adoption_vector_matches_sf32() {

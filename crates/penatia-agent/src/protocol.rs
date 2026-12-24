@@ -9,6 +9,45 @@ use serde::{Deserialize, Serialize};
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL: &str = std::env::consts::OS;
 
+#[derive(Debug, PartialEq)]
+pub struct Address {
+    host: String,
+    port: u16,
+}
+
+impl std::str::FromStr for Address {
+    type Err = anyhow::Error;
+    fn from_str(s: &str) -> Result<Self> {
+        let (host, port) = s.split_once(':').context("Expected gateway HOST:PORT")?;
+        ensure!(
+            wire::valid_host(host) && port.bytes().all(|b| b.is_ascii_digit()),
+            "Expected gateway HOST:PORT"
+        );
+        let port = port.parse().context("Invalid gateway port")?;
+        ensure!(port != 0, "Invalid gateway port");
+        Ok(Self {
+            host: host.into(),
+            port,
+        })
+    }
+}
+
+fn dial(host: &str, port: u16) -> Result<TcpStream> {
+    let mut last = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, TIMEOUT) {
+            Ok(socket) => {
+                socket.set_read_timeout(Some(TIMEOUT))?;
+                socket.set_write_timeout(Some(TIMEOUT))?;
+                socket.set_nodelay(true)?;
+                return Ok(socket);
+            }
+            Err(error) => last = Some(error),
+        }
+    }
+    Err(last.context("No gateway address")?.into())
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Gateway {
     pub id: String,
@@ -25,15 +64,13 @@ impl Gateway {
             && wire::is_hex(&self.key, 64)
     }
 
+    pub fn route(&mut self, address: &Address) {
+        self.host.clone_from(&address.host);
+        self.port = address.port;
+    }
+
     pub fn connect(&self) -> Result<Session<'_>> {
-        let mut last = None;
-        for addr in (self.host.as_str(), self.port).to_socket_addrs()? {
-            match TcpStream::connect_timeout(&addr, TIMEOUT) {
-                Ok(socket) => return Session::new(self, socket),
-                Err(error) => last = Some(error),
-            }
-        }
-        Err(last.context("No gateway address")?.into())
+        Session::new(self, dial(&self.host, self.port)?)
     }
 }
 
@@ -56,6 +93,29 @@ impl Discovery {
             self.id,
             wire::point(&self.private)
         )
+    }
+
+    fn claim(&self, target: &Address, hostname: &str) -> Result<Gateway> {
+        let mut reader = BufReader::new(dial(&target.host, target.port)?);
+        ensure!(
+            wire::is_hex(&line(&mut reader)?, 32),
+            "Invalid gateway challenge"
+        );
+        writeln!(
+            reader.get_mut(),
+            "PC2 {} host {MODEL} 2 {} via {hostname} {} {}",
+            self.id,
+            wire::point(&self.private),
+            target.host,
+            target.port
+        )?;
+        // The gateway holds the claim for up to 150 seconds awaiting owner approval.
+        let wait = Duration::from_secs(160);
+        reader.get_mut().set_read_timeout(Some(wait))?;
+        let packet = read_line(&mut reader, wait)?;
+        self.accept(&packet)
+            .filter(|g| g.host == target.host && g.port == target.port)
+            .context("Invalid offer for configured gateway")
     }
 
     fn accept(&self, packet: &str) -> Option<Gateway> {
@@ -85,9 +145,25 @@ impl Discovery {
     }
 }
 
-pub fn discover() -> Result<Gateway> {
+pub fn discover(target: Option<&Address>) -> Result<Gateway> {
     let device = Discovery::new();
     eprintln!("Ready to adopt · {} · {MODEL}", &device.id[..8]);
+    if let Some(target) = target {
+        let hostname = sysinfo::System::host_name()
+            .filter(|s| wire::valid_host(s))
+            .unwrap_or_else(|| MODEL.into());
+        let mut delay = 1;
+        loop {
+            match device.claim(target, &hostname) {
+                Ok(gateway) => return Ok(gateway),
+                Err(e) => {
+                    eprintln!("TCP claim: {e}. Retrying in {delay}s");
+                    std::thread::sleep(Duration::from_secs(delay));
+                    delay = (delay * 2).min(60);
+                }
+            }
+        }
+    }
     let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     socket.set_broadcast(true)?;
     let packet = device.announcement();
@@ -118,7 +194,11 @@ fn nonce() -> String {
 }
 
 fn line(reader: &mut BufReader<TcpStream>) -> Result<String> {
-    let until = Instant::now() + TIMEOUT;
+    read_line(reader, TIMEOUT)
+}
+
+fn read_line(reader: &mut BufReader<TcpStream>, timeout: Duration) -> Result<String> {
+    let until = Instant::now() + timeout;
     let mut line = Vec::new();
     loop {
         ensure!(Instant::now() < until, "Gateway timed out");
@@ -150,9 +230,6 @@ pub struct Session<'a> {
 
 impl<'a> Session<'a> {
     fn new(gateway: &'a Gateway, socket: TcpStream) -> Result<Self> {
-        socket.set_read_timeout(Some(TIMEOUT))?;
-        socket.set_write_timeout(Some(TIMEOUT))?;
-        socket.set_nodelay(true)?;
         let mut reader = BufReader::new(socket);
         let challenge = line(&mut reader)?;
         ensure!(wire::is_hex(&challenge, 32), "Invalid gateway challenge");
@@ -212,6 +289,60 @@ impl<'a> Session<'a> {
 mod tests {
     use super::*;
     use std::{net::TcpListener, thread};
+
+    #[test]
+    fn tcp_claim_uses_its_own_connected_stream_and_pins_destination() {
+        for bad in [
+            "host",
+            "example.org:0",
+            "host:65536",
+            "bad/name:10",
+            "host:1:2",
+        ] {
+            assert!(bad.parse::<Address>().is_err());
+        }
+        for redirect in [true, false] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let target: Address = listener.local_addr().unwrap().to_string().parse().unwrap();
+            let d = Discovery::new();
+            let expected = format!(
+                "PC2 {} host {MODEL} 2 {} via build-box 127.0.0.1 {}",
+                d.id,
+                wire::point(&d.private),
+                target.port
+            );
+            let port = target.port;
+            let id = d.id.clone();
+            let server = thread::spawn(move || {
+                let mut r = BufReader::new(listener.accept().unwrap().0);
+                r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+                writeln!(r.get_mut(), "{}", nonce()).unwrap();
+                let packet = line(&mut r).unwrap();
+                assert_eq!(packet, expected);
+                let peer = wire::public_key(packet.split(' ').nth(5).unwrap()).unwrap();
+                let private = wire::ephemeral();
+                let host = if redirect {
+                    "other.example"
+                } else {
+                    "127.0.0.1"
+                };
+                let offer = format!(
+                    "PG2 {id} host {MODEL} 2 {host} {port} {}",
+                    wire::point(&private)
+                );
+                let key = wire::credential(&private, &peer, &id, &offer);
+                writeln!(r.get_mut(), "{offer} {}", wire::tag(&key, &offer)).unwrap();
+                key
+            });
+            let result = d.claim(&target, "build-box");
+            let key = server.join().unwrap();
+            if redirect {
+                assert!(result.is_err());
+            } else {
+                assert!(result.unwrap().key == key);
+            }
+        }
+    }
 
     #[test]
     fn offer_is_bound_to_identity_profile_and_destination() {

@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use collect::Collector;
-use protocol::{Gateway, Reply};
+use protocol::{Address, Gateway, Reply};
 
 const INTERVAL: Duration = Duration::from_secs(6);
 
-fn enroll(path: &Path) -> Result<Gateway> {
+fn enroll(path: &Path, target: Option<&Address>) -> Result<Gateway> {
     match fs::File::open(path) {
         Ok(file) => {
             ensure!(
@@ -23,12 +23,15 @@ fn enroll(path: &Path) -> Result<Gateway> {
                 "Set permissions to 0600 on {}",
                 path.display()
             );
-            let saved: Gateway = serde_json::from_reader(file)?;
+            let mut saved: Gateway = serde_json::from_reader(file)?;
             ensure!(saved.valid(), "Invalid gateway file");
+            if let Some(address) = target {
+                saved.route(address);
+            }
             Ok(saved)
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            let gateway = protocol::discover()?;
+            let gateway = protocol::discover(target)?;
             let tmp = path.with_extension(format!("{}.tmp", gateway.id));
             let mut file = OpenOptions::new()
                 .write(true)
@@ -65,16 +68,26 @@ fn run(gateway: &Gateway, delay: &mut u64) -> Result<()> {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    if let Some(arg) = args.next() {
-        ensure!(
-            arg == "--sample" && args.next().is_none(),
-            "Usage: penatia-agent [--sample]"
-        );
-        let mut collector = Collector::new();
-        sleep(Duration::from_secs(1));
-        println!("{}", serde_json::to_string(&collector.sample()?)?);
-        return Ok(());
-    }
+    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT]";
+    let gateway = match args.next().as_deref() {
+        Some("--sample") if args.next().is_none() => {
+            let mut collector = Collector::new();
+            sleep(Duration::from_secs(1));
+            println!("{}", serde_json::to_string(&collector.sample()?)?);
+            return Ok(());
+        }
+        Some("--gateway") => Some(args.next().context(usage)?),
+        Some("--help" | "-h") => {
+            println!("{usage}\nGateway defaults to PENATIA_GATEWAY, then LAN discovery.");
+            return Ok(());
+        }
+        Some(_) => anyhow::bail!(usage),
+        None => {
+            std::env::var_os("PENATIA_GATEWAY").map(|value| value.to_string_lossy().into_owned())
+        }
+    };
+    ensure!(args.next().is_none(), usage);
+    let target = gateway.as_deref().map(str::parse::<Address>).transpose()?;
     let dir = std::env::home_dir()
         .context("No home directory")?
         .join(".config/penatia-agent");
@@ -90,7 +103,7 @@ fn main() -> Result<()> {
     lock.try_lock().context("Another agent is running")?;
     let path = dir.join("gateway.json");
     loop {
-        let gateway = enroll(&path)?;
+        let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
         let mut delay = 1;
         while let Err(e) = run(&gateway, &mut delay) {
