@@ -246,7 +246,7 @@ function conolHistory(params) {
 async function runConol(browser) {
   fs.mkdirSync(out, { recursive: true });
   const page = await browser.newPage({ viewport: { width: 1440, height: 940 } });
-  page.setDefaultTimeout(12000);
+  page.setDefaultTimeout(30000);
   const errors = [];
   page.on("pageerror", (err) => errors.push(err.message));
   let gateway = true;
