@@ -7,7 +7,10 @@ interface Actions {
   reload: () => void;
 }
 
-function Adoption({ remote, token, reload }: Actions & { remote: Candidate }) {
+function Adoption({ candidate, token, reload }: Actions & { candidate: Candidate }) {
+  const host = candidate.kind === "host";
+  const model = host ? (candidate.model === "macos" ? "macOS" : "Linux") : "SF32";
+  const name = host ? (candidate.model === "macos" ? "Mac" : "Linux") : "Daikin remote";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -17,11 +20,11 @@ function Adoption({ remote, token, reload }: Actions & { remote: Candidate }) {
     setBusy(true);
     setError("");
     try {
-      await api.adopt(token, remote, String(fields.get("name")).trim());
+      await api.adopt(token, candidate, String(fields.get("name")).trim());
       form.reset();
       reload();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Unable to adopt this remote.");
+      setError(e instanceof ApiError ? e.message : "Unable to adopt this device.");
     } finally {
       setBusy(false);
     }
@@ -30,15 +33,15 @@ function Adoption({ remote, token, reload }: Actions & { remote: Candidate }) {
     <form className="enrollment" autoComplete="off" onSubmit={submit}>
       <div>
         <strong>
-          Remote <code>{remote.id.slice(0, 8)}</code>
+          {host ? "Computer" : "Remote"} <code>{candidate.id.slice(0, 8)}</code>
         </strong>
         <p className="quiet small">
-          {remote.model} · Firmware {remote.firmware} · Daikin remote plugin
+          {model} · {host ? "Host plugin" : "Daikin remote plugin"} · Protocol {candidate.firmware}
         </p>
       </div>
       <label>
         Device name
-        <input name="name" maxLength={80} defaultValue={"Daikin remote " + remote.id.slice(0, 8)} />
+        <input name="name" maxLength={80} defaultValue={name + " " + candidate.id.slice(0, 8)} />
       </label>
       <button className="button button-primary" disabled={busy}>
         {busy ? "Adopting…" : "Adopt"}
@@ -72,12 +75,12 @@ function Removal({ pairing, token, reload }: Actions & { pairing: Pairing }) {
       <div>
         <strong>{pairing.name}</strong>
         <p className="quiet small">
-          {pairing.id === "legacy" ? "USB provisioned" : "Remote " + pairing.id.slice(0, 8)}
+          {pairing.id === "legacy" ? "USB provisioned" : "Device " + pairing.id.slice(0, 8)}
         </p>
       </div>
       {confirm ? (
         <>
-          <p>Revoke access now? The remote returns to setup when reachable. Adopt again to restore access.</p>
+          <p>Revoke access now? The device returns to setup when reachable. Adopt again to restore access.</p>
           <button className="button" disabled={busy} onClick={() => setConfirm(false)}>
             Cancel
           </button>
@@ -136,19 +139,19 @@ export function Provisioning({
     <section className="panel provisioning">
       <h2>Discovered devices</h2>
       <p className="quiet">
-        Adopt only devices you recognize on this network. Check the ID under ESC → ENTER → 5 on the remote.
+        Adopt only devices you recognize on this network. Check the ID in the agent log or under ESC → ENTER → 5 on the remote.
       </p>
       {state.error ? (
         <p role="alert">Discovery unavailable. Retrying…</p>
       ) : (
         !discovered.length && !waiting.length && (
           <p className="quiet small" role="status">
-            Listening for remotes on this network…
+            Listening for devices on this network…
           </p>
         )
       )}
-      {discovered.map((remote) => (
-        <Adoption key={remote.id} remote={remote} {...actions} />
+      {discovered.map((candidate) => (
+        <Adoption key={candidate.id} candidate={candidate} {...actions} />
       ))}
       {waiting.length > 0 && <h2>Adopting…</h2>}
       {waiting.map((pairing) => (

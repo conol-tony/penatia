@@ -1,5 +1,5 @@
 // What the UI knows about the capabilities it draws. Ids are Matter
-// cluster/attribute pairs, or `x.daikin.*` extensions.
+// cluster/attribute pairs, or namespaced extensions.
 
 import type { Capability, Device, Endpoint, Scalar } from "./api";
 
@@ -18,6 +18,8 @@ export const CAP = {
   batteryMv: "x.daikin.battery-mv",
   chargeState: "x.daikin.charge-state",
 } as const;
+
+export const hostSummary = ["x.host.cpu-percent", "x.host.memory-percent", "x.host.disk-free", "x.host.agents"];
 
 export const featureIds = [
   CAP.fanQuiet,
@@ -47,6 +49,17 @@ export function display(c: Capability, value = c.value): string {
   if (choice) return choice.label;
   if (value === null) return c.nullable && c.reported_at !== null ? "Unset" : "—";
   if (typeof value === "boolean") return value ? "On" : "Off";
+  if (typeof value === "number") {
+    if (c.unit === "B" || c.unit === "B/s") {
+      const scale = value >= 1e12 ? 4 : value >= 1e9 ? 3 : value >= 1e6 ? 2 : value >= 1e3 ? 1 : 0;
+      const amount = value / 1000 ** scale;
+      const prefix = ["", "k", "M", "G", "T"][scale];
+      return `${Number(amount.toFixed(amount < 10 ? 2 : 1))}\u00a0${prefix}${c.unit}`;
+    }
+    if (c.id.startsWith("x.host.")) {
+      return `${Number(value.toFixed(c.unit === "%" ? 1 : 2))}${c.unit ?? ""}`;
+    }
+  }
   const text = typeof value === "number" ? String(Number(value.toPrecision(6))) : value;
   return c.unit ? `${text}\u00a0${c.unit}` : text;
 }

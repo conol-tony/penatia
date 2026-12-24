@@ -244,23 +244,50 @@ export function ClimateChart({ data, loading, rangeName, rangeKey, live }: Props
 }
 
 /** A slim line for a third quantity that does not need an axis of its own. */
-export function Sparkline({ points, from, to, bucketMs }: { points: Point[]; from: number; to: number; bucketMs: number }) {
+export function Sparkline({ points, from, to, bucketMs, inspect }: {
+  points: Point[];
+  from: number;
+  to: number;
+  bucketMs: number;
+  inspect?: (point: Point | null) => void;
+}) {
   const frame = useRef<HTMLDivElement>(null);
   const width = useWidth(frame);
-  const height = 34;
+  const height = inspect ? 56 : 34;
+  const [cursor, setCursor] = useState<Point | null>(null);
+  const x = (t: number) => ((t - from) / (to - from)) * width;
+  const select = (point: Point | null) => {
+    setCursor(point);
+    inspect?.(point);
+  };
   const range = extent(points);
   let paths: string[] = [];
+  let y = (_: number) => 0;
   if (range && width > 0) {
     const pad = Math.max(0.4, (range[1] - range[0]) * 0.2);
     const lo = range[0] - pad;
     const hi = range[1] + pad;
-    paths = segments(points, bucketMs).map((run) =>
-      curve(run.map((p) => [((p.t - from) / (to - from)) * width, height - 3 - ((p.v - lo) / (hi - lo)) * (height - 6)])),
-    );
+    y = (v) => height - 3 - ((v - lo) / (hi - lo)) * (height - 6);
+    paths = segments(points, bucketMs).map((run) => {
+      const path = curve(run.map((p) => [x(p.t), y(p.v)]));
+      return run.length === 1 ? path + "h0.1" : path;
+    });
   }
   return (
     <div className="sparkline" ref={frame} aria-hidden="true">
-      <svg width={width} height={height}>
+      <svg
+        width={width}
+        height={height}
+        onPointerMove={inspect && ((event) => {
+          const offset = event.clientX - event.currentTarget.getBoundingClientRect().left;
+          select(nearest(points, from + (offset / width) * (to - from), bucketMs * 1.5));
+        })}
+        onPointerLeave={inspect && (() => select(null))}
+      >
+        {inspect && points.map((p) => p.max > p.min && (
+          <line key={p.t} x1={x(p.t)} x2={x(p.t)} y1={y(p.min)} y2={y(p.max)} className="spread" />
+        ))}
+        {cursor && <circle cx={x(cursor.t)} cy={y(cursor.v)} r="3" fill="currentColor" />}
         {paths.map((d, i) => (
           <path key={i} d={d} className="line line-pressure" />
         ))}

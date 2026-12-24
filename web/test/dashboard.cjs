@@ -49,7 +49,28 @@ const fixture = {
   })),
 };
 
-function history(params) {
+const computer = {
+  ...fixture,
+  id: 99002,
+  name: "Build machine",
+  model: "Penatia Agent",
+  plugin: "dev.conol.host@test",
+  endpoints: [
+    ["Processor", ["cpu-percent", "CPU", 37.18, "%"], ["load-1", "Load · 1 min", 1.5]],
+    ["Memory and swap", ["memory-percent", "Memory", 54.3, "%"], ["memory-used", "Memory used", 18e9, "B"]],
+    ["Network and disk I/O", ["network-rx", "Network receive", 1360000, "B/s"], ["disk-write", "Disk write", 25000, "B/s"]],
+    ["Root volume · /", ["disk-free", "Disk free", 842e9, "B"]],
+    ["Coding agent processes", ["agents", "Agents", 5], ["agents-codex", "Codex", 3]],
+  ].map(([label, ...metrics], index) => ({
+    number: index + 1, label, device_type: null,
+    capabilities: metrics.map(([name, label, value, unit]) => ({
+      ...fixture.endpoints[0].capabilities[0], id: "x.host." + name, label, value,
+      type: name.startsWith("agents") ? "int" : "float", unit: unit || null,
+    })),
+  })),
+};
+
+function history(params, device = fixture) {
   const from = Number(params.get("from")),
     to = Number(params.get("to"));
   const bucket_ms = (to - from) / 60;
@@ -57,15 +78,17 @@ function history(params) {
     from,
     to,
     bucket_ms,
-    series: fixture.endpoints.map((e, index) => ({
+    series: device.endpoints.flatMap((e, index) => e.capabilities
+      .filter((c) => params.get("capabilities").split(",").includes(c.id) && !c.writable)
+      .map((c) => ({
       endpoint: e.number,
-      capability: "x.test.load",
-      unit: "W",
+      capability: c.id,
+      unit: c.unit,
       points: Array.from({ length: 60 }, (_, i) => {
-        const v = (index ? 38 : 8) + Math.sin(i / (index + 2)) + Math.cos(i / 5);
+        const v = c.value * (1 + 0.15 * Math.sin(i / (index + 2)) + 0.1 * Math.cos(i / 5));
         return { t: from + bucket_ms * (i + 0.5), v, min: v, max: v, n: 1 };
       }),
-    })),
+    }))),
   };
 }
 
@@ -97,10 +120,11 @@ async function run(browser) {
           devices: Array.from({ length: 36 }, (_, i) => ({ ...fixture, id: i + 100, name: `Studio outlets ${i + 1}` })),
         });
       const devices = owner ? (await (await route.fetch()).json()).devices : [];
-      return reply({ devices: [...devices, fixture] });
+      return reply({ devices: [...devices, fixture, computer] });
     }
+    if (pathname.endsWith(`/${computer.id}/telemetry`)) return reply(history(searchParams, computer));
     if (pathname.endsWith(`/${fixture.id}/telemetry`)) return reply(history(searchParams));
-    if (pathname.endsWith("/audit") && searchParams.get("device") === String(fixture.id)) return reply({ audit: [] });
+    if (pathname.endsWith("/audit") && [fixture.id, computer.id].includes(Number(searchParams.get("device")))) return reply({ audit: [] });
     return owner ? route.continue() : route.abort();
   });
 
@@ -119,7 +143,7 @@ async function run(browser) {
     assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), name + " overflow");
     await page.screenshot({ path: `${out}/${name}.png`, fullPage: true, animations: "disabled" });
   }
-  await page.goto("http://127.0.0.1:18080/");
+  await page.goto(owner ? "http://127.0.0.1:18080/" : process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/");
   await page.locator("#token").fill(owner || "fixture");
   await page.getByRole("button", { name: "Connect to gateway" }).click();
   await page.locator(".tile").first().waitFor();
@@ -144,6 +168,19 @@ async function run(browser) {
     await capture("dashboard-24h", desktop);
     await page.getByRole("button", { name: "1 hour" }).click();
   }
+  const tile = page.locator(".tile").filter({ hasText: computer.name });
+  assert.deepEqual(await tile.locator("dd").allTextContents(), ["37.2%", "54.3%", "842\u00a0GB", "5"]);
+  await open(computer.name);
+  await page.locator(".trend .line").first().waitFor();
+  assert.equal(await page.locator(".trend").count(), 9);
+  assert.equal(await page.locator(".generic-controls").count(), 0);
+  assert.match(await page.locator("main").innerText(), /1.36\sMB\/s/);
+  assert.match(await page.locator("main").innerText(), /Codex\s+3/);
+  await page.locator(".trend svg").first().hover();
+  await page.getByText(/Avg /).first().waitFor();
+  await capture("host", desktop);
+  await capture("host-small", { width: 320, height: 720 });
+  console.log("Passed host summary, byte units, process counts and nine read-only trends");
   await open(fixture.name);
   await page.locator(".trend .line").first().waitFor();
   const trends = page.locator(".trend");

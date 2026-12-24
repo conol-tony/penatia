@@ -1,8 +1,8 @@
 import { useState } from "react";
-import { ApiError, api, type Capability, type Device, type Endpoint, type Scalar, type Telemetry } from "./api";
+import { ApiError, api, type Capability, type Device, type Endpoint, type Point, type Scalar, type Telemetry } from "./api";
 import { Sparkline } from "./ClimateChart";
 import { extent } from "./chart";
-import { ago, time } from "./format";
+import { ago, time, timeWithSeconds } from "./format";
 import { display, label, numeric } from "./model";
 
 interface Props {
@@ -18,6 +18,7 @@ interface Props {
 }
 
 function Trend({ c, endpoint, history, failed }: Pick<Props, "endpoint" | "history" | "failed"> & { c: Capability }) {
+  const [cursor, setCursor] = useState<Point | null>(null);
   const points = history?.series.find((s) => s.endpoint === endpoint.number && s.capability === c.id)?.points ?? [];
   const range = extent(points);
   if (!history || !range) {
@@ -29,13 +30,20 @@ function Trend({ c, endpoint, history, failed }: Pick<Props, "endpoint" | "histo
   }
   return (
     <div className="trend">
-      <Sparkline points={points} from={history.from} to={history.to} bucketMs={history.bucket_ms} />
+      <Sparkline points={points} from={history.from} to={history.to} bucketMs={history.bucket_ms} inspect={setCursor} />
       <div className="quiet small figures">
-        <span>{time(history.from)}</span>
-        <span>
-          {display(c, Number(range[0].toPrecision(4)))} – {display(c, Number(range[1].toPrecision(4)))}
-        </span>
-        <span>{time(history.to)}</span>
+        {cursor ? (
+          <>
+            <span>{timeWithSeconds(cursor.t)}</span>
+            <span>Avg {display(c, cursor.v)}</span>
+          </>
+        ) : (
+          <>
+            <span>{time(history.from)}</span>
+            <span>{display(c, range[0])} – {display(c, range[1])}</span>
+            <span>{time(history.to)}</span>
+          </>
+        )}
       </div>
     </div>
   );

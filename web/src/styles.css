@@ -196,6 +196,12 @@ a { color: var(--accent); }
   gap: 10px;
   margin: 22px 0;
 }
+.tile .host-summary { grid-template-columns: 1fr 1fr 1.4fr .75fr; }
+.tile [data-cap="x.host.cpu-percent"] dd { color: var(--temperature); }
+.tile [data-cap="x.host.memory-percent"] dd { color: var(--humidity); }
+@media (max-width: 480px) {
+  .tile .host-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 14px; }
+}
 .tile > .quiet { margin: 22px 0; }
 .tile dt, .tile footer { font-size: .84rem; color: var(--muted); }
 .tile dd { margin: 2px 0 0; font-size: clamp(1.1rem, 1.6vw, 1.4rem); font-weight: 560; font-variant-numeric: tabular-nums; }
@@ -216,8 +222,10 @@ a { color: var(--accent); }
 .metric > .quiet:first-child { font-size: .9rem; }
 .metric .small { margin-bottom: 6px; }
 .trend { margin-top: 16px; }
+.trend .sparkline { height: 56px; cursor: crosshair; }
+.trend .spread { stroke: var(--accent); opacity: .35; }
 .trend .line { stroke: var(--accent); stroke-width: 2px; }
-.trend .quiet { margin: 8px 0 0; font-size: .76rem; }
+.trend .quiet { gap: 5px; flex-wrap: wrap; margin: 8px 0 0; font-size: .76rem; }
 .generic-controls {
   margin: auto 0 0;
   min-width: 0;

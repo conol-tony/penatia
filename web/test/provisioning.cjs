@@ -85,7 +85,7 @@ async function stop() {
   }
 }
 
-async function connect(id, key, revoked = false) {
+async function connect(id, key, revoked = false, metrics) {
   const socket = net.connect(14636, host);
   sockets.add(socket);
   socket.setTimeout(12000, () => socket.destroy());
@@ -116,7 +116,7 @@ async function connect(id, key, revoked = false) {
     return;
   }
   assert.equal(await read(), "ready");
-  const report = {
+  const report = metrics ?? {
     power: true,
     mode: "COOL",
     temp: 24.5,
@@ -150,10 +150,10 @@ async function connect(id, key, revoked = false) {
   return { read, send, report, socket };
 }
 
-async function enroll(page, name) {
+async function enroll(page, name, profile = "daikin-remote sf32") {
   const id = random();
   const dh = createECDH("prime256v1");
-  const packet = "PD2 " + id + " daikin-remote sf32 2 " + dh.generateKeys("hex").slice(2);
+  const packet = "PD2 " + id + " " + profile + " 2 " + dh.generateKeys("hex").slice(2);
   const announce = () => udp.send(packet, 14638, host);
   announce();
   await until(async () => (await api("provisioning")).discovered.some((d) => d.id === id));
@@ -185,7 +185,7 @@ async function enroll(page, name) {
   announce();
   const data = (await reply)[0].toString();
   const payload = data.slice(0, -65);
-  assert.equal(payload.slice(0, -129), "PG2 " + id + " daikin-remote sf32 2 127.0.0.1 14636");
+  assert.equal(payload.slice(0, -129), "PG2 " + id + " " + profile + " 2 127.0.0.1 14636");
   const shared = dh.computeSecret(Buffer.from("04" + payload.slice(-128), "hex"));
   const key = Buffer.from(hkdfSync("sha256", shared, id, payload, 32)).toString("hex");
   assert.equal(data.slice(-65), " " + mac(key, payload));
@@ -218,9 +218,22 @@ async function test() {
   await page.locator("#token").fill(token);
   await page.getByRole("button", { name: "Connect to gateway" }).click();
   await page.getByText("Discovered devices").waitFor();
+  const computer = await enroll(page, "Build server", "host linux");
   const first = await enroll(page, "Study");
   await stop();
   await start();
+  const metrics = {
+    cpu: 37, load: [1, 2, 3], memory: [4e9, 8e9], swap: [0, 0], root: [1e11, 2e11],
+    network: [100, 200], disk: [300, 400], agents: [1, 2, 0, 0, 1, 0, 0, 0],
+  };
+  await connect(computer.id, computer.key, false, metrics);
+  const machine = await until(async () => (await devices()).find((d) => d.name === "Build server" && d.availability === "available"));
+  assert.equal(machine.plugin, "dev.conol.host@" + computer.id);
+  const caps = machine.endpoints.flatMap((e) => e.capabilities);
+  assert.equal(caps.length, 25);
+  assert(caps.every((c) => c.label && !c.writable));
+  assert.equal(caps.find((c) => c.id === "x.host.agents").value, 4);
+  console.log("Restored host template, labels and 25 read-only capabilities");
   const remote = await connect(first.id, first.key);
   const device = await until(async () =>
     (await devices()).find((d) => d.name === "Study" && d.availability === "available"),

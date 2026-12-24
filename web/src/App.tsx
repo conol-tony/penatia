@@ -8,7 +8,7 @@ import { Climate, RangeTabs, RANGES, type Range } from "./Climate";
 import { Connect } from "./Connect";
 import { ago } from "./format";
 import { useNow, usePoll } from "./hooks";
-import { CAP, capabilities, display, findCapability, label, numeric, presentation, warnings } from "./model";
+import { CAP, capabilities, display, findCapability, hostSummary, label, numeric, presentation, warnings } from "./model";
 import { EndpointPanel } from "./EndpointPanel";
 
 const TOKEN_KEY = "penatia.token";
@@ -210,6 +210,7 @@ function Overview({ devices, now, connected }: { devices: Device[]; now: number;
         {devices.map((device) => {
           const { sensor, battery, ac } = presentation(device);
           const all = capabilities(device);
+          const host = hostSummary.map((id) => all.find((c) => c.id === id)).filter((c): c is Capability => !!c);
           const priority = [
             findCapability(sensor, CAP.temperature),
             findCapability(sensor, CAP.humidity),
@@ -217,7 +218,7 @@ function Overview({ devices, now, connected }: { devices: Device[]; now: number;
             ...all.filter((c) => numeric(c) && !c.writable),
             ...all,
           ];
-          const readings = [...new Set(priority.filter((c): c is Capability => !!c && c.value !== null))].slice(0, 3);
+          const readings = host.length ? host : [...new Set(priority.filter((c): c is Capability => !!c && c.value !== null))].slice(0, 3);
           return (
             <a className="panel tile" key={device.id} href={`#/devices/${device.id}`}>
               <header>
@@ -239,7 +240,7 @@ function Overview({ devices, now, connected }: { devices: Device[]; now: number;
               </header>
               <Alerts device={device} />
               {readings.length ? (
-                <dl>
+                <dl className={host.length ? "host-summary" : undefined}>
                   {readings.map((c, i) => (
                     <div key={i} data-cap={c.id}>
                       <dt>
