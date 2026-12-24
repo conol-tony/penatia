@@ -76,7 +76,7 @@ At start the gateway applies the migrations, seeds the `owner` principal and
 its grant from `deploy/penatia.toml`, restores the device registry from the
 database and starts the plugins. PostgreSQL publishes no host port.
 
-### Pair a WiFi remote
+### Adopt a WiFi remote
 
 Set `PENATIA_DEVICE_BIND` to the gateway's stable LAN IPv4 address.
 New installations can leave `PENATIA_DAIKIN_KEY` blank. Compose publishes
@@ -85,14 +85,18 @@ Run `python3 deploy/discovery.py` on the host alongside Compose to forward
 LAN broadcasts on UDP 14627 to the container through loopback UDP 14628.
 The remote and host must share a broadcast domain.
 
-1. Join WiFi on the remote and press **ESC → ENTER → 5**.
-2. In [Overview](http://127.0.0.1:18080/#/) under **Discovered devices**,
-   match the eight-character ID. Enter a name and the eight groups of four
-   hex digits on the display. Choose **Approve**. Penatia selects the
-   Daikin remote plugin. Leave setup open until the remote reports online.
-3. To revoke access, open the device page and choose **Gateway access →
-   Remove device → Confirm removal**. An offline board clears its pairing
-   the next time it reaches the gateway. Pairing again starts new history.
+Join WiFi on the SF32. In [Overview](http://127.0.0.1:18080/#/) under
+**Discovered devices**, press **Adopt**. The name is editable and Penatia
+selects the Daikin plugin automatically. Use ESC → ENTER → 5 to check the
+**Ready to adopt** ID if needed. The dashboard shows **Adopting** and
+then **Online** when telemetry arrives.
+
+Use a trusted LAN. Any reachable controller can claim an unprovisioned
+remote. Ephemeral key agreement protects the per-device key from passive
+observers. The board ignores other offers once provisioned. To revoke
+access choose **Gateway access → Remove device → Confirm removal**.
+An offline board clears its pairing on reconnect. Adopt again to start
+a new enrollment.
 
 **Existing device 1.** Keep the existing environment key and flash settings
 to preserve its identity and history. For a manual legacy installation,

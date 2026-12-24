@@ -120,7 +120,7 @@ pub struct App {
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/health", get(health))
-        .route("/api/v1/provisioning", get(discovery).post(approve))
+        .route("/api/v1/provisioning", get(discovery).post(adopt))
         .route("/api/v1/provisioning/{id}", axum::routing::delete(remove))
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
@@ -175,15 +175,15 @@ fn poisoned<T>(_: T) -> Reply {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Approval {
+pub struct Adoption {
     pub id: String,
+    #[serde(default)]
     pub name: String,
-    pub code: String,
     pub kind: String,
 }
 pub enum Enrollment {
     List,
-    Approve(Approval),
+    Adopt(Adoption),
     Remove(String),
 }
 pub type ProvisionResult = Result<Json_, &'static str>;
@@ -218,12 +218,12 @@ async fn provision(app: App, headers: HeaderMap, action: Enrollment) -> Result<J
 async fn discovery(State(app): State<App>, headers: HeaderMap) -> Result<Json<Json_>, Reply> {
     provision(app, headers, Enrollment::List).await
 }
-async fn approve(
+async fn adopt(
     State(app): State<App>,
     headers: HeaderMap,
-    Json(body): Json<Approval>,
+    Json(body): Json<Adoption>,
 ) -> Result<Json<Json_>, Reply> {
-    provision(app, headers, Enrollment::Approve(body)).await
+    provision(app, headers, Enrollment::Adopt(body)).await
 }
 async fn remove(
     State(app): State<App>,

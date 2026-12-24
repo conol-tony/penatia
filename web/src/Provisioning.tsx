@@ -7,23 +7,21 @@ interface Actions {
   reload: () => void;
 }
 
-function Approval({ remote, token, reload }: Actions & { remote: Candidate }) {
+function Adoption({ remote, token, reload }: Actions & { remote: Candidate }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const form = event.currentTarget;
     const fields = new FormData(form);
-    const code = String(fields.get("code")).replace(/[\s-]/g, "").toLowerCase();
-    if (!/^[0-9a-f]{32}$/.test(code)) return setError("Enter all eight groups of four hex digits.");
     setBusy(true);
     setError("");
     try {
-      await api.approve(token, remote, String(fields.get("name")).trim(), code);
+      await api.adopt(token, remote, String(fields.get("name")).trim());
       form.reset();
       reload();
     } catch (e) {
-      setError(e instanceof ApiError ? e.message : "Unable to approve this remote.");
+      setError(e instanceof ApiError ? e.message : "Unable to adopt this remote.");
     } finally {
       setBusy(false);
     }
@@ -40,14 +38,10 @@ function Approval({ remote, token, reload }: Actions & { remote: Candidate }) {
       </div>
       <label>
         Device name
-        <input name="name" required maxLength={80} placeholder="Living room" />
-      </label>
-      <label>
-        Setup code
-        <input name="code" type="password" autoComplete="off" required placeholder="8 groups of 4" />
+        <input name="name" maxLength={80} defaultValue={"Daikin remote " + remote.id.slice(0, 8)} />
       </label>
       <button className="button button-primary" disabled={busy}>
-        {busy ? "Checking…" : "Approve"}
+        {busy ? "Adopting…" : "Adopt"}
       </button>
       {error && (
         <p className="alert-text" role="alert">
@@ -83,7 +77,7 @@ function Removal({ pairing, token, reload }: Actions & { pairing: Pairing }) {
       </div>
       {confirm ? (
         <>
-          <p>Revoke access now? The remote returns to setup when reachable. Pair again to restore access.</p>
+          <p>Revoke access now? The remote returns to setup when reachable. Adopt again to restore access.</p>
           <button className="button" disabled={busy} onClick={() => setConfirm(false)}>
             Cancel
           </button>
@@ -133,26 +127,30 @@ export function Provisioning({
       )
     );
   }
-  const waiting = paired.filter((p) => !devices.some((d) => d.plugin === p.instance));
+  const waiting = paired.filter((p) => {
+    if (p.id === "legacy") return false;
+    const device = devices.find((d) => d.plugin === p.instance);
+    return !device || device.availability === "unknown";
+  });
   return (
     <section className="panel provisioning">
       <h2>Discovered devices</h2>
       <p className="quiet">
-        On the remote, press ESC → ENTER → 5. Match the ID and enter the code shown on screen.
+        Adopt only devices you recognize on this network. Check the ID under ESC → ENTER → 5 on the remote.
       </p>
       {state.error ? (
         <p role="alert">Discovery unavailable. Retrying…</p>
       ) : (
-        !discovered.length && (
+        !discovered.length && !waiting.length && (
           <p className="quiet small" role="status">
             Listening for remotes on this network…
           </p>
         )
       )}
       {discovered.map((remote) => (
-        <Approval key={remote.id} remote={remote} {...actions} />
+        <Adoption key={remote.id} remote={remote} {...actions} />
       ))}
-      {waiting.length > 0 && <h2>Awaiting registration</h2>}
+      {waiting.length > 0 && <h2>Adopting…</h2>}
       {waiting.map((pairing) => (
         <Removal key={pairing.id} pairing={pairing} {...actions} />
       ))}

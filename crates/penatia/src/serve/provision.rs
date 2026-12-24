@@ -1,7 +1,8 @@
 //! A single actor orders UDP delivery, owner decisions and credential changes.
 use super::*;
 use hmac::{Hmac, KeyInit, Mac};
-use penatia_app_http::{Approval, Enrollment, Provision, ProvisionResult};
+use p256::{PublicKey, SecretKey, ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint};
+use penatia_app_http::{Adoption, Enrollment, Provision, ProvisionResult};
 use penatia_store::Pairing;
 use serde_json::json;
 use sha2::Sha256;
@@ -12,7 +13,7 @@ use tokio::{
 };
 
 const BASE: &str = "dev.conol.daikin-remote";
-const PROFILE: &str = "daikin-remote sf32 1";
+const PROFILE: &str = "daikin-remote sf32 2";
 const TTL: Duration = Duration::from_secs(150);
 const MAX_CANDIDATES: usize = 64;
 
@@ -32,53 +33,60 @@ fn hex32(value: &str) -> bool {
 }
 
 pub(super) struct Candidate {
-    proof: Vec<u8>,
+    public_key: PublicKey,
     last: Instant,
 }
 
-fn announcement(packet: &str) -> Option<(&str, Vec<u8>)> {
-    let (id, rest) = packet.strip_prefix("PD1 ")?.split_once(' ')?;
-    let signature = rest.strip_prefix(PROFILE)?.strip_prefix(' ')?;
-    if !hex32(id) || signature.len() != 64 {
+fn announcement(packet: &str) -> Option<(&str, PublicKey)> {
+    let (id, rest) = packet.strip_prefix("PD2 ")?.split_once(' ')?;
+    let point = rest.strip_prefix(PROFILE)?.strip_prefix(' ')?;
+    if !hex32(id) || point.len() != 128 {
         return None;
     }
-    Some((id, hex::decode(signature).ok()?))
+    let mut encoded = [4u8; 65];
+    hex::decode_to_slice(point, &mut encoded[1..]).ok()?;
+    Some((id, PublicKey::from_sec1_bytes(&encoded).ok()?))
 }
 
 fn issue(
-    request: Approval,
+    request: Adoption,
     candidate: &Candidate,
     host: &str,
     port: u16,
-    salt: &str,
+    private: SecretKey,
 ) -> Result<Pairing, &'static str> {
     let id = request.id;
     let name = request.name.trim();
     if !hex32(&id)
         || request.kind != "daikin-remote"
-        || name.is_empty()
         || name.len() > 80
         || name.chars().any(char::is_control)
     {
         return Err("Invalid device, plugin or name");
     }
-    if !hex32(&request.code)
-        || mac(request.code.as_bytes(), &format!("PD1 {id} {PROFILE}"))
-            .verify_slice(&candidate.proof)
-            .is_err()
-    {
-        return Err("Code does not match this remote");
-    }
-    let body = format!("PG1 {id} {PROFILE} {host} {port} {salt}");
-    // RFC 5869, one SHA-256 output block.
-    let prk = mac(salt.as_bytes(), &request.code).finalize().into_bytes();
-    let key = mac(&prk, &format!("{body}\x01")).finalize().into_bytes();
-    let signature = tag(&request.code, &body);
+    // First controller wins. Ephemeral ECDH protects against passive listeners.
+    let public = private.public_key().to_encoded_point(false);
+    let point = hex::encode(&public.as_bytes()[1..]);
+    let body = format!("PG2 {id} {PROFILE} {host} {port} {point}");
+    let secret = diffie_hellman(
+        private.to_nonzero_scalar(),
+        candidate.public_key.as_affine(),
+    );
+    let mut extract = mac(id.as_bytes(), "");
+    extract.update(secret.raw_secret_bytes());
+    let prk = extract.finalize().into_bytes();
+    let key = hex::encode(mac(&prk, &format!("{body}\x01")).finalize().into_bytes());
+    let signature = tag(&key, &body);
+    let name = if name.is_empty() {
+        format!("Daikin remote {}", &id[..8])
+    } else {
+        name.to_owned()
+    };
     Ok(Pairing {
         instance: format!("{BASE}@{id}"),
         enrollment: id,
-        name: name.into(),
-        credential: Some(hex::encode(key)),
+        name,
+        credential: Some(key),
         delivery: Some(format!("{body} {signature}")),
         release: None,
     })
@@ -161,7 +169,7 @@ impl Manager {
     }
 
     fn hear(&mut self, packet: &str) -> Option<String> {
-        let (id, proof) = announcement(packet)?;
+        let (id, public_key) = announcement(packet)?;
         if let Some(row) = self.known.get(id) {
             return row.delivery.clone();
         }
@@ -169,7 +177,7 @@ impl Manager {
             self.seen.insert(
                 id.into(),
                 Candidate {
-                    proof,
+                    public_key,
                     last: Instant::now(),
                 },
             );
@@ -209,7 +217,7 @@ impl Manager {
                 let discovered: Vec<_> = self
                     .seen
                     .keys()
-                    .map(|id| json!({"id":id,"kind":"daikin-remote","model":"SF32","firmware":"1"}))
+                    .map(|id| json!({"id":id,"kind":"daikin-remote","model":"SF32","firmware":"2"}))
                     .collect();
                 let paired: Vec<_> = self
                     .known
@@ -219,13 +227,14 @@ impl Manager {
                     .collect();
                 Ok(json!({"discovered":discovered,"paired":paired}))
             }
-            Enrollment::Approve(request) => {
+            Enrollment::Adopt(request) => {
                 let candidate = self
                     .seen
                     .get(&request.id)
                     .ok_or("Discovery expired. Check the remote")?;
-                let salt = hex::encode(rand::random::<[u8; 16]>());
-                let row = issue(request, candidate, &self.host, self.port, &salt)?;
+                let private = SecretKey::from_slice(&rand::random::<[u8; 32]>())
+                    .map_err(|_| "Could not generate adoption key")?;
+                let row = issue(request, candidate, &self.host, self.port, private)?;
                 self.store
                     .approve(&row)
                     .await
@@ -280,41 +289,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sf32_enrollment_vector_and_wrong_code() {
+    fn adoption_vector_matches_sf32() {
         let id = "1".repeat(32);
-        let signature = "5c693e84cf8f100e145ca0411c8ca3eaf9294875739cabac560d21790b917119";
-        let packet = format!("PD1 {id} {PROFILE} {signature}");
+        let point = "550f471003f3df97c3df506ac797f6721fb1a1fb7b8f6f83d224498a65c88e24136093d7012e509a73715cbd0b00a3cc0ff4b5c01b3ffa196ab1fb327036b8e6";
+        let packet = format!("PD2 {id} {PROFILE} {point}");
         assert!(announcement(&packet.replace("sf32", "other")).is_none());
         assert!(announcement(&(packet.clone() + " extra")).is_none());
-        let (_, proof) = announcement(&packet).unwrap();
-        let c = Candidate {
-            proof,
+        assert!(announcement(&packet.replace("PD2", "PD1")).is_none());
+        assert!(announcement(&packet.replace(point, &"0".repeat(128))).is_none());
+        let (_, public_key) = announcement(&packet).unwrap();
+        let candidate = Candidate {
+            public_key,
             last: Instant::now(),
         };
-        let pair = |code: &str| {
-            issue(
-                Approval {
-                    id: id.clone(),
-                    name: "Study".into(),
-                    kind: "daikin-remote".into(),
-                    code: code.repeat(32),
-                },
-                &c,
-                "192.0.2.1",
-                14626,
-                &"3".repeat(32),
-            )
+        let request = Adoption {
+            id,
+            name: String::new(),
+            kind: "daikin-remote".into(),
         };
-        assert!(pair("4").is_err());
-        let p = pair("2").unwrap();
+        let private = SecretKey::from_slice(&[3; 32]).unwrap();
+        let p = issue(request, &candidate, "192.0.2.1", 14626, private).unwrap();
+        assert_eq!(p.name, "Daikin remote 11111111");
         assert!(
             p.delivery
                 .unwrap()
-                .ends_with(" d483756e8312946d4570bd584dfa01ac02c789751bee999598de774e9baffbed")
+                .ends_with(" 9b5170b9390fc74920643911eef7227ddf430b4aec1a0f4107df95d8e61d000d")
         );
         assert_eq!(
             p.credential.unwrap(),
-            "12fad0308a0b24ede6064f5bbe4c73a22b803f074cd02bd6a8c5e86f2037f9ff"
+            "267bf07a010432a84ab60b1567e7b3f4bff7701b2ceb342638ae4d6c9db5c9bb"
         );
     }
 }

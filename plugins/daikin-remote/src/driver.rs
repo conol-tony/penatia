@@ -87,8 +87,14 @@ impl Settings {
             with_sensor: sf32,
             verify_sends: sf32,
             poll_ms: poll_seconds * 1000,
-            // `ac send` checks the battery and clocks out ~0.5 s of infrared.
-            reply_timeout_ms: 3000,
+            // The SF32 can take a whole 3 s ESP-AT fallback poll to see a
+            // command, then ~0.5 s of IR and a modem round trip to reply.
+            // Never retry a set when its acknowledgement is late.
+            reply_timeout_ms: if port == "session://device" {
+                7000
+            } else {
+                3000
+            },
         })
     }
 }
@@ -576,6 +582,7 @@ mod tests {
     #[test]
     fn device_session_pushes_without_polling_and_correlates_ir_results() {
         let mut d = Driver::new(settings(&[("port", "session://device")]).unwrap());
+        assert_eq!(d.settings().reply_timeout_ms, 7000);
         let command = set(9, COOLING_SETPOINT, Val::Num(25.5));
         assert!(d.start(0).is_empty());
         assert!(writes(&d.on_timer(POLL_TIMER, 2)).is_empty());

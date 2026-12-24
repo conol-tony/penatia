@@ -140,11 +140,11 @@ export const api = {
   provisioning: (token: string, signal: AbortSignal) =>
     request<{ discovered: Candidate[]; paired: Pairing[] }>(token, "/api/v1/provisioning", { signal }),
 
-  approve: (token: string, { id, kind }: Candidate, name: string, code: string) =>
+  adopt: (token: string, { id, kind }: Candidate, name: string) =>
     request<{ id: string }>(token, "/api/v1/provisioning", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ id, kind, name, code }),
+      body: JSON.stringify({ id, kind, name }),
     }),
 
   remove: (token: string, id: string) =>

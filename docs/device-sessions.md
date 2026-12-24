@@ -24,11 +24,11 @@ subsequent lines are lowercase hex HMAC-SHA256, space and payload. The MAC
 covers `P1`, direction (`D` or `G`), both hex nonces in wire order, an implicit
 eight-digit lowercase hex counter per direction starting at zero, and the
 payload excluding LF. The key is the 64 ASCII hex characters as provisioned.
-The paired device proves possession with `hello <id>` (legacy uses `hello`).
+The adopted device proves possession with `hello <id>` (legacy uses `hello`).
 The gateway responds with `ready`. A signed `leave` ends the pairing.
 The one exception to normal record framing is a revoked enrollment's
 `removed <token>` response in place of ready. The remote verifies the
-[release token](device-provisioning.md#registry-sessions-and-removal)
+[release token](device-provisioning.md#removal-and-migration)
 before clearing its gateway file. Reject
 bad tags and disconnect on timeout. This authenticates both directions and
 detects replay. Contents remain visible. Deploy on a trusted LAN or VPN.
@@ -38,4 +38,7 @@ acknowledges receipt with `.` so the remote can detect a silent link. Only an
 explicit command sends `set ID ac ...[;ac ...]`. The board applies the edits,
 transmits once, then returns `done ID PREVIOUS_SEND_COUNT JSON` or `fail ID`.
 Unsolicited snapshots never complete commands. Drop pending work on loss
-and never replay it on reconnect.
+and never replay it on reconnect. The session driver waits up to seven
+seconds for the result to allow for the ESP-AT receive poll and IR send.
+A timeout can mean the reply was lost after transmission. Check the send
+counter before considering a new command.

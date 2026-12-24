@@ -1,124 +1,123 @@
-# Device provisioning, version 1
+# Device adoption, version 2
 
-## Lifecycle
+## Owner flow
 
-1. **Setup.** A board without a valid `/gateway.cfg` joins WiFi using the
-   keypad and the C6's NVS. The SF32 TRNG generates an enrollment ID and
-   an independent one-time setup secret (16 bytes each). Both live in RAM.
-   Open ESC → ENTER → 5 to read the grouped code and match the ID.
-2. **Discovered.** The board broadcasts an announcement. The gateway caches
-   at most 64 candidates for 150 seconds. Only a user with a live global
-   admin grant can list candidates, approve or remove. An announcement
-   alone creates no account, registry entry, plugin or network permission.
-3. **Paired.** The owner matches the ID, names the remote and enters the
-   code on Overview. Penatia verifies the device proof before accepting the
-   enrollment. PostgreSQL stores the unique enrollment, name, plugin instance,
-   session key and signed delivery packet. The next matching announcement
-   gets that packet, so losing a UDP reply or restarting Penatia is harmless.
-   The board authenticates the gateway before saving its configuration.
-4. **Active.** The board closes discovery and dials the gateway over TCP.
-   The first authenticated session and report bring the device online.
-   An approved remote awaiting delivery can be removed like an offline one.
-5. **Revoked.** Removal retires the instance, invalidates its key and sends
-   a signed leave. The board clears only pairing and returns to setup with
-   fresh randomness. Local reset also works without a reachable gateway.
-   Remove the old entry on Penatia too if resetting locally. A new pairing
-   gets a new ID and series. A reboot during setup changes the code and ID.
+1. Join WiFi on the remote. The SF32 shows **Ready to adopt** and the
+   first eight ID characters under ESC → ENTER → 5. Opening that screen
+   is optional. USB `wifi status` shows the same ID.
+2. In **Overview → Discovered devices**, identify the SF32. Keep the
+   suggested name or edit it. Press **Adopt**. No PIN or USB is needed.
+3. **Adopting** covers registration and the wait for the first connection.
+   Keep the board on WiFi. The normal device tile shows **Online** once
+   the first report arrives. Open it for controls, history and activity.
+4. To revoke access, open **Gateway access → Remove device → Confirm
+   removal** on the device page. WiFi and AC settings survive removal.
+   The board returns to discovery with a fresh ID and can be adopted again.
 
-## Discovery and delivery
+## Trust boundary
 
-Use one ASCII datagram per message, no newline. The ESP32-C6 on ESP-AT 4.1
-opens a UDP link with `AT+CIPSTART`, broadcasts to 255.255.255.255 UDP
-14627 and receives unicast replies on that link. [ESP-AT TCP/IP commands](https://docs.espressif.com/projects/esp-at/en/release-v4.1.0.0/esp32c6/AT_Command_Set/TCP-IP_AT_Commands.html)
-also describe AT+MDNS, an optional service advertiser. UDP avoids requiring
-an mDNS browser, an inbound TCP service on the remote or a custom AT build.
-The board sends every 5 seconds on the pairing screen, 30 on USB and 60
-on battery otherwise. Keep DTIM sleep, the 15-second normal idle timeout,
-wake-only first press and the setup screen exception. No discovery after pairing.
+Use an isolated, trusted LAN during adoption. An unprovisioned remote
+accepts the first valid offer from any controller that can reach it.
+There is no physical confirmation or manufacturer identity check.
+An active peer can claim an unowned remote, impersonate a candidate,
+substitute keys, relay messages or block discovery. Check the ID before
+adopting. The ID helps distinguish boards and is public. Only a user with
+a current global admin grant can authorize adoption or removal in Penatia.
+Keep the owner dashboard on loopback or behind HTTPS.
 
-Use the same broadcast domain without client isolation. A native gateway
-binds UDP 14627. Docker Desktop's VM need not receive LAN broadcast.
-Run `python3 deploy/discovery.py` on the gateway host alongside Compose.
-It forwards datagrams to loopback UDP 14628 (container 14627) and returns
-replies to the originating station. It has no secrets. Allow LAN UDP 14627
-and TCP 14626. The advertised gateway host is PENATIA_DEVICE_BIND, never
-the relay source or the dashboard URL.
+Ephemeral P-256 ECDH keeps passive observers from deriving the per-device
+credential. The offer MAC proves knowledge of the negotiated key, without
+authenticating who the controller is. After saving a valid configuration
+the device closes discovery and ignores adoption traffic. The existing
+[P1 session](device-sessions.md) authenticates both ends and each message.
+Traffic remains visible. Protect device flash, the database and backups.
+Physical extraction, compromised controllers and denial of service are
+outside this trust model.
 
-## Trust and wire format
+## Discovery and provisioning
 
-All hex is lowercase. Fields use single ASCII spaces. Let C be the 32 ASCII
-hex digits of the setup secret. Strip grouping separators in the dashboard.
-H is HMAC-SHA256 with the raw digest encoded as 64 hex digits on the wire.
+Without a valid `/gateway.cfg`, the SF32 generates a random 128-bit
+enrollment ID and a fresh P-256 key pair using its hardware RNG and
+TinyCrypt. These live in RAM until adoption or reboot. WiFi credentials
+stay in C6 NVS. The C6 uses [ESP-AT UDP](https://docs.espressif.com/projects/esp-at/en/release-v4.1.0.0/esp32c6/AT_Command_Set/TCP-IP_AT_Commands.html)
+on link 0 to broadcast to 255.255.255.255 UDP 14627. The board sends
+every 5 seconds on USB or in Penatia settings, every 60 seconds otherwise
+on battery. Normal 15-second blanking, wake-only first press, DTIM sleep
+and the WiFi setup exception still apply.
 
-    A = PD1 <id> daikin-remote sf32 1
-    announcement = A <H(C,A)>
-    B = PG1 <id> daikin-remote sf32 1 <host> <port> <salt>
-    approval = B <H(C,B)>
+A native gateway binds UDP 14627. With Docker Desktop, run
+`python3 deploy/discovery.py` on the Mac host. It forwards discovery to
+loopback UDP 14628 (container 14627) and sends unicast replies to the
+originating station. It holds no credentials. Allow UDP 14627 and TCP
+14626 on the LAN. Use the same broadcast domain without client isolation.
+Set PENATIA_DEVICE_BIND to the stable gateway LAN IPv4 address.
 
-ID and gateway-generated salt are 32 hex digits each. The three fields
-after ID are kind, model and firmware version. The host is a LAN IPv4
-address or DNS name and the port is decimal. Both sides derive the credential
-from the exact signed B using [HKDF-SHA256](https://datatracker.ietf.org/doc/html/rfc5869).
-Extract with ASCII salt and C as input key material. Expand with B as info
-and length 32 (one HMAC block over B followed by byte 01, keyed with the
-binary extract result). Store the output as 64 lowercase hex digits.
-Neither C nor the session key is transmitted between device and gateway.
-The SF32 saves host, port, key and ID on flash. No setup secret in logs,
-USB status, PostgreSQL, discovery listings or browser storage.
+Each message is one ASCII datagram with single spaces and no newline.
 
-The screen is the trusted out-of-band channel. Keep the dashboard on
-loopback or use HTTPS. A rogue LAN peer can announce junk, relay, jam,
-delay or suppress packets. Without the code it cannot authorize a destination
-or prove possession of the approved device credential. A recorded MAC allows
-offline guesses, hence 128 random bits and no short PIN. This design trusts
-the person reading the display, the gateway, database and firmware. It offers
-no manufacturer attestation, forward secrecy or protection from screen
-observation, flash extraction, database compromise or a compromised owner.
-Protect backups. [P1](device-sessions.md) authenticates traffic in cleartext.
+    PD2 <id> daikin-remote sf32 2 <device-public>
+    B = PG2 <id> daikin-remote sf32 2 <host> <port> <controller-public>
+    offer = B <tag>
 
-## Owner API
+Hex is lowercase. The ID is 32 digits. Public keys are 128 digits, the
+64 bytes of uncompressed P-256 X and Y in big-endian order without the
+04 prefix. Both sides validate the peer point. The host is a LAN IP or
+DNS name (up to 64 characters), the port is decimal. Each adoption uses
+a new controller private key. Both sides derive 32 bytes with
+[HKDF-SHA256](https://datatracker.ietf.org/doc/html/rfc5869) from the raw
+ECDH shared secret, using the ASCII ID as salt and exact ASCII B as info.
+The P1 credential K is the 64 ASCII hex digits of that output. The tag is
+hex HMAC-SHA256(K, B). The board checks the current ID, profile, host,
+port, point and tag before writing host, port, K and ID to `/gateway.cfg`.
+The name is controller metadata. The board connects over TCP with
+`hello <id>`. No private or session key crosses the network.
 
-Use the dashboard token as a bearer token. `GET /api/v1/provisioning`
-lists `discovered` candidates (id, kind, model and firmware) and `paired`
-enrollments (id, instance and name). Match the first eight ID characters
-with the display. `POST /api/v1/provisioning` accepts JSON with the full
-`id`, `kind`, `name` and ungrouped lowercase `code`. Success means approval
-is stored. The remote needs another announcement to collect it. A 409
-can indicate an expired announcement or incorrect code. Verify the ID
-again before retrying. `DELETE /api/v1/provisioning/{id}` revokes an
-enrollment. The ID here is the enrollment string or `legacy`, distinct
-from the integer registry ID in dashboard links. If approval is revoked
-before delivery, reboot the still-unpaired remote to generate a new ID.
+## Registry and API
 
-## Registry, sessions and removal
+An announcement only enters a bounded cache (64 candidates, 150 seconds).
+The dashboard polls `GET /api/v1/provisioning` for discovered and paired
+entries. `POST /api/v1/provisioning` accepts the full `id`, `kind` and
+optional `name`. Penatia matches the announced kind, model and version
+against its installed Daikin template. It stores the name, unique plugin
+instance, enrollment, credential and delivery packet in PostgreSQL.
+The next announcement receives that packet. Retries survive packet loss
+and gateway restart. If the board reboots before delivery, remove the
+pending entry and adopt the new ID.
 
-Only the installed Daikin template matches daikin-remote / sf32. Each
-approval creates an isolated instance of that verified Wasm package.
-The plugin declares its usual remote and endpoints through the core,
-using the chosen display name. The dashboard renders normal capability
-controls, activity and history. Future kinds need an explicit model mapping,
-installed package and settings. Never load a path supplied by a device.
+The host starts an isolated instance of the verified Wasm package.
+The plugin declares its remote and endpoints through the core with the
+chosen name. The listener routes P1 by authenticated enrollment. Future
+models need an explicit profile mapping, installed package and settings.
+A device cannot supply a plugin path.
 
-The shared listener routes P1 by the signed first payload `hello <id>`.
-The legacy payload `hello` selects the original instance. No routing hint
-alone can attach a guest. On removal stop accepting reports and commands,
-send a P1-authenticated `leave` on the active stream and stop the runner.
-Keep a tombstone with a one-way release token H(session key, "remove " + id)
-in place of the key. On reconnect the gateway may answer the hello with
-`removed <token>` instead of ready. The board verifies the token before
-reset. Replay affects only the already retired credential. Keep removed
-registry rows and series for historical integrity. Never recycle an ID.
+## Removal and migration
 
-## Migration and recovery
+`DELETE /api/v1/provisioning/{id}` takes an enrollment ID, distinct from
+the numeric registry ID. It retires the instance, drops the credential
+and delivery packet and sends signed `leave` to an active peer. An offline
+device receives `removed <token>` instead of ready on reconnect. The
+stored release token is HMAC-SHA256(K, "remove " + id) in hex. The board
+verifies it before clearing the file. Old identities stay revoked across
+restarts. Registry rows and series remain for history. A normal new
+adoption gets a new identity and series. A local reset via the Penatia
+screen (ENTER twice) or USB `wifi unpair confirm` works offline. Remove
+the old entry in the dashboard as well after resetting locally.
 
-Leave device 1's `PENATIA_DAIKIN_KEY`, plugin instance, device key
-`remote` and original flash file in place. The optional legacy slot uses
-ID `legacy` and the same P1 handshake and series. Removing that slot
-persists a tombstone that overrides the environment on restart. Upgrade
-firmware before removal to handle leave. Older firmware requires local
-re-provisioning. New installs can leave the legacy key empty.
+Existing saved P1 configurations remain compatible. Keep device 1's
+original plugin, flash file and PENATIA_DAIKIN_KEY for legacy operation.
+Its signed hello has no ID. The legacy enrollment is called `legacy`.
+Revoking it permanently overrides the environment key on restart.
+Upgrade the firmware before revoking so the device understands leave.
+New installations can leave this variable blank. Unprovisioned boards
+running the former discovery protocol need the PD2 firmware.
 
-For a reversible hardware check, retain the original host, port and
-environment key securely. Locally reset the board's pairing, leave the
-legacy slot intact, pair and remove the temporary enrollment, then restore
-the original with the USB provisioning script. No WiFi reset is necessary.
+### Retaining history when migrating the same physical board
+
+Ordinary adoption deliberately starts fresh series. For a one-time migration,
+verify the new enrollment on that board before retiring the legacy binding.
+Back up PostgreSQL and confirm that both sets of endpoints and capabilities
+match. With the gateway stopped, an administrator can transfer the new
+plugin binding to the original numeric device and archive the temporary
+registration in a single transaction. Preserve the original capability IDs,
+samples and audit records. Leave the legacy revocation in place. Verify the
+original ID reports fresh telemetry after restarting. Never transfer a
+binding based solely on the advertised name or short ID.

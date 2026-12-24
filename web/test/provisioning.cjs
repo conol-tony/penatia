@@ -2,7 +2,7 @@
 // built web/dist, cargo build -p penatia and cargo xtask plugins. No LAN access.
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
-const { randomBytes, createHmac } = require("node:crypto");
+const { randomBytes, createHmac, createECDH, hkdfSync } = require("node:crypto");
 const { spawn } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
@@ -151,10 +151,9 @@ async function connect(id, key, revoked = false) {
 }
 
 async function enroll(page, name) {
-  const id = random(),
-    code = random();
-  const body = "PD1 " + id + " daikin-remote sf32 1";
-  const packet = body + " " + mac(code, body);
+  const id = random();
+  const dh = createECDH("prime256v1");
+  const packet = "PD2 " + id + " daikin-remote sf32 2 " + dh.generateKeys("hex").slice(2);
   const announce = () => udp.send(packet, 14638, host);
   announce();
   await until(async () => (await api("provisioning")).discovered.some((d) => d.id === id));
@@ -175,29 +174,23 @@ async function enroll(page, name) {
     assert.deepEqual(overflow, []);
   }
   await form.getByLabel("Device name").fill(name);
-  const submit = async (value) => {
-    await form.getByLabel("Setup code").fill(value);
-    const response = page.waitForResponse(
-      (r) => r.url() === base + "provisioning" && r.request().method() === "POST",
-    );
-    await form.getByRole("button", { name: "Approve" }).click();
-    return (await response).status();
-  };
-  assert.equal(await submit("0".repeat(32)), 409);
-  await form.getByText(/does not match/i).waitFor();
-  assert.equal(await submit(code.toUpperCase().match(/..../g).join(" ")), 200);
+  const response = page.waitForResponse(
+    (r) => r.url() === base + "provisioning" && r.request().method() === "POST",
+  );
+  await form.getByRole("button", { name: "Adopt", exact: true }).click();
+  assert.equal((await response).status(), 200);
+  await page.getByText("Adopting…", {exact:true}).first().waitFor();
   const listing = JSON.stringify(await api("provisioning"));
-  assert(!listing.includes(code));
   const reply = once(udp, "message", { signal: AbortSignal.timeout(3000) });
   announce();
   const data = (await reply)[0].toString();
   const payload = data.slice(0, -65);
-  assert.equal(data.slice(-65), " " + mac(code, payload));
-  assert.equal(payload.slice(0, -33), "PG1 " + id + " daikin-remote sf32 1 127.0.0.1 14636");
-  const salt = payload.slice(-32);
-  const key = mac(Buffer.from(mac(salt, code), "hex"), payload + "\x01");
+  assert.equal(payload.slice(0, -129), "PG2 " + id + " daikin-remote sf32 2 127.0.0.1 14636");
+  const shared = dh.computeSecret(Buffer.from("04" + payload.slice(-128), "hex"));
+  const key = Buffer.from(hkdfSync("sha256", shared, id, payload, 32)).toString("hex");
+  assert.equal(data.slice(-65), " " + mac(key, payload));
   assert(!listing.includes(key));
-  console.log("Discovery, wrong code rejection, dashboard approval and verified delivery:", name);
+  console.log("Discovery, one-click adoption and verified delivery:", name);
   return { id, key };
 }
 
@@ -243,6 +236,8 @@ async function test() {
   });
   const command = await remote.read();
   assert.match(command, /^set \d+ ac temp 25\.5$/);
+  // A missed UART notification can defer processing until the SF32 safety poll.
+  await sleep(3500);
   remote.send(
     "done " + command.split(" ")[1] + " 12 " + JSON.stringify({ ...remote.report, temp: 25.5, sends: 13 }),
   );
@@ -279,7 +274,7 @@ async function test() {
   await connect(next.id, next.key);
   console.log("Legacy revocation survives the environment key, new remote unaffected");
   assert.deepEqual(errors, []);
-  console.log("Re-paired with fresh identity and session key. Chrome captures in", dir);
+  console.log("Re-adopted with fresh identity and session key. Chrome captures in", dir);
 }
 
 test()
