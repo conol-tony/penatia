@@ -262,7 +262,8 @@ async function test() {
   const machine = await until(async () => (await devices()).find((d) => d.name === "Build server" && d.availability === "available"));
   assert.equal(machine.plugin, "dev.conol.host@" + computer.id);
   const caps = machine.endpoints.flatMap((e) => e.capabilities);
-  assert.equal(caps.length, 28);
+  assert.equal(caps.length, 55);
+  assert(caps.filter((c) => c.id.startsWith("x.conol.")).every((c) => c.nullable && c.value === null));
   assert(caps.every((c) => c.label && !c.writable));
   assert.equal(caps.find((c) => c.id === "x.host.agents").value, 4);
   const processor = machine.endpoints.find((e) => e.number === 1);
@@ -270,7 +271,7 @@ async function test() {
   assert.deepEqual([count.label, count.type, count.unit, count.value], ["Logical CPUs", "int", null, 8]);
   assert.equal(caps.find((c) => c.id === "x.host.cpu-model").value, metrics.cpu_model);
   assert.equal(caps.find((c) => c.id === "x.host.os-version").value, metrics.os_version);
-  console.log("Restored host template, labels and 28 read-only capabilities including logical CPUs");
+  console.log("Restored host template, labels and 55 read-only capabilities including logical CPUs");
   const remote = await connect(first.id, first.key);
   const device = await until(async () =>
     (await devices()).find((d) => d.name === "Study" && d.availability === "available"),

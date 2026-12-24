@@ -451,4 +451,45 @@ mod tests {
             PortInput::Closed
         );
     }
+
+    /// A computer sends its host record, waits for the acknowledgement, then
+    /// sends its Conol record. Removal can meet either one.
+    #[test]
+    fn removal_answers_either_exchange_with_a_signed_leave() {
+        let key = "a".repeat(64);
+        let nonce = "b".repeat(32);
+        for acknowledged in [0, 1] {
+            let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut listener = hub.register("legacy", key.clone()).unwrap();
+            let _port = listener.open(ENDPOINT, 0, Box::new(|_| {})).unwrap();
+            let stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut device = BufReader::new(stream);
+            let nonces = read(&mut device) + &nonce;
+            let line = |dir, seq, text: &str| {
+                let tag = mac(&key, &nonces, dir, seq, text.as_bytes())
+                    .finalize()
+                    .into_bytes();
+                format!("{} {text}", hex::encode(tag))
+            };
+            writeln!(device.get_mut(), "{nonce}\n{}", line('D', 0, "hello")).unwrap();
+            assert_eq!(read(&mut device), line('G', 0, "ready"));
+            let records = ["{}", r#"{"conol":{"v":1,"e":[null,null,null]}}"#];
+            for (seq, record) in (1..).zip(&records[..acknowledged]) {
+                writeln!(device.get_mut(), "{}", line('D', seq, record)).unwrap();
+                assert_eq!(read(&mut device), line('G', seq, "."));
+            }
+            hub.revoke("legacy", String::new());
+            let seq = acknowledged as u32 + 1;
+            writeln!(
+                device.get_mut(),
+                "{}",
+                line('D', seq, records[acknowledged])
+            )
+            .unwrap();
+            assert_eq!(read(&mut device), line('G', seq, "leave"));
+        }
+    }
 }
