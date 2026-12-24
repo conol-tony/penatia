@@ -1353,6 +1353,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "penatia-plugin-host-monitor"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "wit-bindgen 0.64.1",
+]
+
+[[package]]
 name = "penatia-plugin-test-fixture"
 version = "0.1.0"
 dependencies = [

@@ -29,7 +29,11 @@ pub const TEST_FIXTURE: Plugin = Plugin {
     dir: "test-fixture",
     package: "penatia-plugin-test-fixture",
 };
-pub const PLUGINS: [&Plugin; 2] = [&DAIKIN_REMOTE, &TEST_FIXTURE];
+pub const HOST: Plugin = Plugin {
+    dir: "host",
+    package: "penatia-plugin-host-monitor",
+};
+pub const PLUGINS: [&Plugin; 3] = [&DAIKIN_REMOTE, &HOST, &TEST_FIXTURE];
 
 /// A built and packaged plugin: `target/plugins/<dir>/`.
 pub struct Packaged {

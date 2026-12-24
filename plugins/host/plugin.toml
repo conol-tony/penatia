@@ -1,0 +1,41 @@
+[plugin]
+id = "dev.conol.host"
+version = "0.1.0"
+wasm = "host.wasm"
+
+[permissions]
+serial = ["session://device"]
+
+[provides]
+extensions = ["x.host.*"]
+
+[limits]
+memory_mb = 16
+deadline_ms = 200
+
+[capabilities]
+"x.host.cpu-percent" = { label = "CPU" }
+"x.host.load-1" = { label = "Load · 1 min" }
+"x.host.load-5" = { label = "Load · 5 min" }
+"x.host.load-15" = { label = "Load · 15 min" }
+"x.host.memory-percent" = { label = "Memory" }
+"x.host.memory-used" = { label = "Memory used" }
+"x.host.memory-total" = { label = "Memory total" }
+"x.host.swap-used" = { label = "Swap used" }
+"x.host.swap-total" = { label = "Swap total" }
+"x.host.disk-free" = { label = "Disk free" }
+"x.host.disk-used" = { label = "Disk used" }
+"x.host.disk-total" = { label = "Disk total" }
+"x.host.network-rx" = { label = "Network receive" }
+"x.host.network-tx" = { label = "Network send" }
+"x.host.disk-read" = { label = "Disk read" }
+"x.host.disk-write" = { label = "Disk write" }
+"x.host.agents" = { label = "Agents" }
+"x.host.agents-claude" = { label = "Claude" }
+"x.host.agents-codex" = { label = "Codex" }
+"x.host.agents-cursor-agent" = { label = "Cursor Agent" }
+"x.host.agents-grok" = { label = "Grok" }
+"x.host.agents-opencode" = { label = "OpenCode" }
+"x.host.agents-agy" = { label = "Antigravity" }
+"x.host.agents-gemini" = { label = "Gemini" }
+"x.host.agents-aider" = { label = "Aider" }

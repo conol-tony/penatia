@@ -23,7 +23,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && cargo xtask plugins \
     && mkdir -p /out/plugins \
     && cp target/release/penatia /out/penatia \
-    && cp -r target/plugins/daikin-remote /out/plugins/
+    && cp -r target/plugins/daikin-remote target/plugins/host /out/plugins/
 
 FROM debian:trixie-slim
 RUN useradd --system --home-dir /var/lib/penatia --create-home penatia

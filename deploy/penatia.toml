@@ -27,3 +27,14 @@ host_env = "PENATIA_DEVICE_BIND"
 [plugin.settings]
 port = "session://device"
 board = "sf32"
+
+# One instance per adopted computer, sharing the listener above.
+[[plugin]]
+manifest = "/usr/share/penatia/plugins/host/plugin.toml"
+allow_unsigned = true
+auto_adopt = true
+enrollment_only = true
+serial = ["session://device"]
+
+[plugin.settings]
+port = "session://device"

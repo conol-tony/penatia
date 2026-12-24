@@ -51,7 +51,7 @@ jobs:
       - name: clippy (plugins, as Wasm guests)
         run: >
           cargo clippy --locked --target wasm32-unknown-unknown
-          -p penatia-plugin-daikin-remote -p penatia-plugin-test-fixture
+          -p penatia-plugin-daikin-remote -p penatia-plugin-host-monitor -p penatia-plugin-test-fixture
           -- -D warnings
       - name: test
         run: cargo test --workspace --locked

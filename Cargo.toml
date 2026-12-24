@@ -8,6 +8,7 @@ members = [
     "crates/penatia",
     "crates/penatia-wire",
     "plugins/daikin-remote",
+    "plugins/host",
     "plugins/test-fixture",
     "xtask",
 ]
@@ -76,4 +77,6 @@ strip = "debuginfo"
 [profile.release.package.penatia-plugin-daikin-remote]
 opt-level = "s"
 [profile.release.package.penatia-plugin-test-fixture]
+opt-level = "s"
+[profile.release.package.penatia-plugin-host-monitor]
 opt-level = "s"

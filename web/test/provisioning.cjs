@@ -24,7 +24,7 @@ fs.writeFileSync(
   config,
   fs
     .readFileSync("deploy/penatia.toml", "utf8")
-    .replace("/usr/share/penatia/plugins", process.cwd() + "/target/plugins")
+    .replaceAll("/usr/share/penatia/plugins", process.cwd() + "/target/plugins")
     .replace("0.0.0.0:14626", "127.0.0.1:14636")
     .replace("0.0.0.0:14627", "127.0.0.1:14637"),
 );
