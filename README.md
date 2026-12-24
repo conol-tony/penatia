@@ -93,7 +93,9 @@ discovery and uses outbound TCP only. Look for **Remote TCP** and click
 **Adopt** after checking the ID. Use a trusted VPN or encrypted tunnel.
 Claims and telemetry are visible on the wire.
 
-The tile shows CPU, memory, free disk space and coding agent processes.
+The tile shows CPU, memory, free disk space and top-level coding CLI processes.
+The count includes idle CLIs and Conol agent backends. It excludes nested
+workers and known helpers. See [counting rules](docs/host-monitoring.md#what-agent-clis-counts).
 Open it for six-second readings and history including load averages, swap,
 root volume capacity, network and disk rates, and counts by agent kind.
 For startup at login, see [macOS LaunchAgent and Linux systemd user

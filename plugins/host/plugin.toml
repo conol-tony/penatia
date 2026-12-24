@@ -30,7 +30,7 @@ deadline_ms = 200
 "x.host.network-tx" = { label = "Network send" }
 "x.host.disk-read" = { label = "Disk read" }
 "x.host.disk-write" = { label = "Disk write" }
-"x.host.agents" = { label = "Agents" }
+"x.host.agents" = { label = "Agent CLIs" }
 "x.host.agents-claude" = { label = "Claude" }
 "x.host.agents-codex" = { label = "Codex" }
 "x.host.agents-cursor-agent" = { label = "Cursor Agent" }

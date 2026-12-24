@@ -134,7 +134,14 @@ export function EndpointPanel(props: Props) {
   return (
     <section className="panel endpoint">
       <header className="panel-head">
-        <h2>{endpoint.label || `Endpoint ${endpoint.number}`}</h2>
+        <div>
+          <h2>{endpoint.label || `Endpoint ${endpoint.number}`}</h2>
+          {endpoint.capabilities.some((c) => c.id === "x.host.agents") && (
+            <p className="quiet">
+              Top-level coding CLIs, including idle processes and Conol backends. Child workers and known helpers are excluded.
+            </p>
+          )}
+        </div>
         <span className="quiet small">{endpoint.label && `Endpoint ${endpoint.number}`}</span>
       </header>
       <div className="metrics">

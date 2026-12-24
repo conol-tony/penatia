@@ -60,7 +60,7 @@ const computer = {
     ["Memory and swap", ["memory-percent", "Memory", 54.3, "%"], ["memory-used", "Memory used", 18e9, "B"]],
     ["Network and disk I/O", ["network-rx", "Network receive", 1360000, "B/s"], ["disk-write", "Disk write", 25000, "B/s"]],
     ["Root volume · /", ["disk-free", "Disk free", 842e9, "B"]],
-    ["Coding agent processes", ["agents", "Agents", 5], ["agents-codex", "Codex", 3]],
+    ["Coding agent processes", ["agents", "Agent CLIs", 5], ["agents-codex", "Codex", 3]],
   ].map(([label, ...metrics], index) => ({
     number: index + 1, label, device_type: null,
     capabilities: metrics.map(([name, label, value, unit]) => ({
@@ -181,6 +181,8 @@ async function run(browser) {
   assert.equal(await page.locator(".trend").count(), 9);
   assert.equal(await page.locator(".generic-controls").count(), 0);
   assert.match(await page.locator("main").innerText(), /1.36\sMB\/s/);
+  assert.match(await page.locator("main").innerText(), /Top-level coding CLIs/);
+  assert.match(await page.locator("main").innerText(), /Agent CLIs\s+5/);
   assert.match(await page.locator("main").innerText(), /Codex\s+3/);
   await page.locator(".trend svg").first().hover();
   await page.getByText(/Avg /).first().waitFor();

@@ -196,7 +196,7 @@ a { color: var(--accent); }
   gap: 10px;
   margin: 22px 0;
 }
-.tile .host-summary { grid-template-columns: 1fr 1fr 1.4fr .75fr; }
+.tile .host-summary { grid-template-columns: 1fr 1fr 1.4fr 1fr; }
 .tile [data-cap="x.host.cpu-percent"] dd { color: var(--temperature); }
 .tile [data-cap="x.host.memory-percent"] dd { color: var(--humidity); }
 @media (max-width: 480px) {

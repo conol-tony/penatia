@@ -126,7 +126,7 @@ min/max ranges. Hover over a trend for the time and average.
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
-| 5 Coding agent processes | `agents`, `agents-<kind>` | Total and one count for each kind below |
+| 5 Coding agent processes | `agents`, `agents-<kind>` | Top-level coding CLI processes, total and by kind |
 
 The first version tracks only / and aggregate CPU. On APFS, free space
 is shared across volumes. Used includes reserved space and space taken
@@ -137,12 +137,31 @@ devices on Linux (/proc/diskstats with /sys/block device links). Unavailable
 disk counters produce null readings. Counter resets and new devices
 contribute zero for the first interval.
 
-Counts cover live processes visible to the user, including idle CLIs and
-servers. A session can have multiple processes, and a server can serve
-multiple sessions. Match exact executable names and recognized interpreter
-entry points, skipping zombies. The agent sends no process names, arguments,
-usernames, mount paths or file contents. Restricted process visibility,
-renamed binaries and wrappers can affect counts.
+### What Agent CLIs counts
+
+The unit is one live top-level coding CLI process, even if it is idle.
+A PID can serve several conversations. This metric cannot tell how many
+conversations are active or how many agents are generating tokens.
+
+The collector reads the process table once per sample with thread enumeration
+disabled. It recognizes executable names and interpreter entry points, skips
+zombies and known helper modes, then follows parent PIDs through shells and
+other wrappers. A matched ancestor takes precedence over any descendant,
+even of another kind. Independent siblings count separately. For example,
+`cursor-agent → sh → node …/xai-grok-agent-host.cjs` counts once under
+Cursor Agent. A standalone `grok` CLI counts under Grok.
+
+Conol runs agents through CLI backends. Direct children of `conol-engine`
+running `codex app-server` or `opencode serve` count once each, alongside
+Claude stream-JSON runs, Cursor stdio agents and Antigravity ACP processes.
+Other app servers, OpenCode services, desktop launchers such as Claude's
+`disclaimer → claude --args-from-env`, Chrome bridges and known MCP,
+language-server and worker modes are excluded.
+
+Only aggregate counts leave the host. Restricted process visibility, renamed
+binaries, new CLI options and reparented processes can affect this estimate.
+Older agents included some helpers. Upgrading preserves the metric IDs and
+historical readings, so a step down in a chart can reflect the upgrade.
 
 ## Device contract and recovery
 
