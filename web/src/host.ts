@@ -6,6 +6,9 @@ import { bytes, percent } from "./format";
 
 export const HOST = {
   cpu: "x.host.cpu-percent",
+  cpuCount: "x.host.cpu-count",
+  cpuModel: "x.host.cpu-model",
+  osVersion: "x.host.os-version",
   load1: "x.host.load-1",
   load5: "x.host.load-5",
   load15: "x.host.load-15",
@@ -71,7 +74,7 @@ export function reading(caps: Map<string, Capability>, id: string): number | nul
 }
 
 export function coreCapability(caps: Map<string, Capability>): Capability | undefined {
-  return [...caps.values()].find((c) => CORES.test(c.id));
+  return caps.get(HOST.cpuCount) ?? [...caps.values()].find((c) => CORES.test(c.id));
 }
 
 export function cores(caps: Map<string, Capability>): number | null {
@@ -165,14 +168,18 @@ export function signal(list: Signal[], key: SignalKey): Signal | undefined {
   return list.find((s) => s.key === key);
 }
 
-/** "32 GiB RAM · 995 GB disk · 10 cores": what this machine is. */
+/** Show the identity reported by the host, including optional text fields. */
 export function identity(caps: Map<string, Capability>): string {
   const parts: string[] = [];
+  const model = caps.get(HOST.cpuModel)?.value;
+  if (typeof model === "string" && model.trim()) parts.push(model.trim());
   const n = cores(caps);
   if (n) parts.push(`${n} cores`);
   const memory = reading(caps, HOST.memoryTotal);
   if (memory) parts.push(`${bytes(memory, "B", true).replace(/\.0+(?=\u00a0)/, "")} RAM`);
   const disk = reading(caps, HOST.diskTotal);
   if (disk) parts.push(`${bytes(disk)} disk`);
+  const os = caps.get(HOST.osVersion)?.value;
+  if (typeof os === "string" && os.trim()) parts.push(os.trim());
   return parts.join(" · ");
 }

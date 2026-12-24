@@ -1323,6 +1323,7 @@ input[aria-invalid="true"] {
 .timechart .curves .stacked + .line { stroke-width: 1; }
 .timechart .marker { fill: var(--tone); }
 .rule line { stroke: var(--muted); stroke-dasharray: 5 4; stroke-width: 1; }
+.rule text { paint-order: stroke; stroke: var(--surface); stroke-width: 3px; stroke-linejoin: round; }
 .rule text, .no-history text { fill: var(--muted); font-size: 12px; font-family: var(--mono); }
 .no-history rect { fill: var(--raised); opacity: 0.45; }
 .chart-summary { margin-top: 4px; font-size: var(--fs-12); color: var(--muted); }

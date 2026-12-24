@@ -197,14 +197,6 @@ export function TimeChart(props: Props) {
                 </text>
               </g>
             ))}
-            {props.rules?.map((rule) => (
-              <g key={rule.label} className="rule">
-                <line x1={plot.left} x2={plot.right} y1={plot.y(rule.value)} y2={plot.y(rule.value)} />
-                <text x={plot.right - 4} y={plot.y(rule.value) - 5} textAnchor="end">
-                  {rule.label}
-                </text>
-              </g>
-            ))}
             <g className="curves">
               {plot.drawn.map(({ s, runs }) =>
                 runs.map((run, i) => (
@@ -216,6 +208,14 @@ export function TimeChart(props: Props) {
                 )),
               )}
             </g>
+            {props.rules?.map((rule) => (
+              <g key={rule.label} className="rule">
+                <line x1={plot.left} x2={plot.right} y1={plot.y(rule.value)} y2={plot.y(rule.value)} />
+                <text x={plot.right - 4} y={plot.y(rule.value) - 5} textAnchor="end">
+                  {rule.label}
+                </text>
+              </g>
+            ))}
             {shown && (
               <g>
                 <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.top} y2={plot.bottom} />

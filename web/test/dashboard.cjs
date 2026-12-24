@@ -55,10 +55,11 @@ const computer = {
   name: "Build machine",
   model: "Penatia Agent",
   plugin: "dev.conol.host@test",
-  // The full shape the host plugin declares, plus the CPU count newer agents report.
+  // Processor metadata matches the host plugin, including optional identity fields.
   endpoints: [
     ["Processor", ["cpu-percent", "CPU", 37.18, "%"], ["load-1", "Load · 1 min", 9.5], ["load-5", "Load · 5 min", 8.2],
-      ["load-15", "Load · 15 min", 7.1], ["cpu-count", "Logical CPUs", 8]],
+      ["load-15", "Load · 15 min", 7.1], ["cpu-count", "Logical CPUs", 8],
+      ["cpu-model", "CPU model", "Example CPU"], ["os-version", "OS version", "Linux (Example 12)"]],
     ["Memory and swap", ["memory-percent", "Memory", 54.3, "%"], ["memory-used", "Memory used", 18.66e9, "B"],
       ["memory-total", "Memory total", 34359738368, "B"], ["swap-used", "Swap used", 6.5 * 2 ** 30, "B"],
       ["swap-total", "Swap total", 8 * 2 ** 30, "B"]],
@@ -72,7 +73,9 @@ const computer = {
     number: index + 1, label, device_type: null,
     capabilities: metrics.map(([name, label, value, unit]) => ({
       ...fixture.endpoints[0].capabilities[0], id: "x.host." + name, label, value,
-      type: name.startsWith("agents") || name === "cpu-count" ? "int" : "float", unit: unit || null,
+      type: typeof value === "string" ? "text" : name.startsWith("agents") || name === "cpu-count" ? "int" : "float",
+      nullable: ["cpu-count", "cpu-model", "os-version"].includes(name),
+      min: name === "cpu-count" ? 1 : null, unit: unit || null,
     })),
   })),
 };
@@ -199,7 +202,7 @@ async function run(browser) {
   assert.equal(await page.locator(".generic-controls").count(), 0);
   assert.equal(await page.locator(".endpoint").count(), 0, "every host reading is in the host view");
   assert.match(await page.locator(".verdict").innerText(), /Under pressure\s+Disk 96% full[^·]*· Swap 81% in use[^·]*· Load 1\.0× cores/);
-  assert.match(host, /8 cores · 32\sGiB RAM · 995\sGB disk/);
+  assert.match(host, /Example CPU · 8 cores · 32\sGiB RAM · 995\sGB disk · Linux \(Example 12\)/);
   assert.match(host, /17\.4\sGiB of 32\.0\sGiB/);
   assert.match(host, /1\.0× 8 cores/);
   assert.match(host, /↓ 1\.36\sMB\/s/);
@@ -210,7 +213,8 @@ async function run(browser) {
   assert.match(host, /Codex\s+3/);
   assert.match(host, /Not running: Gemini, Aider/);
   assert.doesNotMatch(host, /Endpoint \d|Reported ·/);
-  assert.match(await page.locator("#chart-cpu").innerText(), /8 cores/);
+  assert.equal(await page.locator("#chart-cpu .rule text").textContent(), "8 cores");
+  assert.equal(await page.locator("#chart-cpu .rule line").count(), 1);
   await page.locator("#chart-cpu .chart").first().hover();
   await page.locator(".tooltip").getByText(/Average of/).waitFor();
   assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+%[\s\S]*Agent CLIs\s+\d/);
@@ -224,7 +228,13 @@ async function run(browser) {
   await capture("host", desktop);
   await capture("host-phone", phone);
   await capture("host-small", { width: 320, height: 720 });
-  console.log("Passed host verdict, summary tiles, six charts, shared cursor, units and process counts");
+  for (const c of computer.endpoints[0].capabilities) if (c.nullable) c.value = null;
+  await page.getByText(/this agent does not report its CPU count yet/).waitFor();
+  assert.equal(await page.locator("#chart-cpu .rule").count(), 0);
+  assert.doesNotMatch(await page.locator(".verdict").innerText(), /× cores/);
+  assert.doesNotMatch(await page.locator(".summary-tile").first().innerText(), /× \d+ cores/);
+  assert.doesNotMatch(await page.locator(".page-title").innerText(), /Example CPU|Linux \(Example 12\)/);
+  console.log("Passed host identity, core reference and legacy fallback, verdict, tiles, charts, cursor, units and processes");
   await open(fixture.name);
   await page.locator(".trend .line").first().waitFor();
   assert.match(await page.locator("main").innerText(), /Recent commands/);

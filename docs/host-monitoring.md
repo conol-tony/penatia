@@ -111,7 +111,19 @@ Use `systemctl --user restart penatia-agent` after a binary update or
 The agent samples at six-second intervals. The first report needs a
 one-second baseline. CPU and memory come from sysinfo, including the OS's
 own memory accounting. Load averages reflect runnable work and, on Linux,
-uninterruptible tasks. Compare load with the number of logical CPUs.
+uninterruptible tasks. The agent reports the length of sysinfo's logical
+CPU list every cycle. This includes hardware threads on CPUs that support
+them. The CPU tile divides five-minute load by this count. For example,
+a load of 12 on 8 logical CPUs reads 1.5×. The chart draws a horizontal
+line at 8 against the raw one-, five- and fifteen-minute load averages.
+The line uses the current count across the displayed time range.
+
+The identity line shows the CPU model and OS version when available.
+They come from the first logical CPU's brand and the OS description at
+agent startup. Empty strings, strings with control characters and values
+over 80 bytes are omitted from the display. These text values appear in
+the current readings and travel with each report in plaintext.
+
 Use the level of swap alongside memory and disk activity to investigate
 pressure. Swap usage alone cannot show current paging.
 
@@ -130,7 +142,7 @@ judged when the agent reports that count; the dashboard never guesses it.
 
 | Endpoint | Metrics | Meaning |
 | --- | --- | --- |
-| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15` | Aggregate 0–100% across CPUs and 1/5/15 minute load |
+| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version` | Aggregate CPU usage, raw load averages, logical CPU count and optional CPU and OS descriptions |
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
@@ -182,11 +194,19 @@ sessions carry telemetry. The LAN can see the values in plaintext.
 
 Each report is one JSON line under the 1024-byte P1 limit. The agent and
 Wasm plugin share the Rust [report type](../plugins/host/src/lib.rs).
+The positive integer `cpu_count` maps to the unitless `x.host.cpu-count`
+(Logical CPUs) on endpoint 1. The optional strings `cpu_model` and
+`os_version` map to `x.host.cpu-model` and `x.host.os-version`.
+Older agents may omit all three. Missing fields yield null readings,
+so the dashboard hides the ratio and reference line without a CPU count.
+Existing computers pick up the new capabilities without re-adoption.
+
 `load` is [1, 5, 15 minutes], `memory` and `swap` are [used, total],
 `root` is [free, total], `network` is [rx, tx], and `disk` is [read, write]
 or null. The fixed order of `agents` is claude, codex, cursor-agent, grok,
 opencode, agy, gemini, aider. The guest derives totals and percentages.
-At full cadence each host adds 360,000 numeric samples per day. Monitor
+With all 26 numeric readings available, each host adds 374,400 samples per
+day at full cadence. The two text fields have no numeric history. Monitor
 database space when enrolling multiple computers.
 
 The guest marks the computer offline on disconnect or after 25 seconds
