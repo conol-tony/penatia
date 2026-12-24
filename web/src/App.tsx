@@ -35,7 +35,7 @@ import {
 } from "./host";
 import { useHostHealth } from "./hostHealth";
 import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostView";
-import { type Cursor, MiniTrend } from "./TimeChart";
+import { type Cursor, MiniTrend, formatBucketSpan } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
 
 const TOKEN_KEY = "penatia.token";
@@ -323,7 +323,8 @@ function dotOf(device: Device, connected: boolean, health?: HostHealth) {
   if (device.availability !== "available") return device.availability;
   if (isHost(device)) {
     const bad = offenders(health?.signals ?? []);
-    return bad[0]?.level ?? "available";
+    if (bad.length) return bad[0]!.level;
+    return health?.canClaimHealthy ? "available" : "pending";
   }
   return warnings(device).length ? "warn" : "available";
 }
@@ -335,7 +336,8 @@ function statusDescription(device: Device, connected: boolean, health?: HostHeal
   if (isHost(device)) {
     const bad = offenders(health?.signals ?? []);
     if (bad.length) return `Online · ${LEVEL_WORD[bad[0]!.level]}`;
-    return health?.canClaimHealthy ? "Online · Healthy" : "Online";
+    if (health?.canClaimHealthy) return "Online · Healthy";
+    return health?.cpu.status === "unavailable" ? "Online · CPU history unavailable" : "Online · Checking CPU";
   }
   return warnings(device).length ? "Online · Attention" : "Online";
 }
@@ -544,17 +546,25 @@ function HostTile({
         {cpu !== null && (
           <div>
             <dt>
-              <span>CPU</span> <Mark level={level("cpu")} />
+              <span>CPU</span>
             </dt>
             <dd>{percent(cpu)}</dd>
-            {ratio !== null ? (
+            {cpuNote ? (
+              <span className="cell-line cell-line-wrap">{cpuNote}</span>
+            ) : (
+              live &&
+              health.cpu.status === "ready" &&
+              health.cpu.mean !== null && (
+                <span className="cell-line">
+                  5m avg {percent(health.cpu.mean)} <Mark level={level("cpu")} />
+                </span>
+              )
+            )}
+            {ratio !== null && (
               <span className="cell-line">
                 5m load {ratio.toFixed(1)}× <Mark level={level("load")} />
               </span>
-            ) : (
-              cpuNote && <span className="cell-line">{cpuNote}</span>
             )}
-            {ratio !== null && cpuNote && <span className="cell-line">{cpuNote}</span>}
             {w && <MiniTrend points={points(history, HOST.cpu)} window={w} max={100} tone="s1" caption="1 h" />}
           </div>
         )}
@@ -728,7 +738,12 @@ function DevicePage(props: {
   const disabled = !live || device.lifecycle !== "ready";
   const [range, setRange] = useState<Range>(() => initialRange(device.id));
   const [climateCursor, setClimateCursor] = useState<Cursor | null>(null);
-  const [climateLocked, setClimateLocked] = useState<{ t: number; bucketMs: number; set: ClimatePointSet } | null>(null);
+  const [climateLocked, setClimateLocked] = useState<{
+    t: number;
+    bucketMs: number;
+    partialThrough: number | null;
+    set: ClimatePointSet;
+  } | null>(null);
   useEffect(() => {
     setClimateCursor(null);
     setClimateLocked(null);
@@ -798,16 +813,17 @@ function DevicePage(props: {
         h: nearest(points(sensorHistory, CAP.humidity), next.t, reach),
         p: nearest(points(sensorHistory, CAP.pressure), next.t, reach),
       };
-      setClimateLocked({ t: next.t, bucketMs: next.bucketMs ?? sensorHistory.bucket_ms, set });
+      const effBucket = next.bucketMs ?? sensorHistory.bucket_ms;
+      const partialThrough = telemetry.at && next.t + effBucket / 2 > telemetry.at + 1000 ? telemetry.at : null;
+      setClimateLocked({ t: next.t, bucketMs: effBucket, partialThrough, set });
     },
-    [sensorHistory],
+    [sensorHistory, telemetry.at],
   );
 
   const climateInspectData =
     sensor && climateCursor && sensorHistory
       ? (() => {
           const effBucket = climateCursor.pinned && climateLocked ? climateLocked.bucketMs : (climateCursor.bucketMs ?? sensorHistory.bucket_ms);
-          const half = effBucket / 2;
           const fmt = effBucket < 60_000 ? timeWithSeconds : time;
           if (climateCursor.empty) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
           const reach = sensorHistory.bucket_ms * 0.75;
@@ -819,11 +835,15 @@ function DevicePage(props: {
                   h: nearest(points(sensorHistory, CAP.humidity), climateCursor.t, reach),
                   p: nearest(points(sensorHistory, CAP.pressure), climateCursor.t, reach),
                 };
-          const shown = set.t ?? set.h;
+          const shown = climateCursor.source === "humidity" ? (set.h ?? set.t) : (set.t ?? set.h);
           if (!shown) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
+          const partialRef = climateCursor.pinned && climateLocked ? climateLocked.partialThrough : telemetry.at;
+          const interval = formatBucketSpan(shown.t, effBucket, partialRef);
           return {
             empty: false as const,
-            spanLabel: `${fmt(shown.t - half)}–${fmt(shown.t + half)}`,
+            source: climateCursor.source,
+            spanLabel: interval.span,
+            partialLabel: interval.partial,
             samples: shown.n,
             set,
           };
@@ -835,7 +855,10 @@ function DevicePage(props: {
       ? <span className="inspect figures"><span className="inspect-time">No readings at {climateInspectData.timeLabel}</span></span>
       : (
           <span className="inspect figures">
-            <span className="inspect-time">Avg {climateInspectData.spanLabel}</span>
+            <span className="inspect-time">
+              Avg {climateInspectData.spanLabel}
+              {climateInspectData.partialLabel && <span className="inspect-partial"> · {climateInspectData.partialLabel}</span>}
+            </span>
             <span>Temperature <b>{climateInspectData.set.t ? `${fixed(climateInspectData.set.t.v)}\u00a0°C` : "–"}</b></span>
             <span>Humidity <b>{climateInspectData.set.h ? `${fixed(climateInspectData.set.h.v)}%` : "–"}</b></span>
             {climateInspectData.set.p && (
@@ -851,12 +874,15 @@ function DevicePage(props: {
       : (
           <div className="inspect-grid figures">
             <div className="inspect-grid-head">
-              <span className="inspect-time">Avg {climateInspectData.spanLabel}</span>
+              <span className="inspect-time">
+                Avg {climateInspectData.spanLabel}
+                {climateInspectData.partialLabel && <span className="inspect-partial"> · {climateInspectData.partialLabel}</span>}
+              </span>
               <span className="quiet small">
                 Average of {climateInspectData.samples} {climateInspectData.samples === 1 ? "reading" : "readings"}
               </span>
             </div>
-            <dl className="inspect-cells">
+            <dl className="inspect-primary">
               <div>
                 <dt>Temperature</dt>
                 <dd>
@@ -944,11 +970,12 @@ function DevicePage(props: {
             inspect={climateInspect}
             inspectPanel={climateInspectPanel}
             pinned={!!climateCursor?.pinned}
+            pinnedAt={climateCursor?.pinnedAt}
             onLive={() => handleClimateCursor(null)}
           />
         )
       )}
-      <div className={ac && sensor ? "layout" : "stack"}>
+      <div className={`${ac && sensor ? "layout" : "stack"}${!host && climateInspectPanel ? " has-inspect-dock" : ""}`}>
         {sensor && <ClimateNow sensor={sensor} telemetry={history} range={range} now={now} live={live} />}
         {ac && (
           <div className="slot-ac">
@@ -965,6 +992,8 @@ function DevicePage(props: {
             cursor={climateCursor}
             onCursor={handleClimateCursor}
             lockedAt={climateCursor?.pinned ? climateLocked?.set : undefined}
+            fetchedAt={telemetry.at}
+            lockedPartialThrough={climateCursor?.pinned ? climateLocked?.partialThrough ?? null : undefined}
           />
         )}
         {other.map((endpoint) => (

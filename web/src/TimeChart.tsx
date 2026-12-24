@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type PointerEvent, type ReactNode, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, type ReactNode, useMemo, useRef } from "react";
 import type { Point } from "./api";
 import { type XY, band, nearest, polyline, segments, steps, timeTicks } from "./chart";
 import { dayAndTime, time, timeWithSeconds } from "./format";
@@ -13,6 +13,8 @@ export interface Cursor {
   empty?: boolean;
   /** Frozen bucket width when pinned so interval bounds never drift across polls. */
   bucketMs?: number;
+  /** Timestamp when a pin was committed, to ignore synthetic post-tap clicks on newly mounted controls. */
+  pinnedAt?: number;
 }
 
 export interface Window {
@@ -69,22 +71,53 @@ interface Props {
   legend?: boolean;
   /** Live vs stale context for labeling the legend ("Now" vs "Last" vs "Avg"). */
   live?: boolean;
+  /** When the current telemetry payload was fetched, used to qualify unfinished open buckets. */
+  fetchedAt?: number;
+  /** Frozen partial-through timestamp when pinned on an unfinished bucket. */
+  lockedPartialThrough?: number | null;
+  /** Quiet inline note inside the plot when observed data is all zero (not missing history). */
+  zeroNote?: string;
 }
 
 const MARGIN = { top: 10, right: 12, bottom: 24, left: 64 };
+const TAP_SLOP_PX = 10;
 
 function strokePattern(s: ChartSeries): StrokePattern {
   return s.pattern ?? (s.dashed ? "dot" : "solid");
 }
 
+export function formatBucketSpan(
+  midpoint: number,
+  bucketMs: number,
+  partialThrough?: number | null,
+): { span: string; partial: string | null } {
+  const half = bucketMs / 2;
+  const start = midpoint - half;
+  const end = midpoint + half;
+  const fmt = bucketMs < 60_000 ? timeWithSeconds : time;
+  const span = `${fmt(start)}–${fmt(end)}`;
+  if (partialThrough !== null && partialThrough !== undefined && end > partialThrough + 1000) {
+    return { span, partial: `Partial · through ${timeWithSeconds(partialThrough)}` };
+  }
+  return { span, partial: null };
+}
+
+interface TouchGesture {
+  id: number;
+  x: number;
+  y: number;
+  box: DOMRect;
+  moved: boolean;
+  scrolling: boolean;
+}
+
 export function TimeChart(props: Props) {
   const { window: w, series, axis, cursor, onCursor, id } = props;
   const frame = useRef<HTMLDivElement>(null);
-  const tipRef = useRef<HTMLDivElement>(null);
+  const touchRef = useRef<TouchGesture | null>(null);
   const width = useWidth(frame);
   const height = props.height ?? 180;
   const effectiveBucketMs = cursor?.pinned && cursor.bucketMs ? cursor.bucketMs : w.bucketMs;
-  const half = effectiveBucketMs / 2;
   const reach = w.bucketMs * 0.75;
 
   const plot = useMemo(() => {
@@ -135,40 +168,71 @@ export function TimeChart(props: Props) {
       : series.map((s) => (cursor.pinned && s.lockedPoint !== undefined ? s.lockedPoint : nearest(s.points, cursor.t, reach)))
     : null;
   const shown = at?.find((p) => p) ?? null;
-  const own = cursor?.source === id && shown;
-
-  const [tipLeft, setTipLeft] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    if (!plot || !own || !shown || !tipRef.current) {
-      setTipLeft(null);
-      return;
-    }
-    const tipWidth = tipRef.current.offsetWidth || 190;
+  const own = cursor?.source === id && !cursor.pinned && shown;
+  const tipPos = (() => {
+    if (!plot || !own || !shown) return null;
     const anchorX = plot.x(shown.t);
-    const fitsRight = anchorX + 14 + tipWidth <= width - 6;
-    const raw = fitsRight ? anchorX + 14 : anchorX - 14 - tipWidth;
-    setTipLeft(Math.max(plot.left, Math.min(raw, width - tipWidth - 6)));
-  }, [plot, own, shown, width]);
+    const gap = 12;
+    const tipMax = 215;
+    if (anchorX + gap + tipMax <= width - 6) {
+      return { left: Math.max(plot.left, anchorX + gap), maxWidth: Math.max(140, Math.min(tipMax, width - anchorX - gap - 6)) };
+    }
+    return { right: Math.max(6, width - anchorX + gap), maxWidth: Math.max(140, Math.min(tipMax, anchorX - plot.left - gap)) };
+  })();
 
-  const pick = (event: PointerEvent<SVGRectElement>, pin: boolean) => {
-    const box = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+  const commitAt = (clientX: number, box: DOMRect, pin: boolean) => {
+    const ratio = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
     const t = w.from + ratio * (w.to - w.from);
     if (pin) {
       const hit = series.map((s) => nearest(s.points, t, reach)).find((p) => p);
       if (hit) {
-        onCursor({ t: hit.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs });
+        onCursor({ t: hit.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       } else {
-        onCursor({ t, pinned: true, source: id, empty: true, bucketMs: w.bucketMs });
+        onCursor({ t, pinned: true, source: id, empty: true, bucketMs: w.bucketMs, pinnedAt: performance.now() });
       }
       return;
     }
     onCursor({ t, pinned: false, source: id, empty: false, bucketMs: w.bucketMs });
   };
-  const move = (event: PointerEvent<SVGRectElement>) => {
-    // A drag keeps reading; a pinned cursor otherwise stays where it was put.
+
+  const onDown = (event: PointerEvent<SVGRectElement>) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      // Wait for pointerup to confirm a tap vs vertical scroll, preventing accidental unpin on newly mounted controls.
+      touchRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, box, moved: false, scrolling: false };
+      return;
+    }
+    commitAt(event.clientX, box, true);
+  };
+
+  const onMove = (event: PointerEvent<SVGRectElement>) => {
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      const g = touchRef.current;
+      if (!g || g.id !== event.pointerId) return;
+      const dx = event.clientX - g.x;
+      const dy = event.clientY - g.y;
+      if (Math.hypot(dx, dy) > TAP_SLOP_PX) {
+        g.moved = true;
+        if (Math.abs(dy) >= Math.abs(dx)) g.scrolling = true;
+      }
+      return;
+    }
+    // Mouse hover/drag: a pinned cursor stays unless mouse button is held.
     if (cursor?.pinned && event.buttons === 0) return;
-    pick(event, event.buttons !== 0 || !!cursor?.pinned);
+    commitAt(event.clientX, event.currentTarget.getBoundingClientRect(), event.buttons !== 0 || !!cursor?.pinned);
+  };
+
+  const onUp = (event: PointerEvent<SVGRectElement>) => {
+    const g = touchRef.current;
+    if (!g || g.id !== event.pointerId) return;
+    touchRef.current = null;
+    if (g.scrolling || g.moved) return;
+    event.preventDefault();
+    commitAt(g.x, g.box, true);
+  };
+
+  const onCancel = (event: PointerEvent<SVGRectElement>) => {
+    if (touchRef.current?.id === event.pointerId) touchRef.current = null;
   };
 
   // Arrow keys walk bucket by bucket, for people not using a pointer.
@@ -180,7 +244,7 @@ export function TimeChart(props: Props) {
     event.preventDefault();
     const current = cursor && !cursor.empty ? line.indexOf(nearest(line, cursor.t, Infinity)!) : line.length;
     const next = Math.min(line.length - 1, Math.max(0, current + step));
-    onCursor({ t: line[next]!.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs });
+    onCursor({ t: line[next]!.t, pinned: true, source: id, empty: false, bucketMs: w.bucketMs, pinnedAt: performance.now() });
   };
 
   const latest = series.map((s) => s.points[s.points.length - 1]);
@@ -190,33 +254,12 @@ export function TimeChart(props: Props) {
       .map((s, i) => (s.now ? ` ${s.label} ${s.now}.` : latest[i] ? ` ${s.label} ${s.format(latest[i]!.v)}.` : ""))
       .join("") +
     " Use the left and right arrow keys to read values, Escape to return to live.";
-  const precise = effectiveBucketMs < 60_000;
   const start = props.historyStart !== null && props.historyStart > w.from + w.bucketMs * 2 ? props.historyStart : null;
   const hasAnyNow = series.some((s) => s.now !== undefined);
   const legendBasis = cursor ? "Avg" : hasAnyNow ? (props.live === false ? "Last" : "Now") : "Last avg";
   const hasSpreadBand = series.some((s) => s.band && s.points.some((p) => p.max > p.min));
-
-  // Position reference-line labels so neither curves nor "History starts" strike through them.
-  const placeRule = (rule: { value: number; label: string }) => {
-    if (!plot) return null;
-    const ry = plot.y(rule.value);
-    const labelW = rule.label.length * 7.2 + 10;
-    const rightZoneFrom = w.from + (w.to - w.from) * 0.65;
-    const leftZoneTo = w.from + (w.to - w.from) * 0.35;
-    const crowded = (fromT: number, toT: number) =>
-      series.some((s) =>
-        s.points.some((p) => p.t >= fromT && p.t <= toT && Math.abs(plot.y(p.v) - ry) < 16),
-      );
-    const startX = start !== null ? plot.x(start) : null;
-    const historyNearRight = startX !== null && plot.right - startX < labelW + 24;
-    const putLeft = !historyNearRight && startX === null && crowded(rightZoneFrom, w.to) && !crowded(w.from, leftZoneTo);
-    const below = ry < plot.top + 16;
-    const textY = below ? ry + 13 : ry - 5;
-    const x = putLeft ? plot.left + 6 : plot.right - 6;
-    const anchor: "start" | "end" = putLeft ? "start" : "end";
-    const bgX = putLeft ? x - 4 : x - labelW + 4;
-    return { ry, x, textY, anchor, bgX, bgY: textY - 11, bgW: labelW };
-  };
+  const partialThrough = cursor?.pinned && props.lockedPartialThrough !== undefined ? props.lockedPartialThrough : props.fetchedAt;
+  const tipInterval = shown ? formatBucketSpan(shown.t, effectiveBucketMs, partialThrough) : null;
 
   return (
     <div className="timechart">
@@ -239,6 +282,13 @@ export function TimeChart(props: Props) {
                 </li>
               );
             })}
+            {!empty &&
+              props.rules?.map((rule) => (
+                <li key={rule.label} className="rule-key">
+                  <span className="swatch swatch-rule" aria-hidden="true" />
+                  <span className="figures">{rule.label}</span>
+                </li>
+              ))}
           </ul>
           <span className="legend-basis quiet">{legendBasis}</span>
         </div>
@@ -258,15 +308,7 @@ export function TimeChart(props: Props) {
               <g className="no-history">
                 <rect x={plot.left} y={plot.top} width={Math.max(0, plot.x(start) - plot.left)} height={plot.bottom - plot.top} />
                 {plot.x(start) - plot.left > 120 && (
-                  <text
-                    x={plot.x(start) - 6}
-                    y={
-                      props.rules?.some((r) => plot.y(r.value) < plot.top + 16) && plot.right - plot.x(start) < 150
-                        ? plot.top + 28
-                        : plot.top + 13
-                    }
-                    textAnchor="end"
-                  >
+                  <text x={plot.x(start) - 6} y={plot.top + 13} textAnchor="end">
                     History starts {time(start)}
                   </text>
                 )}
@@ -303,19 +345,11 @@ export function TimeChart(props: Props) {
               })}
             </g>
             {!empty &&
-              props.rules?.map((rule) => {
-                const placed = placeRule(rule);
-                if (!placed) return null;
-                return (
-                  <g key={rule.label} className="rule">
-                    <line x1={plot.left} x2={plot.right} y1={placed.ry} y2={placed.ry} />
-                    <rect className="rule-bg" x={placed.bgX} y={placed.bgY} width={placed.bgW} height={14} rx={3} />
-                    <text x={placed.x} y={placed.textY} textAnchor={placed.anchor}>
-                      {rule.label}
-                    </text>
-                  </g>
-                );
-              })}
+              props.rules?.map((rule) => (
+                <g key={rule.label} className="rule">
+                  <line x1={plot.left} x2={plot.right} y1={plot.y(rule.value)} y2={plot.y(rule.value)} />
+                </g>
+              ))}
             {shown && shown.t >= w.from && shown.t <= w.to && (
               <g>
                 <line className="crosshair" x1={plot.x(shown.t)} x2={plot.x(shown.t)} y1={plot.top} y2={plot.bottom} />
@@ -332,23 +366,20 @@ export function TimeChart(props: Props) {
               y={plot.top}
               width={Math.max(0, plot.right - plot.left)}
               height={Math.max(0, plot.bottom - plot.top)}
-              onPointerMove={move}
-              onPointerDown={(event) => pick(event, true)}
+              onPointerDown={onDown}
+              onPointerMove={onMove}
+              onPointerUp={onUp}
+              onPointerCancel={onCancel}
               onPointerLeave={() => {
                 if (!cursor?.pinned) onCursor(null);
               }}
             />
           </svg>
         )}
-        {plot && own && shown && at && (
-          <div
-            ref={tipRef}
-            className="tooltip"
-            style={{ left: tipLeft ?? Math.max(plot.left, Math.min(plot.x(shown.t) + 14, width - 200)) }}
-          >
-            <div className="tooltip-time">
-              {(precise ? timeWithSeconds : time)(shown.t - half)}–{(precise ? timeWithSeconds : time)(shown.t + half)}
-            </div>
+        {plot && own && shown && at && tipInterval && tipPos && (
+          <div className="tooltip" style={tipPos}>
+            <div className="tooltip-time">{tipInterval.span}</div>
+            {tipInterval.partial && <div className="tooltip-partial">{tipInterval.partial}</div>}
             {series.map((s, i) => {
               const p = at[i];
               return (
@@ -366,15 +397,20 @@ export function TimeChart(props: Props) {
             })}
             <div className="tooltip-note">
               Average of {shown.n} {shown.n === 1 ? "reading" : "readings"}
-              {series.some((s, i) => s.band && at[i] && at[i]!.max > at[i]!.min) ? ", with min–max range" : ""}
             </div>
           </div>
         )}
-        {empty && (
+        {empty ? (
           <div className="chart-empty">
             <p>No readings in this range.</p>
             <p className="quiet">Try a longer time range.</p>
           </div>
+        ) : (
+          props.zeroNote && (
+            <div className="chart-zero-note quiet small" aria-live="polite">
+              {props.zeroNote}
+            </div>
+          )
         )}
       </div>
       {(props.summary || hasSpreadBand) && (

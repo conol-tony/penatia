@@ -108,6 +108,9 @@ const hotCpuHost = {
 let hotCpuMode = "step85"; // "step85" | "partial2m" | "recovered20"
 let failComputerTelemetry = false;
 let computerShift = 0;
+let zeroAgentsMode = false;
+let sparseDayMode = false;
+let unequalNetworkSamples = false;
 
 function history(params, device = fixture) {
   const from = Number(params.get("from")),
@@ -141,10 +144,33 @@ function history(params, device = fixture) {
             pts.push({ t, v, min: coldOverlap > 0 ? 10 : 85, max: hotOverlap > 0 ? 85 : 10, n: 2 });
             continue;
           }
+          // Sparse 24h mode: only populate the final ~2.5 hours to test History starts + rule legibility (R3-07).
+          if (device === computer && sparseDayMode && bEnd < now - 2.5 * 3_600_000) continue;
           // Leave a deliberate gap on the first 4 buckets of computer for empty-pin testing.
-          if (device === computer && i < 4) continue;
+          if (device === computer && !sparseDayMode && i < 4) continue;
+          // All-zero agents mode (R3-05): valid zero observations with timestamps and sample counts.
+          if (device === computer && zeroAgentsMode && c.id.startsWith("x.host.agents")) {
+            pts.push({ t, v: 0, min: 0, max: 0, n: 2 });
+            continue;
+          }
           const base = c.value + (device === computer && c.id === "x.host.cpu-percent" ? computerShift : 0);
           const v = base * (1 + 0.15 * Math.sin(i / (index + 2)) + 0.1 * Math.cos(i / 5));
+          if (device === computer && unequalNetworkSamples) {
+            if (c.id === "x.host.network-rx") {
+              pts.push({ t, v: 2_400_000, min: 400_000, max: 6_200_000, n: 2 });
+              continue;
+            }
+            if (c.id === "x.host.network-tx") {
+              pts.push({ t, v: 95_000, min: 20_000, max: 210_000, n: 2 });
+              continue;
+            }
+            if (c.id === "x.host.disk-free") {
+              pts.push({ t, v: 40e9, min: 39.8e9, max: 40.2e9, n: 3 });
+              continue;
+            }
+            pts.push({ t, v, min: v * 0.9, max: v * 1.1, n: 5 });
+            continue;
+          }
           pts.push({ t, v, min: v, max: v, n: 1 });
         }
         return { endpoint: e.number, capability: c.id, unit: c.unit, points: pts };
@@ -161,6 +187,17 @@ async function run(browser) {
   page.on("pageerror", (err) => errors.push(err.message));
   let mode = "mixed";
   let failFixtureAudit = false;
+  let stallHostId = null;
+  const heldRoutes = [];
+  const healthFetches = { [computer.id]: 0, [hotCpuHost.id]: 0 };
+  const releaseHeld = async () => {
+    while (heldRoutes.length) {
+      const r = heldRoutes.pop();
+      try {
+        await r.abort("aborted");
+      } catch {}
+    }
+  };
   await page.route("**/api/v1/**", async (route) => {
     const req = route.request();
     const { pathname, searchParams } = new URL(req.url());
@@ -184,10 +221,24 @@ async function run(browser) {
       return reply({ devices: [...devices, fixture, computer, hotCpuHost] });
     }
     if (pathname.endsWith(`/${computer.id}/telemetry`)) {
+      const isHealth = searchParams.get("capabilities") === "x.host.cpu-percent" && searchParams.get("buckets") === "30";
+      if (isHealth) healthFetches[computer.id]++;
+      if (isHealth && stallHostId === computer.id) {
+        heldRoutes.push(route);
+        return;
+      }
       if (failComputerTelemetry) return route.abort("failed");
       return reply(history(searchParams, computer));
     }
-    if (pathname.endsWith(`/${hotCpuHost.id}/telemetry`)) return reply(history(searchParams, hotCpuHost));
+    if (pathname.endsWith(`/${hotCpuHost.id}/telemetry`)) {
+      const isHealth = searchParams.get("capabilities") === "x.host.cpu-percent" && searchParams.get("buckets") === "30";
+      if (isHealth) healthFetches[hotCpuHost.id]++;
+      if (isHealth && stallHostId === hotCpuHost.id) {
+        heldRoutes.push(route);
+        return;
+      }
+      return reply(history(searchParams, hotCpuHost));
+    }
     if (pathname.endsWith(`/${fixture.id}/telemetry`)) return reply(history(searchParams));
     if (pathname.endsWith("/audit") && [fixture.id, computer.id, hotCpuHost.id].includes(Number(searchParams.get("device")))) {
       if (Number(searchParams.get("device")) === fixture.id && failFixtureAudit) return route.abort("failed");
@@ -267,8 +318,8 @@ async function run(browser) {
     assert.match(await page.locator(".climate .tooltip-time").innerText(), /\d{2}:\d{2}:\d{2}–\d{2}:\d{2}:\d{2}/);
     await capture("dashboard-crosshair", desktop);
     await page.locator(".climate .strip-plot svg .hit").first().click();
-    await page.locator(".desktop-live").waitFor();
-    await page.locator(".desktop-live").click();
+    await page.locator(".toolbar-live.desktop-live").waitFor();
+    await page.locator(".toolbar-live.desktop-live").click();
     // R2-05: Daikin phone taps at 10%, 50%, 90% keep scrollWidth <= innerWidth with in-flow panel.
     await page.setViewportSize(phone);
     await page.waitForTimeout(350);
@@ -301,16 +352,49 @@ async function run(browser) {
   const diskUsedCap = computer.endpoints[3].capabilities.find((c) => c.id === "x.host.disk-used");
   diskFreeCap.value = 54.7e9; // 94.5% used (in 94..95% deadband)
   diskUsedCap.value = 939.9e9;
-  await tile.locator(".verdict").getByText(/Disk 9[45]% full/).waitFor({ timeout: 7000 });
+  await tile.locator(".verdict").getByText(/Disk 9[45]% full/).waitFor({ timeout: 9000 });
   assert.match(await tile.locator(".verdict").innerText(), /Under pressure[\s\S]*Disk 9[45]% full\s*\(Critical\)/);
   // Restore to 96% for the rest of the checks.
   diskFreeCap.value = 40e9;
   diskUsedCap.value = 954.6e9;
-  await tile.locator(".verdict").getByText(/Disk 96% full/).waitFor({ timeout: 7000 });
+  await tile.locator(".verdict").getByText(/Disk 96% full/).waitFor({ timeout: 9000 });
 
-  // R2-01: Render node keeps identical 85% warning across 15m, 1h, 24h tabs, plus tidied Intel CPU string & Linux disk copy.
+  // R3-03: 9% now with 85% 5m avg keeps "9%" neutral and puts ▲ High on "5m avg 85%" on BOTH Overview and Detail.
+  hotCpuHost.endpoints[0].capabilities[0].value = 9.0;
+  const hotTile = page.locator(".tile").filter({ hasText: hotCpuHost.name });
+  await hotTile.locator("dd").first().filter({ hasText: "9%" }).waitFor({ timeout: 7000 });
+  assert.doesNotMatch(await hotTile.locator("dt").first().innerText(), /High/, "R3-03: Overview CPU header must not carry High badge for 5m avg");
+  assert.match(await hotTile.locator(".host-cells > div").first().innerText(), /9%[\s\S]*5m avg 85%\s*▲ High/);
+
+  // R3-01: Hold computer's 30-bucket CPU health request open; hotCpuHost must keep fetching ~every 10 s, stay High, and respond to changes.
+  stallHostId = computer.id;
+  const hotBefore = healthFetches[hotCpuHost.id];
+  await page.waitForTimeout(22_000);
+  assert(healthFetches[hotCpuHost.id] >= hotBefore + 2, `R3-01: healthy host must keep polling while sibling stalls (${hotBefore} -> ${healthFetches[hotCpuHost.id]})`);
+  assert.match(await page.locator(".attention").innerText(), /Render node — CPU 85% over 5 min/);
+  // Responsive host still reacts to CPU recovery while sibling remains stalled.
+  hotCpuMode = "recovered20";
+  await page.waitForTimeout(11_000);
+  assert.doesNotMatch(await page.locator(".attention").innerText(), /Render node — CPU 85%/);
+  hotCpuMode = "step85";
+  await page.locator(".attention").getByText(/Render node — CPU 85% over 5 min/).waitFor({ timeout: 14_000 });
+  // Release computer and reverse: stall hotCpuHost while computer keeps fetching, then verify recovery without navigation.
+  stallHostId = null;
+  await releaseHeld();
+  stallHostId = hotCpuHost.id;
+  const compBefore = healthFetches[computer.id];
+  await page.waitForTimeout(12_000);
+  assert(healthFetches[computer.id] >= compBefore + 1, "R3-01 reverse: computer must keep polling while hotCpuHost stalls");
+  stallHostId = null;
+  await releaseHeld();
+  await page.locator(".attention").getByText(/Render node — CPU 85% over 5 min/).waitFor({ timeout: 14_000 });
+
+  // R2-01 + R3-03: Render node keeps identical 85% warning across 15m, 1h, 24h tabs, and neutral "9% now" on Detail.
   await open(hotCpuHost.name);
   await page.locator(".verdict").getByText(/CPU 85% over 5 min/).waitFor();
+  assert.doesNotMatch(await page.locator(".summary-tile").first().locator(".summary-head").innerText(), /High/);
+  assert.equal(await page.locator(".summary-tile").first().locator(".summary-value.level-ok").count(), 1, "R3-03: 9% now must remain neutral");
+  assert.match(await page.locator(".summary-tile").first().innerText(), /9%\s*now[\s\S]*5m avg 85%\s*▲ High/);
   assert.match(await page.locator(".page-title").innerText(), /Intel Core i5-13420H · 8 cores/);
   assert.doesNotMatch(await page.locator("#chart-disk").innerText(), /APFS/);
   for (const r of ["15 min", "24 hours", "1 hour"]) {
@@ -318,6 +402,13 @@ async function run(browser) {
     await page.waitForTimeout(350);
     assert.match(await page.locator(".verdict").innerText(), /CPU 85% over 5 min \(High\)/, `R2-01 failed on ${r}`);
   }
+  // R3-03 reverse: short 99% spike after a quiet 5 min keeps 99% neutral and triggers no alarm.
+  hotCpuMode = "recovered20";
+  hotCpuHost.endpoints[0].capabilities[0].value = 99.0;
+  await page.locator(".healthy").getByText(/Healthy/).waitFor({ timeout: 14_000 });
+  assert.equal(await page.locator(".verdict").count(), 0);
+  assert.equal(await page.locator(".summary-tile").first().locator(".summary-value.level-ok").count(), 1);
+  assert.match(await page.locator(".summary-tile").first().innerText(), /99%\s*now[\s\S]*5m avg 20%/);
   // R2-01: Partial 2-min coverage suppresses 5-min warning AND refuses "Healthy"; recovery clears warning & shows Healthy.
   hotCpuMode = "partial2m";
   await page.locator(".summary-tile").first().getByText(/Partial · 2 min/).waitFor({ timeout: 14000 });
@@ -353,18 +444,25 @@ async function run(browser) {
   assert.match(host, /Codex\s+3/);
   assert.match(host, /Not running: Aider, Gemini/);
   assert.doesNotMatch(host, /Endpoint \d|Reported ·/);
-  assert.equal(await page.locator("#chart-cpu .rule text").textContent(), "8 cores");
+  assert.equal(await page.locator("#chart-cpu .rule-key").textContent(), "8 cores");
   assert.equal(await page.locator("#chart-cpu .rule line").count(), 1);
+  assert.equal(await page.locator("#chart-cpu .rule text").count(), 0, "R3-07: reference labels live in legend, never overlapping data");
   // R2-03: Chart legends show "Now" when live.
   assert.match(await page.locator("#chart-cpu .legend-basis").first().innerText(), /Now/);
   await page.locator("#chart-cpu .chart").first().hover();
   await page.locator(".tooltip").getByText(/Average of/).waitFor();
-  assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+%[\s\S]*Load 1m[\s\S]*5m[\s\S]*Agent CLIs\s+(?:avg\s+)?\d/);
+  assert.match(await page.locator(".toolbar").innerText(), /CPU\s+\d+\.\d%[\s\S]*Load 5m[\s\S]*reading/);
   assert.equal(await page.locator(".marker").count() >= 6, true, "one cursor across every chart");
-  // R2-04: Pin survives refresh unchanged & paused banner stays visible while pinned.
+  // R2-04: Pin survives refresh unchanged & paused banner stays visible while pinned; desktop tooltip hides on pin so plot stays clear.
   await page.locator("#chart-cpu .chart").first().click();
   await page.mouse.move(0, 0);
-  await page.locator(".desktop-live").waitFor();
+  await page.locator(".toolbar-live.desktop-live").waitFor();
+  assert.equal(await page.locator(".tooltip").count(), 0, "pinned desktop chart must not obscure plot with floating tooltip");
+  // R3-04: Desktop "More readings" button opens correlated readings tray with zero clipping.
+  await page.locator(".toolbar-more").first().click();
+  await page.locator(".inspect-more").getByText(/Agent CLIs/).waitFor();
+  assert.match(await page.locator(".inspect-more").innerText(), /Disk \/ available/);
+  await page.locator(".toolbar-more").first().click();
   const pinnedReadoutBefore = await page.locator(".toolbar-inspect-desktop").innerText();
   computerShift = 15;
   await page.waitForTimeout(10500);
@@ -374,17 +472,75 @@ async function run(browser) {
   await page.locator(".toolbar-paused").getByText(/History paused/).waitFor({ timeout: 13000 });
   failComputerTelemetry = false;
   await page.keyboard.press("ArrowLeft");
-  await page.locator(".desktop-live").click();
+  await page.locator(".toolbar-live.desktop-live").click();
   assert.equal(await page.locator(".tooltip").count(), 0);
   // R2-04: Clicking empty region at left edge shows "No readings" with visible Back to live exit.
   const cpuHit = page.locator("#chart-cpu .chart svg .hit").first();
   const cpuBox = await cpuHit.boundingBox();
   await page.mouse.click(cpuBox.x + 2, cpuBox.y + cpuBox.height / 2);
   await page.locator(".toolbar-inspect-desktop").getByText(/No readings at/).waitFor();
-  await page.locator(".desktop-live").click();
+  await page.locator(".toolbar-live.desktop-live").click();
+
+  // R3-04: Unequal sample counts (CPU n=5, Network RX/TX n=2, Disk free n=3) at 1440, 1024, and 390.
+  unequalNetworkSamples = true;
+  await page.getByRole("button", { name: "15 min" }).click();
+  await page.waitForTimeout(450);
+  for (const vp of [desktop, { width: 1024, height: 768 }, phone]) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(300);
+    const netHit = page.locator("#chart-network .chart svg .hit").first();
+    await netHit.scrollIntoViewIfNeeded();
+    const nb = await netHit.boundingBox();
+    await page.mouse.click(nb.x + nb.width * 0.5, nb.y + nb.height / 2);
+    const readout = vp.width < 768 ? page.locator(".inspect-panel") : page.locator(".toolbar-inspect-desktop");
+    await readout.waitFor();
+    const netText = await readout.innerText();
+    assert.match(netText, /Receive[\s\S]*2\.40\s*MB\/s[\s\S]*Send[\s\S]*95\.0\s*kB\/s/, `R3-04 network lead failed at ${vp.width}`);
+    assert.match(netText, /2 readings/, `R3-04 must report network's own sample count (2, not CPU's 5) at ${vp.width}`);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    const diskHit = page.locator("#chart-disk .chart svg .hit").first();
+    await diskHit.scrollIntoViewIfNeeded();
+    const db = await diskHit.boundingBox();
+    await page.mouse.click(db.x + db.width * 0.5, db.y + db.height / 2);
+    const diskText = await readout.innerText();
+    assert.match(diskText, /Disk \/ available[\s\S]*40\.0\s*GB/, `R3-04 disk pin value failed at ${vp.width}: ${diskText}`);
+    assert.match(diskText, /3 readings/, `R3-04 disk pin sample count failed at ${vp.width}: ${diskText}`);
+    await page.locator(vp.width < 768 ? ".inspect-panel .toolbar-live" : ".toolbar-live.desktop-live").click();
+  }
+  unequalNetworkSamples = false;
+  await page.setViewportSize(desktop);
+
+  // R3-05: All-zero agent counts show inspectable baseline + "No Agent CLIs ran in this range." (not "No readings").
+  zeroAgentsMode = true;
+  const savedAgentVals = computer.endpoints[4].capabilities.map((c) => [c, c.value]);
+  for (const [c] of savedAgentVals) c.value = 0;
+  await page.getByRole("button", { name: "1 hour" }).click();
+  await page.locator("#chart-agents").getByText("No Agent CLIs ran in this range.").waitFor({ timeout: 7000 });
+  assert.equal(await page.locator("#chart-agents .chart-empty").count(), 0, "R3-05 must not show missing-history empty state for observed zeros");
+  zeroAgentsMode = false;
+  for (const [c, v] of savedAgentVals) c.value = v;
+
+  // R3-06 & R3-07: Sparse 24h view shows readable "History starts", legend rule keys, and "Partial · through" on open rightmost bucket.
+  sparseDayMode = true;
+  await page.getByRole("button", { name: "24 hours" }).click();
+  await page.locator("#chart-memory .no-history text").first().waitFor({ timeout: 7000 });
+  assert.match(await page.locator("#chart-memory .no-history text").first().textContent(), /History starts/);
+  assert.equal(await page.locator("#chart-memory .rule text").count(), 0);
+  const cpuHit24 = page.locator("#chart-cpu .chart svg .hit").first();
+  await cpuHit24.scrollIntoViewIfNeeded();
+  await page.waitForTimeout(200);
+  const box24 = await cpuHit24.boundingBox();
+  // On 24h (240 buckets across ~440px, ~1.8px/bucket), click the rightmost open bucket (-0.5px from right edge).
+  await page.mouse.click(box24.x + box24.width - 0.5, box24.y + box24.height / 2);
+  await page.locator(".toolbar-inspect-desktop").getByText(/Partial · through/).waitFor();
+  await page.locator(".toolbar-live.desktop-live").click();
+  sparseDayMode = false;
+  await page.getByRole("button", { name: "1 hour" }).click();
+  await page.waitForTimeout(400);
+
   await capture("host", desktop);
   await capture("host-phone", phone);
-  // R2-05: Phone taps at 10%, 50%, 90% keep scrollWidth <= innerWidth, use in-flow panel, no floating tooltip, 44px Back to live.
+  // R2-05: Phone taps at 10%, 50%, 90% keep scrollWidth <= innerWidth, use bottom dock, no floating tooltip, 44px Back to live.
   await page.setViewportSize(phone);
   await page.waitForTimeout(400);
   for (const sel of ["#chart-cpu .chart svg .hit", "#chart-network .chart svg .hit"]) {
@@ -400,6 +556,75 @@ async function run(browser) {
       assert(liveBtn && liveBtn.height >= 44, "Back to live must be >= 44px on phone");
     }
     await page.locator(".inspect-panel .toolbar-live").click();
+  }
+
+  // R3-02: Real touch emulation at 390x844 — jump from CPU summary tile, tap all 5 y-positions (including former cancel band 252/260/270), verify pin holds & plot stays uncovered, swipe scrolls without pinning.
+  {
+    const touchCtx = await browser.newContext({ viewport: phone, hasTouch: true, isMobile: true });
+    const tpage = await touchCtx.newPage();
+    tpage.setDefaultTimeout(12000);
+    await tpage.route("**/api/v1/**", async (route) => {
+      const req = route.request();
+      const { pathname, searchParams } = new URL(req.url());
+      if (pathname.endsWith("/devices")) {
+        const devices = owner ? (await (await route.fetch()).json()).devices : [];
+        return route.fulfill({ json: { devices: [...devices, fixture, computer] } });
+      }
+      if (pathname.endsWith(`/${computer.id}/telemetry`)) return route.fulfill({ json: history(searchParams, computer) });
+      return owner ? route.continue() : route.abort();
+    });
+    await tpage.goto(owner ? "http://127.0.0.1:18080/" : process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/");
+    await tpage.locator("#token").fill(owner || "fixture");
+    await tpage.getByRole("button", { name: "Connect to gateway" }).click();
+    await tpage.locator(".tile").filter({ hasText: computer.name }).click();
+    await tpage.locator("#chart-cpu .line").first().waitFor();
+    await tpage.locator(".summary-tile").first().tap();
+    await tpage.waitForTimeout(700);
+    const toolbarBefore = await tpage.locator(".toolbar-wrap").boundingBox();
+    const hitBox = await tpage.locator("#chart-cpu .chart svg .hit").first().boundingBox();
+    assert(hitBox && toolbarBefore, "CPU hit box and toolbar must exist on phone");
+    const testYs = [215, 252, 260, 270, 315].filter((y) => y >= hitBox.y + 4 && y <= hitBox.y + hitBox.height - 4);
+    if (testYs.length < 3) testYs.push(hitBox.y + 12, hitBox.y + hitBox.height / 2, hitBox.y + hitBox.height - 12);
+    for (const y of testYs) {
+      await tpage.touchscreen.tap(Math.round(hitBox.x + hitBox.width * 0.5), Math.round(y));
+      await tpage.waitForTimeout(550);
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, `R3-02: pin must hold after tap at y=${y}`);
+      const toolbarAfter = await tpage.locator(".toolbar-wrap").boundingBox();
+      assert(Math.abs(toolbarAfter.height - toolbarBefore.height) <= 4, `R3-02: sticky toolbar must not grow on tap (${toolbarBefore.height} -> ${toolbarAfter.height})`);
+      const dockBox = await tpage.locator(".inspect-panel").boundingBox();
+      assert(dockBox.y >= hitBox.y + hitBox.height, `R3-02: bottom dock (y=${dockBox.y}) must not cover CPU plot bottom (${hitBox.y + hitBox.height})`);
+      await tpage.locator(".inspect-panel .toolbar-live").tap();
+      await tpage.waitForTimeout(200);
+      assert.equal(await tpage.locator(".inspect-panel").count(), 0, `R3-02: Back to live must unpin after y=${y}`);
+    }
+    // Vertical drag/swipe over the chart must scroll without pinning.
+    const cdp = await touchCtx.newCDPSession(tpage);
+    const sx = Math.round(hitBox.x + hitBox.width * 0.5);
+    const sy = Math.round(hitBox.y + hitBox.height * 0.6);
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: sx, y: sy, id: 1 }] });
+    for (let step = 1; step <= 6; step++) {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: sx, y: sy - step * 25, id: 1 }] });
+      await tpage.waitForTimeout(20);
+    }
+    await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await tpage.waitForTimeout(250);
+    assert.equal(await tpage.locator(".inspect-panel").count(), 0, "R3-02: vertical swipe must scroll without pinning");
+    if (owner) {
+      await tpage.evaluate(() => (location.hash = "#/"));
+      await tpage.locator(".tile").filter({ hasText: "Daikin remote" }).tap();
+      await tpage.locator(".climate .line").first().waitFor();
+      const chHit = tpage.locator(".climate .strip-plot svg .hit").first();
+      await chHit.scrollIntoViewIfNeeded();
+      await tpage.waitForTimeout(300);
+      const chBox = await chHit.boundingBox();
+      await tpage.touchscreen.tap(Math.round(chBox.x + chBox.width * 0.5), Math.round(chBox.y + chBox.height * 0.5));
+      await tpage.waitForTimeout(550);
+      assert.equal(await tpage.locator(".inspect-panel").isVisible(), true, "R3-02: Daikin touch tap must hold pin");
+      await tpage.locator(".inspect-panel .toolbar-live").tap();
+      await tpage.waitForTimeout(200);
+      assert.equal(await tpage.locator(".inspect-panel").count(), 0, "R3-02: Daikin Back to live must unpin");
+    }
+    await touchCtx.close();
   }
   await page.setViewportSize(desktop);
   await capture("host-small", { width: 320, height: 720 });

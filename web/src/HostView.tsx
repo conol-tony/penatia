@@ -24,7 +24,7 @@ import {
   worst,
 } from "./host";
 import { display, label } from "./model";
-import { type ChartSeries, type Cursor, MiniTrend, TimeChart, type ValueAxis, type Window } from "./TimeChart";
+import { type ChartSeries, type Cursor, MiniTrend, TimeChart, type ValueAxis, type Window, formatBucketSpan } from "./TimeChart";
 import { type Range, Toolbar, historyStart } from "./Toolbar";
 
 /** Status in a shape and a word as well as a colour. */
@@ -201,6 +201,7 @@ function agentStack(kinds: Capability[], history: Telemetry | undefined) {
 interface PinnedSnapshot {
   t: number;
   bucketMs: number;
+  partialThrough: number | null;
   points: Record<string, Point | null>;
 }
 
@@ -258,9 +259,11 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         ...kinds.map((k) => k.id),
       ];
       for (const id of ids) snap[id] = nearest(points(history, id), next.t, reach);
-      setLocked({ t: next.t, bucketMs: next.bucketMs ?? history.bucket_ms, points: snap });
+      const effBucket = next.bucketMs ?? history.bucket_ms;
+      const partialThrough = historyAt && next.t + effBucket / 2 > historyAt + 1000 ? historyAt : null;
+      setLocked({ t: next.t, bucketMs: effBucket, partialThrough, points: snap });
     },
-    [history, kinds],
+    [history, historyAt, kinds],
   );
 
   const n = cores(caps);
@@ -298,10 +301,19 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
   const more = runningKinds.length - 2;
 
   const lockedOf = (id: string): Point | null | undefined => (cursor?.pinned && locked ? locked.points[id] : undefined);
+  const lockedPartialThrough = cursor?.pinned && locked ? locked.partialThrough : undefined;
 
   const charts: ReactNode[] = [];
   if (history && hour) {
-    const common = { window: hour, cursor, onCursor: handleCursor, historyStart: start, live };
+    const common = {
+      window: hour,
+      cursor,
+      onCursor: handleCursor,
+      historyStart: start,
+      live,
+      fetchedAt: historyAt,
+      lockedPartialThrough,
+    };
     charts.push(
       <section className="panel chart-panel" id="chart-cpu" key="cpu">
         <header className="panel-head">
@@ -529,6 +541,24 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         ...s,
         lockedPoint: s.key === "other" ? undefined : lockedOf(s.key),
       }));
+      const totalAgentPts = p(HOST.agents);
+      const hasZeroObservations = stack.series.length === 0 && totalAgentPts.length > 0;
+      const allZeroAgents = hasZeroObservations && totalAgentPts.every((pt) => pt.v === 0 && pt.max === 0);
+      const zeroBaselineSeries: ChartSeries[] = hasZeroObservations
+        ? [
+            {
+              key: "agents-total",
+              label: agentLabel,
+              points: totalAgentPts,
+              tone: "other",
+              form: "step",
+              format: count,
+              now: typeof agents?.value === "number" ? String(agents.value) : "0",
+              lockedPoint: lockedOf(HOST.agents),
+            },
+          ]
+        : [];
+      const agentSeries = stack.series.length > 0 ? lockedStackSeries : zeroBaselineSeries;
       charts.push(
         <section className="panel chart-panel chart-panel-wide chart-agents" id="chart-agents" key="agents">
           <header className="panel-head">
@@ -544,14 +574,15 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
               {...common}
               id="agents"
               name={`${agentLabel} by kind, ${range.name}`}
-              series={lockedStackSeries}
-              stacked
+              series={agentSeries}
+              stacked={stack.series.length > 0}
               legend={false}
-              axis={countAxis(peak(p(HOST.agents)) || stack.series.reduce((s, k) => s + peak(k.points), 0))}
+              axis={countAxis(peak(totalAgentPts) || stack.series.reduce((s, k) => s + peak(k.points), 0))}
               height={170}
+              zeroNote={allZeroAgents ? "No Agent CLIs ran in this range." : undefined}
               summary={
                 <>
-                  Interval averages, stacked by kind. <Summary list={p(HOST.agents)} format={count} />
+                  Interval averages, stacked by kind. <Summary list={totalAgentPts} format={count} />
                 </>
               }
             />
@@ -647,12 +678,11 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
     }
   }
 
-  // Build both desktop single-row inspect readout and phone in-flow inspect panel from the same locked/hovered bucket.
+  // Build selected-metric-first desktop readout, expandable correlated tray, and phone bottom dock from one snapshot.
   const inspectData =
     cursor && history
       ? (() => {
           const bucketMs = cursor.pinned && locked ? locked.bucketMs : (cursor.bucketMs ?? history.bucket_ms);
-          const half = bucketMs / 2;
           const fmt = bucketMs < 60_000 ? timeWithSeconds : time;
           if (cursor.empty) {
             return { empty: true as const, timeLabel: fmt(cursor.t) };
@@ -662,32 +692,126 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
           const cpuPt = pt(HOST.cpu);
           const l1Pt = pt(HOST.load1);
           const l5Pt = pt(HOST.load5);
+          const l15Pt = pt(HOST.load15);
           const memPt = pt(HOST.memoryUsed);
           const swapPt = pt(HOST.swapUsed);
           const rxPt = pt(HOST.rx);
           const txPt = pt(HOST.tx);
           const rdPt = pt(HOST.read);
           const wrPt = pt(HOST.write);
+          const diskPt = pt(HOST.diskFree);
           const agPt = pt(HOST.agents);
-          const anchor = cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? agPt;
+          const source = cursor.source;
+          const primaryAnchor = (() => {
+            switch (source) {
+              case "cpu":
+                return cpuPt;
+              case "load":
+                return l5Pt ?? l1Pt ?? l15Pt;
+              case "memory":
+                return memPt;
+              case "swap":
+                return swapPt;
+              case "network":
+                return rxPt ?? txPt;
+              case "io":
+                return rdPt ?? wrPt;
+              case "disk":
+                return diskPt;
+              case "agents":
+                return agPt;
+              default:
+                return null;
+            }
+          })();
+          const anchor = primaryAnchor ?? cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? diskPt ?? agPt;
           if (!anchor) return { empty: true as const, timeLabel: fmt(cursor.t) };
-          const spanLabel = `${fmt(anchor.t - half)}–${fmt(anchor.t + half)}`;
+          const partialRef = cursor.pinned && locked ? locked.partialThrough : historyAt;
+          const interval = formatBucketSpan(anchor.t, bucketMs, partialRef);
           const countFmt = (v: number) => (Number.isInteger(v) ? String(v) : `avg ${v.toFixed(1)}`);
+          const spreadStr = (point: Point | null, f: (v: number) => string) =>
+            point && point.n > 1 && point.max > point.min ? `${f(point.min)}–${f(point.max)}` : null;
+          const readingsWord = (countVal: number) => `${countVal} ${countVal === 1 ? "reading" : "readings"}`;
+          const sampleSummary = (() => {
+            if (source === "network" && rxPt && txPt && rxPt.n !== txPt.n) {
+              return `↓ ${rxPt.n} · ↑ ${txPt.n} readings`;
+            }
+            if (source === "io" && rdPt && wrPt && rdPt.n !== wrPt.n) {
+              return `R ${rdPt.n} · W ${wrPt.n} readings`;
+            }
+            return `Average of ${readingsWord(anchor.n)}`;
+          })();
+          const shortSample = (() => {
+            if (source === "network" && rxPt && txPt && rxPt.n !== txPt.n) {
+              return `↓ ${rxPt.n} · ↑ ${txPt.n} readings`;
+            }
+            if (source === "io" && rdPt && wrPt && rdPt.n !== wrPt.n) {
+              return `R ${rdPt.n} · W ${wrPt.n} readings`;
+            }
+            return readingsWord(anchor.n);
+          })();
+          const primaryItems: { label: string; value: string; range: string | null }[] = (() => {
+            switch (source) {
+              case "load":
+                return [
+                  { label: "Load 1m", value: l1Pt ? load(l1Pt.v) : "–", range: spreadStr(l1Pt, load) },
+                  { label: "5m", value: l5Pt ? load(l5Pt.v) : "–", range: spreadStr(l5Pt, load) },
+                  { label: "15m", value: l15Pt ? load(l15Pt.v) : "–", range: spreadStr(l15Pt, load) },
+                ];
+              case "memory":
+                return [
+                  { label: "RAM", value: memPt ? gib(memPt.v) : "–", range: spreadStr(memPt, gib) },
+                  ...(swapPt ? [{ label: "Swap", value: gib(swapPt.v), range: spreadStr(swapPt, gib) }] : []),
+                ];
+              case "swap":
+                return [
+                  { label: "Swap", value: swapPt ? gib(swapPt.v) : "–", range: spreadStr(swapPt, gib) },
+                  ...(memPt ? [{ label: "RAM", value: gib(memPt.v), range: spreadStr(memPt, gib) }] : []),
+                ];
+              case "network":
+                return [
+                  { label: "Receive", value: rxPt ? rate(rxPt.v) : "–", range: spreadStr(rxPt, rate) },
+                  { label: "Send", value: txPt ? rate(txPt.v) : "–", range: spreadStr(txPt, rate) },
+                ];
+              case "io":
+                return [
+                  { label: "Disk read", value: rdPt ? rate(rdPt.v) : "–", range: spreadStr(rdPt, rate) },
+                  { label: "Disk write", value: wrPt ? rate(wrPt.v) : "–", range: spreadStr(wrPt, rate) },
+                ];
+              case "disk":
+                return [{ label: "Disk / available", value: diskPt ? bytes(diskPt.v) : "–", range: spreadStr(diskPt, (v) => bytes(v)) }];
+              case "agents":
+                return [{ label: agentLabel, value: agPt ? countFmt(agPt.v) : "–", range: spreadStr(agPt, count) }];
+              default:
+                return [
+                  { label: "CPU", value: cpuPt ? pct1(cpuPt.v) : "–", range: spreadStr(cpuPt, pct) },
+                  ...(l5Pt ? [{ label: "Load 5m", value: load(l5Pt.v), range: null }] : []),
+                ];
+            }
+          })();
           return {
             empty: false as const,
-            spanLabel,
+            source,
+            spanLabel: interval.span,
+            partialLabel: interval.partial,
             samples: anchor.n,
+            sampleSummary,
+            shortSample,
+            primaryItems,
             cpuPt,
             l1Pt,
             l5Pt,
+            l15Pt,
             memPt,
             swapPt,
             rxPt,
             txPt,
             rdPt,
             wrPt,
+            diskPt,
             agPt,
             countFmt,
+            spreadStr,
           };
         })()
       : null;
@@ -697,19 +821,85 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
       ? <span className="inspect figures"><span className="inspect-time">No readings at {inspectData.timeLabel}</span></span>
       : (
           <span className="inspect figures">
-            <span className="inspect-time">Avg {inspectData.spanLabel}</span>
-            <span>CPU <b>{inspectData.cpuPt ? pct(inspectData.cpuPt.v) : "–"}</b></span>
-            <span>Load 1m <b>{inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"}</b> · 5m <b>{inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"}</b></span>
-            <span>RAM <b>{inspectData.memPt ? gib(inspectData.memPt.v) : "–"}</b></span>
-            <span>Swap <b>{inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}</b></span>
-            <span>↓ <b>{inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"}</b></span>
-            <span>↑ <b>{inspectData.txPt ? rate(inspectData.txPt.v) : "–"}</b></span>
-            <span>Read <b>{inspectData.rdPt ? rate(inspectData.rdPt.v) : "–"}</b></span>
-            <span>Write <b>{inspectData.wrPt ? rate(inspectData.wrPt.v) : "–"}</b></span>
-            <span>{agentLabel} <b>{inspectData.agPt ? inspectData.countFmt(inspectData.agPt.v) : "–"}</b></span>
+            <span className="inspect-time">
+              Avg {inspectData.spanLabel}
+              {inspectData.partialLabel && <span className="inspect-partial"> · {inspectData.partialLabel}</span>}
+            </span>
+            {inspectData.primaryItems.map((item) => (
+              <span key={item.label} className="inspect-item">
+                {item.label} <b>{item.value}</b>
+                {item.range && <span className="quiet"> ({item.range})</span>}
+              </span>
+            ))}
+            <span className="quiet inspect-samples">{inspectData.shortSample}</span>
           </span>
         )
     : undefined;
+
+  const inspectMore =
+    inspectData && !inspectData.empty ? (
+      <dl className="inspect-cells figures">
+        <div>
+          <dt>CPU</dt>
+          <dd>
+            {inspectData.cpuPt ? pct1(inspectData.cpuPt.v) : "–"}
+            {inspectData.spreadStr(inspectData.cpuPt, pct) && (
+              <span className="quiet small"> ({inspectData.spreadStr(inspectData.cpuPt, pct)})</span>
+            )}
+          </dd>
+        </div>
+        <div>
+          <dt>Load 1m / 5m / 15m</dt>
+          <dd>
+            {inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"} / {inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"} /{" "}
+            {inspectData.l15Pt ? load(inspectData.l15Pt.v) : "–"}
+          </dd>
+        </div>
+        <div>
+          <dt>RAM / Swap</dt>
+          <dd>
+            {inspectData.memPt ? gib(inspectData.memPt.v) : "–"} · {inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}
+          </dd>
+        </div>
+        <div>
+          <dt>Network ↓ / ↑</dt>
+          <dd>
+            {inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"} / {inspectData.txPt ? rate(inspectData.txPt.v) : "–"}
+            {(inspectData.spreadStr(inspectData.rxPt, rate) || inspectData.spreadStr(inspectData.txPt, rate)) && (
+              <span className="quiet small">
+                {" "}
+                ({inspectData.spreadStr(inspectData.rxPt, rate) ?? "–"} · {inspectData.spreadStr(inspectData.txPt, rate) ?? "–"})
+              </span>
+            )}
+          </dd>
+        </div>
+        {diskRates && (
+          <div>
+            <dt>Disk R / W</dt>
+            <dd>
+              {inspectData.rdPt ? rate(inspectData.rdPt.v) : "–"} / {inspectData.wrPt ? rate(inspectData.wrPt.v) : "–"}
+            </dd>
+          </div>
+        )}
+        {caps.has(HOST.diskFree) && (
+          <div>
+            <dt>Disk / available</dt>
+            <dd>
+              {inspectData.diskPt ? bytes(inspectData.diskPt.v) : "–"}
+              {inspectData.spreadStr(inspectData.diskPt, (v) => bytes(v)) && (
+                <span className="quiet small"> ({inspectData.spreadStr(inspectData.diskPt, (v) => bytes(v))})</span>
+              )}
+            </dd>
+          </div>
+        )}
+        {(agents || kinds.length > 0) && (
+          <div>
+            <dt>{agentLabel}</dt>
+            <dd>{inspectData.agPt ? inspectData.countFmt(inspectData.agPt.v) : "–"}</dd>
+          </div>
+        )}
+      </dl>
+    ) : undefined;
 
   const inspectPanel = inspectData
     ? inspectData.empty
@@ -717,56 +907,31 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
       : (
           <div className="inspect-grid figures">
             <div className="inspect-grid-head">
-              <span className="inspect-time">Avg {inspectData.spanLabel}</span>
-              <span className="quiet small">
-                Average of {inspectData.samples} {inspectData.samples === 1 ? "reading" : "readings"}
+              <span className="inspect-time">
+                Avg {inspectData.spanLabel}
+                {inspectData.partialLabel && <span className="inspect-partial"> · {inspectData.partialLabel}</span>}
               </span>
+              <span className="quiet small">{inspectData.sampleSummary}</span>
             </div>
-            <dl className="inspect-cells">
-              <div>
-                <dt>CPU</dt>
-                <dd>
-                  {inspectData.cpuPt ? pct1(inspectData.cpuPt.v) : "–"}
-                  {inspectData.cpuPt && inspectData.cpuPt.n > 1 && inspectData.cpuPt.max > inspectData.cpuPt.min && (
-                    <span className="quiet small"> ({pct(inspectData.cpuPt.min)}–{pct(inspectData.cpuPt.max)})</span>
-                  )}
-                </dd>
-              </div>
-              <div>
-                <dt>Load 1m / 5m</dt>
-                <dd>
-                  {inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"} / {inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"}
-                </dd>
-              </div>
-              <div>
-                <dt>RAM / Swap</dt>
-                <dd>
-                  {inspectData.memPt ? gib(inspectData.memPt.v) : "–"} · {inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}
-                </dd>
-              </div>
-              <div>
-                <dt>Net ↓ / ↑</dt>
-                <dd>
-                  {inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"} / {inspectData.txPt ? rate(inspectData.txPt.v) : "–"}
-                </dd>
-              </div>
-              <div>
-                <dt>Disk R / W</dt>
-                <dd>
-                  {inspectData.rdPt ? rate(inspectData.rdPt.v) : "–"} / {inspectData.wrPt ? rate(inspectData.wrPt.v) : "–"}
-                </dd>
-              </div>
-              <div>
-                <dt>{agentLabel}</dt>
-                <dd>{inspectData.agPt ? inspectData.countFmt(inspectData.agPt.v) : "–"}</dd>
-              </div>
+            <dl className="inspect-primary">
+              {inspectData.primaryItems.map((item) => (
+                <div key={item.label}>
+                  <dt>{item.label}</dt>
+                  <dd>
+                    {item.value}
+                    {item.range && <span className="quiet small"> ({item.range})</span>}
+                  </dd>
+                </div>
+              ))}
             </dl>
           </div>
         )
     : undefined;
 
   return (
-    <div className={`host${live ? "" : " stale"}${historyFailed && history ? " paused-history" : ""}`}>
+    <div
+      className={`host${live ? "" : " stale"}${historyFailed && history ? " paused-history" : ""}${inspectPanel ? " has-inspect-dock" : ""}`}
+    >
       <Toolbar
         range={range}
         onRange={onRange}
@@ -775,8 +940,10 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
         failed={historyFailed}
         loadedAt={historyAt}
         inspect={inspect}
+        inspectMore={inspectMore}
         inspectPanel={inspectPanel}
         pinned={!!cursor?.pinned}
+        pinnedAt={cursor?.pinnedAt}
         onLive={() => handleCursor(null)}
       />
       {live && <Verdict list={list} />}
@@ -786,8 +953,6 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             id="cpu"
             title="CPU"
             borderLevel={worse(status("cpu"), status("load"))}
-            headLevel={status("cpu")}
-            valueLevel={status("cpu")}
             value={cpu === null ? "–" : pct(cpu)}
             unit="now"
             lines={[
@@ -801,7 +966,14 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
               ) : (
                 ""
               ),
-              cpuNote ?? (live && health.cpu.status === "ready" && health.cpu.mean !== null ? `5m avg ${pct(health.cpu.mean)}` : ""),
+              cpuNote ??
+                (live && health.cpu.status === "ready" && health.cpu.mean !== null ? (
+                  <>
+                    5m avg {pct(health.cpu.mean)} <Mark level={status("cpu")} />
+                  </>
+                ) : (
+                  ""
+                )),
             ].filter(Boolean)}
             trend={tileWin && <MiniTrend points={tilePoints(HOST.cpu)} window={tileWin} max={100} tone="s1" caption="1 h" />}
             onOpen={() => scroll("chart-cpu")}

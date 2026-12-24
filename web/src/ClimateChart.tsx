@@ -1,13 +1,14 @@
-import { type KeyboardEvent, type PointerEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, type PointerEvent, useMemo, useRef, useState } from "react";
 import type { Point, Telemetry } from "./api";
 import { type XY, alignedAxis, band, curve, extent, nearest, segments, timeTicks } from "./chart";
-import { dayAndTime, fixed, time, timeWithSeconds } from "./format";
+import { dayAndTime, fixed, time } from "./format";
 import { useWidth } from "./hooks";
 import { CAP } from "./model";
-import type { Cursor } from "./TimeChart";
+import { type Cursor, formatBucketSpan } from "./TimeChart";
 
 const MARGIN_TOP = { top: 10, right: 12, bottom: 10, left: 60 };
 const MARGIN_BOTTOM = { top: 10, right: 12, bottom: 26, left: 60 };
+const TAP_SLOP_PX = 10;
 
 export interface ClimatePointSet {
   t: Point | null;
@@ -32,6 +33,9 @@ interface Props {
   onCursor: (cursor: Cursor | null) => void;
   /** Frozen points for a pinned cursor so refreshes never drift the inspected interval. */
   lockedAt?: ClimatePointSet | null;
+  /** When telemetry was fetched, for qualifying unfinished open intervals. */
+  fetchedAt?: number;
+  lockedPartialThrough?: number | null;
   historyStart: number | null;
 }
 
@@ -45,6 +49,16 @@ function spreadText(points: Point[], unit: string): string {
   return `min ${fixed(r[0])} · max ${fixed(r[1])}${unit}`;
 }
 
+interface TouchGesture {
+  id: number;
+  x: number;
+  y: number;
+  box: DOMRect;
+  source: string;
+  moved: boolean;
+  scrolling: boolean;
+}
+
 export function ClimateChart({
   data,
   loading,
@@ -56,10 +70,12 @@ export function ClimateChart({
   cursor,
   onCursor,
   lockedAt,
+  fetchedAt,
+  lockedPartialThrough,
   historyStart,
 }: Props) {
   const frame = useRef<HTMLDivElement>(null);
-  const tipRef = useRef<HTMLDivElement>(null);
+  const touchRef = useRef<TouchGesture | null>(null);
   const width = useWidth(frame);
   const narrow = width > 0 && width < 520;
   const topHeight = narrow ? 112 : 132;
@@ -143,41 +159,71 @@ export function ClimateChart({
               p: nearest(pressure, cursor.t, reach),
             };
   const shown = at && (at.t ?? at.h);
-  const showDesktopTooltip = !!plot && !!data && !!shown && !!at;
-
-  const [tipLeft, setTipLeft] = useState<number | null>(null);
-  useLayoutEffect(() => {
-    if (!showDesktopTooltip || !plot || !shown || !tipRef.current) {
-      setTipLeft(null);
-      return;
-    }
-    const tipWidth = tipRef.current.offsetWidth || 195;
+  const showDesktopTooltip = !!plot && !!data && !!shown && !!at && !cursor?.pinned;
+  const tipPos = (() => {
+    if (!showDesktopTooltip || !plot || !shown) return null;
     const anchorX = plot.x(shown.t);
-    const fitsRight = anchorX + 14 + tipWidth <= width - 6;
-    const raw = fitsRight ? anchorX + 14 : anchorX - 14 - tipWidth;
-    setTipLeft(Math.max(plot.left, Math.min(raw, width - tipWidth - 6)));
-  }, [showDesktopTooltip, plot, shown, width]);
+    const gap = 12;
+    const tipMax = 215;
+    const top = cursor?.source === "humidity" ? topHeight + 36 : 28;
+    if (anchorX + gap + tipMax <= width - 6) {
+      return { top, left: Math.max(plot.left, anchorX + gap), maxWidth: Math.max(140, Math.min(tipMax, width - anchorX - gap - 6)) };
+    }
+    return { top, right: Math.max(6, width - anchorX + gap), maxWidth: Math.max(140, Math.min(tipMax, anchorX - plot.left - gap)) };
+  })();
 
-  const pick = (event: PointerEvent<SVGRectElement>, pin: boolean, source: string) => {
+  const commitAt = (clientX: number, box: DOMRect, pin: boolean, source: string) => {
     if (!plot || !data) return;
-    const box = event.currentTarget.getBoundingClientRect();
-    const ratio = Math.min(1, Math.max(0, (event.clientX - box.left) / box.width));
+    const ratio = Math.min(1, Math.max(0, (clientX - box.left) / box.width));
     const t = data.from + ratio * (data.to - data.from);
     if (pin) {
       const hit = nearest(temperature, t, reach) ?? nearest(humidity, t, reach);
       if (hit) {
-        onCursor({ t: hit.t, pinned: true, source, empty: false, bucketMs: data.bucket_ms });
+        onCursor({ t: hit.t, pinned: true, source, empty: false, bucketMs: data.bucket_ms, pinnedAt: performance.now() });
       } else {
-        onCursor({ t, pinned: true, source, empty: true, bucketMs: data.bucket_ms });
+        onCursor({ t, pinned: true, source, empty: true, bucketMs: data.bucket_ms, pinnedAt: performance.now() });
       }
       return;
     }
     onCursor({ t, pinned: false, source, empty: false, bucketMs: data.bucket_ms });
   };
 
-  const move = (event: PointerEvent<SVGRectElement>, source: string) => {
+  const onDown = (event: PointerEvent<SVGRectElement>, source: string) => {
+    const box = event.currentTarget.getBoundingClientRect();
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      touchRef.current = { id: event.pointerId, x: event.clientX, y: event.clientY, box, source, moved: false, scrolling: false };
+      return;
+    }
+    commitAt(event.clientX, box, true, source);
+  };
+
+  const onMove = (event: PointerEvent<SVGRectElement>, source: string) => {
+    if (event.pointerType === "touch" || event.pointerType === "pen") {
+      const g = touchRef.current;
+      if (!g || g.id !== event.pointerId) return;
+      const dx = event.clientX - g.x;
+      const dy = event.clientY - g.y;
+      if (Math.hypot(dx, dy) > TAP_SLOP_PX) {
+        g.moved = true;
+        if (Math.abs(dy) >= Math.abs(dx)) g.scrolling = true;
+      }
+      return;
+    }
     if (cursor?.pinned && event.buttons === 0) return;
-    pick(event, event.buttons !== 0 || !!cursor?.pinned, source);
+    commitAt(event.clientX, event.currentTarget.getBoundingClientRect(), event.buttons !== 0 || !!cursor?.pinned, source);
+  };
+
+  const onUp = (event: PointerEvent<SVGRectElement>) => {
+    const g = touchRef.current;
+    if (!g || g.id !== event.pointerId) return;
+    touchRef.current = null;
+    if (g.scrolling || g.moved) return;
+    event.preventDefault();
+    commitAt(g.x, g.box, true, g.source);
+  };
+
+  const onCancel = (event: PointerEvent<SVGRectElement>) => {
+    if (touchRef.current?.id === event.pointerId) touchRef.current = null;
   };
 
   // Arrow keys walk bucket by bucket along the readings, for people not using a pointer.
@@ -190,7 +236,7 @@ export function ClimateChart({
     event.preventDefault();
     const current = cursor === null || cursor.empty ? line.length : line.findIndex((p) => p === nearest(line, cursor.t, Infinity));
     const next = Math.min(line.length - 1, Math.max(0, current + step));
-    onCursor({ t: line[next]!.t, pinned: true, source: "climate", empty: false, bucketMs: data.bucket_ms });
+    onCursor({ t: line[next]!.t, pinned: true, source: "climate", empty: false, bucketMs: data.bucket_ms, pinnedAt: performance.now() });
   };
 
   const latestT = temperature[temperature.length - 1];
@@ -208,12 +254,13 @@ export function ClimateChart({
         ? ` Humidity ${fixed(latestH.v)} percent.`
         : "") +
     " Use the left and right arrow keys to read values, Escape to return to live.";
-  const precise = effectiveBucketMs < 60_000;
   const start = data && historyStart !== null && historyStart > data.from + data.bucket_ms * 2 ? historyStart : null;
 
   const displayT = cursor ? (at?.t ? `${fixed(at.t.v)}\u00a0°C` : "–") : nowTemp !== null && nowTemp !== undefined ? `${fixed(nowTemp)}\u00a0°C` : latestT ? `${fixed(latestT.v)}\u00a0°C` : "–";
   const displayH = cursor ? (at?.h ? `${fixed(at.h.v)}%` : "–") : nowHum !== null && nowHum !== undefined ? `${fixed(nowHum)}%` : latestH ? `${fixed(latestH.v)}%` : "–";
   const basis = cursor ? "Avg" : nowTemp !== undefined || nowHum !== undefined ? (live ? "Now" : "Last") : "Last avg";
+  const partialThrough = cursor?.pinned && lockedPartialThrough !== undefined ? lockedPartialThrough : fetchedAt;
+  const tipInterval = shown ? formatBucketSpan(shown.t, effectiveBucketMs, partialThrough) : null;
 
   return (
     <div
@@ -298,8 +345,10 @@ export function ClimateChart({
                 y={plot.tTop}
                 width={Math.max(0, plot.right - plot.left)}
                 height={Math.max(0, plot.tBottom - plot.tTop)}
-                onPointerMove={(e) => move(e, "temperature")}
-                onPointerDown={(e) => pick(e, true, "temperature")}
+                onPointerDown={(e) => onDown(e, "temperature")}
+                onPointerMove={(e) => onMove(e, "temperature")}
+                onPointerUp={onUp}
+                onPointerCancel={onCancel}
                 onPointerLeave={() => {
                   if (!cursor?.pinned) onCursor(null);
                 }}
@@ -384,8 +433,10 @@ export function ClimateChart({
                 y={plot.hTop}
                 width={Math.max(0, plot.right - plot.left)}
                 height={Math.max(0, plot.hBottom - plot.hTop)}
-                onPointerMove={(e) => move(e, "humidity")}
-                onPointerDown={(e) => pick(e, true, "humidity")}
+                onPointerDown={(e) => onDown(e, "humidity")}
+                onPointerMove={(e) => onMove(e, "humidity")}
+                onPointerUp={onUp}
+                onPointerCancel={onCancel}
                 onPointerLeave={() => {
                   if (!cursor?.pinned) onCursor(null);
                 }}
@@ -395,20 +446,10 @@ export function ClimateChart({
         </div>
       </div>
 
-      {showDesktopTooltip && plot && data && shown && at && (
-        <div
-          ref={tipRef}
-          className="tooltip"
-          style={{
-            left: tipLeft ?? Math.max(plot.left, Math.min(plot.x(shown.t) + 14, width - 200)),
-            top: cursor?.source === "humidity" ? topHeight + 36 : 28,
-          }}
-          role="status"
-        >
-          <div className="tooltip-time">
-            {(precise ? timeWithSeconds : time)(shown.t - effectiveBucketMs / 2)}–
-            {(precise ? timeWithSeconds : time)(shown.t + effectiveBucketMs / 2)}
-          </div>
+      {showDesktopTooltip && plot && data && shown && at && tipInterval && tipPos && (
+        <div className="tooltip" style={tipPos} role="status">
+          <div className="tooltip-time">{tipInterval.span}</div>
+          {tipInterval.partial && <div className="tooltip-partial">{tipInterval.partial}</div>}
           <div className="tooltip-row">
             <span className="swatch swatch-temperature" />
             <span>Temperature</span>
@@ -425,7 +466,7 @@ export function ClimateChart({
             <b>{at.h ? `${fixed(at.h.v)}%` : "–"}</b>
             {at.h && at.h.n > 1 && at.h.max > at.h.min && (
               <span className="tooltip-range">
-                {fixed(at.h.min)}–{fixed(at.h.max)}%
+                {`${fixed(at.h.min)}–${fixed(at.h.max)}%`}
               </span>
             )}
           </div>

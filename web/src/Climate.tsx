@@ -117,6 +117,8 @@ export function ClimateHistory({
   cursor,
   onCursor,
   lockedAt,
+  fetchedAt,
+  lockedPartialThrough,
 }: {
   sensor: Endpoint;
   telemetry: Telemetry | undefined;
@@ -126,6 +128,8 @@ export function ClimateHistory({
   cursor: Cursor | null;
   onCursor: (cursor: Cursor | null) => void;
   lockedAt?: ClimatePointSet | null;
+  fetchedAt?: number;
+  lockedPartialThrough?: number | null;
 }) {
   const nowTemp = asNumber(findCapability(sensor, CAP.temperature)?.value);
   const nowHum = asNumber(findCapability(sensor, CAP.humidity)?.value);
@@ -151,6 +155,8 @@ export function ClimateHistory({
         cursor={cursor}
         onCursor={onCursor}
         lockedAt={lockedAt}
+        fetchedAt={fetchedAt}
+        lockedPartialThrough={lockedPartialThrough}
         historyStart={historyStart(telemetry)}
       />
       {telemetry === undefined && telemetryFailed && (

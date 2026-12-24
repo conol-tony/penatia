@@ -1,6 +1,8 @@
 // Dedicated range-independent 5-minute CPU health polling & single-source host
-// verdict evaluation. Hysteresis transitions happen once per new observation in
-// effects, never during React render.
+// verdict evaluation. Each host polls on its own independent timer, in-flight
+// guard, request deadline and sequence counter so one stalled host can never
+// block or silence another. Hysteresis transitions happen once per observation
+// in effects, never during React render.
 
 import { useEffect, useRef, useState } from "react";
 import { api, type Device, type Point } from "./api";
@@ -27,7 +29,17 @@ interface RawCpuWindow {
   fetchedAt: number;
 }
 
+interface HostPoller {
+  timer: number;
+  lifecycle: AbortController;
+  active: AbortController | null;
+  seq: number;
+  trigger: () => void;
+}
+
 const POLL_MS = 10_000;
+/** Per-host deadline strictly below POLL_MS so one stalled host times out cleanly without stalling peers. */
+const REQUEST_TIMEOUT_MS = 8_000;
 
 export function useHostHealth(
   token: string,
@@ -38,74 +50,121 @@ export function useHostHealth(
   const [windows, setWindows] = useState<Record<number, RawCpuWindow>>({});
   const [failedIds, setFailedIds] = useState<Record<number, boolean>>({});
   const [health, setHealth] = useState<Record<number, HostHealth>>({});
+  const pollers = useRef(new Map<number, HostPoller>());
   const hysteresis = useRef(new Map<number, HysteresisMemory>());
   const lastObservation = useRef(new Map<number, string>());
 
-  const hostIdsKey = (devices ?? [])
-    .filter((d) => isHost(d) && d.availability === "available" && hostCapabilities(d).has(HOST.cpu))
-    .map((d) => d.id)
-    .sort((a, b) => a - b)
-    .join(",");
+  const activeHostIdsKey = connected
+    ? (devices ?? [])
+        .filter((d) => isHost(d) && d.availability === "available" && hostCapabilities(d).has(HOST.cpu))
+        .map((d) => d.id)
+        .sort((a, b) => a - b)
+        .join(",")
+    : "";
 
-  // Dedicated trailing 300 s CPU fetch for every visible online host.
+  // Tear down all pollers on token change or unmount.
   useEffect(() => {
-    if (!connected || !hostIdsKey) return;
-    const ids = hostIdsKey.split(",").map(Number);
-    const controller = new AbortController();
-    let running = false;
-
-    const fetchAll = async () => {
-      if (running || document.hidden) return;
-      running = true;
-      try {
-        await Promise.all(
-          ids.map(async (id) => {
-            try {
-              const to = Date.now();
-              const res = await api.telemetry(
-                token,
-                id,
-                [HOST.cpu],
-                to - CPU_WINDOW_MS,
-                to,
-                CPU_BUCKETS,
-                controller.signal,
-              );
-              if (controller.signal.aborted) return;
-              const pts = res.series.find((s) => s.capability === HOST.cpu)?.points ?? [];
-              const fetchedAt = Date.now();
-              setFailedIds((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
-              setWindows((prev) => ({
-                ...prev,
-                [id]: {
-                  points: pts,
-                  from: res.from,
-                  to: res.to,
-                  bucketMs: res.bucket_ms || CPU_BUCKET_MS,
-                  fetchedAt,
-                },
-              }));
-            } catch {
-              // Keep existing window if fresh; if none ever succeeded, mark unavailable.
-              setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
-            }
-          }),
-        );
-      } finally {
-        running = false;
-      }
-    };
-
-    void fetchAll();
-    const timer = window.setInterval(fetchAll, POLL_MS);
-    const onVisible = () => void fetchAll();
-    document.addEventListener("visibilitychange", onVisible);
     return () => {
-      controller.abort();
-      window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVisible);
+      for (const p of pollers.current.values()) {
+        window.clearInterval(p.timer);
+        p.active?.abort();
+        p.lifecycle.abort();
+      }
+      pollers.current.clear();
     };
-  }, [token, hostIdsKey, connected]);
+  }, [token]);
+
+  // Reconcile per-host independent pollers whenever the set of active online hosts changes.
+  useEffect(() => {
+    const wanted = new Set(activeHostIdsKey ? activeHostIdsKey.split(",").map(Number) : []);
+
+    // Stop pollers for hosts that went offline, disappeared, or when disconnected.
+    for (const [id, poller] of [...pollers.current.entries()]) {
+      if (!wanted.has(id)) {
+        window.clearInterval(poller.timer);
+        poller.active?.abort();
+        poller.lifecycle.abort();
+        pollers.current.delete(id);
+      }
+    }
+
+    // Start an isolated poller for each newly active host.
+    for (const id of wanted) {
+      if (pollers.current.has(id)) continue;
+      const lifecycle = new AbortController();
+      const entry: HostPoller = {
+        timer: 0,
+        lifecycle,
+        active: null,
+        seq: 0,
+        trigger: () => {},
+      };
+
+      const fetchOne = async () => {
+        if (document.hidden || lifecycle.signal.aborted) return;
+        // Abort any overdue prior request for THIS host only, then start a fresh sequence.
+        if (entry.active) {
+          entry.active.abort();
+          entry.active = null;
+        }
+        const mySeq = ++entry.seq;
+        const reqController = new AbortController();
+        entry.active = reqController;
+        const onLifecycleAbort = () => reqController.abort();
+        lifecycle.signal.addEventListener("abort", onLifecycleAbort, { once: true });
+
+        try {
+          const to = Date.now();
+          const res = await api.telemetry(
+            token,
+            id,
+            [HOST.cpu],
+            to - CPU_WINDOW_MS,
+            to,
+            CPU_BUCKETS,
+            reqController.signal,
+            REQUEST_TIMEOUT_MS,
+          );
+          if (lifecycle.signal.aborted || mySeq !== entry.seq) return;
+          const pts = res.series.find((s) => s.capability === HOST.cpu)?.points ?? [];
+          const fetchedAt = Date.now();
+          setFailedIds((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
+          setWindows((prev) => ({
+            ...prev,
+            [id]: {
+              points: pts,
+              from: res.from,
+              to: res.to,
+              bucketMs: res.bucket_ms || CPU_BUCKET_MS,
+              fetchedAt,
+            },
+          }));
+        } catch {
+          if (lifecycle.signal.aborted || mySeq !== entry.seq) return;
+          // Preserve existing cached window so its fetchedAt TTL governs expiry; if none exists, mark failed.
+          setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
+        } finally {
+          lifecycle.signal.removeEventListener("abort", onLifecycleAbort);
+          if (entry.active === reqController) entry.active = null;
+        }
+      };
+
+      entry.trigger = () => void fetchOne();
+      entry.timer = window.setInterval(entry.trigger, POLL_MS);
+      pollers.current.set(id, entry);
+      entry.trigger();
+    }
+  }, [token, activeHostIdsKey]);
+
+  // Resume all active pollers immediately when the tab becomes visible.
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.hidden) return;
+      for (const p of pollers.current.values()) p.trigger();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, []);
 
   // Prune removed hosts so unmounted/deleted devices never retain stale entries.
   useEffect(() => {
@@ -120,6 +179,15 @@ export function useHostHealth(
     setWindows((prev) => {
       let changed = false;
       const next: Record<number, RawCpuWindow> = {};
+      for (const [k, v] of Object.entries(prev)) {
+        if (alive.has(Number(k))) next[Number(k)] = v;
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+    setFailedIds((prev) => {
+      let changed = false;
+      const next: Record<number, boolean> = {};
       for (const [k, v] of Object.entries(prev)) {
         if (alive.has(Number(k))) next[Number(k)] = v;
         else changed = true;
@@ -146,7 +214,9 @@ export function useHostHealth(
         : evaluateCpuWindow(undefined, 0, 0, CPU_BUCKET_MS, null, evalNow, failedWithoutData);
 
       const expiredFlag =
-        raw && (evalNow - raw.fetchedAt > CPU_FETCH_TTL_MS || (cpuState.lastSampleAt !== null && evalNow - cpuState.lastSampleAt > CPU_SAMPLE_TTL_MS))
+        raw &&
+        (evalNow - raw.fetchedAt > CPU_FETCH_TTL_MS ||
+          (cpuState.lastSampleAt !== null && evalNow - cpuState.lastSampleAt > CPU_SAMPLE_TTL_MS))
           ? "exp"
           : "fresh";
       const sig = [
@@ -159,6 +229,7 @@ export function useHostHealth(
         caps.get(HOST.load5)?.value,
         caps.get(HOST.cpuCount)?.value,
         raw?.fetchedAt ?? "none",
+        failedWithoutData ? "fail" : "ok",
         cpuState.status,
         cpuState.mean !== null ? cpuState.mean.toFixed(2) : "null",
         expiredFlag,

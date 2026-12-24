@@ -94,17 +94,40 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
+/** Combine an optional lifecycle abort signal with a bounded per-request deadline. */
+function withDeadline(parent: AbortSignal | null | undefined, timeoutMs: number): { signal: AbortSignal; clear: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parent?.reason);
+  if (parent) {
+    if (parent.aborted) controller.abort(parent.reason);
+    else parent.addEventListener("abort", onParentAbort, { once: true });
+  }
+  const timer = globalThis.setTimeout(() => {
+    controller.abort(new DOMException("Request timed out", "TimeoutError"));
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    clear: () => {
+      globalThis.clearTimeout(timer);
+      parent?.removeEventListener("abort", onParentAbort);
+    },
+  };
+}
+
+async function request<T>(token: string, path: string, init: RequestInit = {}, timeoutMs = 35_000): Promise<T> {
+  const deadline = withDeadline(init.signal, timeoutMs);
   let response: Response;
   try {
     response = await fetch(path, {
       ...init,
       headers: { ...init.headers, Authorization: `Bearer ${token}` },
-      signal: init.signal ?? AbortSignal.timeout(35_000),
+      signal: deadline.signal,
     });
   } catch (cause) {
-    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    if (init.signal?.aborted) throw cause;
     throw new ApiError(0, "The gateway cannot be reached.");
+  } finally {
+    deadline.clear();
   }
   let body: unknown = null;
   try {
@@ -163,6 +186,7 @@ export const api = {
     to: number,
     buckets: number,
     signal?: AbortSignal,
+    timeoutMs?: number,
   ) => {
     const query = new URLSearchParams({
       capabilities: capabilities.join(","),
@@ -170,7 +194,7 @@ export const api = {
       to: String(to),
       buckets: String(buckets),
     });
-    return request<Telemetry>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal });
+    return request<Telemetry>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal }, timeoutMs);
   },
 
   audit: (token: string, device: number, signal?: AbortSignal) =>

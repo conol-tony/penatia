@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import type { Point, Telemetry } from "./api";
 import { time, timeWithSeconds } from "./format";
 
@@ -49,22 +49,32 @@ interface Props {
   failed: boolean;
   /** When the history last loaded, for "History paused". */
   loadedAt: number | undefined;
-  /** Compact single-row desktop readout when inspecting. */
+  /** Compact single-row desktop readout leading with the selected metric. */
   inspect?: ReactNode;
-  /** Phone in-flow inspection card body (time, values, extrema, count) so no floating tooltip is needed. */
+  /** Expandable desktop tray of all correlated readings, never clipped. */
+  inspectMore?: ReactNode;
+  /** Phone bottom-dock inspection card body (selected metric + correlated values). */
   inspectPanel?: ReactNode;
   /** True when the cursor is pinned (tap/click/keyboard) rather than transient hover. */
   pinned?: boolean;
+  /** Timestamp of when the pin was committed, to ignore synthetic post-tap clicks. */
+  pinnedAt?: number;
   onLive?: () => void;
 }
 
 /**
  * One time range, its coverage, pause status and the inspected moment, in the
- * same place on every device page. Keeps height steady while hovering and
- * always surfaces paused-history warnings even while pinned.
+ * same place on every device page. Keeps the top sticky bar compact on phone
+ * (inspection lives in a bottom dock so tapping never shifts or covers the plot)
+ * and keeps pause warnings visible even while pinned.
  */
 export function Toolbar(props: Props) {
   const { history, range } = props;
+  const [moreOpen, setMoreOpen] = useState(false);
+  useEffect(() => {
+    if (!props.inspect || !props.inspectMore) setMoreOpen(false);
+  }, [props.inspect, props.inspectMore]);
+
   const intervals = history ? Math.round((history.to - history.from) / history.bucket_ms) : 0;
   const start = historyStart(history);
   const late = history && start !== null && start > history.from + history.bucket_ms * 2;
@@ -76,55 +86,97 @@ export function Toolbar(props: Props) {
         ? "History unavailable · retrying"
         : null;
 
+  const handleBackToLive = () => {
+    // Guard against a synthetic click generated from the same touch gesture that just pinned.
+    if (props.pinnedAt !== undefined && performance.now() - props.pinnedAt < 400) return;
+    props.onLive?.();
+  };
+
   return (
-    <div className="toolbar-wrap">
-      <div className="toolbar">
-        <div className="toolbar-info" aria-live="polite">
-          {props.inspect ? (
-            <div className="toolbar-inspect-desktop">{props.inspect}</div>
-          ) : pauseText ? (
-            <span className="paused figures">{pauseText}</span>
-          ) : history ? (
-            <span className="quiet figures toolbar-coverage">
-              {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
-              {late && ` · history starts ${time(start!)}`}
-              {shorter && (
-                <>
-                  {" · "}
-                  <button type="button" className="link toolbar-action" onClick={() => props.onRange(shorter)}>
-                    Show {shorter.label}
-                  </button>
-                </>
+    <>
+      <div className="toolbar-wrap">
+        <div className="toolbar">
+          <div className="toolbar-info" aria-live="polite">
+            {props.inspect && <div className="toolbar-inspect-desktop">{props.inspect}</div>}
+            <div className={props.inspect ? "toolbar-status-fallback" : "toolbar-status"}>
+              {pauseText ? (
+                <span className="paused figures">{pauseText}</span>
+              ) : history ? (
+                <span className="quiet figures toolbar-coverage">
+                  {duration(history.bucket_ms)} averages · {props.primary.length} of {intervals} intervals with data
+                  {late && ` · history starts ${time(start!)}`}
+                  {shorter && (
+                    <>
+                      {" · "}
+                      <button type="button" className="link toolbar-action" onClick={() => props.onRange(shorter)}>
+                        Show {shorter.label}
+                      </button>
+                    </>
+                  )}
+                </span>
+              ) : (
+                <span className="quiet">Loading history…</span>
               )}
-            </span>
-          ) : (
-            <span className="quiet">Loading history…</span>
-          )}
+            </div>
+          </div>
+          <div className="toolbar-controls">
+            {props.inspect && props.inspectMore && (
+              <button
+                type="button"
+                className="button button-quiet toolbar-more desktop-live"
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen((v) => !v)}
+              >
+                {moreOpen ? "Less" : "More readings"}
+              </button>
+            )}
+            {props.pinned && props.onLive && (
+              <button type="button" className="button button-quiet toolbar-live desktop-live" onClick={handleBackToLive}>
+                Back to live
+              </button>
+            )}
+            <RangeTabs range={range} onRange={props.onRange} />
+          </div>
         </div>
-        <div className="toolbar-controls">
-          {props.pinned && props.onLive && (
-            <button type="button" className="button button-quiet toolbar-live desktop-live" onClick={props.onLive}>
-              Back to live
-            </button>
-          )}
-          <RangeTabs range={range} onRange={props.onRange} />
-        </div>
+        {pauseText && props.inspect && (
+          <p className="paused small figures toolbar-paused" role="status">
+            {pauseText}
+          </p>
+        )}
+        {moreOpen && props.inspect && props.inspectMore && (
+          <div className="inspect-more" role="region" aria-label="All readings at inspected interval">
+            {props.inspectMore}
+          </div>
+        )}
       </div>
-      {pauseText && props.inspect && (
-        <p className="paused small figures toolbar-paused" role="status">
-          {pauseText}
-        </p>
-      )}
       {props.inspectPanel && (
         <div className="inspect-panel" role="status" aria-live="polite">
+          {pauseText && <p className="paused small figures">{pauseText}</p>}
           <div className="inspect-panel-body">{props.inspectPanel}</div>
-          {props.pinned && props.onLive && (
-            <button type="button" className="button button-quiet toolbar-live" onClick={props.onLive}>
-              Back to live
-            </button>
+          {moreOpen && props.inspectMore && (
+            <div className="inspect-more-dock" role="region" aria-label="All readings at inspected interval">
+              {props.inspectMore}
+            </div>
           )}
+          <div className="inspect-panel-actions">
+            {props.inspectMore && (
+              <button
+                type="button"
+                className="button button-quiet toolbar-more"
+                aria-expanded={moreOpen}
+                onClick={() => setMoreOpen((v) => !v)}
+              >
+                {moreOpen ? "Less" : "More readings"}
+              </button>
+            )}
+            {props.pinned && props.onLive && (
+              <button type="button" className="button button-quiet toolbar-live" onClick={handleBackToLive}>
+                Back to live
+              </button>
+            )}
+          </div>
         </div>
       )}
-    </div>
+    </>
   );
 }
