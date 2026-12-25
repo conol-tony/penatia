@@ -66,6 +66,12 @@ and is typed, the thing behind it does not.
   tagged `POST /api/v1/locations`, and admin-only `GET /api/v1/locations/audit`
   (global user `Admin` writes/audit; global user `View`/`Operate`/`Manage` reads
   visible placements and referenced sites/rooms only; `Cache-Control: no-store`).
+  On location mutations, target/parent existence (`404 not_found`) is checked
+  before name validation (`422 invalid_name`) for `rename_site`, `create_room`
+  and `rename_room`, while `create_site` validates the name before checking the
+  site limit. Pre-existing `/api/v1/devices`, `/api/v1/commands`,
+  `/api/v1/audit` and `/api/v1/devices/{id}/telemetry` handlers remain unchanged
+  from `482db9a`.
   See the dashboard contract below.
 * **Web dashboard** (`web/`): registry overview, device pages, endpoint
   controls, telemetry and recent commands. See the [Chrome fixture and

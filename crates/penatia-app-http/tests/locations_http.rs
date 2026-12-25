@@ -1043,23 +1043,29 @@ async fn locations_http_status_contract() {
         assert_eq!(err["code"], "room_not_in_site");
     }
 
-    // 404 not_found: missing site, missing room, invisible/unknown device.
+    // 404 not_found: missing site, missing room, invisible/unknown device, and Decision-1
+    // mixed-invalid cases (existence checked before name parse on rename/create_room,
+    // missing site checked before room-parent mismatch on place).
     for payload in [
         json!({"op":"delete_site","revision":3,"site_id":99}),
         json!({"op":"delete_room","revision":3,"room_id":99}),
         json!({"op":"place","revision":3,"device_id":99,"site_id":null,"room_id":null}),
         json!({"op":"place","revision":3,"device_id":1,"site_id":1,"room_id":99}),
+        json!({"op":"rename_site","revision":3,"site_id":99,"name":"Bad\u{200B}Name"}),
+        json!({"op":"create_room","revision":3,"site_id":99,"name":"Bad\u{200B}Name"}),
+        json!({"op":"rename_room","revision":3,"room_id":99,"name":"Bad\u{200B}Name"}),
+        json!({"op":"place","revision":3,"device_id":1,"site_id":99,"room_id":1}),
     ] {
         let (st, _, err) = json_call(
             &app,
             "POST",
             "/api/v1/locations",
             Some("admin-user"),
-            Some(payload),
+            Some(payload.clone()),
         )
         .await;
-        assert_eq!(st, StatusCode::NOT_FOUND);
-        assert_eq!(err["code"], "not_found");
+        assert_eq!(st, StatusCode::NOT_FOUND, "{payload}");
+        assert_eq!(err["code"], "not_found", "{payload}");
     }
 
     // Place device 1 in site 1 / room 1, then test 409 not_empty (exact device_count & room_count).
@@ -1138,6 +1144,125 @@ async fn locations_http_status_contract() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
     assert_eq!(err["code"], "limit");
+
+    // Decision-1 pin: create_site parses the name before checking the 32-site limit (422).
+    let (st, _, err) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_site","revision":rev,"name":"Bad\u{200B}Name"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(err["code"], "invalid_name");
+
+    // Oversized bodies (just over 16 KiB and over Axum's 2 MiB default) stay inside the
+    // location JSON + no-store error contract with 401 -> 403 (+ 1 sanitized denial) -> 404 -> 400.
+    let disabled_app = fixture_app(None);
+    for (label, pad_len) in [
+        ("over-16kib", 16 * 1024 + 64),
+        ("over-2mib", 2 * 1024 * 1024 + 1024),
+    ] {
+        let payload = format!(
+            r#"{{"op":"create_site","revision":{rev},"name":"{}"}}"#,
+            "a".repeat(pad_len)
+        );
+        assert!(payload.len() > pad_len);
+        let rev_before = svc.0.lock().unwrap().revision;
+        let sites_before = svc.0.lock().unwrap().catalog.sites.len();
+
+        // 1. Unknown bearer -> 401 unauthorized, JSON + no-store, 0 denials, 0 mutations.
+        let events_before = svc.events().len();
+        let (st, hdrs, bytes) = raw_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("unknown-token"),
+            Some("application/json"),
+            Some(&payload),
+        )
+        .await;
+        let err: Json_ = serde_json::from_slice(&bytes).expect("401 body must be JSON");
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{label} 401");
+        assert_eq!(hdrs[header::CONTENT_TYPE], "application/json", "{label} 401");
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} 401");
+        assert_eq!(err["code"], "unauthorized", "{label} 401");
+        assert_eq!(svc.events().len(), events_before);
+
+        // 2. Forbidden caller with service enabled -> 403 + 1 sanitized denial, JSON + no-store.
+        for forbidden in ["view-user", "admin-agent"] {
+            let events_before = svc.events().len();
+            let (st, hdrs, bytes) = raw_call(
+                &app,
+                "POST",
+                "/api/v1/locations",
+                Some(forbidden),
+                Some("application/json"),
+                Some(&payload),
+            )
+            .await;
+            let err: Json_ = serde_json::from_slice(&bytes).expect("403 body must be JSON");
+            assert_eq!(st, StatusCode::FORBIDDEN, "{label} {forbidden}");
+            assert_eq!(
+                hdrs[header::CONTENT_TYPE], "application/json",
+                "{label} {forbidden}"
+            );
+            assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} {forbidden}");
+            assert_eq!(err["code"], "forbidden", "{label} {forbidden}");
+            let events = svc.events();
+            assert_eq!(events.len(), events_before + 1, "{label} {forbidden}");
+            let last = events.last().unwrap();
+            assert_eq!(last.outcome, "denied");
+            assert_eq!(last.op, "change_locations");
+            assert_eq!(last.reason.as_deref(), Some("forbidden"));
+            assert!(
+                last.revision.is_none()
+                    && last.target.is_none()
+                    && last.before.is_none()
+                    && last.after.is_none()
+            );
+        }
+
+        // 3. Authorized admin without configured service -> 404 disabled, JSON + no-store.
+        let (st, hdrs, bytes) = raw_call(
+            &disabled_app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some("application/json"),
+            Some(&payload),
+        )
+        .await;
+        let err: Json_ = serde_json::from_slice(&bytes).expect("404 body must be JSON");
+        assert_eq!(st, StatusCode::NOT_FOUND, "{label} disabled");
+        assert_eq!(
+            hdrs[header::CONTENT_TYPE], "application/json",
+            "{label} disabled"
+        );
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} disabled");
+        assert_eq!(err["code"], "disabled", "{label} disabled");
+
+        // 4. Enabled admin -> 400 bad_request, JSON + no-store, 0 denials, 0 mutations.
+        let events_before = svc.events().len();
+        let (st, hdrs, bytes) = raw_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some("application/json"),
+            Some(&payload),
+        )
+        .await;
+        let err: Json_ = serde_json::from_slice(&bytes).expect("400 body must be JSON");
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label} admin");
+        assert_eq!(hdrs[header::CONTENT_TYPE], "application/json", "{label} admin");
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} admin");
+        assert_eq!(err["code"], "bad_request", "{label} admin");
+        assert_eq!(svc.events().len(), events_before);
+        assert_eq!(svc.0.lock().unwrap().revision, rev_before);
+        assert_eq!(svc.0.lock().unwrap().catalog.sites.len(), sites_before);
+    }
 
     // Audit endpoint: newest seq first, exact 10 keys on every event, limit respected.
     let (st, hdrs, audit) = json_call(

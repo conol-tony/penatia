@@ -127,7 +127,7 @@ CREATE TABLE IF NOT EXISTS app.location_audit (
             AND target_id IS NULL
             AND before_snapshot IS NULL
             AND after_snapshot IS NULL
-            AND reason = 'forbidden')
+            AND reason IS NOT DISTINCT FROM 'forbidden')
     )
 );
 

@@ -126,9 +126,17 @@ BEGIN
     EXCEPTION WHEN check_violation THEN NULL;
     END;
 
-    -- Location audit is append-only.
+    -- Location audit is append-only and enforces the sanitized denial shape.
     INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot)
     VALUES ('user:1', 'changed', 'create_site', 1, 'site', s1, NULL, jsonb_build_object('site', jsonb_build_object('id', s1, 'name', 'Home'), 'room', NULL));
+    INSERT INTO app.location_audit (principal, outcome, op, reason)
+    VALUES ('agent:1', 'denied', 'read_audit', 'forbidden');
+    BEGIN
+        INSERT INTO app.location_audit (principal, outcome, op)
+        VALUES ('agent:1', 'denied', 'read_audit');
+        RAISE EXCEPTION 'denied row with omitted/NULL reason was accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
     BEGIN
         UPDATE app.location_audit SET reason = 'tampered';
         RAISE EXCEPTION 'location_audit row was updated';

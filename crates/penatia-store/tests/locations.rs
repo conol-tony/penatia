@@ -359,15 +359,66 @@ async fn locations_constraints() {
         .await
         .is_err()
     );
-    // Multiple NULL-revision denial rows succeed.
-    for op in ["change_locations", "read_audit"] {
+    // Denied rows must carry reason = 'forbidden' and NULL target/revision/snapshot fields.
+    assert!(
         app.execute(
-            "INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason)
-             VALUES ('agent:1', 'denied', $1, NULL, NULL, NULL, NULL, NULL, 'forbidden')",
-            &[&op],
+            "INSERT INTO app.location_audit (principal, outcome, op)
+             VALUES ('agent:1', 'denied', 'read_audit')",
+            &[],
         )
         .await
-        .unwrap();
+        .is_err(),
+        "denied row with omitted reason must be rejected"
+    );
+    assert!(
+        app.execute(
+            "INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason)
+             VALUES ('agent:1', 'denied', 'change_locations', NULL, NULL, NULL, NULL, NULL, NULL)",
+            &[],
+        )
+        .await
+        .is_err(),
+        "denied row with explicit NULL reason must be rejected"
+    );
+    assert!(
+        app.execute(
+            "INSERT INTO app.location_audit (principal, outcome, op, reason)
+             VALUES ('agent:1', 'denied', 'read_audit', 'other')",
+            &[],
+        )
+        .await
+        .is_err(),
+        "denied row with non-forbidden reason must be rejected"
+    );
+    assert!(
+        app.execute(
+            "INSERT INTO app.location_audit (principal, outcome, op, target_kind, reason)
+             VALUES ('agent:1', 'denied', 'change_locations', 'site', 'forbidden')",
+            &[],
+        )
+        .await
+        .is_err(),
+        "denied row with target_kind must be rejected"
+    );
+    // Multiple sanitized NULL-revision denial rows succeed.
+    for op in ["change_locations", "read_audit"] {
+        let row = app
+            .query_one(
+                "INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason)
+                 VALUES ('agent:1', 'denied', $1, NULL, NULL, NULL, NULL, NULL, 'forbidden')
+                 RETURNING outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason",
+                &[&op],
+            )
+            .await
+            .unwrap();
+        assert_eq!(row.get::<_, String>(0), "denied");
+        assert_eq!(row.get::<_, String>(1), op);
+        assert_eq!(row.get::<_, Option<i64>>(2), None);
+        assert_eq!(row.get::<_, Option<String>>(3), None);
+        assert_eq!(row.get::<_, Option<i64>>(4), None);
+        assert_eq!(row.get::<_, Option<serde_json::Value>>(5), None);
+        assert_eq!(row.get::<_, Option<serde_json::Value>>(6), None);
+        assert_eq!(row.get::<_, Option<String>>(7).as_deref(), Some("forbidden"));
     }
     // Append-only triggers block UPDATE, DELETE and TRUNCATE.
     assert!(

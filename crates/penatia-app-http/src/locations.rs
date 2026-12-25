@@ -6,7 +6,7 @@ use std::fmt;
 use std::pin::Pin;
 use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -649,7 +649,7 @@ pub(crate) async fn post_locations(
     State(app): State<App>,
     headers: HeaderMap,
     uri: Uri,
-    body: Bytes,
+    body: Body,
 ) -> Response {
     let Some(principal) = authenticate_principal(&app, &headers) else {
         return loc_error(
@@ -693,13 +693,16 @@ pub(crate) async fn post_locations(
             "Content-Type must be application/json",
         );
     }
-    if body.len() > MAX_BODY_BYTES {
-        return loc_error(
-            StatusCode::BAD_REQUEST,
-            "bad_request",
-            "request body is too large",
-        );
-    }
+    let body = match axum::body::to_bytes(body, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(_) => {
+            return loc_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "request body is too large",
+            );
+        }
+    };
     let req: RawChangeRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(err) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", err),
