@@ -14,7 +14,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use penatia_app_http::{App, Dispatch, History, HistoryBucket, HistoryQuery, Tokens};
+use penatia_app_http::{
+    App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditRef,
+    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
+    LocationServiceError, LocationSnapshot, LocationsService, Tokens,
+};
 use penatia_core::Core;
 use penatia_core::audit::{AuditError, MemoryAudit};
 use penatia_core::grants::Scope;
@@ -205,6 +209,7 @@ async fn serve_in_memory(args: &ServeArgs) -> Result<()> {
         provision: None,
         dispatch: None,
         history: None,
+        locations: None,
         web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -253,6 +258,147 @@ fn web_dir(args: &ServeArgs) -> Option<PathBuf> {
     } else {
         tracing::warn!(dir = %dir.display(), "no index.html there: the web UI is not served");
         None
+    }
+}
+
+/// Locations service backed by PostgreSQL `Store`.
+struct StoreLocations(Store);
+
+fn map_location_store_error(err: penatia_store::LocationStoreError) -> LocationServiceError {
+    use penatia_store::LocationStoreError;
+    match err {
+        LocationStoreError::StaleRevision => LocationServiceError::StaleRevision,
+        LocationStoreError::NotFound(msg) => LocationServiceError::NotFound(msg.to_owned()),
+        LocationStoreError::DuplicateName(msg) => {
+            LocationServiceError::DuplicateName(msg.to_owned())
+        }
+        LocationStoreError::Limit(msg) => LocationServiceError::Limit(msg.to_owned()),
+        LocationStoreError::NotEmpty {
+            device_count,
+            room_count,
+        } => LocationServiceError::NotEmpty {
+            device_count,
+            room_count,
+        },
+        LocationStoreError::RegistrationPending => LocationServiceError::RegistrationPending,
+        LocationStoreError::InvalidName => LocationServiceError::InvalidName,
+        LocationStoreError::RoomNotInSite => LocationServiceError::RoomNotInSite,
+        LocationStoreError::Unavailable(err) => {
+            tracing::warn!(%err, "locations storage error");
+            LocationServiceError::Unavailable
+        }
+    }
+}
+
+impl LocationsService for StoreLocations {
+    fn snapshot(
+        &self,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<LocationSnapshot, LocationServiceError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let snap = self
+                .0
+                .locations_snapshot()
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(LocationSnapshot {
+                revision: snap.revision,
+                catalog: snap.catalog,
+            })
+        })
+    }
+
+    fn apply(
+        &self,
+        principal: Principal,
+        expected_revision: i64,
+        change: penatia_core::locations::LocationChange,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<LocationMutation, LocationServiceError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let m = self
+                .0
+                .apply_location_change(&principal, expected_revision, &change)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(LocationMutation {
+                revision: m.revision,
+                changed: m.changed,
+                id: m.id,
+            })
+        })
+    }
+
+    fn audit(
+        &self,
+        limit: u32,
+    ) -> std::pin::Pin<
+        Box<dyn Future<Output = Result<Vec<LocationAuditEvent>, LocationServiceError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let rows = self
+                .0
+                .location_audit(limit)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(rows
+                .into_iter()
+                .map(|e| LocationAuditEvent {
+                    seq: e.seq,
+                    at: e.at,
+                    principal: e.principal,
+                    outcome: e.outcome,
+                    op: e.op,
+                    revision: e.revision,
+                    target: e.target.map(|t| LocationAuditTarget {
+                        kind: t.kind,
+                        id: t.id,
+                    }),
+                    before: e.before.map(|s| LocationAuditSnapshot {
+                        site: s.site.map(|r| LocationAuditRef {
+                            id: r.id,
+                            name: r.name,
+                        }),
+                        room: s.room.map(|r| LocationAuditRef {
+                            id: r.id,
+                            name: r.name,
+                        }),
+                    }),
+                    after: e.after.map(|s| LocationAuditSnapshot {
+                        site: s.site.map(|r| LocationAuditRef {
+                            id: r.id,
+                            name: r.name,
+                        }),
+                        room: s.room.map(|r| LocationAuditRef {
+                            id: r.id,
+                            name: r.name,
+                        }),
+                    }),
+                    reason: e.reason,
+                })
+                .collect())
+        })
+    }
+
+    fn log_denial(
+        &self,
+        principal: Principal,
+        op: LocationDenialOp,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), LocationServiceError>> + Send + '_>> {
+        Box::pin(async move {
+            let store_op = match op {
+                LocationDenialOp::ChangeLocations => {
+                    penatia_store::LocationDenialOp::ChangeLocations
+                }
+                LocationDenialOp::ReadAudit => penatia_store::LocationDenialOp::ReadAudit,
+            };
+            self.0
+                .log_location_denial(&principal, store_op)
+                .await
+                .map_err(map_location_store_error)
+        })
     }
 }
 
@@ -465,6 +611,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
         provision,
         dispatch: Some(dispatcher(core.clone(), plugins.clone())),
         history: Some(history(store.clone())),
+        locations: Some(Arc::new(StoreLocations(store.clone()))),
         web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;

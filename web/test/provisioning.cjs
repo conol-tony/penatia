@@ -295,19 +295,86 @@ async function test() {
   assert.equal(await remote.read(), ".");
   assert.equal((await result).status, "succeeded");
   console.log("Legacy device 1, restored pairing, telemetry, command and acknowledgement:", command);
+
+  // Unit 1 (P4 / A8): exercise the locations API directly on the disposable gateway
+  // across assign -> restart -> redeclare -> online/offline retire -> re-pair.
+  const telemetryBefore = await api(`devices/${device.id}/telemetry`);
+  const loc0 = await api("locations");
+  assert.equal(loc0.can_manage, true);
+  assert.equal(loc0.revision, 0);
+  assert.deepEqual(loc0.sites, []);
+  assert.deepEqual(loc0.rooms, []);
+  assert.deepEqual(
+    loc0.placements.find((p) => p.device_id === device.id),
+    { device_id: device.id, site_id: null, room_id: null },
+  );
+  const siteHome = await api("locations", "POST", { op: "create_site", revision: 0, name: "Home" });
+  const roomStudy = await api("locations", "POST", {
+    op: "create_room",
+    revision: siteHome.revision,
+    site_id: siteHome.id,
+    name: "Study",
+  });
+  const placedStudy = await api("locations", "POST", {
+    op: "place",
+    revision: roomStudy.revision,
+    device_id: device.id,
+    site_id: siteHome.id,
+    room_id: roomStudy.id,
+  });
+  const placedLegacy = await api("locations", "POST", {
+    op: "place",
+    revision: placedStudy.revision,
+    device_id: 1,
+    site_id: siteHome.id,
+    room_id: null,
+  });
+  assert.equal(placedLegacy.revision, 4);
+  // Assignment preserves device identity and telemetry history.
+  const telemetryAfterAssign = await api(`devices/${device.id}/telemetry`);
+  assert.equal(telemetryAfterAssign.device, telemetryBefore.device);
+  assert.equal(telemetryAfterAssign.series.length, telemetryBefore.series.length);
+
+  // Restart gateway and reconnect (redeclare) -> placement survives intact.
+  await stop();
+  await start();
+  const remote2 = await connect(first.id, first.key);
+  await until(async () =>
+    (await devices()).find((d) => d.id === device.id && d.availability === "available"),
+  );
+  const locAfterRestart = await api("locations");
+  assert.equal(locAfterRestart.revision, 4);
+  assert.deepEqual(
+    locAfterRestart.placements.find((p) => p.device_id === device.id),
+    { device_id: device.id, site_id: siteHome.id, room_id: roomStudy.id },
+  );
+  assert.deepEqual(
+    locAfterRestart.placements.find((p) => p.device_id === 1),
+    { device_id: 1, site_id: siteHome.id, room_id: null },
+  );
+  console.log("Locations API: site/room assign preserved across restart and redeclaration");
+
   await page.reload();
   await page.locator("nav a").filter({ hasText: "Study" }).click();
   await page.getByText("Device settings", { exact: true }).click();
   await page.getByRole("button", { name: "Remove device" }).click();
   await page.screenshot({ path: dir + "/remove.png", fullPage: true });
   await page.getByRole("button", { name: "Confirm removal" }).click();
-  assert.equal(await remote.read(), "leave");
+  assert.equal(await remote2.read(), "leave");
   await until(async () => !(await devices()).some((d) => d.id === device.id));
+  const locAfterRemove = await api("locations");
+  assert.equal(locAfterRemove.revision, 5);
+  assert(!locAfterRemove.placements.some((p) => p.device_id === device.id));
+  const auditAfterRemove = await api("locations/audit?limit=1");
+  assert.equal(auditAfterRemove.events[0].op, "place");
+  assert.equal(auditAfterRemove.events[0].reason, "retired");
+  assert.equal(auditAfterRemove.events[0].target.id, device.id);
+  assert.deepEqual(auditAfterRemove.events[0].after, { site: null, room: null });
   await stop();
   await start();
   await connect(first.id, first.key, true);
   assert(!(await devices()).some((d) => d.id === device.id));
-  console.log("Signed leave, persistent removal and old credential rejected");
+  console.log("Signed leave, persistent removal, retired location detach and old credential rejected");
   const next = await enroll(page, "Study again");
   assert.notEqual(next.key, first.key);
   await connect(next.id, next.key);
@@ -315,10 +382,21 @@ async function test() {
     (await devices()).find((d) => d.name === "Study again" && d.availability === "available"),
   );
   assert.notEqual(added.id, device.id);
+  const locAfterRepair = await api("locations");
+  assert.deepEqual(
+    locAfterRepair.placements.find((p) => p.device_id === added.id),
+    { device_id: added.id, site_id: null, room_id: null },
+  );
   assert((await devices()).some((d) => d.id === 1));
   // Remove offline after detaching the station. Even the environment key
-  // must not resurrect the original slot after a restart.
+  // must not resurrect the original slot after a restart, and its placement is detached.
   await api("provisioning/legacy", "DELETE");
+  const locAfterOfflineRetire = await api("locations");
+  assert.equal(locAfterOfflineRetire.revision, 6);
+  const auditAfterOfflineRetire = await api("locations/audit?limit=1");
+  assert.equal(auditAfterOfflineRetire.events[0].op, "place");
+  assert.equal(auditAfterOfflineRetire.events[0].reason, "retired");
+  assert.equal(auditAfterOfflineRetire.events[0].target.id, 1);
   await stop();
   await start();
   await connect("legacy", legacy, true);

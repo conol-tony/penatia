@@ -172,6 +172,8 @@ curl -H "$AUTH" -H 'Content-Type: application/json' \
      http://127.0.0.1:18080/api/v1/commands
 
 curl -H "$AUTH" 'http://127.0.0.1:18080/api/v1/audit?limit=10'
+curl -H "$AUTH" http://127.0.0.1:18080/api/v1/locations
+curl -H "$AUTH" 'http://127.0.0.1:18080/api/v1/locations/audit?limit=10'
 
 docker compose exec postgres psql -U penatia -d penatia \
     -c 'SELECT * FROM app.audit ORDER BY seq DESC LIMIT 5'

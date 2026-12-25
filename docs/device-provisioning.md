@@ -153,10 +153,16 @@ and delivery packet and sends signed `leave` to an active peer. An offline
 device receives `removed <token>` instead of ready on reconnect. The
 stored release token is HMAC-SHA256(K, "remove " + id) in hex. The board
 verifies it before clearing the file. Old identities stay revoked across
-restarts. Registry rows and series remain for history. A normal new
-adoption gets a new identity and series. A local reset via the Penatia
-screen (ENTER twice) or USB `wifi unpair confirm` works offline. Remove
-the old entry in the dashboard as well after resetting locally.
+restarts. Registry rows and series remain for history. Retirement also clears
+any site/room placement on the retired device in the same database transaction,
+recording one `place` event with `reason: "retired"` in `app.location_audit`
+per placed device detached (unassigned devices add none). A normal new adoption
+gets a new identity and series and always starts unassigned even if the name
+matches. A local reset via the Penatia screen (ENTER twice) or USB
+`wifi unpair confirm` works offline. Remove the old entry in the dashboard as
+well after resetting locally. Once placements exist, do not downgrade to a
+pre-`0005` gateway binary: its retirement update does not clear `site_id` and
+violates the `devices_removed_unassigned` constraint.
 
 Existing saved P1 configurations remain compatible. Keep device 1's
 original plugin, flash file and PENATIA_DAIKIN_KEY for legacy operation.

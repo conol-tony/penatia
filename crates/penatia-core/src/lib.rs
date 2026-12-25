@@ -14,6 +14,7 @@ pub mod core;
 pub mod events;
 pub mod grants;
 pub mod ingest;
+pub mod locations;
 pub mod model;
 pub mod registry;
 pub mod scheduler;

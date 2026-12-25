@@ -21,11 +21,13 @@ and is typed, the thing behind it does not.
 
 ## What runs and is tested
 
-* **Core** (41 tests): capability ids, lifecycle, registry, state machine
+* **Core** (44 tests): capability ids, lifecycle, registry, state machine
   (reported / desired / optimistic, assumed vs reported fidelity,
   availability), ingest validation, the coalescing queue, day-partition
   planning, the event bus, grant evaluation, audit ordering (including "no
-  audit, no action").
+  audit, no action"), and pure locations domain validation (`locations.rs`:
+  sites, rooms, device placements, canonical name rules, limits of 32 sites and
+  64 rooms per site, and pure `plan_change`).
 * **Plugin host** (7 unit + 19 integration tests): manifest parsing, install
   checks, and — against real Wasm components in Wasmtime — an endless loop cut
   off at the deadline, unbounded allocation hitting the store limit, a port
@@ -46,18 +48,25 @@ and is typed, the thing behind it does not.
   board" below.
 * **daikin-remote plugin** (24 native tests + 4 end-to-end + 1 over the TCP
   endpoint under the runner): see below.
-* **Storage** (`penatia-store`, 1 test against a real PostgreSQL, skipped
+* **Storage** (`penatia-store`, PostgreSQL 17 integration suite, skipped
   without `PENATIA_TEST_DATABASE_URL`): migrations applied at start and
   recorded in `public.penatia_migrations`; the plugin list, device registry,
-  principals, grants, audit log and plugin kv in `app` as role `penatia_app`;
-  samples in `telemetry` as role `penatia_telemetry`, in day partitions created
-  ahead of time. The audit log is written through: the core's `append` returns
-  only after the row is in `app.audit`, so "no audit, no action" holds across
-  the database.
-* **HTTP app** (17 tests): token required; grants filter what a caller sees;
-  `POST /api/v1/commands` — grant, audit, dispatch to the plugin runner, bounded
-  wait for the outcome; denials audited; `GET /api/v1/audit` for principals
-  holding `manage`. See the dashboard contract below.
+  principals, grants, audit log, plugin kv, sites/rooms/placements, singleton
+  `location_revision`, and append-only `location_audit` in `app` as role
+  `penatia_app`; samples in `telemetry` as role `penatia_telemetry`, in day
+  partitions created ahead of time. The audit log is written through: the
+  core's `append` returns only after the row is in `app.audit`, so "no audit,
+  no action" holds across the database. Location writes serialize on
+  `app.location_revision FOR UPDATE` and append one `app.location_audit` row
+  in the same transaction.
+* **HTTP app** (19 unit + 4 locations integration tests): token required;
+  grants filter what a caller sees; `POST /api/v1/commands` — grant, audit,
+  dispatch to the plugin runner, bounded wait for the outcome; denials audited;
+  `GET /api/v1/audit` for principals holding `manage`; `GET /api/v1/locations`,
+  tagged `POST /api/v1/locations`, and admin-only `GET /api/v1/locations/audit`
+  (global user `Admin` writes/audit; global user `View`/`Operate`/`Manage` reads
+  visible placements and referenced sites/rooms only; `Cache-Control: no-store`).
+  See the dashboard contract below.
 * **Web dashboard** (`web/`): registry overview, device pages, endpoint
   controls, telemetry and recent commands. See the [Chrome fixture and
   live check](../README.md#check-the-dashboard).
@@ -238,8 +247,8 @@ serial device on Linux hardware, and the image on a Raspberry Pi.
   (bearer tokens from the environment), no SSE/WebSocket,
   and the audit route reads the core's window of the last ~1000 records.
 * **Not started**: MCP server, MQTT, media relay (RFC 0002), relay,
-  the out-of-process plugin tier, users / homes / rooms, events table,
-  `invoke` commands and high-risk confirmation in the core, backup, upgrade.
+  the out-of-process plugin tier, multi-user management / room-scoped grants,
+  events table, `invoke` commands and high-risk confirmation in the core, backup.
 * **Install flow**: `artifact::verify` exists and is tested; `penatia plugin
   check` and `serve` (with `signature` / `trusted_keys`) use it, but the
   compose stack runs its plugin with `allow_unsigned`, and there is no

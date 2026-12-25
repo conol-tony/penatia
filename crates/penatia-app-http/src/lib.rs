@@ -41,6 +41,14 @@ use serde::Deserialize;
 use serde_json::{Value as Json_, json};
 use sha2::{Digest, Sha256};
 
+pub mod locations;
+
+pub use crate::locations::{
+    DENIAL_LOG_TIMEOUT, LOCATIONS_TIMEOUT, LocationAuditEvent, LocationAuditRef,
+    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
+    LocationServiceError, LocationSnapshot, LocationsService,
+};
+
 /// Maps a bearer token to a principal. Tokens are compared by SHA-256, the way
 /// they are stored: hashed at rest, never logged.
 #[derive(Clone, Default)]
@@ -113,6 +121,8 @@ pub struct App {
     pub dispatch: Option<Dispatch>,
     /// `None`: no telemetry storage, so there is no history.
     pub history: Option<History>,
+    /// `None`: no locations storage configured.
+    pub locations: Option<Arc<dyn LocationsService>>,
     /// The built web UI (`index.html` and its assets). `None`: API only.
     pub web: Option<PathBuf>,
 }
@@ -125,6 +135,14 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/devices", get(devices))
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/telemetry", get(telemetry))
+        .route(
+            "/api/v1/locations",
+            get(locations::get_locations).post(locations::post_locations),
+        )
+        .route(
+            "/api/v1/locations/audit",
+            get(locations::get_locations_audit),
+        )
         .route("/api/v1/commands", post(command))
         .route("/api/v1/audit", get(audit))
         .fallback(web)
@@ -152,21 +170,35 @@ async fn health() -> Json<Json_> {
     Json(json!({ "status": "ok" }))
 }
 
-fn now() -> UnixMillis {
+pub(crate) fn now() -> UnixMillis {
     let since_epoch = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
     i64::try_from(since_epoch.as_millis()).unwrap_or(i64::MAX)
 }
 
-fn authenticate(app: &App, headers: &HeaderMap) -> Result<Principal, Reply> {
+pub(crate) fn authenticate_principal(app: &App, headers: &HeaderMap) -> Option<Principal> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .and_then(|token| app.tokens.principal(token))
         .cloned()
+}
+
+fn authenticate(app: &App, headers: &HeaderMap) -> Result<Principal, Reply> {
+    authenticate_principal(app, headers)
         .ok_or_else(|| error(StatusCode::UNAUTHORIZED, "a bearer token is required"))
+}
+
+/// Shared predicate for owner-level global administration (provisioning and locations).
+pub(crate) fn is_global_user_admin(core: &Core, principal: &Principal, now: UnixMillis) -> bool {
+    matches!(principal, Principal::User(_))
+        && core.grants().of(principal).any(|g| {
+            g.privilege == Privilege::Admin
+                && g.scope == penatia_core::grants::Scope::All
+                && g.expires_at.is_none_or(|t| now < t)
+        })
 }
 
 fn poisoned<T>(_: T) -> Reply {
@@ -184,53 +216,49 @@ pub struct Adoption {
 pub enum Enrollment {
     List,
     Adopt(Adoption),
-    Remove(String),
+    Remove { id: String, actor: Principal },
 }
 pub type ProvisionResult = Result<Json_, &'static str>;
 pub type Provision =
     Arc<dyn Fn(Enrollment) -> Pin<Box<dyn Future<Output = ProvisionResult> + Send>> + Send + Sync>;
 
-async fn provision(app: App, headers: HeaderMap, action: Enrollment) -> Result<Json<Json_>, Reply> {
+async fn provision(
+    app: App,
+    headers: HeaderMap,
+    build: impl FnOnce(Principal) -> Enrollment,
+) -> Result<Json<Json_>, Reply> {
     let principal = authenticate(&app, &headers)?;
-    let allowed = matches!(principal, Principal::User(_))
-        && app
-            .core
-            .lock()
-            .map_err(poisoned)?
-            .grants()
-            .of(&principal)
-            .any(|g| {
-                g.privilege == Privilege::Admin
-                    && g.scope == penatia_core::grants::Scope::All
-                    && g.expires_at.is_none_or(|t| t > now())
-            });
+    let allowed = {
+        let core = app.core.lock().map_err(poisoned)?;
+        is_global_user_admin(&core, &principal, now())
+    };
     if !allowed {
         return Err(error(StatusCode::FORBIDDEN, "owner access required"));
     }
     let handler = app
         .provision
         .ok_or_else(|| error(StatusCode::NOT_FOUND, "provisioning disabled"))?;
-    handler(action)
+    handler(build(principal))
         .await
         .map(Json)
         .map_err(|why| error(StatusCode::CONFLICT, why))
 }
 async fn discovery(State(app): State<App>, headers: HeaderMap) -> Result<Json<Json_>, Reply> {
-    provision(app, headers, Enrollment::List).await
+    provision(app, headers, |_| Enrollment::List).await
 }
 async fn adopt(
     State(app): State<App>,
     headers: HeaderMap,
     Json(body): Json<Adoption>,
 ) -> Result<Json<Json_>, Reply> {
-    provision(app, headers, Enrollment::Adopt(body)).await
+    provision(app, headers, |_| Enrollment::Adopt(body)).await
 }
 async fn remove(
     State(app): State<App>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<Json<Json_>, Reply> {
-    provision(app, headers, Enrollment::Remove(id)).await
+    provision(app, headers, |actor| Enrollment::Remove { id, actor }).await
 }
 
 /// One capability as the caller may see it, or `None` without a `view` grant.
@@ -902,6 +930,7 @@ mod tests {
             )])),
             dispatch: Some(dispatch),
             history: None,
+            locations: None,
             web: None,
         }
     }
