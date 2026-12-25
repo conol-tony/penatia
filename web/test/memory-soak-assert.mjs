@@ -486,6 +486,14 @@ export function evaluateSoakRun(run) {
       failures.push(`DevToolsActivePort file appeared in disposable profile at index ${i}`);
       break;
     }
+    if (s.prefsClean !== true) {
+      failures.push(`disposable Chrome preferences check missing or dirty at index ${i}`);
+      break;
+    }
+    if (s.lsofChecked !== true) {
+      failures.push(`per-sample debugging socket check (lsof) unavailable or missing at index ${i}`);
+      break;
+    }
     if (s.debuggingListenerDetected === true) {
       failures.push(`remote debugging listener detected at index ${i}`);
       break;

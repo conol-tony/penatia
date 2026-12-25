@@ -103,6 +103,8 @@ function makeSamples(minutes, fpFn, opts = {}) {
       chromeRootStartTime: opts.rootStartTime ?? "Fri Dec 25 09:59:55 2026",
       chromeRootCommand: opts.rootCommand ?? ROOT_CMD,
       devToolsPortFilePresent: false,
+      prefsClean: true,
+      lsofChecked: true,
       debuggingListenerDetected: false,
       physFootprintMiB: fpFn(sec),
       tag14MiB: opts.tag14Fn ? opts.tag14Fn(sec) : 22.0,
@@ -300,11 +302,72 @@ assert.equal(parsed.tag14Regions, 999);
   assert.equal(evaluateSoakRun(baseRun(60, missingRootSamples)).pass, false);
 
   // Disposable profile with DevToolsActivePort file -> verifyDisposableProfileClean returns clean=false & evaluator fails!
+  // Also test missing lsof (unavailable) and dirty/missing per-sample prefsClean -> MUST FAIL!
   const tmpProfile = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-prof-test-"));
   try {
-    assert.equal(verifyDisposableProfileClean(tmpProfile, null).clean, true);
+    const cleanNow = verifyDisposableProfileClean(tmpProfile, process.pid);
+    assert.equal(cleanNow.clean, true, `clean disposable profile should verify clean: ${JSON.stringify(cleanNow)}`);
+    assert.equal(cleanNow.lsofChecked, true);
+    assert.equal(cleanNow.prefsClean, true);
+
+    // lsof unavailable (empty PATH) -> MUST NOT report clean=true, and fails evaluation!
+    const noLsof = verifyDisposableProfileClean(tmpProfile, process.pid, { PATH: "/nonexistent-empty-bin" });
+    assert.equal(noLsof.lsofChecked, false, "missing lsof must report lsofChecked=false");
+    assert.equal(noLsof.clean, false, "missing lsof must never report clean=true");
+    const mappedNoLsof = buildEvaluationInput({
+      diagnosticOnly: false,
+      chromeRootProc: { pid: 4200, startTime: "Fri Dec 25 09:59:55 2026", command: ROOT_CMD },
+      profileCheck: noLsof,
+      launchFlags: ["--incognito", "--disable-extensions", "--no-first-run"],
+      cdpDetected: false,
+      pmsetSleep: { checked: true, sleepEvents: [] },
+      monoWallDriftSleep: false,
+      rendererCandidates: [{ pid: 4242, rssMiB: 130, startTime: "Fri Dec 25 10:00:00 2026" }],
+      taskManagerConfirmed: false,
+      samples: makeSamples(60, () => 80),
+      args: { minutes: 60, intervalSec: 30, overnight: false, overview: false, device: 5, buckets: 240, scrollTarget: "chart-cpu" },
+      startTs: BASE_TS,
+      endTs: BASE_TS + 60 * 60_000,
+      forwarderEntries: makeForwarderTraffic(60),
+      validityEvents: makeValidity(),
+      expectedHash: "#/devices/5",
+    });
+    assert.equal(mappedNoLsof.chromeSettingsVerified, false);
+    assert.equal(evaluateSoakRun(mappedNoLsof).pass, false, "missing lsof profileCheck must fail evaluation");
+
+    // Per-sample lsof unavailable -> FAIL!
+    const midNoLsof = makeSamples(60, () => 80);
+    midNoLsof[20].lsofChecked = false;
+    const resMidNoLsof = evaluateSoakRun(baseRun(60, midNoLsof));
+    assert.equal(resMidNoLsof.pass, false, "per-sample lsofChecked=false must fail evaluation");
+    assert(resMidNoLsof.failures.some((f) => f.includes("lsof")));
+
+    // Dirty Default/Preferences -> verifyDisposableProfileClean returns prefsClean=false, clean=false!
+    fs.mkdirSync(path.join(tmpProfile, "Default"), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpProfile, "Default", "Preferences"),
+      JSON.stringify({ devtools: { auto_open_devtools_for_tabs: true } }),
+    );
+    const dirtyPrefs = verifyDisposableProfileClean(tmpProfile, process.pid);
+    assert.equal(dirtyPrefs.prefsClean, false);
+    assert.equal(dirtyPrefs.clean, false);
+
+    // Dirty or missing per-sample prefsClean -> FAIL!
+    const midDirtyPrefs = makeSamples(60, () => 80);
+    midDirtyPrefs[15].prefsClean = false;
+    const resMidDirtyPrefs = evaluateSoakRun(baseRun(60, midDirtyPrefs));
+    assert.equal(resMidDirtyPrefs.pass, false, "per-sample prefsClean=false must fail evaluation");
+    assert(resMidDirtyPrefs.failures.some((f) => f.includes("preferences")));
+
+    const midMissingPrefs = makeSamples(60, () => 80);
+    delete midMissingPrefs[15].prefsClean;
+    const resMidMissingPrefs = evaluateSoakRun(baseRun(60, midMissingPrefs));
+    assert.equal(resMidMissingPrefs.pass, false, "omitted per-sample prefsClean must fail evaluation");
+    assert(resMidMissingPrefs.failures.some((f) => f.includes("preferences")));
+
+    fs.rmSync(path.join(tmpProfile, "Default"), { recursive: true, force: true });
     fs.writeFileSync(path.join(tmpProfile, "DevToolsActivePort"), "9222\n/devtools/browser/test\n");
-    const dirty = verifyDisposableProfileClean(tmpProfile, null);
+    const dirty = verifyDisposableProfileClean(tmpProfile, process.pid);
     assert.equal(dirty.clean, false);
     assert.equal(dirty.devToolsPortFilePresent, true);
     const midDevTools = makeSamples(60, () => 80);
@@ -340,6 +403,8 @@ assert.equal(parsed.tag14Regions, 999);
       chromeRootStartTime: "Fri Dec 25 09:59:55 2026",
       chromeRootCommand: ROOT_CMD,
       devToolsPortFilePresent: false,
+      prefsClean: true,
+      lsofChecked: true,
       debuggingListenerDetected: false,
       physFootprintMiB: 80,
       tag14MiB: 22,
@@ -357,6 +422,8 @@ assert.equal(parsed.tag14Regions, 999);
         chromeRootStartTime: "Fri Dec 25 09:59:55 2026",
         chromeRootCommand: ROOT_CMD,
         devToolsPortFilePresent: false,
+        prefsClean: true,
+        lsofChecked: true,
         debuggingListenerDetected: false,
         physFootprintMiB: 80,
         tag14MiB: 22,

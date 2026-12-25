@@ -10,7 +10,7 @@
 //   - child processes (Chrome, vmmap, ps, pmset) run with a sanitized env stripped of owner secrets
 //   - summary.json explicitly discloses auto-bootstrap vs manual login
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -89,7 +89,7 @@ export function selectEligibleRenderers(children, rootPid) {
 export function verifyDisposableProfileClean(userDataDir, rootPid, childEnv = process.env) {
   const devToolsPortPath = userDataDir ? path.join(userDataDir, "DevToolsActivePort") : null;
   const devToolsPortFilePresent = Boolean(devToolsPortPath && fs.existsSync(devToolsPortPath));
-  let prefsClean = true;
+  let prefsClean = Boolean(userDataDir);
   if (userDataDir) {
     const prefsPath = path.join(userDataDir, "Default", "Preferences");
     if (fs.existsSync(prefsPath)) {
@@ -101,23 +101,31 @@ export function verifyDisposableProfileClean(userDataDir, rootPid, childEnv = pr
       }
     }
   }
+  let lsofChecked = false;
   let debuggingListenerDetected = false;
   if (Number.isInteger(rootPid) && rootPid > 0) {
-    try {
-      const out = execFileSync("lsof", ["-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
-        encoding: "utf8",
-        env: childEnv,
-        stdio: ["ignore", "pipe", "ignore"],
-      }).trim();
-      if (out.split("\n").length > 1) debuggingListenerDetected = true;
-    } catch {
-      // lsof exits 1 when there are zero matching listening TCP sockets (expected clean state).
+    const res = spawnSync("lsof", ["-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
+      encoding: "utf8",
+      env: childEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    if (!res.error) {
+      const stderr = String(res.stderr || "").trim();
+      const stdout = String(res.stdout || "").trim();
+      if (res.status === 0) {
+        lsofChecked = true;
+        if (stdout.split("\n").filter(Boolean).length > 1) debuggingListenerDetected = true;
+      } else if (res.status === 1 && stderr.length === 0) {
+        // lsof exits 1 with empty stderr when there are zero matching listening TCP sockets.
+        lsofChecked = true;
+      }
     }
   }
   return {
-    clean: !devToolsPortFilePresent && prefsClean && !debuggingListenerDetected,
+    clean: !devToolsPortFilePresent && prefsClean && lsofChecked && !debuggingListenerDetected,
     devToolsPortFilePresent,
     prefsClean,
+    lsofChecked,
     debuggingListenerDetected,
   };
 }
@@ -740,7 +748,13 @@ async function main() {
       const rootNow = chromeRootProc ? readProcessInfo(chromeRootProc.pid, childEnv) : null;
       const midProfileCheck = userDataDir
         ? verifyDisposableProfileClean(userDataDir, chromeRootProc?.pid ?? null, childEnv)
-        : { devToolsPortFilePresent: false, debuggingListenerDetected: false };
+        : {
+            clean: false,
+            devToolsPortFilePresent: false,
+            prefsClean: false,
+            lsofChecked: false,
+            debuggingListenerDetected: false,
+          };
 
       let vm = null;
       if (proc) {
@@ -764,6 +778,8 @@ async function main() {
         chromeRootStartTime: rootNow?.startTime ?? null,
         chromeRootCommand: rootNow?.command ?? null,
         devToolsPortFilePresent: midProfileCheck.devToolsPortFilePresent,
+        prefsClean: midProfileCheck.prefsClean,
+        lsofChecked: midProfileCheck.lsofChecked,
         debuggingListenerDetected: midProfileCheck.debuggingListenerDetected,
         physFootprintMiB: vm?.physFootprintMiB ?? null,
         physPeakMiB: vm?.physPeakMiB ?? null,
