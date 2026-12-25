@@ -1519,14 +1519,7 @@ mod tests {
                         LocationDelta::CreateRoom { site_id, name, .. } => {
                             let id = RoomId(self.next_room_id);
                             self.next_room_id += 1;
-                            self.catalog.rooms.insert(
-                                id,
-                                Room {
-                                    id,
-                                    site_id,
-                                    name,
-                                },
-                            );
+                            self.catalog.rooms.insert(id, Room { id, site_id, name });
                             id.0
                         }
                         LocationDelta::RenameRoom {
@@ -1751,7 +1744,11 @@ mod tests {
                     match model_res {
                         Ok(ModelOutcome { changed: true, .. }) => {
                             applied_count += 1;
-                            assert_eq!(sut.revision, before_rev + 1, "seed={MODEL_SEED:#x} step={step}");
+                            assert_eq!(
+                                sut.revision,
+                                before_rev + 1,
+                                "seed={MODEL_SEED:#x} step={step}"
+                            );
                             assert_eq!(
                                 sut.success_events,
                                 before_events + 1,
@@ -1759,7 +1756,10 @@ mod tests {
                             );
                         }
                         Ok(ModelOutcome { changed: false, .. }) | Err(_) => {
-                            assert_eq!(sut.revision, before_rev, "seed={MODEL_SEED:#x} step={step}");
+                            assert_eq!(
+                                sut.revision, before_rev,
+                                "seed={MODEL_SEED:#x} step={step}"
+                            );
                             assert_eq!(
                                 sut.success_events, before_events,
                                 "seed={MODEL_SEED:#x} step={step}"
@@ -1792,7 +1792,10 @@ mod tests {
                         sut.success_events, before_events,
                         "seed={MODEL_SEED:#x} step={step}"
                     );
-                    assert_eq!(sut.catalog, before_catalog, "seed={MODEL_SEED:#x} step={step}");
+                    assert_eq!(
+                        sut.catalog, before_catalog,
+                        "seed={MODEL_SEED:#x} step={step}"
+                    );
                 }
                 ModelAction::Declare { device_id, .. } => {
                     model.declare(device_id);
