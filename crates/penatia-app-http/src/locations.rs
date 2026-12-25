@@ -703,6 +703,23 @@ pub(crate) async fn post_locations(
             );
         }
     };
+    // Re-check global user Admin after body collection (mirroring snapshot/audit
+    // post-await rechecks) so a grant downgraded, revoked, or expired while a
+    // slow body streamed cannot apply any mutation.
+    let still_allowed = {
+        let Ok(core) = app.core.lock() else {
+            return loc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the core is unavailable",
+            );
+        };
+        is_global_user_admin(&core, &principal, now())
+    };
+    if !still_allowed {
+        record_denial(&app, principal, LocationDenialOp::ChangeLocations).await;
+        return loc_error(StatusCode::FORBIDDEN, "forbidden", "owner access required");
+    }
     let req: RawChangeRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(err) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", err),

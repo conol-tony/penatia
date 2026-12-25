@@ -12,7 +12,7 @@ use http_body_util::BodyExt;
 use penatia_app_http::{
     App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditRef,
     LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
-    LocationServiceError, LocationSnapshot, LocationsService, Tokens, router,
+    LocationServiceError, LocationSnapshot, LocationsService, Tokens, router, serve,
 };
 use penatia_core::Core;
 use penatia_core::grants::Scope;
@@ -26,6 +26,8 @@ use penatia_core::model::{
 };
 use penatia_core::registry::{DeviceSpec, EndpointSpec};
 use serde_json::{Value as Json_, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -1500,6 +1502,165 @@ async fn locations_stall_does_not_block_registry() {
     notify.notify_waiters();
     let (st, _, _) = stalled.await.unwrap();
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn locations_stalled_post_body_grant_recheck() {
+    // Stream a POST /api/v1/locations body slowly over real loopback HTTP/1.1, then
+    // downgrade or revoke the caller's Admin grant while `to_bytes` is awaiting the
+    // remaining bytes:
+    //   1. Admin -> Reader (Scope::All, Privilege::View)
+    //   2. Admin -> device-scoped Admin (Scope::Device(1), Privilege::Admin)
+    //   3. Admin -> revoked (all grants removed)
+    // In every case, completing the body MUST return 403 forbidden with JSON +
+    // Cache-Control: no-store, leave revision & catalog unchanged (no mutation event),
+    // and record exactly one sanitized `change_locations` denial (matching the
+    // post-await denial contract on `GET /api/v1/locations/audit`).
+    enum Mutation {
+        DowngradeReader,
+        DowngradeScoped,
+        RevokeAll,
+    }
+
+    for (label, change) in [
+        ("admin->reader", Mutation::DowngradeReader),
+        ("admin->scoped", Mutation::DowngradeScoped),
+        ("admin->revoked", Mutation::RevokeAll),
+    ] {
+        let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+        let app = fixture_app(Some(Arc::new(svc.clone())));
+        let rev_before = svc.0.lock().unwrap().revision;
+        let catalog_before = svc.0.lock().unwrap().catalog.clone();
+        let events_before = svc.events().len();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = Arc::new(Notify::new());
+        let shutdown_rx = shutdown.clone();
+        let app_srv = app.clone();
+        let srv = tokio::spawn(async move {
+            let _ = serve(listener, app_srv, async move {
+                shutdown_rx.notified().await;
+            })
+            .await;
+        });
+
+        let part1 = r#"{"op":"create_site","#;
+        let part2 = r#""revision":0,"name":"Stalled Site"}"#;
+        let total_len = part1.len() + part2.len();
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let head = format!(
+            "POST /api/v1/locations HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Authorization: Bearer admin-user\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {total_len}\r\n\
+             Connection: close\r\n\
+             \r\n\
+             {part1}"
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // Confirm the pre-body auth check passed and the server is parked awaiting the rest of the body.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let mut probe = [0u8; 16];
+        assert!(
+            matches!(
+                stream.try_read(&mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "{label}: expected handler to wait in to_bytes after passing pre-body auth"
+        );
+
+        // Downgrade or revoke the caller's Admin grant mid-body.
+        {
+            let mut core = app.core.lock().unwrap();
+            let ids: Vec<_> = core
+                .grants()
+                .of(&Principal::User(1))
+                .map(|g| g.id)
+                .collect();
+            for id in ids {
+                core.grants_mut().revoke(id);
+            }
+            match change {
+                Mutation::DowngradeReader => {
+                    core.grants_mut()
+                        .grant(Principal::User(1), Scope::All, Privilege::View, None);
+                }
+                Mutation::DowngradeScoped => {
+                    core.grants_mut().grant(
+                        Principal::User(1),
+                        Scope::Device(DeviceId(1)),
+                        Privilege::Admin,
+                        None,
+                    );
+                }
+                Mutation::RevokeAll => {}
+            }
+        }
+
+        // Still parked in to_bytes until the remaining bytes arrive.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            matches!(
+                stream.try_read(&mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            ),
+            "{label}: expected handler still waiting for remaining body bytes"
+        );
+
+        // Complete the body and read the HTTP/1.1 response.
+        stream.write_all(part2.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut raw_resp = Vec::new();
+        stream.read_to_end(&mut raw_resp).await.unwrap();
+        let resp_text = String::from_utf8(raw_resp).expect("utf-8 HTTP response");
+        let (head_text, body_text) = resp_text
+            .split_once("\r\n\r\n")
+            .expect("HTTP headers/body separator");
+        let first_line = head_text.lines().next().unwrap_or("");
+        assert!(
+            first_line.starts_with("HTTP/1.1 403 "),
+            "{label}: expected 403, got {first_line:?}\n{resp_text}"
+        );
+        let lower_headers = head_text.to_ascii_lowercase();
+        assert!(
+            lower_headers.contains("content-type: application/json"),
+            "{label}: missing application/json content-type\n{head_text}"
+        );
+        assert!(
+            lower_headers.contains("cache-control: no-store"),
+            "{label}: missing Cache-Control: no-store\n{head_text}"
+        );
+        let err: Json_ = serde_json::from_str(body_text).expect("valid JSON error body");
+        assert_eq!(err["code"], "forbidden", "{label}: {err}");
+
+        // Revision and catalog are completely unchanged; zero mutation events; one sanitized denial.
+        assert_eq!(svc.0.lock().unwrap().revision, rev_before, "{label}");
+        assert_eq!(svc.0.lock().unwrap().catalog, catalog_before, "{label}");
+        let events = svc.events();
+        assert_eq!(events.len(), events_before + 1, "{label}");
+        assert!(
+            events.iter().all(|e| e.outcome != "changed"),
+            "{label}: no mutation event may be recorded"
+        );
+        let last = events.last().unwrap();
+        assert_eq!(last.outcome, "denied", "{label}");
+        assert_eq!(last.op, "change_locations", "{label}");
+        assert_eq!(last.reason.as_deref(), Some("forbidden"), "{label}");
+        assert!(
+            last.revision.is_none()
+                && last.target.is_none()
+                && last.before.is_none()
+                && last.after.is_none(),
+            "{label}: denial must be sanitized"
+        );
+
+        shutdown.notify_one();
+        srv.await.unwrap();
+    }
 }
 
 #[tokio::test]
