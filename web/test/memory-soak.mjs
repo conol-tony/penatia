@@ -331,24 +331,40 @@ function readAuxProcesses(chromeRootPid) {
   return { gpuMiB: Number(gpuMiB.toFixed(2)), networkMiB: Number(networkMiB.toFixed(2)) };
 }
 
-function checkMacOsSleepBetween(startTs, endTs) {
-  try {
-    const raw = execFileSync("pmset", ["-g", "log"], { encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
-    const lines = raw.split("\n");
+async function checkMacOsSleepBetween(startTs, endTs) {
+  return await new Promise((resolve) => {
     const events = [];
-    for (const line of lines) {
-      if (!/\b(Entering Sleep|DarkWake|Wake from)\b/.test(line)) continue;
-      const m = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[+-]\d{4})/.exec(line);
-      if (!m) continue;
-      const ts = Date.parse(m[1]);
-      if (Number.isFinite(ts) && ts >= startTs && ts <= endTs) {
-        events.push(line.trim());
-      }
+    let settled = false;
+    const finish = (checked) => {
+      if (settled) return;
+      settled = true;
+      resolve({ checked, sleepEvents: events });
+    };
+    try {
+      const child = spawn("/usr/bin/pmset", ["-g", "log"], { stdio: ["ignore", "pipe", "ignore"] });
+      let buf = "";
+      child.stdout.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n")) !== -1) {
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          if (!/\b(Entering Sleep|DarkWake|Wake from)\b/.test(line)) continue;
+          const m = /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}\s+[+-]\d{4})/.exec(line);
+          if (!m) continue;
+          const ts = Date.parse(m[1]);
+          if (Number.isFinite(ts) && ts >= startTs && ts <= endTs) {
+            events.push(line.trim());
+          }
+        }
+      });
+      child.on("error", () => finish(false));
+      child.on("close", (code) => finish(code === 0));
+    } catch {
+      finish(false);
     }
-    return { checked: true, sleepEvents: events };
-  } catch {
-    return { checked: false, sleepEvents: [] };
-  }
+  });
 }
 
 function captureVmmap(pid, dumpFile = null) {
@@ -555,7 +571,7 @@ async function main() {
     }
 
     const endTs = Date.now();
-    const pmsetSleep = checkMacOsSleepBetween(startTs, endTs);
+    const pmsetSleep = await checkMacOsSleepBetween(startTs, endTs);
     const sleepDetected = monoWallDriftSleep || pmsetSleep.sleepEvents.length > 0;
 
     const sanitizedFlags = launchFlags.map((f) =>
