@@ -11,6 +11,13 @@ response bodies in `PartitionAlloc` (`App-Specific Tag 14`) and creates a false
 `+3.7–4.5 MiB/min` growth signal. Acceptance runs must use **no CDP, no
 Playwright, no DevTools, no tracing, and no forced GC**.
 
+The byte budget (`<= 150,000 B/min` / `<= 4,500,000 B` per 30 visible minutes)
+is now measured directly on the mounted built UI in `web/test/dashboard.cjs`
+(`PENATIA_FIXTURE_SUITE=bytes`) and confirmed from decoded forwarder logs during
+live soaks. Note on the 15-minute range: `planTelemetryFetch` permits a
+3-bucket tail on a 2-bucket boundary jitter jump (re-reading the old open bucket
+instead of forcing a full resync); a 3-bucket jump still forces a full.
+
 Run the external sampler and GET-only loopback forwarder:
 
 ```sh
@@ -33,17 +40,46 @@ caffeinate -d node web/test/memory-soak.mjs \
   --overnight
 ```
 
-Steps when the clean headed Incognito window opens:
-1. Do **not** open DevTools. Log in normally with the owner token.
-2. Navigate to the target device/range and scroll `#chart-cpu` into view on host pages.
-3. Open **Chrome Task Manager** (`Window → Task Manager`), locate the tab's renderer PID, and enter it at the prompt.
-4. The sampler locks onto `(PID, process start time)`, records `vmmap -summary` + GPU/Network RSS every 30 s, derives reload/range/visibility integrity strictly from the GET-only forwarder log (`forwarder.jsonl`, no tokens or response bodies logged), and exits nonzero on any contamination or threshold failure:
-   - OLS slope of `Physical footprint` (MiB) over the **last two-thirds** of the run must be finite and `<= 0.5 MiB/min`.
-   - Overnight runs (`>= 180 min`) also fail if `last_5min_median - first_5min_median > 250 MiB`.
-   - Any wrong range, instrumented flag, reload, PID/start-time change, sampling gap `> 90 s`, `< 90%` valid samples, or complete visible minute without expected telemetry fails the run.
-   - `Tag 14` (`PartitionAlloc`) byte slope and first/last 5-minute median region counts are reported and flagged on sustained increases.
+Acceptance requires launching a clean headed Incognito root via `memory-soak.mjs`
+(passing `--pid` directly is diagnostic-only and fails acceptance).
 
-Run the assertion unit tests (including flat, measured healthy 45–123 MiB sawtooth across all phases, leaks, gaps, and contamination):
+Steps when the clean headed Incognito window opens:
+1. Do **not** open DevTools. Log in normally with the owner token (or supply
+   `--auto-token-env PENATIA_OWNER_TOKEN` for unattended headed runs using a
+   one-time loopback-only bootstrap that never logs the token).
+2. Navigate to the target device/range and scroll `#chart-cpu` into view on host pages.
+3. In interactive mode, open **Chrome Task Manager** (`Window → Task Manager`),
+   locate the tab's renderer PID, and enter it at the prompt.
+4. The sampler locks onto both the launched Chrome root `(PID, start time)` and
+   its child renderer `(PID, start time)`, schedules `vmmap -summary` + GPU/Network
+   RSS samples against absolute 30 s deadlines, injects a test-only visibility /
+   navigation / reload beacon strictly inside the forwarder's HTML response (never
+   in `web/src` or `web/dist`), checks macOS sleep via `pmset -g log` + monotonic
+   clock drift, records sanitized query classification with uncompressed decoded
+   byte lengths (`forwarder.jsonl`, `validity.jsonl`, no tokens or response bodies),
+   and exits nonzero on any contamination or threshold failure:
+   - Signed OLS slope of `Physical footprint` (MiB) over the **last two-thirds**
+     of the run must be finite and `<= 0.5 MiB/min`.
+   - Rising GC troughs (10-minute rolling window minima after warm-up) are
+     tracked and flagged for repeat/overnight review when rising monotonically.
+   - Overnight runs (`--overnight` or duration `>= 180 min`) fail if
+     `last_5min_median - first_5min_median > 250 MiB`; `--overnight` acceptance
+     requires the full `480` minutes.
+   - Full elapsed duration (`>= expectedMinutes`), monotone timestamps, positive
+     stable root and renderer PID/start time, `>= 90%` of scheduled 30 s slots
+     valid, and `<= 90 s` between valid measurements including leading/trailing
+     edge gaps are all required.
+   - Any wrong route or bucket width, missing in-run full resyncs, complete
+     visible minute without the selected main stream (or Overview's real tile +
+     registry streams on `--overview`), any hide/navigation/reload (including
+     during the first 15 s), OS sleep, missing log/identity evidence, or
+     debugging/tracing flag anywhere in root or renderer processes fails the run.
+   - `Tag 14` (`PartitionAlloc`) byte slope and first/last 5-minute median region
+     counts are reported and flagged on sustained increases.
+
+Run the assertion unit tests (including flat, measured healthy 45–123 MiB
+sawtooth across all phases, rising-sawtooth trough control, leaks, gaps, and
+all negative contamination cases):
 
 ```sh
 node web/test/memory-soak.test.mjs
