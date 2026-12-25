@@ -465,6 +465,7 @@ async function main() {
         const renderers = listChildProcesses(chromeRootProc.pid).filter(
           (p) =>
             p.command.includes("--type=renderer") &&
+            !p.command.includes("--top-chrome-webui") &&
             !p.command.includes("--extension-process") &&
             !p.command.includes("--instant-process"),
         );
