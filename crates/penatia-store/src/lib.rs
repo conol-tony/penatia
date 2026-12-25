@@ -21,9 +21,16 @@ use penatia_core::model::{
 use penatia_core::registry::{Capability, Device, Endpoint};
 use tokio_postgres::NoTls;
 
+pub mod locations;
+
+pub use crate::locations::{
+    LocationAuditEvent, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
+    LocationDenialOp, LocationMutation, LocationSnapshot, LocationStoreError,
+};
+
 /// SQL migrations, embedded so the binary can always say what schema it
 /// expects. Applied in name order.
-pub const MIGRATIONS: [(&str, &str); 4] = [
+pub const MIGRATIONS: [(&str, &str); 5] = [
     (
         "0001_roles_and_schemas.sql",
         include_str!("../../../migrations/0001_roles_and_schemas.sql"),
@@ -39,6 +46,10 @@ pub const MIGRATIONS: [(&str, &str); 4] = [
     (
         "0004_pairings.sql",
         include_str!("../../../migrations/0004_pairings.sql"),
+    ),
+    (
+        "0005_locations.sql",
+        include_str!("../../../migrations/0005_locations.sql"),
     ),
 ];
 
@@ -90,11 +101,10 @@ impl Store {
         Ok(())
     }
 
-    pub async fn retire(&self, p: &Pairing, token: &str) -> Result<()> {
+    pub async fn retire(&self, p: &Pairing, token: &str, actor: &Principal) -> Result<()> {
         let mut client = self.app.get().await?;
         let tx = client.transaction().await?;
-        // Serialize against the first declaration, even for the legacy slot
-        // which has no pairing row until it is removed.
+        // Lock order: plugin, location_revision, then affected device rows by ascending ID.
         tx.query(
             "SELECT id FROM app.plugins WHERE id=$1 FOR UPDATE",
             &[&p.instance],
@@ -108,11 +118,7 @@ impl Store {
             &[&p.enrollment, &p.instance, &p.name, &token],
         )
         .await?;
-        tx.execute(
-            "UPDATE app.devices SET lifecycle='removed' WHERE plugin_id=$1",
-            &[&p.instance],
-        )
-        .await?;
+        Self::retire_locations_in_tx(&tx, &p.instance, actor).await?;
         tx.commit().await?;
         Ok(())
     }

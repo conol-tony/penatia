@@ -29,6 +29,10 @@ host so it can see the machine's processes, network interfaces and volumes.
    next broadcast. A TCP agent receives it on its open connection.
    Open the new tile to inspect values and history. The host plugin is
    selected automatically. The gateway never executes commands on the host.
+   A computer's site and room placement is manually chosen per `DeviceId`
+   (covering all host endpoints and optional Conol session series); network,
+   hostname, IP, agent reports and Conol production/staging role codes never
+   alter placement.
 
 ### Remote gateway
 

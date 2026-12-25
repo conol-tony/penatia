@@ -272,7 +272,10 @@ async fn the_store_round_trips_everything_it_persists() {
         pairing.credential
     );
     let release = "3".repeat(64);
-    store.retire(&pairing, &release).await.unwrap();
+    store
+        .retire(&pairing, &release, &Principal::User(owner))
+        .await
+        .unwrap();
     assert!(store.approve(&pairing).await.is_err());
     let retired = store.pairings().await.unwrap().pop().unwrap();
     assert!(retired.credential.is_none() && retired.delivery.is_none());

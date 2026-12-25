@@ -3,7 +3,7 @@
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const { randomBytes, createHmac, createECDH, hkdfSync } = require("node:crypto");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
 const net = require("node:net");
@@ -295,19 +295,114 @@ async function test() {
   assert.equal(await remote.read(), ".");
   assert.equal((await result).status, "succeeded");
   console.log("Legacy device 1, restored pairing, telemetry, command and acknowledgement:", command);
+
+  // Unit 1 (P4 / A8): exercise the locations API directly on the disposable gateway
+  // across assign -> restart -> redeclare -> online/offline retire -> re-pair,
+  // comparing non-empty frozen telemetry buckets and retained DB rows.
+  const frozenCap = "0x0402/0x0000";
+  await until(async () => {
+    const nowMs = Date.now();
+    const res = await api(
+      `devices/${device.id}/telemetry?capabilities=${encodeURIComponent(frozenCap)}&from=${nowMs - 120000}&to=${nowMs + 1000}&buckets=12`,
+    );
+    return res.series.some((s) => s.capability === frozenCap && s.points.length > 0);
+  });
+  const frozenTo = Date.now();
+  const frozenFrom = frozenTo - 120000;
+  const frozenBuckets = 12;
+  // Wait past one full 1 s telemetry batch flush so every reading with ts < frozenTo is
+  // committed to PostgreSQL before capturing telemetryBefore, and no later reading can
+  // land inside [frozenFrom, frozenTo).
+  await sleep(1500);
+  const frozenQuery = `capabilities=${encodeURIComponent(frozenCap)}&from=${frozenFrom}&to=${frozenTo}&buckets=${frozenBuckets}`;
+  const telemetryBefore = await api(`devices/${device.id}/telemetry?${frozenQuery}`);
+  assert.equal(telemetryBefore.device, device.id);
+  assert.equal(telemetryBefore.series.length, 1);
+  assert.equal(telemetryBefore.series[0].capability, frozenCap);
+  assert.equal(telemetryBefore.series[0].endpoint, 2);
+  assert(telemetryBefore.series[0].points.length > 0, "expected persisted numeric sample before assignment");
+  for (const pt of telemetryBefore.series[0].points) {
+    assert(Number.isFinite(pt.t) && Number.isFinite(pt.v) && Number.isFinite(pt.min) && Number.isFinite(pt.max));
+    assert(Number.isInteger(pt.n) && pt.n >= 1);
+  }
+
+  const loc0 = await api("locations");
+  assert.equal(loc0.can_manage, true);
+  assert.equal(loc0.revision, 0);
+  assert.deepEqual(loc0.sites, []);
+  assert.deepEqual(loc0.rooms, []);
+  assert.deepEqual(
+    loc0.placements.find((p) => p.device_id === device.id),
+    { device_id: device.id, site_id: null, room_id: null },
+  );
+  const siteHome = await api("locations", "POST", { op: "create_site", revision: 0, name: "Home" });
+  const roomStudy = await api("locations", "POST", {
+    op: "create_room",
+    revision: siteHome.revision,
+    site_id: siteHome.id,
+    name: "Study",
+  });
+  const placedStudy = await api("locations", "POST", {
+    op: "place",
+    revision: roomStudy.revision,
+    device_id: device.id,
+    site_id: siteHome.id,
+    room_id: roomStudy.id,
+  });
+  const placedLegacy = await api("locations", "POST", {
+    op: "place",
+    revision: placedStudy.revision,
+    device_id: 1,
+    site_id: siteHome.id,
+    room_id: null,
+  });
+  assert.equal(placedLegacy.revision, 4);
+  // Assignment preserves device identity, series identity, and every frozen bucket field.
+  const telemetryAfterAssign = await api(`devices/${device.id}/telemetry?${frozenQuery}`);
+  assert.deepEqual(telemetryAfterAssign, telemetryBefore);
+
+  // Restart gateway and reconnect (redeclare) -> placement and frozen telemetry survive identically.
+  await stop();
+  await start();
+  const remote2 = await connect(first.id, first.key);
+  await until(async () =>
+    (await devices()).find((d) => d.id === device.id && d.availability === "available"),
+  );
+  const locAfterRestart = await api("locations");
+  assert.equal(locAfterRestart.revision, 4);
+  assert.deepEqual(
+    locAfterRestart.placements.find((p) => p.device_id === device.id),
+    { device_id: device.id, site_id: siteHome.id, room_id: roomStudy.id },
+  );
+  assert.deepEqual(
+    locAfterRestart.placements.find((p) => p.device_id === 1),
+    { device_id: 1, site_id: siteHome.id, room_id: null },
+  );
+  const telemetryAfterRestart = await api(`devices/${device.id}/telemetry?${frozenQuery}`);
+  assert.deepEqual(telemetryAfterRestart, telemetryBefore);
+  console.log("Locations API: site/room assign and frozen telemetry buckets preserved across restart and redeclaration");
+
   await page.reload();
   await page.locator("nav a").filter({ hasText: "Study" }).click();
   await page.getByText("Device settings", { exact: true }).click();
   await page.getByRole("button", { name: "Remove device" }).click();
   await page.screenshot({ path: dir + "/remove.png", fullPage: true });
   await page.getByRole("button", { name: "Confirm removal" }).click();
-  assert.equal(await remote.read(), "leave");
+  assert.equal(await remote2.read(), "leave");
   await until(async () => !(await devices()).some((d) => d.id === device.id));
+  const locAfterRemove = await api("locations");
+  assert.equal(locAfterRemove.revision, 5);
+  assert(!locAfterRemove.placements.some((p) => p.device_id === device.id));
+  const auditAfterRemove = await api("locations/audit?limit=1");
+  assert.equal(auditAfterRemove.events[0].op, "place");
+  assert.equal(auditAfterRemove.events[0].reason, "retired");
+  assert.equal(auditAfterRemove.events[0].target.id, device.id);
+  assert.deepEqual(auditAfterRemove.events[0].after, { site: null, room: null });
   await stop();
   await start();
   await connect(first.id, first.key, true);
   assert(!(await devices()).some((d) => d.id === device.id));
-  console.log("Signed leave, persistent removal and old credential rejected");
+  console.log("Signed leave, persistent removal, retired location detach and old credential rejected");
   const next = await enroll(page, "Study again");
   assert.notEqual(next.key, first.key);
   await connect(next.id, next.key);
@@ -315,10 +410,44 @@ async function test() {
     (await devices()).find((d) => d.name === "Study again" && d.availability === "available"),
   );
   assert.notEqual(added.id, device.id);
+  const locAfterRepair = await api("locations");
+  assert.deepEqual(
+    locAfterRepair.placements.find((p) => p.device_id === added.id),
+    { device_id: added.id, site_id: null, room_id: null },
+  );
+  // Retained telemetry rows remain in PostgreSQL under the old device ID after removal,
+  // and the newly paired device ID inherits ZERO points over the old frozen interval.
+  const psqlBin = fs.existsSync("/opt/homebrew/bin/psql") ? "/opt/homebrew/bin/psql" : "psql";
+  const retainedCount = Number(
+    execFileSync(
+      psqlBin,
+      [
+        db,
+        "-At",
+        "-c",
+        `SELECT count(*) FROM telemetry.telemetry WHERE device_id = ${device.id} AND ts >= to_timestamp(${frozenFrom} / 1000.0) AND ts < to_timestamp(${frozenTo} / 1000.0);`,
+      ],
+      { encoding: "utf8" },
+    ).trim(),
+  );
+  assert(retainedCount > 0, `expected retained telemetry rows for old device ${device.id}, got ${retainedCount}`);
+  const telemetryNewOnOldWindow = await api(`devices/${added.id}/telemetry?${frozenQuery}`);
+  assert.equal(telemetryNewOnOldWindow.device, added.id);
+  assert(
+    telemetryNewOnOldWindow.series.every((s) => s.points.length === 0),
+    `new device ${added.id} must not inherit telemetry from old interval: ${JSON.stringify(telemetryNewOnOldWindow)}`,
+  );
+  console.log(`Retained ${retainedCount} telemetry row(s) under old device ${device.id}; new device ${added.id} has 0 points over frozen interval`);
   assert((await devices()).some((d) => d.id === 1));
   // Remove offline after detaching the station. Even the environment key
-  // must not resurrect the original slot after a restart.
+  // must not resurrect the original slot after a restart, and its placement is detached.
   await api("provisioning/legacy", "DELETE");
+  const locAfterOfflineRetire = await api("locations");
+  assert.equal(locAfterOfflineRetire.revision, 6);
+  const auditAfterOfflineRetire = await api("locations/audit?limit=1");
+  assert.equal(auditAfterOfflineRetire.events[0].op, "place");
+  assert.equal(auditAfterOfflineRetire.events[0].reason, "retired");
+  assert.equal(auditAfterOfflineRetire.events[0].target.id, 1);
   await stop();
   await start();
   await connect("legacy", legacy, true);

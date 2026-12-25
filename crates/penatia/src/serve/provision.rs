@@ -393,12 +393,12 @@ impl Manager {
                 }
                 Ok(json!({"id":id}))
             }
-            Enrollment::Remove(id) => {
+            Enrollment::Remove { id, actor } => {
                 let row = self.known.get_mut(&id).ok_or("Unknown enrollment")?;
                 let key = row.credential.as_ref().ok_or("Already removed")?;
                 let token = tag(key, &format!("remove {id}"));
                 self.store
-                    .retire(row, &token)
+                    .retire(row, &token, &actor)
                     .await
                     .map_err(|_| "Could not revoke pairing")?;
                 self.hub.revoke(&id, token.clone());

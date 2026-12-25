@@ -60,4 +60,96 @@ BEGIN
 END
 $$;
 
+-- Locations (0005): canonical names, site/room integrity, restrictive deletes, append-only audit.
+DO $$
+DECLARE
+    s1 bigint;
+    s2 bigint;
+    r1 bigint;
+    d1 bigint;
+BEGIN
+    SELECT id INTO d1 FROM app.devices LIMIT 1;
+    INSERT INTO app.sites (name) VALUES ('Home') RETURNING id INTO s1;
+    INSERT INTO app.sites (name) VALUES ('Office') RETURNING id INTO s2;
+    INSERT INTO app.rooms (site_id, name) VALUES (s1, 'Study') RETURNING id INTO r1;
+
+    -- ASCII case-folded duplicate site name is rejected.
+    BEGIN
+        INSERT INTO app.sites (name) VALUES ('HOME');
+        RAISE EXCEPTION 'duplicate site key accepted';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+
+    -- Orphan room is rejected.
+    BEGIN
+        INSERT INTO app.rooms (site_id, name) VALUES (999999, 'Ghost');
+        RAISE EXCEPTION 'orphan room accepted';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+
+    -- Room without site is rejected.
+    BEGIN
+        UPDATE app.devices SET site_id = NULL, room_id = r1 WHERE id = d1;
+        RAISE EXCEPTION 'room without site accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Cross-site (site, room) pair is rejected.
+    BEGIN
+        UPDATE app.devices SET site_id = s2, room_id = r1 WHERE id = d1;
+        RAISE EXCEPTION 'cross-site pair accepted';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+
+    -- Valid placement, then restrictive deletes and removed-unassigned check.
+    UPDATE app.devices SET site_id = s1, room_id = r1 WHERE id = d1;
+    BEGIN
+        DELETE FROM app.rooms WHERE id = r1;
+        RAISE EXCEPTION 'occupied room deleted';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+    BEGIN
+        DELETE FROM app.sites WHERE id = s1;
+        RAISE EXCEPTION 'occupied site deleted';
+    EXCEPTION WHEN foreign_key_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE app.devices SET lifecycle = 'removed' WHERE id = d1;
+        RAISE EXCEPTION 'placed removed device accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Singleton revision row cannot be duplicated.
+    BEGIN
+        INSERT INTO app.location_revision (singleton, revision) VALUES (2, 0);
+        RAISE EXCEPTION 'second revision row accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Location audit is append-only and enforces the sanitized denial shape.
+    INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot)
+    VALUES ('user:1', 'changed', 'create_site', 1, 'site', s1, NULL, jsonb_build_object('site', jsonb_build_object('id', s1, 'name', 'Home'), 'room', NULL));
+    INSERT INTO app.location_audit (principal, outcome, op, reason)
+    VALUES ('agent:1', 'denied', 'read_audit', 'forbidden');
+    BEGIN
+        INSERT INTO app.location_audit (principal, outcome, op)
+        VALUES ('agent:1', 'denied', 'read_audit');
+        RAISE EXCEPTION 'denied row with omitted/NULL reason was accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        UPDATE app.location_audit SET reason = 'tampered';
+        RAISE EXCEPTION 'location_audit row was updated';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'app.location_audit is append-only' THEN RAISE; END IF;
+    END;
+    BEGIN
+        DELETE FROM app.location_audit;
+        RAISE EXCEPTION 'location_audit row was deleted';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'app.location_audit is append-only' THEN RAISE; END IF;
+    END;
+END
+$$;
+
 ROLLBACK;
