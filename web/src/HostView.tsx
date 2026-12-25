@@ -217,8 +217,10 @@ interface Props {
   historyAt: number | undefined;
   /** Dispatch timestamp A of last accepted request, for "Partial · through HH:MM:SS". */
   historyDispatchAt?: number | undefined;
-  /** Increments when unexpected tail series/metadata change forces a pin reset. */
+  /** Increments when unexpected tail or full series/metadata change forces a pin reset. */
   historyResetCount?: number;
+  /** Stable ordered endpoint/capability membership key for the main telemetry stream. */
+  membershipKey?: string;
   range: Range;
   onRange: (range: Range) => void;
   /** The device and gateway are both online: values are current. */
@@ -235,24 +237,34 @@ export function HostView({
   historyAt,
   historyDispatchAt,
   historyResetCount = 0,
+  membershipKey = "",
   range,
   onRange,
   live,
   health,
 }: Props) {
-  const [cursor, setCursor] = useState<Cursor | null>(null);
-  const [locked, setLocked] = useState<PinnedSnapshot | null>(null);
+  const inspectKey = `${device.id}\0${range.key}\0${membershipKey}\0${historyResetCount}`;
+  const [cursorState, setCursorState] = useState<{ key: string; cursor: Cursor } | null>(null);
+  const [lockedState, setLockedState] = useState<{ key: string; locked: PinnedSnapshot } | null>(null);
   const [picked, setPicked] = useState<Scope>("all");
 
+  // Synchronously invalidate inspection state on key/schema change before displaying replacement data.
+  const cursor = cursorState && cursorState.key === inspectKey ? cursorState.cursor : null;
+  const locked = lockedState && lockedState.key === inspectKey ? lockedState.locked : null;
+
   useEffect(() => {
-    setCursor(null);
-    setLocked(null);
-  }, [device.id, range.key, historyResetCount]);
+    setCursorState(null);
+    setLockedState(null);
+  }, [inspectKey]);
 
   useEffect(() => {
     if (!history) return;
-    setCursor((cur) => (cur && !cur.pinned && (cur.t < history.from || cur.t > history.to) ? null : cur));
-  }, [history]);
+    setCursorState((cur) =>
+      cur && cur.key === inspectKey && !cur.cursor.pinned && (cur.cursor.t < history.from || cur.cursor.t > history.to)
+        ? null
+        : cur,
+    );
+  }, [history, inspectKey]);
 
   const partialCutoff = historyDispatchAt ?? historyAt;
 
@@ -263,10 +275,10 @@ export function HostView({
 
   const handleCursor = useCallback(
     (next: Cursor | null) => {
-      setCursor(next);
+      setCursorState(next ? { key: inspectKey, cursor: next } : null);
       // An empty pin is frozen too: another scope may have readings in the same bucket.
       if (!next || !next.pinned || !history) {
-        setLocked(null);
+        setLockedState(null);
         return;
       }
       const reach = history.bucket_ms * 0.75;
@@ -290,9 +302,12 @@ export function HostView({
       for (const id of ids) snap[id] = nearest(points(history, id), next.t, reach);
       const effBucket = next.bucketMs ?? history.bucket_ms;
       const partialThrough = partialCutoff && next.t + effBucket / 2 > partialCutoff + 1000 ? partialCutoff : null;
-      setLocked({ t: next.t, bucketMs: effBucket, partialThrough, points: snap });
+      setLockedState({
+        key: inspectKey,
+        locked: { t: next.t, bucketMs: effBucket, partialThrough, points: snap },
+      });
     },
-    [history, partialCutoff, kinds],
+    [inspectKey, history, partialCutoff, kinds],
   );
 
   const n = cores(caps);
