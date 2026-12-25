@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use penatia_core::locations::verify_support::{
-    MODEL_SEED, ModelAction, ReferenceModel, generate_action, name_corpus,
+    MODEL_SEED, ModelAction, ModelError, ModelOutcome, ReferenceModel, generate_action,
+    name_corpus,
 };
 use penatia_core::locations::{
     LocationChange, MAX_ROOMS_PER_SITE, MAX_SITES, Placement, RoomId, SiteId, ascii_fold_key,
@@ -707,32 +708,72 @@ async fn location_store_sequences() {
     let steps = 1_050usize;
     let mut applied = 0usize;
     let mut retired = 0usize;
+    let mut history: Vec<ModelAction> = Vec::with_capacity(steps);
 
     for step in 0..steps {
         let action = generate_action(&model, &mut next_device_id, &mut |n| rng.random_range(0..n));
+        history.push(action.clone());
+        let rev_before = model.revision;
+        let events_before = model.success_events;
+        let tail = || &history[history.len().saturating_sub(8)..];
+
         match action {
             ModelAction::Location(ref change) => {
-                let model_res = model.apply_location(model.revision, change);
+                // Capture whether a Place target is never-declared (pending) vs retired/active.
+                let pending_device = match change {
+                    LocationChange::Place { device_id, .. } => {
+                        !model.devices.contains_key(device_id)
+                            && !model.removed.contains(device_id)
+                    }
+                    _ => false,
+                };
+                let model_res = model.apply_location(rev_before, change);
                 let db_res = store
-                    .apply_location_change(&owner, model_rev_before(&model, &model_res), change)
+                    .apply_location_change(&owner, rev_before, change)
                     .await;
                 match (&model_res, &db_res) {
-                    (Ok((m_changed, m_id)), Ok(db_m)) => {
-                        assert_eq!(*m_changed, db_m.changed, "step {step} changed mismatch");
-                        assert_eq!(*m_id, db_m.id, "step {step} id mismatch");
-                        assert_eq!(model.revision, db_m.revision, "step {step} rev mismatch");
-                        if *m_changed {
+                    (Ok(ModelOutcome { changed, id }), Ok(db_m)) => {
+                        assert_eq!(
+                            *changed,
+                            db_m.changed,
+                            "seed={MODEL_SEED:#x} step={step} changed mismatch; tail={:?}",
+                            tail()
+                        );
+                        assert_eq!(
+                            *id,
+                            db_m.id,
+                            "seed={MODEL_SEED:#x} step={step} id mismatch; tail={:?}",
+                            tail()
+                        );
+                        assert_eq!(
+                            model.revision,
+                            db_m.revision,
+                            "seed={MODEL_SEED:#x} step={step} rev mismatch; tail={:?}",
+                            tail()
+                        );
+                        if *changed {
                             applied += 1;
+                            assert_eq!(model.revision, rev_before + 1);
+                            assert_eq!(model.success_events, events_before + 1);
+                        } else {
+                            assert_eq!(model.revision, rev_before);
+                            assert_eq!(model.success_events, events_before);
                         }
                     }
-                    (Err(Some(_)), Err(db_err)) => {
-                        assert!(
-                            !matches!(db_err, LocationStoreError::Unavailable(_)),
-                            "step {step} unexpected unavailable: {db_err}"
+                    (Err(model_err), Err(db_err)) => {
+                        assert_store_error_matches(
+                            *model_err,
+                            pending_device,
+                            db_err,
+                            step,
+                            tail(),
                         );
+                        assert_eq!(model.revision, rev_before);
+                        assert_eq!(model.success_events, events_before);
                     }
                     _ => panic!(
-                        "step {step} divergence: action={action:?} model={model_res:?} db={db_res:?}"
+                        "seed={MODEL_SEED:#x} step={step} divergence: model={model_res:?} db={db_res:?} tail={:?}",
+                        tail()
                     ),
                 }
             }
@@ -740,13 +781,18 @@ async fn location_store_sequences() {
                 expected_revision,
                 ref change,
             } => {
-                assert_eq!(model.apply_location(expected_revision, change), Err(None));
+                assert_eq!(
+                    model.apply_location(expected_revision, change),
+                    Err(ModelError::StaleRevision),
+                    "seed={MODEL_SEED:#x} step={step}"
+                );
                 let db_res = store
                     .apply_location_change(&owner, expected_revision, change)
                     .await;
                 assert!(
                     matches!(db_res, Err(LocationStoreError::StaleRevision)),
-                    "step {step} expected StaleRevision, got {db_res:?}"
+                    "seed={MODEL_SEED:#x} step={step} expected StaleRevision, got {db_res:?} tail={:?}",
+                    tail()
                 );
             }
             ModelAction::Declare {
@@ -781,8 +827,18 @@ async fn location_store_sequences() {
 
         // After EVERY durable step: compare admin snapshot, revision, and success event count.
         let snap = store.locations_snapshot().await.unwrap();
-        assert_eq!(snap.revision, model.revision, "step {step} revision");
-        assert_eq!(snap.catalog, model.to_catalog(), "step {step} catalog");
+        assert_eq!(
+            snap.revision,
+            model.revision,
+            "seed={MODEL_SEED:#x} step={step} revision; tail={:?}",
+            tail()
+        );
+        assert_eq!(
+            snap.catalog,
+            model.to_catalog(),
+            "seed={MODEL_SEED:#x} step={step} catalog; tail={:?}",
+            tail()
+        );
         let success_count: i64 = owner_client
             .query_one(
                 "SELECT count(*) FROM app.location_audit WHERE outcome = 'changed'",
@@ -794,7 +850,8 @@ async fn location_store_sequences() {
         assert_eq!(
             usize::try_from(success_count).unwrap(),
             model.success_events,
-            "step {step} success_events"
+            "seed={MODEL_SEED:#x} step={step} success_events; tail={:?}",
+            tail()
         );
     }
 
@@ -813,14 +870,39 @@ async fn location_store_sequences() {
     db.drop_db().await;
 }
 
-fn model_rev_before(
-    model: &ReferenceModel,
-    res: &Result<(bool, i64), Option<penatia_core::locations::LocationError>>,
-) -> i64 {
-    match res {
-        Ok((true, _)) => model.revision - 1,
-        _ => model.revision,
-    }
+fn assert_store_error_matches(
+    model_err: ModelError,
+    pending_device: bool,
+    db_err: &LocationStoreError,
+    step: usize,
+    tail: &[ModelAction],
+) {
+    let ok = match (model_err, db_err) {
+        (ModelError::StaleRevision, LocationStoreError::StaleRevision) => true,
+        (ModelError::InvalidName, LocationStoreError::InvalidName) => true,
+        (ModelError::DuplicateName, LocationStoreError::DuplicateName(_)) => true,
+        (ModelError::Limit, LocationStoreError::Limit(_)) => true,
+        (ModelError::RoomNotInSite, LocationStoreError::RoomNotInSite) => true,
+        (
+            ModelError::NotEmpty {
+                device_count: md,
+                room_count: mr,
+            },
+            LocationStoreError::NotEmpty {
+                device_count: dd,
+                room_count: dr,
+            },
+        ) => md == *dd && mr == *dr,
+        // Durable-only distinction: a Place targeting a never-declared device returns
+        // RegistrationPending, whereas a retired device or missing site/room returns NotFound.
+        (ModelError::NotFound, LocationStoreError::RegistrationPending) => pending_device,
+        (ModelError::NotFound, LocationStoreError::NotFound(_)) => !pending_device,
+        _ => false,
+    };
+    assert!(
+        ok,
+        "seed={MODEL_SEED:#x} step={step} error mismatch: model={model_err:?} (pending_device={pending_device}) db={db_err:?} tail={tail:?}"
+    );
 }
 
 #[tokio::test]

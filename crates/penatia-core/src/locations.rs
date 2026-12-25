@@ -718,6 +718,47 @@ pub mod verify_support {
         },
     }
 
+    /// Expected outcome of a single location change in [`ReferenceModel`].
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct ModelOutcome {
+        pub changed: bool,
+        pub id: i64,
+    }
+
+    /// Expected refusal kind in [`ReferenceModel`], independent of `LocationError` message text.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ModelError {
+        StaleRevision,
+        NotFound,
+        DuplicateName,
+        Limit,
+        NotEmpty {
+            device_count: usize,
+            room_count: usize,
+        },
+        InvalidName,
+        RoomNotInSite,
+    }
+
+    impl From<LocationError> for ModelError {
+        fn from(err: LocationError) -> Self {
+            match err {
+                LocationError::InvalidName => Self::InvalidName,
+                LocationError::NotFound(_) => Self::NotFound,
+                LocationError::DuplicateName(_) => Self::DuplicateName,
+                LocationError::Limit(_) => Self::Limit,
+                LocationError::NotEmpty {
+                    device_count,
+                    room_count,
+                } => Self::NotEmpty {
+                    device_count,
+                    room_count,
+                },
+                LocationError::RoomNotInSite => Self::RoomNotInSite,
+            }
+        }
+    }
+
     /// Independent reference model over plain maps to check every durable and
     /// pure step against.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -805,67 +846,234 @@ pub mod verify_support {
             }
         }
 
-        /// Apply a `LocationChange` using `plan_change` and return `(changed, id)` on `Ok`.
+        /// Outcome kind expected by the independent reference model.
+        pub fn expect(
+            &self,
+            expected_revision: i64,
+            change: &LocationChange,
+        ) -> Result<ModelOutcome, ModelError> {
+            if expected_revision != self.revision {
+                return Err(ModelError::StaleRevision);
+            }
+            match change {
+                LocationChange::CreateSite { name } => {
+                    let parsed = LocationName::parse(name).map_err(|_| ModelError::InvalidName)?;
+                    let key = parsed.key();
+                    if self.sites.values().any(|existing| existing.key() == key) {
+                        return Err(ModelError::DuplicateName);
+                    }
+                    if self.sites.len() >= MAX_SITES {
+                        return Err(ModelError::Limit);
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: self.next_site_id,
+                    })
+                }
+                LocationChange::RenameSite { site_id, name } => {
+                    let Some(current) = self.sites.get(site_id) else {
+                        return Err(ModelError::NotFound);
+                    };
+                    let parsed = LocationName::parse(name).map_err(|_| ModelError::InvalidName)?;
+                    if current.as_str() == parsed.as_str() {
+                        return Ok(ModelOutcome {
+                            changed: false,
+                            id: site_id.0,
+                        });
+                    }
+                    let key = parsed.key();
+                    if self
+                        .sites
+                        .iter()
+                        .any(|(id, existing)| id != site_id && existing.key() == key)
+                    {
+                        return Err(ModelError::DuplicateName);
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: site_id.0,
+                    })
+                }
+                LocationChange::DeleteSite { site_id } => {
+                    if !self.sites.contains_key(site_id) {
+                        return Err(ModelError::NotFound);
+                    }
+                    let room_count = self.rooms.values().filter(|(s, _)| s == site_id).count();
+                    let device_count = self
+                        .devices
+                        .values()
+                        .filter(|p| p.site_id() == Some(*site_id))
+                        .count();
+                    if room_count > 0 || device_count > 0 {
+                        return Err(ModelError::NotEmpty {
+                            device_count,
+                            room_count,
+                        });
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: site_id.0,
+                    })
+                }
+                LocationChange::CreateRoom { site_id, name } => {
+                    if !self.sites.contains_key(site_id) {
+                        return Err(ModelError::NotFound);
+                    }
+                    let parsed = LocationName::parse(name).map_err(|_| ModelError::InvalidName)?;
+                    let key = parsed.key();
+                    if self
+                        .rooms
+                        .values()
+                        .any(|(s, existing)| s == site_id && existing.key() == key)
+                    {
+                        return Err(ModelError::DuplicateName);
+                    }
+                    let sibling_count = self.rooms.values().filter(|(s, _)| s == site_id).count();
+                    if sibling_count >= MAX_ROOMS_PER_SITE {
+                        return Err(ModelError::Limit);
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: self.next_room_id,
+                    })
+                }
+                LocationChange::RenameRoom { room_id, name } => {
+                    let Some((site_id, current)) = self.rooms.get(room_id) else {
+                        return Err(ModelError::NotFound);
+                    };
+                    let parsed = LocationName::parse(name).map_err(|_| ModelError::InvalidName)?;
+                    if current.as_str() == parsed.as_str() {
+                        return Ok(ModelOutcome {
+                            changed: false,
+                            id: room_id.0,
+                        });
+                    }
+                    let key = parsed.key();
+                    if self.rooms.iter().any(|(id, (s, existing))| {
+                        id != room_id && s == site_id && existing.key() == key
+                    }) {
+                        return Err(ModelError::DuplicateName);
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: room_id.0,
+                    })
+                }
+                LocationChange::DeleteRoom { room_id } => {
+                    if !self.rooms.contains_key(room_id) {
+                        return Err(ModelError::NotFound);
+                    }
+                    let device_count = self
+                        .devices
+                        .values()
+                        .filter(|p| p.room_id() == Some(*room_id))
+                        .count();
+                    if device_count > 0 {
+                        return Err(ModelError::NotEmpty {
+                            device_count,
+                            room_count: 0,
+                        });
+                    }
+                    Ok(ModelOutcome {
+                        changed: true,
+                        id: room_id.0,
+                    })
+                }
+                LocationChange::Place {
+                    device_id,
+                    site_id,
+                    room_id,
+                } => {
+                    let Some(current) = self.devices.get(device_id).copied() else {
+                        return Err(ModelError::NotFound);
+                    };
+                    let target = match (*site_id, *room_id) {
+                        (None, None) => Placement::Unassigned,
+                        (None, Some(_)) => return Err(ModelError::RoomNotInSite),
+                        (Some(sid), None) => {
+                            if !self.sites.contains_key(&sid) {
+                                return Err(ModelError::NotFound);
+                            }
+                            Placement::Site(sid)
+                        }
+                        (Some(sid), Some(rid)) => {
+                            if !self.sites.contains_key(&sid) {
+                                return Err(ModelError::NotFound);
+                            }
+                            let Some((parent_sid, _)) = self.rooms.get(&rid) else {
+                                return Err(ModelError::NotFound);
+                            };
+                            if *parent_sid != sid {
+                                return Err(ModelError::RoomNotInSite);
+                            }
+                            Placement::Room(sid, rid)
+                        }
+                    };
+                    Ok(ModelOutcome {
+                        changed: current != target,
+                        id: device_id.0,
+                    })
+                }
+            }
+        }
+
+        /// Apply a `LocationChange` directly on the independent reference maps
+        /// without calling production `plan_change`.
         pub fn apply_location(
             &mut self,
             expected_revision: i64,
             change: &LocationChange,
-        ) -> Result<(bool, i64), Option<LocationError>> {
-            if expected_revision != self.revision {
-                return Err(None); // stale revision
+        ) -> Result<ModelOutcome, ModelError> {
+            let outcome = self.expect(expected_revision, change)?;
+            if !outcome.changed {
+                return Ok(outcome);
             }
-            let catalog = self.to_catalog();
-            match plan_change(&catalog, change) {
-                Err(err) => Err(Some(err)),
-                Ok(PlanOutcome::NoOp { id }) => Ok((false, id)),
-                Ok(PlanOutcome::Apply(delta)) => {
-                    let id = match delta {
-                        LocationDelta::CreateSite { name } => {
-                            let id = SiteId(self.next_site_id);
-                            self.next_site_id += 1;
-                            self.sites.insert(id, name);
-                            id.0
-                        }
-                        LocationDelta::RenameSite { site_id, after, .. } => {
-                            self.sites.insert(site_id, after);
-                            site_id.0
-                        }
-                        LocationDelta::DeleteSite { site_id, .. } => {
-                            self.sites.remove(&site_id);
-                            site_id.0
-                        }
-                        LocationDelta::CreateRoom { site_id, name, .. } => {
-                            let id = RoomId(self.next_room_id);
-                            self.next_room_id += 1;
-                            self.rooms.insert(id, (site_id, name));
-                            id.0
-                        }
-                        LocationDelta::RenameRoom {
-                            room_id,
-                            site_id,
-                            after,
-                            ..
-                        } => {
-                            self.rooms.insert(room_id, (site_id, after));
-                            room_id.0
-                        }
-                        LocationDelta::DeleteRoom { room_id, .. } => {
-                            self.rooms.remove(&room_id);
-                            room_id.0
-                        }
-                        LocationDelta::Place {
-                            device_id, after, ..
-                        } => {
-                            self.devices.insert(device_id, after);
-                            device_id.0
-                        }
+            match change {
+                LocationChange::CreateSite { name } => {
+                    let parsed = LocationName::parse(name).expect("validated in expect");
+                    let id = SiteId(self.next_site_id);
+                    self.next_site_id += 1;
+                    self.sites.insert(id, parsed);
+                }
+                LocationChange::RenameSite { site_id, name } => {
+                    let parsed = LocationName::parse(name).expect("validated in expect");
+                    self.sites.insert(*site_id, parsed);
+                }
+                LocationChange::DeleteSite { site_id } => {
+                    self.sites.remove(site_id);
+                }
+                LocationChange::CreateRoom { site_id, name } => {
+                    let parsed = LocationName::parse(name).expect("validated in expect");
+                    let id = RoomId(self.next_room_id);
+                    self.next_room_id += 1;
+                    self.rooms.insert(id, (*site_id, parsed));
+                }
+                LocationChange::RenameRoom { room_id, name } => {
+                    let parsed = LocationName::parse(name).expect("validated in expect");
+                    let site_id = self.rooms[room_id].0;
+                    self.rooms.insert(*room_id, (site_id, parsed));
+                }
+                LocationChange::DeleteRoom { room_id } => {
+                    self.rooms.remove(room_id);
+                }
+                LocationChange::Place {
+                    device_id,
+                    site_id,
+                    room_id,
+                } => {
+                    let target = match (*site_id, *room_id) {
+                        (None, None) => Placement::Unassigned,
+                        (Some(sid), None) => Placement::Site(sid),
+                        (Some(sid), Some(rid)) => Placement::Room(sid, rid),
+                        (None, Some(_)) => unreachable!("rejected in expect"),
                     };
-                    self.revision += 1;
-                    self.success_events += 1;
-                    self.assert_invariants();
-                    Ok((true, id))
+                    self.devices.insert(*device_id, target);
                 }
             }
+            self.revision += 1;
+            self.success_events += 1;
+            self.assert_invariants();
+            Ok(outcome)
         }
 
         /// Declare a device (preserves placement on redeclare; ignores already-removed).
@@ -1097,139 +1305,157 @@ mod tests {
 
         // Limits: 32 sites, duplicate checked BEFORE limit, deletion frees capacity.
         let mut model = ReferenceModel::new();
+        let mut sut = PureSut::new();
+        let apply_both = |model: &mut ReferenceModel,
+                          sut: &mut PureSut,
+                          change: &LocationChange|
+         -> Result<ModelOutcome, ModelError> {
+            let expected_rev = model.revision;
+            let m = model.apply_location(expected_rev, change);
+            let s = sut.apply_location(expected_rev, change);
+            assert_eq!(m, s, "model vs plan_change mismatch for {change:?}");
+            assert_eq!(model.to_catalog(), sut.catalog);
+            assert_eq!(model.revision, sut.revision);
+            assert_eq!(model.success_events, sut.success_events);
+            m
+        };
+
         for i in 1..=MAX_SITES {
-            let (changed, _) = model
-                .apply_location(
-                    model.revision,
-                    &LocationChange::CreateSite {
-                        name: format!("Site {i}"),
-                    },
-                )
-                .unwrap();
-            assert!(changed);
+            let out = apply_both(
+                &mut model,
+                &mut sut,
+                &LocationChange::CreateSite {
+                    name: format!("Site {i}"),
+                },
+            )
+            .unwrap();
+            assert!(out.changed);
         }
         // Duplicate at cap -> DuplicateName (not Limit).
         assert_eq!(
-            model.apply_location(
-                model.revision,
+            apply_both(
+                &mut model,
+                &mut sut,
                 &LocationChange::CreateSite {
                     name: "SITE 1".into(),
                 },
             ),
-            Err(Some(LocationError::DuplicateName(
-                "a site with that name already exists"
-            )))
+            Err(ModelError::DuplicateName)
         );
         // Distinct 33rd site -> Limit.
-        assert!(matches!(
-            model.apply_location(
-                model.revision,
+        assert_eq!(
+            apply_both(
+                &mut model,
+                &mut sut,
                 &LocationChange::CreateSite {
                     name: "Site 33".into(),
                 },
             ),
-            Err(Some(LocationError::Limit(_)))
-        ));
+            Err(ModelError::Limit)
+        );
         // Delete frees capacity.
-        model
-            .apply_location(
-                model.revision,
-                &LocationChange::DeleteSite { site_id: SiteId(1) },
-            )
-            .unwrap();
-        model
-            .apply_location(
-                model.revision,
-                &LocationChange::CreateSite {
-                    name: "Site 33".into(),
-                },
-            )
-            .unwrap();
+        apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::DeleteSite { site_id: SiteId(1) },
+        )
+        .unwrap();
+        apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::CreateSite {
+                name: "Site 33".into(),
+            },
+        )
+        .unwrap();
 
         // 64 rooms in one site, duplicate before limit, deletion frees capacity.
         let sid = SiteId(2);
         for i in 1..=MAX_ROOMS_PER_SITE {
-            model
-                .apply_location(
-                    model.revision,
-                    &LocationChange::CreateRoom {
-                        site_id: sid,
-                        name: format!("Room {i}"),
-                    },
-                )
-                .unwrap();
+            apply_both(
+                &mut model,
+                &mut sut,
+                &LocationChange::CreateRoom {
+                    site_id: sid,
+                    name: format!("Room {i}"),
+                },
+            )
+            .unwrap();
         }
-        assert!(matches!(
-            model.apply_location(
-                model.revision,
+        assert_eq!(
+            apply_both(
+                &mut model,
+                &mut sut,
                 &LocationChange::CreateRoom {
                     site_id: sid,
                     name: "ROOM 1".into(),
                 },
             ),
-            Err(Some(LocationError::DuplicateName(_)))
-        ));
-        assert!(matches!(
-            model.apply_location(
-                model.revision,
+            Err(ModelError::DuplicateName)
+        );
+        assert_eq!(
+            apply_both(
+                &mut model,
+                &mut sut,
                 &LocationChange::CreateRoom {
                     site_id: sid,
                     name: "Room 65".into(),
                 },
             ),
-            Err(Some(LocationError::Limit(_)))
-        ));
-        model
-            .apply_location(
-                model.revision,
-                &LocationChange::DeleteRoom { room_id: RoomId(1) },
-            )
-            .unwrap();
-        model
-            .apply_location(
-                model.revision,
-                &LocationChange::CreateRoom {
-                    site_id: sid,
-                    name: "Room 65".into(),
-                },
-            )
-            .unwrap();
+            Err(ModelError::Limit)
+        );
+        apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::DeleteRoom { room_id: RoomId(1) },
+        )
+        .unwrap();
+        apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::CreateRoom {
+                site_id: sid,
+                name: "Room 65".into(),
+            },
+        )
+        .unwrap();
 
         // Case-only rename is a real change; identical canonical name is a no-op;
         // rename preserves IDs and membership.
         model.declare(DeviceId(10));
-        model
-            .apply_location(
-                model.revision,
-                &LocationChange::Place {
-                    device_id: DeviceId(10),
-                    site_id: Some(sid),
-                    room_id: Some(RoomId(2)),
-                },
-            )
-            .unwrap();
+        sut.declare(DeviceId(10));
+        apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::Place {
+                device_id: DeviceId(10),
+                site_id: Some(sid),
+                room_id: Some(RoomId(2)),
+            },
+        )
+        .unwrap();
         let rev_before = model.revision;
-        let (changed, _) = model
-            .apply_location(
-                model.revision,
-                &LocationChange::RenameSite {
-                    site_id: sid,
-                    name: "  Site   2  ".into(),
-                },
-            )
-            .unwrap();
-        assert!(!changed);
+        let out = apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::RenameSite {
+                site_id: sid,
+                name: "  Site   2  ".into(),
+            },
+        )
+        .unwrap();
+        assert!(!out.changed);
         assert_eq!(model.revision, rev_before);
-        let (changed, _) = model
-            .apply_location(
-                model.revision,
-                &LocationChange::RenameSite {
-                    site_id: sid,
-                    name: "SITE 2".into(),
-                },
-            )
-            .unwrap();
-        assert!(changed);
+        let out = apply_both(
+            &mut model,
+            &mut sut,
+            &LocationChange::RenameSite {
+                site_id: sid,
+                name: "SITE 2".into(),
+            },
+        )
+        .unwrap();
+        assert!(out.changed);
         assert_eq!(model.revision, rev_before + 1);
         assert_eq!(
             model.devices[&DeviceId(10)],
@@ -1237,9 +1463,134 @@ mod tests {
         );
     }
 
+    /// Separate system-under-test state driven exclusively by production `plan_change`
+    /// and `LocationDelta` application.
+    #[derive(Clone, Debug, Default)]
+    struct PureSut {
+        catalog: Catalog,
+        revision: i64,
+        success_events: usize,
+        next_site_id: i64,
+        next_room_id: i64,
+        removed: BTreeSet<DeviceId>,
+    }
+
+    impl PureSut {
+        fn new() -> Self {
+            Self {
+                next_site_id: 1,
+                next_room_id: 1,
+                ..Self::default()
+            }
+        }
+
+        fn apply_location(
+            &mut self,
+            expected_revision: i64,
+            change: &LocationChange,
+        ) -> Result<ModelOutcome, ModelError> {
+            if expected_revision != self.revision {
+                return Err(ModelError::StaleRevision);
+            }
+            match plan_change(&self.catalog, change).map_err(ModelError::from)? {
+                PlanOutcome::NoOp { id } => Ok(ModelOutcome { changed: false, id }),
+                PlanOutcome::Apply(delta) => {
+                    let id = match delta {
+                        LocationDelta::CreateSite { name } => {
+                            let id = SiteId(self.next_site_id);
+                            self.next_site_id += 1;
+                            self.catalog.sites.insert(id, Site { id, name });
+                            id.0
+                        }
+                        LocationDelta::RenameSite { site_id, after, .. } => {
+                            self.catalog.sites.insert(
+                                site_id,
+                                Site {
+                                    id: site_id,
+                                    name: after,
+                                },
+                            );
+                            site_id.0
+                        }
+                        LocationDelta::DeleteSite { site_id, .. } => {
+                            self.catalog.sites.remove(&site_id);
+                            site_id.0
+                        }
+                        LocationDelta::CreateRoom { site_id, name, .. } => {
+                            let id = RoomId(self.next_room_id);
+                            self.next_room_id += 1;
+                            self.catalog.rooms.insert(
+                                id,
+                                Room {
+                                    id,
+                                    site_id,
+                                    name,
+                                },
+                            );
+                            id.0
+                        }
+                        LocationDelta::RenameRoom {
+                            room_id,
+                            site_id,
+                            after,
+                            ..
+                        } => {
+                            self.catalog.rooms.insert(
+                                room_id,
+                                Room {
+                                    id: room_id,
+                                    site_id,
+                                    name: after,
+                                },
+                            );
+                            room_id.0
+                        }
+                        LocationDelta::DeleteRoom { room_id, .. } => {
+                            self.catalog.rooms.remove(&room_id);
+                            room_id.0
+                        }
+                        LocationDelta::Place {
+                            device_id, after, ..
+                        } => {
+                            self.catalog.placements.insert(device_id, after);
+                            device_id.0
+                        }
+                    };
+                    self.revision += 1;
+                    self.success_events += 1;
+                    Ok(ModelOutcome { changed: true, id })
+                }
+            }
+        }
+
+        fn declare(&mut self, device_id: DeviceId) {
+            if self.removed.contains(&device_id) {
+                return;
+            }
+            self.catalog
+                .placements
+                .entry(device_id)
+                .or_insert(Placement::Unassigned);
+        }
+
+        fn retire(&mut self, device_id: DeviceId) -> bool {
+            let Some(prev) = self.catalog.placements.remove(&device_id) else {
+                return false;
+            };
+            self.removed.insert(device_id);
+            if prev != Placement::Unassigned {
+                self.revision += 1;
+                self.success_events += 1;
+            }
+            true
+        }
+    }
+
     #[test]
     fn location_model_sequences() {
-        // Part 1: exhaustive short-sequence enumeration (depth 3 over core action space).
+        // Part 1: exhaustive short-sequence enumeration (depth 3 over core action space),
+        // comparing the independent map model against production `plan_change` + delta state
+        // after every prefix.
         let ops_at = |m: &ReferenceModel| -> Vec<LocationChange> {
             let mut ops = vec![
                 LocationChange::CreateSite {
@@ -1299,71 +1650,124 @@ mod tests {
             ops
         };
 
-        let mut base = ReferenceModel::new();
-        base.declare(DeviceId(1));
+        let mut base_model = ReferenceModel::new();
+        let mut base_sut = PureSut::new();
+        base_model.declare(DeviceId(1));
+        base_sut.declare(DeviceId(1));
         let mut enumerated = 0usize;
+        let mut prefix = Vec::new();
         fn dfs(
             model: &ReferenceModel,
+            sut: &PureSut,
             depth: usize,
             ops_at: &impl Fn(&ReferenceModel) -> Vec<LocationChange>,
+            prefix: &mut Vec<LocationChange>,
             count: &mut usize,
         ) {
             if depth == 0 {
                 return;
             }
             for op in ops_at(model) {
-                let mut next = model.clone();
-                let before_rev = next.revision;
-                let before_events = next.success_events;
-                let before_sites = next.sites.clone();
-                let before_rooms = next.rooms.clone();
-                let before_devs = next.devices.clone();
+                prefix.push(op.clone());
+                let mut next_model = model.clone();
+                let mut next_sut = sut.clone();
+                let before_rev = next_model.revision;
+                let before_events = next_model.success_events;
+                let before_catalog = next_sut.catalog.clone();
                 *count += 1;
-                match next.apply_location(next.revision, &op) {
-                    Ok((true, _)) => {
-                        assert_eq!(next.revision, before_rev + 1);
-                        assert_eq!(next.success_events, before_events + 1);
+
+                let model_res = next_model.apply_location(before_rev, &op);
+                let sut_res = next_sut.apply_location(before_rev, &op);
+                assert_eq!(
+                    model_res, sut_res,
+                    "depth-3 outcome mismatch at prefix {prefix:?}"
+                );
+                assert_eq!(
+                    next_model.to_catalog(),
+                    next_sut.catalog,
+                    "depth-3 state mismatch at prefix {prefix:?}"
+                );
+                assert_eq!(
+                    next_model.revision, next_sut.revision,
+                    "depth-3 revision mismatch at prefix {prefix:?}"
+                );
+                assert_eq!(
+                    next_model.success_events, next_sut.success_events,
+                    "depth-3 event count mismatch at prefix {prefix:?}"
+                );
+                match model_res {
+                    Ok(ModelOutcome { changed: true, .. }) => {
+                        assert_eq!(next_sut.revision, before_rev + 1);
+                        assert_eq!(next_sut.success_events, before_events + 1);
                     }
-                    Ok((false, _)) | Err(_) => {
-                        assert_eq!(next.revision, before_rev);
-                        assert_eq!(next.success_events, before_events);
-                        assert_eq!(next.sites, before_sites);
-                        assert_eq!(next.rooms, before_rooms);
-                        assert_eq!(next.devices, before_devs);
+                    Ok(ModelOutcome { changed: false, .. }) | Err(_) => {
+                        assert_eq!(next_sut.revision, before_rev);
+                        assert_eq!(next_sut.success_events, before_events);
+                        assert_eq!(next_sut.catalog, before_catalog);
                     }
                 }
-                next.assert_invariants();
-                dfs(&next, depth - 1, ops_at, count);
+                next_model.assert_invariants();
+                dfs(&next_model, &next_sut, depth - 1, ops_at, prefix, count);
+                prefix.pop();
             }
         }
-        dfs(&base, 3, &ops_at, &mut enumerated);
+        dfs(
+            &base_model,
+            &base_sut,
+            3,
+            &ops_at,
+            &mut prefix,
+            &mut enumerated,
+        );
         assert!(enumerated >= 100, "enumerated {enumerated} transitions");
 
-        // Part 2: >=10,000 deterministic seeded random steps using the shared generator.
+        // Part 2: >=10,000 deterministic seeded random steps using the shared generator,
+        // comparing independent `ReferenceModel` against `PureSut` (`plan_change` + delta)
+        // on every step with reproducible seed and prefix reporting.
         let mut rng = StdRng::seed_from_u64(MODEL_SEED);
         let mut model = ReferenceModel::new();
+        let mut sut = PureSut::new();
         let mut next_device_id = 1i64;
         let steps = 10_000usize;
         let mut applied_count = 0usize;
+        let mut history: Vec<ModelAction> = Vec::with_capacity(steps);
         for step in 0..steps {
             let action =
                 generate_action(&model, &mut next_device_id, &mut |n| rng.random_range(0..n));
+            history.push(action.clone());
             let before_rev = model.revision;
             let before_events = model.success_events;
-            let before_catalog = model.to_catalog();
+            let before_catalog = sut.catalog.clone();
             match action {
                 ModelAction::Location(ref change) => {
-                    let res = model.apply_location(model.revision, change);
-                    match res {
-                        Ok((true, _)) => {
+                    let model_res = model.apply_location(before_rev, change);
+                    let sut_res = sut.apply_location(before_rev, change);
+                    assert_eq!(
+                        model_res,
+                        sut_res,
+                        "seed={MODEL_SEED:#x} step={step} outcome mismatch; tail={:?}",
+                        &history[history.len().saturating_sub(8)..]
+                    );
+                    match model_res {
+                        Ok(ModelOutcome { changed: true, .. }) => {
                             applied_count += 1;
-                            assert_eq!(model.revision, before_rev + 1, "step {step}");
-                            assert_eq!(model.success_events, before_events + 1, "step {step}");
+                            assert_eq!(sut.revision, before_rev + 1, "seed={MODEL_SEED:#x} step={step}");
+                            assert_eq!(
+                                sut.success_events,
+                                before_events + 1,
+                                "seed={MODEL_SEED:#x} step={step}"
+                            );
                         }
-                        Ok((false, _)) | Err(_) => {
-                            assert_eq!(model.revision, before_rev, "step {step}");
-                            assert_eq!(model.success_events, before_events, "step {step}");
-                            assert_eq!(model.to_catalog(), before_catalog, "step {step}");
+                        Ok(ModelOutcome { changed: false, .. }) | Err(_) => {
+                            assert_eq!(sut.revision, before_rev, "seed={MODEL_SEED:#x} step={step}");
+                            assert_eq!(
+                                sut.success_events, before_events,
+                                "seed={MODEL_SEED:#x} step={step}"
+                            );
+                            assert_eq!(
+                                sut.catalog, before_catalog,
+                                "seed={MODEL_SEED:#x} step={step}"
+                            );
                         }
                     }
                 }
@@ -1371,22 +1775,51 @@ mod tests {
                     expected_revision,
                     ref change,
                 } => {
+                    let model_res = model.apply_location(expected_revision, change);
+                    let sut_res = sut.apply_location(expected_revision, change);
                     assert_eq!(
-                        model.apply_location(expected_revision, change),
-                        Err(None),
-                        "step {step}"
+                        model_res,
+                        Err(ModelError::StaleRevision),
+                        "seed={MODEL_SEED:#x} step={step}"
                     );
-                    assert_eq!(model.revision, before_rev, "step {step}");
-                    assert_eq!(model.success_events, before_events, "step {step}");
-                    assert_eq!(model.to_catalog(), before_catalog, "step {step}");
+                    assert_eq!(
+                        sut_res,
+                        Err(ModelError::StaleRevision),
+                        "seed={MODEL_SEED:#x} step={step}"
+                    );
+                    assert_eq!(sut.revision, before_rev, "seed={MODEL_SEED:#x} step={step}");
+                    assert_eq!(
+                        sut.success_events, before_events,
+                        "seed={MODEL_SEED:#x} step={step}"
+                    );
+                    assert_eq!(sut.catalog, before_catalog, "seed={MODEL_SEED:#x} step={step}");
                 }
                 ModelAction::Declare { device_id, .. } => {
                     model.declare(device_id);
+                    sut.declare(device_id);
                 }
                 ModelAction::Retire { device_id } => {
-                    model.retire(device_id);
+                    assert_eq!(
+                        model.retire(device_id),
+                        sut.retire(device_id),
+                        "seed={MODEL_SEED:#x} step={step}"
+                    );
                 }
             }
+            assert_eq!(
+                model.to_catalog(),
+                sut.catalog,
+                "seed={MODEL_SEED:#x} step={step} catalog mismatch; tail={:?}",
+                &history[history.len().saturating_sub(8)..]
+            );
+            assert_eq!(
+                model.revision, sut.revision,
+                "seed={MODEL_SEED:#x} step={step} revision mismatch"
+            );
+            assert_eq!(
+                model.success_events, sut.success_events,
+                "seed={MODEL_SEED:#x} step={step} success_events mismatch"
+            );
             model.assert_invariants();
         }
         assert!(
