@@ -5,8 +5,8 @@
 //! `PENATIA_TEST_DATABASE_URL` is set (required in CI and acceptance runs).
 
 use std::collections::BTreeSet;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use penatia_core::locations::verify_support::{
     MODEL_SEED, ModelAction, ModelError, ModelOutcome, ReferenceModel, generate_action,
@@ -20,10 +20,13 @@ use penatia_core::model::{
     ValueType,
 };
 use penatia_core::registry::{Capability, Device, Endpoint};
-use penatia_store::{DbConfig, LocationDenialOp, LocationStoreError, MIGRATIONS, Pairing, Store};
+use penatia_store::{
+    DbConfig, LocationAuditEvent, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
+    LocationDenialOp, LocationStoreError, MIGRATIONS, Pairing, Store,
+};
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
-use tokio::sync::{Barrier, Mutex as AsyncMutex};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::NoTls;
 
 // Match tests/postgres.rs so parallel test binaries never fight over cluster-wide
@@ -407,7 +410,7 @@ async fn locations_constraints() {
             .query_one(
                 "INSERT INTO app.location_audit (principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason)
                  VALUES ('agent:1', 'denied', $1, NULL, NULL, NULL, NULL, NULL, 'forbidden')
-                 RETURNING outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason",
+                 RETURNING outcome, op, revision, target_kind, target_id, before_snapshot::text, after_snapshot::text, reason",
                 &[&op],
             )
             .await
@@ -417,8 +420,8 @@ async fn locations_constraints() {
         assert_eq!(row.get::<_, Option<i64>>(2), None);
         assert_eq!(row.get::<_, Option<String>>(3), None);
         assert_eq!(row.get::<_, Option<i64>>(4), None);
-        assert_eq!(row.get::<_, Option<serde_json::Value>>(5), None);
-        assert_eq!(row.get::<_, Option<serde_json::Value>>(6), None);
+        assert_eq!(row.get::<_, Option<String>>(5), None);
+        assert_eq!(row.get::<_, Option<String>>(6), None);
         assert_eq!(row.get::<_, Option<String>>(7).as_deref(), Some("forbidden"));
     }
     // Append-only triggers block UPDATE, DELETE and TRUNCATE.
@@ -964,16 +967,18 @@ async fn locations_upgrade_restore() {
          SELECT setval(pg_get_serial_sequence('app.devices', 'id'), 6);
          INSERT INTO app.endpoints (device_id, number, device_type, label) VALUES
             (4, 1, 769, 'AC'), (5, 1, NULL, 'CPU');
-         INSERT INTO app.capabilities (id, device_id, endpoint, cluster, attribute, extension, value_type, readable, writable, fidelity)
+         INSERT INTO app.capabilities (id, device_id, endpoint, cluster, attribute, extension, value_type, readable, writable, unit, min_value, max_value, fidelity)
             OVERRIDING SYSTEM VALUE VALUES
-            (10, 4, 1, 513, 17, NULL, 'float', true, true, 'assumed'),
-            (11, 5, 1, NULL, NULL, 'x.host.cpu', 'float', true, false, 'reported');
+            (10, 4, 1, 513, 17, NULL, 'float', true, true, '°C', 18.0, 32.0, 'assumed'),
+            (11, 5, 1, NULL, NULL, 'x.host.cpu', 'float', true, false, '%', 0.0, 100.0, 'reported');
          SELECT setval(pg_get_serial_sequence('app.capabilities', 'id'), 11);
          INSERT INTO app.principals (id, kind, name, token_sha256)
             OVERRIDING SYSTEM VALUE VALUES
             (1, 'user', 'owner', decode(repeat('11', 32), 'hex'));
          SELECT setval(pg_get_serial_sequence('app.principals', 'id'), 1);
-         INSERT INTO app.grants (principal_id, scope, privilege) VALUES (1, 'all', 'admin');
+         INSERT INTO app.grants (principal_id, scope, device_id, privilege, expires_at) VALUES
+            (1, 'all', NULL, 'admin', NULL),
+            (1, 'device', 4, 'view', '2030-01-01 00:00:00+00');
          INSERT INTO app.audit (principal, kind, device_id, endpoint, capability, detail)
             VALUES ('user:1', 'action_succeeded', 4, 1, '0x0201/0x0011', 'set 24.5');
          INSERT INTO app.plugin_kv (plugin_id, key, value) VALUES ('plug-legacy', 'k', E'\\\\x0102');",
@@ -981,7 +986,7 @@ async fn locations_upgrade_restore() {
     .await
     .unwrap();
 
-    // Seed telemetry row before 0005.
+    // Seed telemetry rows with explicit timestamps before 0005.
     {
         let mut tcfg: tokio_postgres::Config = db.owner_url.parse().unwrap();
         tcfg.user("penatia_telemetry").password(TELEMETRY_PASSWORD);
@@ -991,65 +996,73 @@ async fn locations_upgrade_restore() {
             .batch_execute(
                 "SELECT telemetry.ensure_partition((now() AT TIME ZONE 'UTC')::date);
                  INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
-                 VALUES (now(), 4, 10, 24.5), (now(), 5, 11, 42.0);",
+                 VALUES (date_trunc('second', now()) - interval '20 seconds', 4, 10, 24.5),
+                        (date_trunc('second', now()) - interval '10 seconds', 5, 11, 42.0);",
             )
             .await
             .unwrap();
     }
 
-    // Snapshot every pre-0005 table for the A1 migration diff gate.
-    async fn snapshot_legacy_tables(client: &tokio_postgres::Client) -> Vec<(String, Vec<String>)> {
+    // Snapshot EVERY complete row of every pre-0005 table as structured JSON values,
+    // excluding ONLY the two added device columns (`site_id`, `room_id`) for A1.
+    async fn snapshot_legacy_tables(
+        client: &tokio_postgres::Client,
+    ) -> Vec<(String, Vec<serde_json::Value>)> {
         let queries = [
             (
                 "plugins",
-                "SELECT id || '|' || version || '|' || state FROM app.plugins ORDER BY id",
+                "SELECT to_jsonb(t)::text FROM app.plugins t ORDER BY id",
             ),
             (
                 "pairings",
-                "SELECT enrollment || '|' || instance || '|' || name || '|' || coalesce(credential,'') || '|' || coalesce(release_token,'') FROM app.pairings ORDER BY enrollment",
+                "SELECT to_jsonb(t)::text FROM app.pairings t ORDER BY enrollment",
             ),
             (
                 "devices",
-                "SELECT id::text || '|' || plugin_id || '|' || key || '|' || name || '|' || lifecycle FROM app.devices ORDER BY id",
+                "SELECT (to_jsonb(t) - 'site_id' - 'room_id')::text FROM app.devices t ORDER BY id",
             ),
             (
                 "endpoints",
-                "SELECT device_id::text || '|' || number::text || '|' || label FROM app.endpoints ORDER BY device_id, number",
+                "SELECT to_jsonb(t)::text FROM app.endpoints t ORDER BY device_id, number",
             ),
             (
                 "capabilities",
-                "SELECT id::text || '|' || device_id::text || '|' || endpoint::text || '|' || coalesce(extension, cluster::text || '/' || attribute::text) FROM app.capabilities ORDER BY id",
+                "SELECT to_jsonb(t)::text FROM app.capabilities t ORDER BY id",
             ),
             (
                 "principals",
-                "SELECT id::text || '|' || kind || '|' || name FROM app.principals ORDER BY id",
+                "SELECT to_jsonb(t)::text FROM app.principals t ORDER BY id",
             ),
             (
                 "grants",
-                "SELECT principal_id::text || '|' || scope || '|' || privilege FROM app.grants ORDER BY id",
+                "SELECT to_jsonb(t)::text FROM app.grants t ORDER BY id",
             ),
             (
                 "audit",
-                "SELECT seq::text || '|' || principal || '|' || kind || '|' || coalesce(device_id::text,'') || '|' || detail FROM app.audit ORDER BY seq",
+                "SELECT to_jsonb(t)::text FROM app.audit t ORDER BY seq",
             ),
             (
                 "plugin_kv",
-                "SELECT plugin_id || '|' || key || '|' || encode(value, 'hex') FROM app.plugin_kv ORDER BY plugin_id, key",
+                "SELECT to_jsonb(t)::text FROM app.plugin_kv t ORDER BY plugin_id, key",
             ),
             (
                 "telemetry",
-                "SELECT device_id::text || '|' || metric_id::text || '|' || value::text FROM telemetry.telemetry ORDER BY device_id, metric_id",
+                "SELECT to_jsonb(t)::text FROM telemetry.telemetry t ORDER BY ts, device_id, metric_id",
             ),
         ];
         let mut out = Vec::new();
         for (name, sql) in queries {
-            let rows: Vec<String> = client
+            let rows: Vec<serde_json::Value> = client
                 .query(sql, &[])
                 .await
                 .unwrap()
                 .into_iter()
-                .map(|r| r.get(0))
+                .map(|r| {
+                    let text: String = r.get(0);
+                    serde_json::from_str(&text).expect("valid row jsonb")
+                })
                 .collect();
+            assert!(!rows.is_empty(), "legacy table {name} must be populated");
             out.push((name.to_owned(), rows));
         }
         out
@@ -1067,9 +1080,40 @@ async fn locations_upgrade_restore() {
     let owner_client = db.connect_owner().await;
     owner_client.batch_execute(MIGRATIONS[4].1).await.unwrap();
 
-    // 3. Diff every pre-existing table BEFORE vs AFTER 0005 (A1 gate).
+    // 3. Diff every complete pre-existing row BEFORE vs AFTER 0005 (A1 gate).
     let after_upgrade = snapshot_legacy_tables(&app).await;
-    assert_eq!(before_upgrade, after_upgrade, "A1 migration diff failed");
+    assert_eq!(
+        before_upgrade, after_upgrade,
+        "A1 full-row migration diff failed"
+    );
+    // Assert both new device columns (`site_id`, `room_id`) are NULL on every pre-existing row.
+    let device_loc_rows = app
+        .query(
+            "SELECT id, site_id, room_id FROM app.devices ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(device_loc_rows.len(), 3);
+    for row in &device_loc_rows {
+        let id: i64 = row.get(0);
+        assert_eq!(
+            row.get::<_, Option<i64>>(1),
+            None,
+            "device {id} site_id must be NULL after 0005"
+        );
+        assert_eq!(
+            row.get::<_, Option<i64>>(2),
+            None,
+            "device {id} room_id must be NULL after 0005"
+        );
+    }
+    let total_rows: usize = after_upgrade.iter().map(|(_, r)| r.len()).sum();
+    eprintln!(
+        "A1 full-row upgrade diff: {} legacy tables, {} complete rows identical; all 3 pre-existing devices have site_id=NULL room_id=NULL",
+        after_upgrade.len(),
+        total_rows
+    );
 
     // All existing devices start unassigned; revision=0; no synthetic sites/rooms/audit.
     let snap = store.locations_snapshot().await.unwrap();
@@ -1310,6 +1354,116 @@ async fn locations_upgrade_restore() {
     db.drop_db().await;
 }
 
+async fn wait_for_blocked_app_backends(
+    owner_client: &tokio_postgres::Client,
+    db_name: &str,
+    exclude_pids: &[i32],
+    expected_count: usize,
+) -> Vec<i32> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = owner_client
+            .query(
+                "SELECT pid FROM pg_stat_activity
+                 WHERE datname = $1
+                   AND usename = 'penatia_app'
+                   AND wait_event_type = 'Lock'
+                   AND NOT (pid = ANY($2))
+                 ORDER BY pid",
+                &[&db_name, &exclude_pids],
+            )
+            .await
+            .unwrap();
+        let pids: Vec<i32> = rows.into_iter().map(|r| r.get(0)).collect();
+        if pids.len() >= expected_count {
+            return pids;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {expected_count} blocked penatia_app backends (saw {pids:?})"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn audit_suffix(store: &Store, after_seq: i64) -> Vec<LocationAuditEvent> {
+    let mut events: Vec<LocationAuditEvent> = store
+        .location_audit(100)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.seq > after_seq)
+        .collect();
+    events.sort_by_key(|e| e.seq);
+    events
+}
+
+async fn latest_audit_seq(store: &Store) -> i64 {
+    store
+        .location_audit(1)
+        .await
+        .unwrap()
+        .first()
+        .map_or(0, |e| e.seq)
+}
+
+fn snap_empty() -> LocationAuditSnapshot {
+    LocationAuditSnapshot {
+        site: None,
+        room: None,
+    }
+}
+
+fn snap_site(id: i64, name: &str) -> LocationAuditSnapshot {
+    LocationAuditSnapshot {
+        site: Some(LocationAuditRef {
+            id,
+            name: name.to_owned(),
+        }),
+        room: None,
+    }
+}
+
+fn snap_room(site_id: i64, site_name: &str, room_id: i64, room_name: &str) -> LocationAuditSnapshot {
+    LocationAuditSnapshot {
+        site: Some(LocationAuditRef {
+            id: site_id,
+            name: site_name.to_owned(),
+        }),
+        room: Some(LocationAuditRef {
+            id: room_id,
+            name: room_name.to_owned(),
+        }),
+    }
+}
+
+fn assert_audit_event(
+    ev: &LocationAuditEvent,
+    principal: &str,
+    op: &str,
+    revision: i64,
+    target_kind: &str,
+    target_id: i64,
+    before: Option<LocationAuditSnapshot>,
+    after: Option<LocationAuditSnapshot>,
+    reason: Option<&str>,
+) {
+    assert_eq!(ev.principal, principal);
+    assert_eq!(ev.outcome, "changed");
+    assert_eq!(ev.op, op);
+    assert_eq!(ev.revision, Some(revision));
+    assert_eq!(
+        ev.target,
+        Some(LocationAuditTarget {
+            kind: target_kind.to_owned(),
+            id: target_id,
+        })
+    );
+    assert_eq!(ev.before, before);
+    assert_eq!(ev.after, after);
+    assert_eq!(ev.reason.as_deref(), reason);
+}
+
 #[tokio::test]
 async fn locations_races() {
     let Some(db) = TestDb::create("races").await else {
@@ -1318,16 +1472,31 @@ async fn locations_races() {
     };
     let (store, _) = db.connect_store().await;
     let owner_client = db.connect_owner().await;
+    let mut gatekeeper = db.connect_app().await;
+    let gk_pid: i32 = gatekeeper
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     let owner = Principal::User(1);
 
-    seed_plugin(&store, "p1").await;
-    seed_plugin(&store, "p2").await;
+    for p in ["p1", "p2", "p3", "p4", "p_multi"] {
+        seed_plugin(&store, p).await;
+    }
     store
         .save_device(&sample_device(1, "p1", "Dev 1", Lifecycle::Ready))
         .await
         .unwrap();
     store
         .save_device(&sample_device(2, "p2", "Dev 2", Lifecycle::Ready))
+        .await
+        .unwrap();
+    store
+        .save_device(&sample_device(3, "p3", "Dev 3", Lifecycle::Ready))
+        .await
+        .unwrap();
+    store
+        .save_device(&sample_device(4, "p4", "Dev 4", Lifecycle::Ready))
         .await
         .unwrap();
 
@@ -1363,15 +1532,23 @@ async fn locations_races() {
         .await
         .unwrap();
 
-    // 1. Race move vs move from same revision -> exactly 1 succeeds, 1 StaleRevision.
+    // 1. Race move vs move from known Unassigned pre-state:
+    //    hold location_revision FOR UPDATE, observe BOTH contending PG backends blocked,
+    //    release, and assert exact winner state + 1-row ordered audit suffix.
     {
         let rev = r1.revision;
-        let barrier = Arc::new(Barrier::new(2));
+        let seq_before = latest_audit_seq(&store).await;
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT revision FROM app.location_revision WHERE singleton = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+
         let (st1, st2) = (store.clone(), store.clone());
-        let (b1, b2) = (barrier.clone(), barrier.clone());
         let (o1, o2) = (owner.clone(), owner.clone());
         let t1 = tokio::spawn(async move {
-            b1.wait().await;
             st1.apply_location_change(
                 &o1,
                 rev,
@@ -1384,7 +1561,6 @@ async fn locations_races() {
             .await
         });
         let t2 = tokio::spawn(async move {
-            b2.wait().await;
             st2.apply_location_change(
                 &o2,
                 rev,
@@ -1396,19 +1572,61 @@ async fn locations_races() {
             )
             .await
         });
-        let (a, b) = tokio::join!(t1, t2);
+
+        let blocked = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(blocked.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t1, t2) })
+            .await
+            .expect("move/move race timed out");
         let (a, b) = (a.unwrap(), b.unwrap());
-        let ok_count = usize::from(a.is_ok()) + usize::from(b.is_ok());
-        let stale_count = usize::from(matches!(a, Err(LocationStoreError::StaleRevision)))
-            + usize::from(matches!(b, Err(LocationStoreError::StaleRevision)));
-        assert_eq!(
-            (ok_count, stale_count),
-            (1, 1),
-            "move/move race: {a:?} {b:?}"
-        );
+        let snap = store.locations_snapshot().await.unwrap();
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(snap.revision, rev + 1);
+        assert_eq!(suffix.len(), 1);
+        match (a, b) {
+            (Ok(m), Err(LocationStoreError::StaleRevision)) => {
+                assert!(m.changed && m.id == 1 && m.revision == rev + 1);
+                assert_eq!(
+                    snap.catalog.placements.get(&DeviceId(1)),
+                    Some(&Placement::Room(SiteId(s1.id), RoomId(r1.id)))
+                );
+                assert_audit_event(
+                    &suffix[0],
+                    "user:1",
+                    "place",
+                    rev + 1,
+                    "device",
+                    1,
+                    Some(snap_empty()),
+                    Some(snap_room(s1.id, "Home", r1.id, "Study")),
+                    None,
+                );
+            }
+            (Err(LocationStoreError::StaleRevision), Ok(m)) => {
+                assert!(m.changed && m.id == 1 && m.revision == rev + 1);
+                assert_eq!(
+                    snap.catalog.placements.get(&DeviceId(1)),
+                    Some(&Placement::Site(SiteId(s2.id)))
+                );
+                assert_audit_event(
+                    &suffix[0],
+                    "user:1",
+                    "place",
+                    rev + 1,
+                    "device",
+                    1,
+                    Some(snap_empty()),
+                    Some(snap_site(s2.id, "Office")),
+                    None,
+                );
+            }
+            other => panic!("move/move race unexpected outcome: {other:?}"),
+        }
     }
 
-    // 2. Race placement vs target room deletion.
+    // 2. Race placement vs target room deletion with observed two-backend lock contention.
     {
         let r_del = store
             .apply_location_change(
@@ -1422,12 +1640,18 @@ async fn locations_races() {
             .await
             .unwrap();
         let rev = r_del.revision;
-        let barrier = Arc::new(Barrier::new(2));
+        let seq_before = latest_audit_seq(&store).await;
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT revision FROM app.location_revision WHERE singleton = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+
         let (st1, st2) = (store.clone(), store.clone());
-        let (b1, b2) = (barrier.clone(), barrier.clone());
         let (o1, o2) = (owner.clone(), owner.clone());
         let t1 = tokio::spawn(async move {
-            b1.wait().await;
             st1.apply_location_change(
                 &o1,
                 rev,
@@ -1440,7 +1664,6 @@ async fn locations_races() {
             .await
         });
         let t2 = tokio::spawn(async move {
-            b2.wait().await;
             st2.apply_location_change(
                 &o2,
                 rev,
@@ -1450,29 +1673,104 @@ async fn locations_races() {
             )
             .await
         });
-        let (a, b) = tokio::join!(t1, t2);
+
+        let blocked = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(blocked.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t1, t2) })
+            .await
+            .expect("place/delete race timed out");
         let (a, b) = (a.unwrap(), b.unwrap());
-        assert_eq!(
-            usize::from(a.is_ok()) + usize::from(b.is_ok()),
-            1,
-            "place/delete race: {a:?} {b:?}"
-        );
-        assert_eq!(
-            usize::from(matches!(a, Err(LocationStoreError::StaleRevision)))
-                + usize::from(matches!(b, Err(LocationStoreError::StaleRevision))),
-            1
-        );
+        let snap = store.locations_snapshot().await.unwrap();
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(snap.revision, rev + 1);
+        assert_eq!(suffix.len(), 1);
+        match (a, b) {
+            (Ok(m), Err(LocationStoreError::StaleRevision)) => {
+                assert!(m.changed && m.id == 2 && m.revision == rev + 1);
+                assert!(snap.catalog.rooms.contains_key(&RoomId(r_del.id)));
+                assert_eq!(
+                    snap.catalog.placements.get(&DeviceId(2)),
+                    Some(&Placement::Room(SiteId(s2.id), RoomId(r_del.id)))
+                );
+                assert_audit_event(
+                    &suffix[0],
+                    "user:1",
+                    "place",
+                    rev + 1,
+                    "device",
+                    2,
+                    Some(snap_empty()),
+                    Some(snap_room(s2.id, "Office", r_del.id, "Lab")),
+                    None,
+                );
+                // Reset device 2 to Unassigned for subsequent retirement race.
+                store
+                    .apply_location_change(
+                        &owner,
+                        snap.revision,
+                        &LocationChange::Place {
+                            device_id: DeviceId(2),
+                            site_id: None,
+                            room_id: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            }
+            (Err(LocationStoreError::StaleRevision), Ok(m)) => {
+                assert!(m.changed && m.id == r_del.id && m.revision == rev + 1);
+                assert!(!snap.catalog.rooms.contains_key(&RoomId(r_del.id)));
+                assert_eq!(
+                    snap.catalog.placements.get(&DeviceId(2)),
+                    Some(&Placement::Unassigned)
+                );
+                assert_audit_event(
+                    &suffix[0],
+                    "user:1",
+                    "delete_room",
+                    rev + 1,
+                    "room",
+                    r_del.id,
+                    Some(snap_room(s2.id, "Office", r_del.id, "Lab")),
+                    None,
+                    None,
+                );
+            }
+            other => panic!("place/delete race unexpected outcome: {other:?}"),
+        }
     }
 
-    // 3. Race placement vs redeclaration (`save_device`): no deadlock, placement survives!
+    // 3. Forced real move against `save_device`:
+    //    Reset device 1 to Unassigned first so placing it into (Home, Study) is ALWAYS a real
+    //    change (`changed == true`). Hold row lock on device 1, observe BOTH contending PG
+    //    backends blocked on device 1, release, verify BOTH updates persisted + exact audit!
     {
-        let rev = store.locations_snapshot().await.unwrap().revision;
-        let barrier = Arc::new(Barrier::new(2));
+        let rev0 = store.locations_snapshot().await.unwrap().revision;
+        let cleared = store
+            .apply_location_change(
+                &owner,
+                rev0,
+                &LocationChange::Place {
+                    device_id: DeviceId(1),
+                    site_id: None,
+                    room_id: None,
+                },
+            )
+            .await
+            .unwrap();
+        let rev = cleared.revision;
+        let seq_before = latest_audit_seq(&store).await;
+
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM app.devices WHERE id = 1 FOR UPDATE", &[])
+            .await
+            .unwrap();
+
         let (st1, st2) = (store.clone(), store.clone());
-        let (b1, b2) = (barrier.clone(), barrier.clone());
         let o1 = owner.clone();
         let t1 = tokio::spawn(async move {
-            b1.wait().await;
             st1.apply_location_change(
                 &o1,
                 rev,
@@ -1485,29 +1783,75 @@ async fn locations_races() {
             .await
         });
         let t2 = tokio::spawn(async move {
-            b2.wait().await;
             let dev = sample_device(1, "p1", "Dev 1 Redeclared", Lifecycle::Ready);
             st2.save_device(&dev).await
         });
-        let (a, b) = tokio::join!(t1, t2);
-        a.unwrap().unwrap();
+
+        let blocked = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(blocked.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t1, t2) })
+            .await
+            .expect("move/save_device race timed out");
+        let moved = a.unwrap().unwrap();
         b.unwrap().unwrap();
+        assert!(moved.changed && moved.id == 1 && moved.revision == rev + 1);
+
         let snap = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap.revision, rev + 1);
         assert_eq!(
             snap.catalog.placements.get(&DeviceId(1)),
             Some(&Placement::Room(SiteId(s1.id), RoomId(r1.id)))
         );
+        let persisted_name: String = owner_client
+            .query_one("SELECT name FROM app.devices WHERE id = 1", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(persisted_name, "Dev 1 Redeclared");
+
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(suffix.len(), 1);
+        assert_audit_event(
+            &suffix[0],
+            "user:1",
+            "place",
+            rev + 1,
+            "device",
+            1,
+            Some(snap_empty()),
+            Some(snap_room(s1.id, "Home", r1.id, "Study")),
+            None,
+        );
     }
 
-    // 4. Race placement vs retirement: valid sequential outcome, no deadlock, exact audit!
+    // 4a. Retirement race — unassigned start, place-first:
+    //     Hold device 2 row lock -> spawn place (acquires location_revision, blocks on device 2)
+    //     -> spawn retire (acquires plugin lock, blocks on location_revision held by place) ->
+    //     observe BOTH backends blocked -> release -> +2 revision (place then retired detach).
     {
         let rev = store.locations_snapshot().await.unwrap().revision;
-        let barrier = Arc::new(Barrier::new(2));
+        assert_eq!(
+            store
+                .locations_snapshot()
+                .await
+                .unwrap()
+                .catalog
+                .placements
+                .get(&DeviceId(2)),
+            Some(&Placement::Unassigned)
+        );
+        let seq_before = latest_audit_seq(&store).await;
+
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM app.devices WHERE id = 2 FOR UPDATE", &[])
+            .await
+            .unwrap();
+
         let (st1, st2) = (store.clone(), store.clone());
-        let (b1, b2) = (barrier.clone(), barrier.clone());
         let (o1, o2) = (owner.clone(), owner.clone());
-        let t1 = tokio::spawn(async move {
-            b1.wait().await;
+        let t_place = tokio::spawn(async move {
             st1.apply_location_change(
                 &o1,
                 rev,
@@ -1519,8 +1863,10 @@ async fn locations_races() {
             )
             .await
         });
-        let t2 = tokio::spawn(async move {
-            b2.wait().await;
+        let first = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 1).await;
+        assert_eq!(first.len(), 1);
+
+        let t_retire = tokio::spawn(async move {
             let pairing = Pairing {
                 enrollment: "a".repeat(32),
                 instance: "p2".into(),
@@ -1531,24 +1877,303 @@ async fn locations_races() {
             };
             st2.retire(&pairing, &"c".repeat(64), &o2).await
         });
-        let (place_res, retire_res) = tokio::join!(t1, t2);
-        let place_res = place_res.unwrap();
+        let both = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(both.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (place_res, retire_res) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_place, t_retire) })
+                .await
+                .expect("retire race 4a timed out");
+        let placed = place_res.unwrap().unwrap();
         retire_res.unwrap().unwrap();
-        // Either place won before retire (then retire detached it -> 2 bumps) or retire won first
-        // (then place saw NotFound or StaleRevision).
+        assert!(placed.changed && placed.id == 2 && placed.revision == rev + 1);
+
         let snap = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap.revision, rev + 2);
         assert!(!snap.catalog.placements.contains_key(&DeviceId(2)));
-        assert!(
-            place_res.is_ok()
-                || matches!(
-                    place_res,
-                    Err(LocationStoreError::NotFound(_) | LocationStoreError::StaleRevision)
-                ),
-            "unexpected place/retire outcome: {place_res:?}"
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(suffix.len(), 2);
+        assert_audit_event(
+            &suffix[0],
+            "user:1",
+            "place",
+            rev + 1,
+            "device",
+            2,
+            Some(snap_empty()),
+            Some(snap_site(s1.id, "Home")),
+            None,
+        );
+        assert_audit_event(
+            &suffix[1],
+            "user:1",
+            "place",
+            rev + 2,
+            "device",
+            2,
+            Some(snap_site(s1.id, "Home")),
+            Some(snap_empty()),
+            Some("retired"),
         );
     }
 
-    // 5. Competing creates for the final site slot (32nd), then retry loser -> Limit!
+    // 4b. Retirement race — unassigned start, retire-first:
+    //     Hold device 3 row lock -> spawn retire (acquires plugin + location_revision, blocks on
+    //     device 3) -> spawn place (blocks on location_revision) -> observe BOTH blocked ->
+    //     release -> +0 revision, 0 audit events, place fails NotFound.
+    {
+        let rev = store.locations_snapshot().await.unwrap().revision;
+        assert_eq!(
+            store
+                .locations_snapshot()
+                .await
+                .unwrap()
+                .catalog
+                .placements
+                .get(&DeviceId(3)),
+            Some(&Placement::Unassigned)
+        );
+        let seq_before = latest_audit_seq(&store).await;
+
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM app.devices WHERE id = 3 FOR UPDATE", &[])
+            .await
+            .unwrap();
+
+        let (st1, st2) = (store.clone(), store.clone());
+        let (o1, o2) = (owner.clone(), owner.clone());
+        let t_retire = tokio::spawn(async move {
+            let pairing = Pairing {
+                enrollment: "2".repeat(32),
+                instance: "p3".into(),
+                name: "Dev 3".into(),
+                credential: Some("3".repeat(64)),
+                delivery: None,
+                release: None,
+            };
+            st1.retire(&pairing, &"4".repeat(64), &o1).await
+        });
+        let first = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 1).await;
+        assert_eq!(first.len(), 1);
+
+        let t_place = tokio::spawn(async move {
+            st2.apply_location_change(
+                &o2,
+                rev,
+                &LocationChange::Place {
+                    device_id: DeviceId(3),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: None,
+                },
+            )
+            .await
+        });
+        let both = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(both.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (retire_res, place_res) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_retire, t_place) })
+                .await
+                .expect("retire race 4b timed out");
+        retire_res.unwrap().unwrap();
+        assert!(
+            matches!(place_res.unwrap(), Err(LocationStoreError::NotFound(_))),
+            "retire-first on unassigned device must make place fail NotFound"
+        );
+        let snap = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap.revision, rev);
+        assert!(!snap.catalog.placements.contains_key(&DeviceId(3)));
+        assert!(audit_suffix(&store, seq_before).await.is_empty());
+    }
+
+    // 4c. Retirement race — initially placed, retire-first:
+    //     Place device 4 in (Home, Study) -> hold device 4 row lock -> spawn retire (acquires
+    //     plugin + location_revision, blocks on device 4) -> spawn place (blocks on
+    //     location_revision) -> observe BOTH blocked -> release -> +1 detach + StaleRevision loser.
+    {
+        let rev0 = store.locations_snapshot().await.unwrap().revision;
+        let placed = store
+            .apply_location_change(
+                &owner,
+                rev0,
+                &LocationChange::Place {
+                    device_id: DeviceId(4),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: Some(RoomId(r1.id)),
+                },
+            )
+            .await
+            .unwrap();
+        let rev = placed.revision;
+        let seq_before = latest_audit_seq(&store).await;
+
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one("SELECT id FROM app.devices WHERE id = 4 FOR UPDATE", &[])
+            .await
+            .unwrap();
+
+        let (st1, st2) = (store.clone(), store.clone());
+        let (o1, o2) = (owner.clone(), owner.clone());
+        let t_retire = tokio::spawn(async move {
+            let pairing = Pairing {
+                enrollment: "5".repeat(32),
+                instance: "p4".into(),
+                name: "Dev 4".into(),
+                credential: Some("6".repeat(64)),
+                delivery: None,
+                release: None,
+            };
+            st1.retire(&pairing, &"7".repeat(64), &o1).await
+        });
+        let first = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 1).await;
+        assert_eq!(first.len(), 1);
+
+        let t_place = tokio::spawn(async move {
+            st2.apply_location_change(
+                &o2,
+                rev,
+                &LocationChange::Place {
+                    device_id: DeviceId(4),
+                    site_id: Some(SiteId(s2.id)),
+                    room_id: None,
+                },
+            )
+            .await
+        });
+        let both = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(both.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (retire_res, place_res) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_retire, t_place) })
+                .await
+                .expect("retire race 4c timed out");
+        retire_res.unwrap().unwrap();
+        assert!(
+            matches!(place_res.unwrap(), Err(LocationStoreError::StaleRevision)),
+            "retire-first on initially placed device must make place fail StaleRevision"
+        );
+        let snap = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap.revision, rev + 1);
+        assert!(!snap.catalog.placements.contains_key(&DeviceId(4)));
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(suffix.len(), 1);
+        assert_audit_event(
+            &suffix[0],
+            "user:1",
+            "place",
+            rev + 1,
+            "device",
+            4,
+            Some(snap_room(s1.id, "Home", r1.id, "Study")),
+            Some(snap_empty()),
+            Some("retired"),
+        );
+    }
+
+    // 4d. Multi-device retirement (one plugin with 3 devices: room, site-only, unassigned):
+    //     Assert revision +2, exactly 2 `retired` events in ascending device ID order,
+    //     0 events for the unassigned device, and all 3 rows removed with NULL placement.
+    {
+        store
+            .save_device(&sample_device(21, "p_multi", "Multi Room", Lifecycle::Ready))
+            .await
+            .unwrap();
+        store
+            .save_device(&sample_device(22, "p_multi", "Multi Site", Lifecycle::Ready))
+            .await
+            .unwrap();
+        store
+            .save_device(&sample_device(23, "p_multi", "Multi Free", Lifecycle::Ready))
+            .await
+            .unwrap();
+        let mut rev = store.locations_snapshot().await.unwrap().revision;
+        rev = store
+            .apply_location_change(
+                &owner,
+                rev,
+                &LocationChange::Place {
+                    device_id: DeviceId(21),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: Some(RoomId(r1.id)),
+                },
+            )
+            .await
+            .unwrap()
+            .revision;
+        rev = store
+            .apply_location_change(
+                &owner,
+                rev,
+                &LocationChange::Place {
+                    device_id: DeviceId(22),
+                    site_id: Some(SiteId(s2.id)),
+                    room_id: None,
+                },
+            )
+            .await
+            .unwrap()
+            .revision;
+
+        let seq_before = latest_audit_seq(&store).await;
+        let pairing = Pairing {
+            enrollment: "9".repeat(32),
+            instance: "p_multi".into(),
+            name: "Multi Plugin".into(),
+            credential: Some("8".repeat(64)),
+            delivery: None,
+            release: None,
+        };
+        store
+            .retire(&pairing, &"0".repeat(64), &Principal::User(88))
+            .await
+            .unwrap();
+
+        let snap = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap.revision, rev + 2);
+        for id in [21, 22, 23] {
+            assert!(!snap.catalog.placements.contains_key(&DeviceId(id)));
+            let row = owner_client
+                .query_one(
+                    "SELECT lifecycle, site_id, room_id FROM app.devices WHERE id = $1",
+                    &[&id],
+                )
+                .await
+                .unwrap();
+            assert_eq!(row.get::<_, &str>(0), "removed");
+            assert_eq!(row.get::<_, Option<i64>>(1), None);
+            assert_eq!(row.get::<_, Option<i64>>(2), None);
+        }
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(suffix.len(), 2);
+        assert_audit_event(
+            &suffix[0],
+            "user:88",
+            "place",
+            rev + 1,
+            "device",
+            21,
+            Some(snap_room(s1.id, "Home", r1.id, "Study")),
+            Some(snap_empty()),
+            Some("retired"),
+        );
+        assert_audit_event(
+            &suffix[1],
+            "user:88",
+            "place",
+            rev + 2,
+            "device",
+            22,
+            Some(snap_site(s2.id, "Office")),
+            Some(snap_empty()),
+            Some("retired"),
+        );
+    }
+
+    // 5. Competing creates for the final site slot (32nd) with observed lock contention,
+    //    exact winner state + 1-row audit suffix, then retry loser -> Limit with zero changes!
     {
         let mut rev = store.locations_snapshot().await.unwrap().revision;
         let existing_sites = store
@@ -1581,12 +2206,19 @@ async fn locations_races() {
                 .len(),
             MAX_SITES - 1
         );
-        let barrier = Arc::new(Barrier::new(2));
+
+        let seq_before = latest_audit_seq(&store).await;
+        let tx = gatekeeper.transaction().await.unwrap();
+        tx.query_one(
+            "SELECT revision FROM app.location_revision WHERE singleton = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap();
+
         let (st1, st2) = (store.clone(), store.clone());
-        let (b1, b2) = (barrier.clone(), barrier.clone());
         let (o1, o2) = (owner.clone(), owner.clone());
         let t1 = tokio::spawn(async move {
-            b1.wait().await;
             st1.apply_location_change(
                 &o1,
                 rev,
@@ -1597,7 +2229,6 @@ async fn locations_races() {
             .await
         });
         let t2 = tokio::spawn(async move {
-            b2.wait().await;
             st2.apply_location_change(
                 &o2,
                 rev,
@@ -1607,24 +2238,58 @@ async fn locations_races() {
             )
             .await
         });
-        let (a, b) = tokio::join!(t1, t2);
+
+        let blocked = wait_for_blocked_app_backends(&owner_client, &db.db_name, &[gk_pid], 2).await;
+        assert_eq!(blocked.len(), 2);
+        tx.rollback().await.unwrap();
+
+        let (a, b) = tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t1, t2) })
+            .await
+            .expect("final-slot race timed out");
         let (a, b) = (a.unwrap(), b.unwrap());
-        let (winner_rev, loser_name) = match (a, b) {
-            (Ok(m), Err(LocationStoreError::StaleRevision)) => (m.revision, "Final Winner B"),
-            (Err(LocationStoreError::StaleRevision), Ok(m)) => (m.revision, "Final Winner A"),
+        let (winner_id, winner_name, winner_rev, loser_name) = match (a, b) {
+            (Ok(m), Err(LocationStoreError::StaleRevision)) => {
+                assert!(m.changed && m.revision == rev + 1);
+                (m.id, "Final Winner A", m.revision, "Final Winner B")
+            }
+            (Err(LocationStoreError::StaleRevision), Ok(m)) => {
+                assert!(m.changed && m.revision == rev + 1);
+                (m.id, "Final Winner B", m.revision, "Final Winner A")
+            }
             other => panic!("unexpected final-slot race result: {other:?}"),
         };
+        let snap_after_win = store.locations_snapshot().await.unwrap();
+        assert_eq!(snap_after_win.revision, rev + 1);
+        assert_eq!(snap_after_win.catalog.sites.len(), MAX_SITES);
         assert_eq!(
-            store
-                .locations_snapshot()
-                .await
-                .unwrap()
+            snap_after_win.catalog.sites[&SiteId(winner_id)]
+                .name
+                .as_str(),
+            winner_name
+        );
+        assert!(
+            snap_after_win
                 .catalog
                 .sites
-                .len(),
-            MAX_SITES
+                .values()
+                .all(|s| s.name.as_str() != loser_name)
         );
-        // Retry loser at new revision -> MUST fail with Limit (409).
+        let suffix = audit_suffix(&store, seq_before).await;
+        assert_eq!(suffix.len(), 1);
+        assert_audit_event(
+            &suffix[0],
+            "user:1",
+            "create_site",
+            rev + 1,
+            "site",
+            winner_id,
+            None,
+            Some(snap_site(winner_id, winner_name)),
+            None,
+        );
+
+        // Retry loser at new revision -> MUST fail with Limit (409) with ZERO state/audit change.
+        let seq_before_retry = latest_audit_seq(&store).await;
         let retry = store
             .apply_location_change(
                 &owner,
@@ -1638,6 +2303,8 @@ async fn locations_races() {
             matches!(retry, Err(LocationStoreError::Limit(_))),
             "expected Limit on retry, got {retry:?}"
         );
+        assert_eq!(store.locations_snapshot().await.unwrap(), snap_after_win);
+        assert!(audit_suffix(&store, seq_before_retry).await.is_empty());
     }
 
     // 6. Forced audit failure rolls back BOTH location mutations AND retirement atomically.
