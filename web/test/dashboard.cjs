@@ -106,20 +106,98 @@ const hotCpuHost = {
 
 // Astra R2-01 controlled CPU stream: 10% historically, then exactly 300 s at 85% (or partial/recovered).
 let hotCpuMode = "step85"; // "step85" | "partial2m" | "recovered20"
+let hotCpuAnchorTo = null;
 let failComputerTelemetry = false;
 let computerShift = 0;
 let zeroAgentsMode = false;
 let sparseDayMode = false;
 let unequalNetworkSamples = false;
+let forceLegacyWire = false;
 
-function history(params, device = fixture) {
+// Frozen epochs per (fixture mode, bucket_ms) so closed-bucket values and gap intervals
+// depend only on absolute bucket timestamps, never on a moving request `to`.
+const fixtureAnchors = new Map();
+function anchorFor(key, from, to, buckets, bucketMs) {
+  let anchor = fixtureAnchors.get(key);
+  if (!anchor) {
+    const fullN = buckets > 3 ? buckets : fullBucketsFor(bucketMs);
+    const anchorFrom = buckets > 3 ? from : to - fullN * bucketMs;
+    anchor = { from: anchorFrom, to: anchorFrom + fullN * bucketMs, fullN };
+    fixtureAnchors.set(key, anchor);
+  }
+  return anchor;
+}
+function clearAnchors(prefix) {
+  for (const k of fixtureAnchors.keys()) {
+    if (!prefix || k.startsWith(prefix)) fixtureAnchors.delete(k);
+  }
+}
+function setHotCpuMode(mode) {
+  hotCpuMode = mode;
+  hotCpuAnchorTo = null;
+  clearAnchors(`hist:${hotCpuHost.id}:`);
+}
+function setSparseDayMode(flag) {
+  sparseDayMode = flag;
+  clearAnchors(`hist:${computer.id}:`);
+}
+function setConolMode(mode) {
+  conolMode = mode;
+  clearAnchors("conol:");
+}
+
+function fullBucketsFor(bucketMs) {
+  if (bucketMs === 10_000) return 90;
+  if (bucketMs === 30_000) return 120;
+  if (bucketMs === 120_000) return 180;
+  if (bucketMs === 360_000) return 240;
+  if (bucketMs === 60_000) return 60;
+  return 60;
+}
+
+function encodeWire(payload, params) {
+  if (forceLegacyWire || params.get("format") !== "compact-v1") return payload;
+  return {
+    format: "compact-v1",
+    ...payload,
+    series: payload.series.map((s) => ({
+      ...s,
+      points: s.points.map((p) => [
+        Math.round((p.t - payload.from) / payload.bucket_ms - 0.5),
+        p.v,
+        p.min,
+        p.max,
+        p.n,
+      ]),
+    })),
+  };
+}
+
+function history(params, device = fixture, { raw = false } = {}) {
   const from = Number(params.get("from")),
     to = Number(params.get("to")),
     buckets = Number(params.get("buckets")) || 60;
   const bucket_ms = (to - from) / buckets;
-  const now = Date.now();
-  const hotStart = now - 300_000;
-  return {
+  const modeKey =
+    device === hotCpuHost
+      ? hotCpuMode
+      : device === computer
+        ? sparseDayMode
+          ? "sparse"
+          : "normal"
+        : "default";
+  const fullN = buckets > 3 ? buckets : fullBucketsFor(bucket_ms);
+  const anchor = anchorFor(`hist:${device.id}:${modeKey}:${bucket_ms}:${fullN}`, from, to, buckets, bucket_ms);
+  if (device === hotCpuHost && hotCpuAnchorTo === null) {
+    hotCpuAnchorTo = Date.now();
+  }
+  const hotAnchor = hotCpuAnchorTo ?? anchor.to;
+  const hotStart = hotAnchor - 300_000;
+  const hotPartialCutoff = hotAnchor - 120_000;
+  const computerGapEnd = anchor.from + 4 * bucket_ms;
+  const sparseCutoff = anchor.to - 2.5 * 3_600_000;
+  const payload = {
+    device: device.id,
     from,
     to,
     bucket_ms,
@@ -130,31 +208,34 @@ function history(params, device = fixture) {
         for (let i = 0; i < buckets; i++) {
           const bStart = from + bucket_ms * i;
           const bEnd = bStart + bucket_ms;
-          const t = bStart + bucket_ms * 0.5;
+          const t = bStart + Math.round(bucket_ms * 0.5);
+          // Absolute epoch-indexed bucket number: invariant as `to` advances.
+          const epochIdx = Math.floor(bStart / bucket_ms);
           if (device === hotCpuHost && c.id === "x.host.cpu-percent") {
-            if (hotCpuMode === "partial2m" && t < now - 120_000) continue;
+            if (hotCpuMode === "partial2m" && t < hotPartialCutoff) continue;
             if (hotCpuMode === "recovered20") {
               pts.push({ t, v: 20, min: 20, max: 20, n: 2 });
               continue;
             }
-            // Exact time-weighted average of 10% before hotStart and 85% after hotStart.
-            const hotOverlap = Math.max(0, Math.min(bEnd, now) - Math.max(bStart, hotStart));
-            const coldOverlap = Math.max(0, bucket_ms - hotOverlap);
-            const v = (85 * hotOverlap + 10 * coldOverlap) / bucket_ms;
-            pts.push({ t, v, min: coldOverlap > 0 ? 10 : 85, max: hotOverlap > 0 ? 85 : 10, n: 2 });
+            // Exact time-weighted average of 10% before anchored hotStart and 85% from hotStart onward.
+            const hotOverlap = Math.max(0, bEnd - Math.max(bStart, hotStart));
+            const clampedHot = Math.min(bucket_ms, hotOverlap);
+            const coldOverlap = bucket_ms - clampedHot;
+            const v = (85 * clampedHot + 10 * coldOverlap) / bucket_ms;
+            pts.push({ t, v, min: coldOverlap > 0 ? 10 : 85, max: clampedHot > 0 ? 85 : 10, n: 2 });
             continue;
           }
-          // Sparse 24h mode: only populate the final ~2.5 hours to test History starts + rule legibility (R3-07).
-          if (device === computer && sparseDayMode && bEnd < now - 2.5 * 3_600_000) continue;
-          // Leave a deliberate gap on the first 4 buckets of computer for empty-pin testing.
-          if (device === computer && !sparseDayMode && i < 4) continue;
+          // Sparse 24h mode: only populate from anchored sparseCutoff onward (R3-07).
+          if (device === computer && sparseDayMode && bEnd < sparseCutoff) continue;
+          // Leave a deliberate gap on the oldest 4 buckets of the anchored window for empty-pin testing.
+          if (device === computer && !sparseDayMode && bStart < computerGapEnd) continue;
           // All-zero agents mode (R3-05): valid zero observations with timestamps and sample counts.
           if (device === computer && zeroAgentsMode && c.id.startsWith("x.host.agents")) {
             pts.push({ t, v: 0, min: 0, max: 0, n: 2 });
             continue;
           }
           const base = c.value + (device === computer && c.id === "x.host.cpu-percent" ? computerShift : 0);
-          const v = base * (1 + 0.15 * Math.sin(i / (index + 2)) + 0.1 * Math.cos(i / 5));
+          const v = base * (1 + 0.15 * Math.sin(epochIdx / (index + 2)) + 0.1 * Math.cos(epochIdx / 5));
           if (device === computer && unequalNetworkSamples) {
             if (c.id === "x.host.network-rx") {
               pts.push({ t, v: 2_400_000, min: 400_000, max: 6_200_000, n: 2 });
@@ -184,6 +265,7 @@ function history(params, device = fixture) {
         return { endpoint: e.number, capability: c.id, unit: c.unit, points: pts };
       })),
   };
+  return raw ? payload : encodeWire(payload, params);
 }
 
 // RFC 0004: a computer that also shares Conol session counts, as the host guest reports them.
@@ -240,17 +322,24 @@ const CONOL_POINTS = {
  */
 let conolMode = "gaps";
 let telemetryRequests = 0;
-function conolHistory(params) {
+function conolHistory(params, { raw = false } = {}) {
   const wanted = params.get("capabilities").split(",");
-  if (wanted.includes("x.conol.env0-working")) telemetryRequests++;
-  const base = history(params, { endpoints: computer.endpoints });
   const n = Number(params.get("buckets"));
-  const has = (id, i) => {
+  if (wanted.includes("x.conol.env0-working") && n > 3) telemetryRequests++;
+  const base = history(params, { id: conolHost.id, endpoints: computer.endpoints }, { raw: true });
+  const fullN = n > 3 ? n : fullBucketsFor(base.bucket_ms);
+  const anchor = anchorFor(`conol:${conolMode}:${base.bucket_ms}:${fullN}`, base.from, base.to, n, base.bucket_ms);
+  const gap1End = anchor.from + 10 * base.bucket_ms;
+  const gap2Start = anchor.from + 40 * base.bucket_ms;
+  const gap2End = anchor.from + 50 * base.bucket_ms;
+  const zeroGapEnd = anchor.from + 2 * base.bucket_ms;
+  const staleTailCutoff = anchor.from + Math.ceil(anchor.fullN * 0.8) * base.bucket_ms;
+  const has = (id, bStart) => {
     const production = id.startsWith("x.conol.env0-");
-    if (conolMode === "gaps") return !(i < 10 || (i >= 40 && i < 50));
-    if (conolMode === "zeroGap") return production || i < 2;
+    if (conolMode === "gaps") return !(bStart < gap1End || (bStart >= gap2Start && bStart < gap2End));
+    if (conolMode === "zeroGap") return production || bStart < zeroGapEnd;
     if (conolMode === "noCombined") return production;
-    if (conolMode === "staleTail") return production || i < n * 0.8;
+    if (conolMode === "staleTail") return production || bStart < staleTailCutoff;
     return true;
   };
   const series = wanted.filter((id) => id.startsWith("x.conol.")).map((id) => {
@@ -260,25 +349,110 @@ function conolHistory(params) {
     const points = never
       ? []
       : Array.from({ length: n }, (_, i) => i)
-          .filter((i) => has(id, i))
-          .map((i) => ({ t: base.from + base.bucket_ms * (i + 0.5), v, min, max, n: 5 }));
+          .filter((i) => has(id, base.from + base.bucket_ms * i))
+          .map((i) => ({ t: base.from + Math.round(base.bucket_ms * (i + 0.5)), v, min, max, n: 5 }));
     return { endpoint: 5, capability: id, unit: null, points };
   });
-  return { ...base, series: [...base.series, ...series] };
+  const payload = { ...base, series: [...base.series, ...series] };
+  return raw ? payload : encodeWire(payload, params);
+}
+
+/** Verify anchored shared fixtures keep every overlapping closed bucket identical after advancing one bucket. */
+function assertAnchoredFixtures() {
+  clearAnchors();
+  const savedRequests = telemetryRequests;
+  const ranges = [
+    { key: "15m", bucketMs: 10_000, buckets: 90 },
+    { key: "1h", bucketMs: 30_000, buckets: 120 },
+    { key: "6h", bucketMs: 120_000, buckets: 180 },
+    { key: "24h", bucketMs: 360_000, buckets: 240 },
+  ];
+  const baseTo = 1_760_000_000_000;
+  const compareOverlap = (a, b, overlapFrom, overlapTo, label) => {
+    assert.equal(a.series.length, b.series.length, `${label}: series count mismatch`);
+    for (let si = 0; si < a.series.length; si++) {
+      const sa = a.series[si];
+      const sb = b.series[si];
+      assert.equal(sa.capability, sb.capability, `${label}: capability mismatch`);
+      const pa = sa.points.filter((p) => p.t >= overlapFrom && p.t < overlapTo);
+      const pb = sb.points.filter((p) => p.t >= overlapFrom && p.t < overlapTo);
+      assert.deepEqual(pa, pb, `${label} (${sa.capability}): overlapping closed buckets drifted on advance`);
+    }
+  };
+
+  for (const r of ranges) {
+    const to0 = Math.floor(baseTo / r.bucketMs) * r.bucketMs;
+    const from0 = to0 - r.buckets * r.bucketMs;
+    const to1 = to0 + r.bucketMs;
+    const from1 = from0 + r.bucketMs;
+    const overlapFrom = from1;
+    const overlapTo = to0;
+
+    // 1. Computer host history (with 4-bucket anchored gap + deterministic wave).
+    setSparseDayMode(false);
+    const compCaps = "x.host.cpu-percent,x.host.memory-percent,x.host.disk-free";
+    const p0 = new URLSearchParams({ from: String(from0), to: String(to0), buckets: String(r.buckets), capabilities: compCaps });
+    const p1 = new URLSearchParams({ from: String(from1), to: String(to1), buckets: String(r.buckets), capabilities: compCaps });
+    const pTail = new URLSearchParams({ from: String(to1 - 2 * r.bucketMs), to: String(to1), buckets: "2", capabilities: compCaps });
+    const h0 = history(p0, computer, { raw: true });
+    const h1 = history(p1, computer, { raw: true });
+    const ht = history(pTail, computer, { raw: true });
+    compareOverlap(h0, h1, overlapFrom, overlapTo, `computer ${r.key} full-advance`);
+    compareOverlap(h0, ht, to1 - 2 * r.bucketMs, to0, `computer ${r.key} tail-overlap`);
+
+    // 2. Outlets/generic device history.
+    const fixCaps = "x.test.load";
+    const f0 = history(new URLSearchParams({ from: String(from0), to: String(to0), buckets: String(r.buckets), capabilities: fixCaps }), fixture, { raw: true });
+    const f1 = history(new URLSearchParams({ from: String(from1), to: String(to1), buckets: String(r.buckets), capabilities: fixCaps }), fixture, { raw: true });
+    compareOverlap(f0, f1, overlapFrom, overlapTo, `fixture ${r.key} full-advance`);
+
+    // 3. Conol history across modes ("gaps", "staleTail", "zeroGap"): fixed bucket 50 must never disappear on advance.
+    const conolCaps = "x.host.cpu-percent,x.conol.working,x.conol.waiting,x.conol.env0-working,x.conol.env1-working";
+    for (const mode of ["gaps", "staleTail", "zeroGap"]) {
+      setConolMode(mode);
+      const c0 = conolHistory(new URLSearchParams({ from: String(from0), to: String(to0), buckets: String(r.buckets), capabilities: conolCaps }), { raw: true });
+      const c1 = conolHistory(new URLSearchParams({ from: String(from1), to: String(to1), buckets: String(r.buckets), capabilities: conolCaps }), { raw: true });
+      const ct = conolHistory(new URLSearchParams({ from: String(to1 - 2 * r.bucketMs), to: String(to1), buckets: "2", capabilities: conolCaps }), { raw: true });
+      compareOverlap(c0, c1, overlapFrom, overlapTo, `conol ${mode} ${r.key} full-advance`);
+      compareOverlap(c0, ct, to1 - 2 * r.bucketMs, to0, `conol ${mode} ${r.key} tail-overlap`);
+      if (mode === "gaps") {
+        // Bucket 50 right after the [40..49] gap must remain present at its exact timestamp after advancing one bucket.
+        const t50 = from0 + Math.round(r.bucketMs * 50.5);
+        const w0 = c0.series.find((s) => s.capability === "x.conol.working").points.find((p) => p.t === t50);
+        const w1 = c1.series.find((s) => s.capability === "x.conol.working").points.find((p) => p.t === t50);
+        assert(w0 && w1, `conol gaps ${r.key}: bucket 50 disappeared after advancing one bucket`);
+        assert.deepEqual(w0, w1, `conol gaps ${r.key}: bucket 50 mutated after advancing one bucket`);
+      }
+    }
+  }
+  setConolMode("gaps");
+  setHotCpuMode("step85");
+  setSparseDayMode(false);
+  clearAnchors();
+  telemetryRequests = savedRequests;
+  console.log("Anchored shared fixtures (history + conolHistory overlap invariance): PASS");
 }
 
 /** Coverage claims (R7-01), pinned gaps across scopes (R7-02), tile fit (R7-03) and readings (R7-05). */
 async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   const refresh = async () => {
     const before = telemetryRequests;
-    while (telemetryRequests <= before) await page.waitForTimeout(250);
-    await page.waitForTimeout(600);
+    // Trigger an explicit visibility-return full resync after historical fixture mode changes.
+    await page.evaluate(() => {
+      let hidden = true;
+      Object.defineProperty(document, "hidden", { configurable: true, get: () => hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+      hidden = false;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    while (telemetryRequests <= before) await page.waitForTimeout(100);
+    await page.waitForTimeout(300);
   };
   const scope = (name) => panel.getByRole("button", { name, exact: true }).click();
   const plotted = panel.locator(".chart-zero-note, .chart-empty");
 
   // Two zero buckets with full CPU coverage: a claim about two samples, never about the range.
-  conolMode = "zeroGap";
+  setConolMode("zeroGap");
   setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
   await scope("All");
   await refresh();
@@ -300,13 +474,13 @@ async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   await page.getByRole("button", { name: "1 hour" }).click();
 
   // No combined history while one environment is healthy.
-  conolMode = "noCombined";
+  setConolMode("noCombined");
   await refresh();
   assert.equal(await coverage(), "All engines · 0 of 120 intervals reported.");
   assert.match(await plotted.innerText(), /Combined history unavailable\.\s+Select Production to see its readings\./);
 
   // Every bucket reported and all zero; then the same history while work has just started.
-  conolMode = "zero";
+  setConolMode("zero");
   setConol([["prod", "ok", [0, 0, 0, 0, 0, 0], 0, 2], ["staging", "offline"], null]);
   await refresh();
   await lead(tile, "0 working · 0 waiting");
@@ -318,7 +492,7 @@ async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   assert.equal(await plotted.count(), 0, "no quiet claim while sessions are working now");
 
   // A pinned gap in All is a bucket: Production has readings there, and they stay through a refresh.
-  conolMode = "staleTail";
+  setConolMode("staleTail");
   setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
   await refresh();
   const readout = page.locator(".toolbar-inspect-desktop");
@@ -372,7 +546,7 @@ async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   await phone.close();
 
   // R7-03: headlines stay inside the tile content box, one line per environment, no line opening with "·".
-  conolMode = "gaps";
+  setConolMode("gaps");
   setConol([RFC_SLOTS[0], ["staging", "missing"], ["dev", "stale"]]);
   await lead(tile, "Development unavailable");
   for (const width of [1024, 1280, 1440, 1680]) {
@@ -406,7 +580,7 @@ async function conolRound7(page, panel, tile, coverage, shot, api, browser) {
   assert.match(await page.locator(".readings-raw").innerText(), /x\.conol\.env0-by-agent\s+1,2,0,0,0,0/);
   assert.equal(await page.locator(".readings-raw code").filter({ hasText: "x.conol.env2-" }).count(), 6);
   await page.locator("details.readings > summary").click();
-  conolMode = "gaps";
+  setConolMode("gaps");
   setConol([RFC_SLOTS[0], ["staging", "stale"], null]);
   await lead(tile, "Staging unavailable");
   console.log("Passed Conol session coverage, pinned gaps across scopes, headline fit, phone layout and named readings");
@@ -791,10 +965,10 @@ async function run(browser) {
   assert(healthFetches[hotCpuHost.id] >= hotBefore + 2, `R3-01: healthy host must keep polling while sibling stalls (${hotBefore} -> ${healthFetches[hotCpuHost.id]})`);
   assert.match(await page.locator(".attention").innerText(), /Render node — CPU 85% over 5 min/);
   // Responsive host still reacts to CPU recovery while sibling remains stalled.
-  hotCpuMode = "recovered20";
+  setHotCpuMode("recovered20");
   await page.waitForTimeout(11_000);
   assert.doesNotMatch(await page.locator(".attention").innerText(), /Render node — CPU 85%/);
-  hotCpuMode = "step85";
+  setHotCpuMode("step85");
   await page.locator(".attention").getByText(/Render node — CPU 85% over 5 min/).waitFor({ timeout: 14_000 });
   // Release computer and reverse: stall hotCpuHost while computer keeps fetching, then verify recovery without navigation.
   stallHostId = null;
@@ -821,21 +995,21 @@ async function run(browser) {
     assert.match(await page.locator(".verdict").innerText(), /CPU 85% over 5 min \(High\)/, `R2-01 failed on ${r}`);
   }
   // R3-03 reverse: short 99% spike after a quiet 5 min keeps 99% neutral and triggers no alarm.
-  hotCpuMode = "recovered20";
+  setHotCpuMode("recovered20");
   hotCpuHost.endpoints[0].capabilities[0].value = 99.0;
   await page.locator(".healthy").getByText(/Healthy/).waitFor({ timeout: 14_000 });
   assert.equal(await page.locator(".verdict").count(), 0);
   assert.equal(await page.locator(".summary-tile").first().locator(".summary-value.level-ok").count(), 1);
   assert.match(await page.locator(".summary-tile").first().innerText(), /99%\s*now[\s\S]*5m avg 20%/);
   // R2-01: Partial 2-min coverage suppresses 5-min warning AND refuses "Healthy"; recovery clears warning & shows Healthy.
-  hotCpuMode = "partial2m";
+  setHotCpuMode("partial2m");
   await page.locator(".summary-tile").first().getByText(/Partial · 2 min/).waitFor({ timeout: 14000 });
   assert.equal(await page.locator(".verdict").count(), 0);
   assert.equal(await page.locator(".healthy").count(), 0, "partial CPU coverage must not claim Healthy");
-  hotCpuMode = "recovered20";
+  setHotCpuMode("recovered20");
   hotCpuHost.endpoints[0].capabilities[0].value = 20.0;
   await page.locator(".healthy").getByText(/Healthy/).waitFor({ timeout: 14000 });
-  hotCpuMode = "step85";
+  setHotCpuMode("step85");
   hotCpuHost.endpoints[0].capabilities[0].value = 85.0;
 
   await open(computer.name);
@@ -954,7 +1128,7 @@ async function run(browser) {
   for (const [c, v] of savedAgentVals) c.value = v;
 
   // R3-06 & R3-07: Sparse 24h view shows readable "History starts", legend rule keys, and "Partial · through" on open rightmost bucket.
-  sparseDayMode = true;
+  setSparseDayMode(true);
   await page.getByRole("button", { name: "24 hours" }).click();
   await page.locator("#chart-memory .no-history text").first().waitFor({ timeout: 7000 });
   assert.match(await page.locator("#chart-memory .no-history text").first().textContent(), /History starts/);
@@ -967,7 +1141,7 @@ async function run(browser) {
   await page.mouse.click(box24.x + box24.width - 0.5, box24.y + box24.height / 2);
   await page.locator(".toolbar-inspect-desktop").getByText(/Partial · through/).waitFor();
   await page.locator(".toolbar-live.desktop-live").click();
-  sparseDayMode = false;
+  setSparseDayMode(false);
   await page.getByRole("button", { name: "1 hour" }).click();
   await page.waitForTimeout(400);
 
@@ -1248,14 +1422,744 @@ async function run(browser) {
   assert.deepEqual(errors, []);
   console.log("Passed fixture histories, typed commands, offline transition, 36 devices and empty registry");
 }
+
+/**
+ * Penatia #4 tail-polling, compact-v1 + legacy wire, hidden-tab zero-traffic,
+ * stalled range switch, pause/recovery, mini-trend isolation, late correction,
+ * outside-window pin, and 1440/390 captures.
+ */
+async function runTail(browser) {
+  fs.mkdirSync(out, { recursive: true });
+  const baseUrl = process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/";
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(30000);
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+
+  const startTime = 1_800_000_000_000;
+  await page.clock.install({ time: startTime });
+
+  const calls = [];
+  let inFlightMain = 0;
+  let maxInFlightMain = 0;
+  let inFlightMini = 0;
+  let maxInFlightMini = 0;
+  let stallMain = null;
+  let delayMainMs = 0;
+  let failMain = false;
+  let failMini = false;
+  let lateCorrection = false;
+  let tailUseLegacy = false;
+  let tailConolGap = false;
+  let conolGapFrom = null;
+  let openBoost = 0;
+  let liveCpuValue = 37.18;
+  let dropDiskFromRegistry = false;
+  let dropDiskInTelemetry = false;
+
+  const currentHostDevice = () => {
+    const dev = structuredClone(conolHost);
+    const cpuCap = dev.endpoints[0].capabilities.find((c) => c.id === "x.host.cpu-percent");
+    if (cpuCap) cpuCap.value = liveCpuValue;
+    if (dropDiskFromRegistry) {
+      dev.endpoints[3].capabilities = dev.endpoints[3].capabilities.filter((c) => c.id !== "x.host.disk-free");
+    }
+    return dev;
+  };
+
+  const classify = (url) => {
+    const u = new URL(url);
+    const caps = (u.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+    const buckets = Number(u.searchParams.get("buckets"));
+    const from = Number(u.searchParams.get("from"));
+    const to = Number(u.searchParams.get("to"));
+    const bucketMs = (to - from) / buckets;
+    const isCpu = caps.length === 1 && caps[0] === "x.host.cpu-percent" && buckets === 30;
+    const isMini = !isCpu && bucketMs === 60_000 && (buckets === 60 || buckets === 2);
+    return {
+      stream: isCpu ? "cpu" : isMini ? "mini" : "main",
+      device: Number(/\/devices\/(\d+)\/telemetry/.exec(u.pathname)?.[1]),
+      caps,
+      from,
+      to,
+      buckets,
+      bucketMs,
+      format: u.searchParams.get("format"),
+    };
+  };
+
+  // Absolute-time deterministic generator anchored to fixed epochs (never moving bounds).
+  const makeAbsTelemetry = (info) => {
+    const dev = currentHostDevice();
+    const series = dev.endpoints.flatMap((e) =>
+      e.capabilities
+        .filter((c) => {
+          if (dropDiskInTelemetry && c.id === "x.host.disk-free") return false;
+          return info.caps.includes(c.id) && !c.writable && (typeof c.value === "number" || c.id.startsWith("x.conol."));
+        })
+        .map((c) => {
+          const pts = [];
+          for (let i = 0; i < info.buckets; i++) {
+            const bStart = info.from + info.bucketMs * i;
+            const bEnd = bStart + info.bucketMs;
+            const t = bStart + Math.round(info.bucketMs * 0.5);
+            const bucketSlot = Math.floor(bStart / info.bucketMs);
+            // Fixed-epoch gap in oldest 3 buckets of initial 1h window.
+            if (bStart >= startTime - 3_600_000 && bStart < startTime - 3_600_000 + 3 * info.bucketMs) continue;
+            // Fixed-epoch Conol cross-scope gap (anchored to conolGapFrom, NOT moving info.to!).
+            if (
+              tailConolGap &&
+              conolGapFrom !== null &&
+              c.id.startsWith("x.conol.") &&
+              !c.id.startsWith("x.conol.env0-") &&
+              bStart >= conolGapFrom
+            ) {
+              continue;
+            }
+            let v = typeof c.value === "number" ? c.value : 2;
+            if (c.id === "x.host.cpu-percent") {
+              v = 35 + (((bucketSlot % 7) + 7) % 7) * 4;
+              // Fixed-epoch late correction (10 buckets before startTime).
+              if (lateCorrection && Math.abs(bStart - (startTime - 10 * 30_000)) < 1) {
+                pts.push({ t, v: 88, min: 88, max: 88, n: 3 });
+                continue;
+              }
+              // Open bucket freshness boost (strictly for buckets after startTime).
+              if (openBoost > 0 && bEnd > startTime && bStart >= info.to - info.bucketMs) {
+                const bv = 40 + openBoost;
+                pts.push({ t, v: bv, min: bv, max: bv, n: 3 });
+                continue;
+              }
+            } else if (c.id.startsWith("x.conol.env0-working") || c.id === "x.conol.working") {
+              v = 3;
+            } else if (c.id.startsWith("x.conol.env0-waiting") || c.id === "x.conol.waiting") {
+              v = 1;
+            }
+            pts.push({ t, v, min: Math.max(0, v - 1), max: v + 1, n: 3 });
+          }
+          return { endpoint: e.number, capability: c.id, unit: c.unit, fidelity: "reported", points: pts };
+        }),
+    );
+    const raw = { device: info.device, from: info.from, to: info.to, bucket_ms: info.bucketMs, series };
+    if (tailUseLegacy || info.format !== "compact-v1") return raw;
+    return {
+      format: "compact-v1",
+      ...raw,
+      series: raw.series.map((s) => ({
+        ...s,
+        points: s.points.map((p) => [Math.round((p.t - raw.from) / raw.bucket_ms - 0.5), p.v, p.min, p.max, p.n]),
+      })),
+    };
+  };
+
+  await page.route("**/api/v1/**", async (route) => {
+    const url = route.request().url();
+    const u = new URL(url);
+    if (u.pathname === "/api/v1/provisioning") return await route.fulfill({ json: { discovered: [], paired: [] } });
+    if (u.pathname === "/api/v1/devices") return await route.fulfill({ json: { devices: [currentHostDevice()] } });
+    if (u.pathname.endsWith("/telemetry")) {
+      const info = classify(url);
+      calls.push(info);
+      if (info.stream === "main") {
+        inFlightMain++;
+        maxInFlightMain = Math.max(maxInFlightMain, inFlightMain);
+        try {
+          if (delayMainMs > 0) {
+            const d = delayMainMs;
+            delayMainMs = 0;
+            await new Promise((r) => setTimeout(r, d));
+          }
+          if (stallMain) {
+            const p = stallMain;
+            stallMain = null;
+            await p;
+          }
+          if (failMain) return await route.fulfill({ status: 503, json: { error: "telemetry unavailable" } });
+          return await route.fulfill({ json: makeAbsTelemetry(info) });
+        } finally {
+          inFlightMain--;
+        }
+      }
+      if (info.stream === "mini") {
+        inFlightMini++;
+        maxInFlightMini = Math.max(maxInFlightMini, inFlightMini);
+        try {
+          if (failMini) return await route.fulfill({ status: 503, json: { error: "mini unavailable" } });
+          return await route.fulfill({ json: makeAbsTelemetry(info) });
+        } finally {
+          inFlightMini--;
+        }
+      }
+      return await route.fulfill({ json: makeAbsTelemetry(info) });
+    }
+    return await route.fulfill({ status: 404, json: { error: "not found" } });
+  });
+
+  await page.goto(baseUrl);
+  await page.locator("#token").fill("fixture");
+  await page.getByRole("button", { name: "Connect to gateway" }).click();
+  await page.evaluate((id) => (location.hash = `#/devices/${id}`), conolHost.id);
+  await page.locator("#chart-cpu .line").first().waitFor();
+  await page.clock.runFor(50);
+
+  // 1. Initial main fetch is full compact-v1 (120 buckets for 1h) WITHOUT x.host.memory-percent;
+  //    mini-trend fetch is full compact-v1 (60 buckets) WITH x.host.memory-percent.
+  const firstMain = calls.find((c) => c.stream === "main");
+  const firstMini = calls.find((c) => c.stream === "mini");
+  assert(firstMain && firstMain.buckets === 120 && firstMain.format === "compact-v1", "initial main must be 120-bucket compact-v1");
+  assert(!firstMain.caps.includes("x.host.memory-percent"), "main history must exclude HOST.memory");
+  assert(firstMini && firstMini.buckets === 60 && firstMini.caps.includes("x.host.memory-percent"), "mini-trend must keep HOST.memory");
+
+  // 2. 4 s live reading refresh + <= 12 s healthy tail refresh with observed openBoost value across 2+ boundaries on 1h.
+  liveCpuValue = 61;
+  await page.clock.runFor(4_000);
+  await page.locator(".summary-row").getByText(/61%\s*now/).waitFor();
+  liveCpuValue = 37.18;
+
+  const beforeTails = calls.length;
+  openBoost = 35; // 40 + 35 = 75% > baseline max 59%
+  await page.clock.runFor(6_000); // reaches t=10s (<= 12s healthy refresh!)
+  await page.locator("#chart-cpu").getByText(/max 75%/).waitFor();
+  for (let i = 0; i < 6; i++) await page.clock.runFor(10_000); // crosses 2+ 30s boundaries
+  const tailSlice = calls.slice(beforeTails).filter((c) => c.stream === "main");
+  assert(tailSlice.length >= 6 && tailSlice.every((c) => c.buckets === 2), `expected 2-bucket tails on 1h, got ${tailSlice.map((c) => c.buckets)}`);
+  assert.equal(maxInFlightMain, 1, "no duplicate in-flight main requests");
+  assert.equal(maxInFlightMini, 1, "no duplicate in-flight mini requests");
+  openBoost = 0;
+
+  // 3. Mini-trend disappearance & recovery without pausing main history!
+  const miniSvgBefore = await page.locator(".summary-row svg").count();
+  assert(miniSvgBefore >= 2, `expected mini-trend SVGs before failure, got ${miniSvgBefore}`);
+  failMini = true;
+  await page.clock.runFor(30_000);
+  await page.waitForFunction(() => document.querySelectorAll(".summary-row svg").length === 0);
+  assert.equal(await page.locator(".toolbar-paused, .toolbar .paused").count(), 0, "mini-trend failure must not pause main history");
+  failMini = false;
+  await page.clock.runFor(30_000);
+  await page.waitForFunction(() => document.querySelectorAll(".summary-row svg").length >= 2);
+
+  // 4. Late historical correction reconciles at the 300s full resync!
+  lateCorrection = true;
+  const beforeResync = calls.length;
+  for (let i = 0; i < 20; i++) await page.clock.runFor(10_000);
+  const resyncMains = calls.slice(beforeResync).filter((c) => c.stream === "main");
+  assert(resyncMains.some((c) => c.buckets === 120), "expected 300s full resync on 1h");
+  assert.match(await page.locator("#chart-cpu").innerText(), /max 88%/, "late historical correction must appear after 300s resync");
+  lateCorrection = false;
+
+  // 5. Two boundaries per range including 15m, 6h, and 24h (with observed openBoost on 6h)!
+  // 15m (10s buckets -> 30s crosses 2+ boundaries)
+  await page.getByRole("button", { name: "15 min" }).click();
+  await page.clock.runFor(50);
+  const before15m = calls.length;
+  for (let i = 0; i < 3; i++) await page.clock.runFor(10_000);
+  const tails15m = calls.slice(before15m).filter((c) => c.stream === "main");
+  assert(tails15m.length === 3 && tails15m.every((c) => c.buckets === 2 && c.bucketMs === 10_000), "15m must cross 2+ boundaries via 2-bucket tails");
+
+  // 6h (120s buckets -> 250s crosses 2+ boundaries; assert changed openBoost value!)
+  await page.getByRole("button", { name: "6 hours" }).click();
+  await page.clock.runFor(50);
+  const before6h = calls.length;
+  openBoost = 38; // 78%
+  for (let i = 0; i < 25; i++) await page.clock.runFor(10_000);
+  const tails6h = calls.slice(before6h).filter((c) => c.stream === "main");
+  assert(tails6h.length === 25 && tails6h.every((c) => c.buckets === 2 && c.bucketMs === 120_000), "6h must cross 2+ boundaries via 2-bucket tails");
+  assert.match(await page.locator("#chart-cpu").innerText(), /max 78%/, "6h must observe changed open value via tail");
+  openBoost = 0;
+
+  // 6. Pin a bucket near the left edge on 15m, advance window past it -> "Outside current window" with frozen values + hidden marker!
+  await page.getByRole("button", { name: "15 min" }).click();
+  await page.clock.runFor(50);
+  const cpuHit = page.locator("#chart-cpu .chart svg .hit").first();
+  await cpuHit.scrollIntoViewIfNeeded();
+  const cpuBox = await cpuHit.boundingBox();
+  await page.mouse.click(cpuBox.x + cpuBox.width * 0.05, cpuBox.y + cpuBox.height / 2);
+  await page.locator(".toolbar-inspect-desktop").waitFor();
+  for (let i = 0; i < 9; i++) await page.clock.runFor(10_000);
+  const pinnedOutside = await page.locator(".toolbar-inspect-desktop").innerText();
+  assert.match(pinnedOutside, /Outside current window/, `expected Outside current window, got: ${pinnedOutside}`);
+  assert.equal(await page.locator("#chart-cpu .crosshair").count(), 0, "crosshair must hide when pin is outside window");
+  await page.screenshot({ path: `${out}/tail-outside-window-1440.png`, animations: "disabled" });
+  await page.locator(".toolbar-live.desktop-live").click();
+  await page.getByRole("button", { name: "1 hour" }).click();
+  await page.clock.runFor(50);
+
+  // 7. Pause + recovery + CPU independence: while main fails with 503, 5m CPU health poller keeps running!
+  failMain = true;
+  const beforeFail = calls.length;
+  await page.clock.runFor(10_000);
+  await page.locator(".toolbar").getByText(/History paused · updated .* · retrying/).waitFor();
+  assert.equal((await page.locator("#chart-cpu .line").count()) > 0, true, "last good chart stays visible while paused");
+  const cpuWhileMainFailed = calls.slice(beforeFail).filter((c) => c.stream === "cpu");
+  assert(cpuWhileMainFailed.length >= 1 && cpuWhileMainFailed.every((c) => c.buckets === 30), "5m CPU health must stay independent while main fails");
+  await page.screenshot({ path: `${out}/tail-paused-1440.png`, animations: "disabled" });
+  failMain = false;
+  const beforeRec = calls.length;
+  await page.clock.runFor(10_000);
+  assert.equal(await page.locator(".toolbar .paused").count(), 0, "recovery full must clear pause banner");
+  const recMain = calls.slice(beforeRec).find((c) => c.stream === "main");
+  assert(recMain && recMain.buckets === 120, "recovery after error must fetch full window");
+
+  // 8. Item 1 pin clearing tests:
+  //    (a) Unchanged-schema frozen-pin control across visibility return -> pin preserved!
+  const cpuHit2 = page.locator("#chart-cpu .chart svg .hit").first();
+  await cpuHit2.scrollIntoViewIfNeeded();
+  const cpuBox2 = await cpuHit2.boundingBox();
+  await page.mouse.click(cpuBox2.x + cpuBox2.width * 0.5, cpuBox2.y + cpuBox2.height / 2);
+  await page.locator(".toolbar-inspect-desktop").waitFor();
+  const pinnedBeforeVis = await page.locator(".toolbar-inspect-desktop").innerText();
+  await page.evaluate(() => {
+    window.__hidden = true;
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => window.__hidden });
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(10_000);
+  await page.evaluate(() => {
+    window.__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(50);
+  assert.equal(
+    await page.locator(".toolbar-inspect-desktop").innerText(),
+    pinnedBeforeVis,
+    "unchanged-schema visibility return must preserve frozen pin",
+  );
+
+  //    (b) Same-key full dropping a series on visibility return -> pin MUST clear synchronously!
+  dropDiskInTelemetry = true;
+  await page.evaluate(() => {
+    window.__hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(5_000);
+  await page.evaluate(() => {
+    window.__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(50);
+  await page.locator(".toolbar-inspect-desktop").waitFor({ state: "detached", timeout: 5000 });
+  assert.equal(await page.locator(".toolbar-inspect-desktop").count(), 0, "same-key full dropping series must clear desktop inspector");
+  assert.equal(await page.locator("#chart-cpu .crosshair").count(), 0, "same-key full dropping series must clear crosshair");
+  assert.equal(await page.locator(".inspect-panel").count(), 0, "same-key full dropping series must clear dock");
+  dropDiskInTelemetry = false;
+  // Trigger a clean full so disk series returns before registry-change test.
+  await page.evaluate(() => {
+    window.__hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.fastForward(1_000);
+  await page.evaluate(() => {
+    window.__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(50);
+
+  //    (c) Pinned series disappearing on registry change (membershipKey changes while resetCount stays 0) -> pin MUST clear!
+  const diskHit = page.locator("#chart-disk .chart svg .hit").first();
+  await diskHit.scrollIntoViewIfNeeded();
+  const diskBox = await diskHit.boundingBox();
+  await page.mouse.click(diskBox.x + diskBox.width * 0.5, diskBox.y + diskBox.height / 2);
+  await page.locator(".toolbar-inspect-desktop").waitFor();
+  dropDiskFromRegistry = true;
+  await page.clock.runFor(4_500); // registry poll updates membershipKey
+  assert.equal(await page.locator(".toolbar-inspect-desktop").count(), 0, "registry membership change must clear obsolete pin");
+  assert.equal(await page.locator("#chart-cpu .crosshair").count(), 0, "registry membership change must clear crosshair");
+  dropDiskFromRegistry = false;
+  await page.clock.runFor(4_500);
+
+  // 9. Item 2 stale recovery in browser (pinned): stall tail > 30 s -> stale warning + recovery full while pinned!
+  const cpuHit3 = page.locator("#chart-cpu .chart svg .hit").first();
+  await cpuHit3.scrollIntoViewIfNeeded();
+  const cpuBox3 = await cpuHit3.boundingBox();
+  await page.mouse.click(cpuBox3.x + cpuBox3.width * 0.5, cpuBox3.y + cpuBox3.height / 2);
+  await page.locator(".toolbar-inspect-desktop").waitFor();
+  const pinBeforeStale = await page.locator(".toolbar-inspect-desktop").innerText();
+  let releaseDelayedTail;
+  stallMain = new Promise((r) => (releaseDelayedTail = r));
+  const beforeStale = calls.length;
+  await page.clock.runFor(10_000); // dispatches stalled tail
+  await page.clock.runFor(25_000); // crosses 3 * 10s stale deadline -> aborts tail, marks paused, dispatches recovery full!
+  const staleMainCalls = calls.slice(beforeStale).filter((c) => c.stream === "main");
+  assert(staleMainCalls.some((c) => c.buckets === 2), "expected stalled tail dispatch");
+  assert(staleMainCalls.some((c) => c.buckets === 120), "expected forced recovery full after 30 s stale deadline");
+  releaseDelayedTail();
+  await page.clock.runFor(50);
+  assert.equal(await page.locator(".toolbar .paused").count(), 0, "recovery full must clear stale warning");
+  assert.equal(await page.locator(".toolbar-inspect-desktop").innerText(), pinBeforeStale, "unchanged-schema stale recovery must keep frozen pin");
+  await page.locator(".toolbar-live.desktop-live").click();
+
+  // 10. Hidden tab over 30 simulated minutes -> ZERO new telemetry requests; return -> 1 recovery full per active window!
+  await page.evaluate(() => {
+    window.__hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  const countWhenHidden = calls.length;
+  for (let i = 0; i < 30; i++) await page.clock.fastForward(60_000);
+  assert.equal(calls.length, countWhenHidden, `expected 0 telemetry requests while hidden, got ${calls.length - countWhenHidden}`);
+  await page.evaluate(() => {
+    window.__hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await page.clock.runFor(50);
+  const afterReturn = calls.slice(countWhenHidden);
+  const returnMainFulls = afterReturn.filter((c) => c.stream === "main" && c.buckets === 120);
+  const returnMiniFulls = afterReturn.filter((c) => c.stream === "mini" && c.buckets === 60);
+  assert.equal(returnMainFulls.length, 1, "expected exactly 1 main recovery full on visibility return");
+  assert.equal(returnMiniFulls.length, 1, "expected exactly 1 mini recovery full on visibility return");
+
+  // 11. Range switch during stalled fetch + legacy wire response + 24h two boundaries + partial cutoff!
+  let releaseStall;
+  stallMain = new Promise((r) => (releaseStall = r));
+  await page.getByRole("button", { name: "15 min" }).click();
+  await page.clock.runFor(20);
+  tailUseLegacy = true;
+  await page.getByRole("button", { name: "24 hours" }).click();
+  await page.clock.runFor(50);
+  releaseStall();
+  await page.clock.runFor(50);
+  await page.locator(".toolbar-coverage").getByText(/6 min averages/).waitFor();
+  // Advance across 2+ 24h boundaries (2 * 360s = 720s, stepping 730s = 73 ticks -> scheduled fulls + 2-bucket tails).
+  const before24h = calls.length;
+  for (let i = 0; i < 73; i++) await page.clock.runFor(10_000);
+  const calls24h = calls.slice(before24h).filter((c) => c.stream === "main");
+  assert(calls24h.some((c) => c.buckets === 2 && c.bucketMs === 360_000), "expected 2-bucket tails on 24h");
+  assert(calls24h.some((c) => c.buckets === 240 && c.bucketMs === 360_000), "expected 300s full resyncs on 24h");
+  const box24 = await page.locator("#chart-cpu .chart svg .hit").first().boundingBox();
+  await page.mouse.click(box24.x + box24.width - 1, box24.y + box24.height / 2);
+  await page.locator(".toolbar-inspect-desktop").getByText(/Partial · through/).waitFor();
+  await page.screenshot({ path: `${out}/tail-partial-24h-1440.png`, animations: "disabled" });
+  await page.locator(".toolbar-live.desktop-live").click();
+  tailUseLegacy = false;
+
+  // 12. Fixed-epoch cross-scope Conol gap pin + phone 390x844 touch capture!
+  const currentNow = await page.evaluate(() => Date.now());
+  conolGapFrom = Math.floor(currentNow / 30_000) * 30_000 - 14 * 30_000;
+  tailConolGap = true;
+  await page.getByRole("button", { name: "1 hour" }).click();
+  await page.clock.runFor(50);
+  const conolPanel = page.locator("#chart-conol");
+  await conolPanel.scrollIntoViewIfNeeded();
+  const cHit = conolPanel.locator("svg .hit");
+  const cBox = await cHit.boundingBox();
+  await page.mouse.click(cBox.x + cBox.width * 0.96, cBox.y + cBox.height / 2);
+  await page.locator(".toolbar-inspect-desktop").getByText(/No readings for/).waitFor();
+  await conolPanel.getByRole("button", { name: "Production", exact: true }).click();
+  await page.locator(".toolbar-inspect-desktop").getByText(/Production Working/).waitFor();
+  await page.clock.runFor(10_000);
+  await page.locator(".toolbar-inspect-desktop").getByText(/Production Working/).waitFor();
+  await page.screenshot({ path: `${out}/tail-cross-scope-1440.png`, animations: "disabled" });
+  await page.locator(".toolbar-live.desktop-live").click();
+
+  // Touch phone 390x844 capture on gap pin + recovered history.
+  const tctx = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true });
+  const tpage = await tctx.newPage();
+  tpage.setDefaultTimeout(30000);
+  await tpage.route("**/api/v1/**", async (route) => {
+    const u = new URL(route.request().url());
+    if (u.pathname === "/api/v1/provisioning") return await route.fulfill({ json: { discovered: [], paired: [] } });
+    if (u.pathname === "/api/v1/devices") return await route.fulfill({ json: { devices: [currentHostDevice()] } });
+    if (u.pathname.endsWith("/telemetry")) return await route.fulfill({ json: makeAbsTelemetry(classify(route.request().url())) });
+    return await route.fulfill({ status: 404, json: { error: "not found" } });
+  });
+  await tpage.goto(baseUrl);
+  await tpage.locator("#token").fill("fixture");
+  await tpage.getByRole("button", { name: "Connect to gateway" }).click();
+  await tpage.evaluate((id) => (location.hash = `#/devices/${id}`), conolHost.id);
+  await tpage.locator("#chart-cpu .line").first().waitFor();
+  const pHit = tpage.locator("#chart-cpu .chart svg .hit").first();
+  await pHit.scrollIntoViewIfNeeded();
+  const pb = await pHit.boundingBox();
+  await tpage.touchscreen.tap(Math.round(pb.x + pb.width * 0.5), Math.round(pb.y + pb.height / 2));
+  await tpage.locator(".inspect-panel").waitFor();
+  assert.equal(await tpage.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  await tpage.screenshot({ path: `${out}/tail-phone-390.png`, animations: "disabled" });
+  await tctx.close();
+
+  assert.deepEqual(errors, []);
+  await page.close();
+  console.log(`Passed tail suite (${calls.length} telemetry requests, maxInFlight main=${maxInFlightMain} mini=${maxInFlightMini}, schema-pin-reset, stale-recovery, 15m/1h/6h/24h boundaries, 4s live, mini recovery, CPU independence, 1440+390)`);
+}
+
+/**
+ * Penatia #4 Item 3: Measure the ACTUAL built UI's serialized UTF-8 telemetry bytes over [0, 1800 s)
+ * on a paused fake clock with 2 online hosts (device 5 with real 20+14 membership, device 7 online),
+ * plus climate detail (device 4 with both hosts' CPUs), dense gateway-precision absolute-time payloads,
+ * strict request classification, and <= 4,500,000 B (150,000 B/min) gate on every case.
+ */
+async function runMountedByteBudget(browser) {
+  const baseUrl = process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/";
+  const BUDGET_30M = 4_500_000;
+  const RANGE_SPECS = [
+    { key: "15m", buckets: 90, bucketMs: 10_000 },
+    { key: "1h", buckets: 120, bucketMs: 30_000 },
+    { key: "6h", buckets: 180, bucketMs: 120_000 },
+    { key: "24h", buckets: 240, bucketMs: 360_000 },
+  ];
+
+  // Build host 5 with the EXACT 20 host + 14 Conol = 34 series membership.
+  const makeHost5 = (withConol) => {
+    const dev = structuredClone(conolHost);
+    dev.id = 5;
+    dev.name = "MacBook Pro";
+    const extraAgents = ["cursor", "copilot", "opencode", "windsurf"].map((k) => ({
+      ...fixture.endpoints[0].capabilities[0],
+      id: `x.host.agents-${k}`,
+      label: k[0].toUpperCase() + k.slice(1),
+      value: 1,
+      type: "int",
+      unit: null,
+    }));
+    const ep5 = dev.endpoints[4];
+    const baseHostAgents = ep5.capabilities.filter((c) => c.id.startsWith("x.host."));
+    const conolCaps = withConol ? ep5.capabilities.filter((c) => c.id.startsWith("x.conol.")) : [];
+    ep5.capabilities = [...baseHostAgents, ...extraAgents, ...conolCaps];
+    return dev;
+  };
+  const host7 = structuredClone(hotCpuHost);
+  host7.id = 7;
+  host7.name = "tony-minipc";
+  const climate4 = {
+    ...structuredClone(fixture),
+    id: 4,
+    name: "Daikin remote",
+    plugin: "dev.conol.daikin-remote",
+    endpoints: [
+      {
+        number: 2,
+        label: "Room sensor",
+        device_type: 0x0302,
+        capabilities: [
+          ["0x0402/0x0000", "Temperature", 24.6, "°C"],
+          ["0x0405/0x0000", "Humidity", 52.4, "%"],
+          ["0x0403/0x0000", "Pressure", 1013.2, "hPa"],
+        ].map(([id, label, value, unit]) => ({
+          ...fixture.endpoints[0].capabilities[0],
+          id,
+          label,
+          value,
+          unit,
+          type: "float",
+          writable: false,
+          can_set: false,
+        })),
+      },
+    ],
+  };
+
+  const makeDenseGatewayPayload = (dev, from, to, buckets, requestedCaps, format) => {
+    const bucketMs = (to - from) / buckets;
+    const capSet = new Set(requestedCaps);
+    const series = dev.endpoints.flatMap((e) =>
+      e.capabilities
+        .filter((c) => capSet.has(c.id) && !c.writable && (typeof c.value === "number" || c.id.startsWith("x.conol.")))
+        .map((c, sIdx) => {
+          const isConol = c.id.startsWith("x.conol.");
+          const isCount = isConol || c.id.startsWith("x.host.agents");
+          const isBytes = c.id.includes("memory-used") || c.id.includes("swap-used") || c.id.includes("disk-free");
+          const points = [];
+          for (let i = 0; i < buckets; i++) {
+            const bStart = from + i * bucketMs;
+            const slot = Math.abs(Math.floor(bStart / bucketMs));
+            let s1, s2, s3;
+            if (isCount) {
+              const b = (slot + sIdx) % 4;
+              s1 = b;
+              s2 = b + ((slot + sIdx) % 2);
+              s3 = b + ((slot + sIdx) % 3 === 0 ? 1 : 0);
+            } else if (isBytes) {
+              const b = 18_660_120_000 + (slot % 1000) * 4096 + sIdx * 1024;
+              s1 = b;
+              s2 = b + 8192;
+              s3 = b + 16384;
+            } else if (c.id.includes("network") || c.id.includes("disk-")) {
+              const b = 1_360_120 + ((slot + sIdx) % 17) * 1234.5;
+              s1 = b - 312.5;
+              s2 = b + 17.25;
+              s3 = b + 418.75;
+            } else {
+              const b = 37.2 + ((slot + sIdx) % 19) * 0.4;
+              s1 = Math.round((b - 1.3) * 10) / 10;
+              s2 = Math.round((b + 0.2) * 10) / 10;
+              s3 = Math.round((b + 1.7) * 10) / 10;
+            }
+            const v = (s1 + s2 + s3) / 3;
+            const min = Math.min(s1, s2, s3);
+            const max = Math.max(s1, s2, s3);
+            const n = c.id.includes("cpu") ? 2 : 3;
+            if (format === "compact-v1") points.push([i, v, min, max, n]);
+            else points.push({ t: from + Math.round((i + 0.5) * bucketMs), v, min, max, n });
+          }
+          return { endpoint: e.number, capability: c.id, unit: c.unit, fidelity: "reported", points };
+        }),
+    );
+    const env = { device: dev.id, from, to, bucket_ms: bucketMs, series };
+    if (format === "compact-v1") env.format = "compact-v1";
+    return env;
+  };
+
+  const cases = [
+    ...RANGE_SPECS.map((r) => ({ mode: "host", withConol: true, range: r })),
+    ...RANGE_SPECS.map((r) => ({ mode: "host", withConol: false, range: r })),
+    ...RANGE_SPECS.map((r) => ({ mode: "climate", withConol: true, range: r })),
+  ];
+
+  console.log("\nMounted-UI 30-visible-minute telemetry byte gate (real serialized UTF-8 responses, limit <= 4,500,000 B):");
+  for (const tc of cases) {
+    const startTime = 1_800_000_000_000;
+    const h5 = makeHost5(tc.withConol);
+    const devMap = new Map([[4, climate4], [5, h5], [7, host7]]);
+    const targetId = tc.mode === "host" ? 5 : 4;
+    const expectedMainCount = tc.mode === "host" ? (tc.withConol ? 34 : 20) : 3;
+    const expectedMiniCount = tc.mode === "host" ? (tc.withConol ? 4 : 3) : 0;
+
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await ctx.newPage();
+    page.setDefaultTimeout(30000);
+    const errors = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.addInitScript(
+      ({ id, rangeKey }) => {
+        localStorage.setItem("penatia.token", "fixture");
+        localStorage.setItem(`penatia.range.${id}`, rangeKey);
+      },
+      { id: targetId, rangeKey: tc.range.key },
+    );
+    await page.clock.install({ time: startTime });
+
+    const records = [];
+    let legacyMainBytes = 0;
+
+    await page.route("**/api/v1/**", async (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname === "/api/v1/provisioning") return await route.fulfill({ json: { discovered: [], paired: [] } });
+      if (u.pathname === "/api/v1/devices") return await route.fulfill({ json: { devices: [climate4, h5, host7] } });
+      if (u.pathname === "/api/v1/audit") return await route.fulfill({ json: { audit: [] } });
+      if (u.pathname.endsWith("/telemetry")) {
+        const device = Number(/\/devices\/(\d+)\/telemetry/.exec(u.pathname)?.[1]);
+        const dev = devMap.get(device);
+        assert(dev, `unexpected telemetry device ${device}`);
+        const caps = (u.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+        const from = Number(u.searchParams.get("from"));
+        const to = Number(u.searchParams.get("to"));
+        const buckets = Number(u.searchParams.get("buckets"));
+        const format = u.searchParams.get("format");
+        const bucketMs = (to - from) / buckets;
+        const payload = makeDenseGatewayPayload(dev, from, to, buckets, caps, format);
+        const body = JSON.stringify(payload);
+        const bytes = Buffer.byteLength(body, "utf8");
+        records.push({
+          device,
+          caps,
+          from,
+          to,
+          buckets,
+          bucketMs,
+          format,
+          bytes,
+          seriesCount: payload.series.length,
+        });
+        // Compute legacy baseline for every main request on the exact same aligned full window.
+        if (device === targetId && bucketMs === tc.range.bucketMs && caps.length === expectedMainCount) {
+          const fullFrom = to - tc.range.buckets * tc.range.bucketMs;
+          const legacyBody = JSON.stringify(
+            makeDenseGatewayPayload(dev, fullFrom, to, tc.range.buckets, caps, null),
+          );
+          legacyMainBytes += Buffer.byteLength(legacyBody, "utf8");
+        }
+        return await route.fulfill({ status: 200, contentType: "application/json", body });
+      }
+      return await route.fulfill({ status: 404, json: { error: "not found" } });
+    });
+
+    await page.goto(`${baseUrl}#/devices/${targetId}`);
+    if (tc.mode === "host") await page.locator("#chart-cpu .line").first().waitFor();
+    else await page.locator(".climate-charts svg, .panel").first().waitFor();
+
+    // Advance cleanly through [0, 1800 s): t=0 already fired on mount; step 179 x 10,000 ms to t=1790 s.
+    for (let i = 0; i < 179; i++) {
+      await page.clock.runFor(10_000);
+    }
+
+    assert.deepEqual(errors, [], `page errors in ${tc.mode} ${tc.range.key}`);
+
+    let mainFull = 0, mainTail = 0, miniFull = 0, miniTail = 0, cpu5 = 0, cpu7 = 0;
+    let totalBytes = 0, mainBytes = 0;
+    for (const r of records) {
+      totalBytes += r.bytes;
+      assert.equal(r.format, "compact-v1", `wrong encoding on device ${r.device}: ${r.format}`);
+      const isCpu =
+        (r.device === 5 || r.device === 7) &&
+        r.caps.length === 1 &&
+        r.caps[0] === "x.host.cpu-percent" &&
+        r.buckets === 30 &&
+        r.to - r.from === 300_000;
+      const isMini =
+        tc.mode === "host" &&
+        r.device === 5 &&
+        r.caps.length === expectedMiniCount &&
+        r.bucketMs === 60_000 &&
+        (r.buckets === 60 || r.buckets === 2);
+      const isMain =
+        r.device === targetId &&
+        r.caps.length === expectedMainCount &&
+        r.bucketMs === tc.range.bucketMs &&
+        (r.buckets === tc.range.buckets || r.buckets === 2);
+
+      if (isCpu) {
+        assert.equal(r.seriesCount, 1);
+        if (r.device === 5) cpu5++;
+        else cpu7++;
+      } else if (isMini) {
+        assert.equal(r.seriesCount, expectedMiniCount, `mini missing series: ${r.seriesCount} vs ${expectedMiniCount}`);
+        if (r.buckets === 60) miniFull++;
+        else miniTail++;
+      } else if (isMain) {
+        assert.equal(r.seriesCount, expectedMainCount, `main missing series: ${r.seriesCount} vs ${expectedMainCount}`);
+        mainBytes += r.bytes;
+        if (r.buckets === tc.range.buckets) mainFull++;
+        else mainTail++;
+      } else {
+        throw new Error(`Unexpected telemetry call in ${tc.mode}/${tc.range.key}: ${JSON.stringify(r)}`);
+      }
+    }
+
+    if (tc.mode === "host") {
+      assert.deepEqual(
+        { mainFull, mainTail, miniFull, miniTail, cpu5, cpu7 },
+        { mainFull: 6, mainTail: 174, miniFull: 6, miniTail: 54, cpu5: 180, cpu7: 180 },
+        `exact counts mismatch on host ${tc.range.key} conol=${tc.withConol}`,
+      );
+    } else {
+      assert.deepEqual(
+        { mainFull, mainTail, miniFull, miniTail, cpu5, cpu7 },
+        { mainFull: 6, mainTail: 174, miniFull: 0, miniTail: 0, cpu5: 180, cpu7: 180 },
+        `exact counts mismatch on climate ${tc.range.key}`,
+      );
+    }
+
+    const perMin = Math.round(totalBytes / 30);
+    const mainReduction = ((1 - mainBytes / legacyMainBytes) * 100).toFixed(2);
+    const label = tc.mode === "host" ? `host ${tc.range.key.padEnd(3)} (conol=${tc.withConol ? "pop " : "none"})` : `climate ${tc.range.key.padEnd(3)}          `;
+    console.log(
+      `  ${label}: total=${totalBytes.toLocaleString().padStart(9)} B (${perMin.toLocaleString().padStart(6)} B/min) | main=${mainBytes.toLocaleString().padStart(9)} B vs legacy=${legacyMainBytes.toLocaleString().padStart(10)} B (-${mainReduction}% main)`,
+    );
+    assert(totalBytes <= BUDGET_30M, `Budget exceeded on ${label}: ${totalBytes} > ${BUDGET_30M}`);
+    await ctx.close();
+  }
+  console.log("Mounted-UI 30-visible-minute byte gate: ALL 12 CASES PASS");
+}
+
 (async () => {
+  assertAnchoredFixtures();
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
     console.log("Chrome", browser.version());
-    // PENATIA_FIXTURE_SUITE=conol or =dashboard runs one of the two.
+    // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, or =bytes runs one suite; unset runs all four.
     const suite = process.env.PENATIA_FIXTURE_SUITE;
-    if (suite !== "dashboard") await runConol(browser);
-    if (suite !== "conol") await run(browser);
+    if (!suite || suite === "tail") await runTail(browser);
+    if (!suite || suite === "bytes") await runMountedByteBudget(browser);
+    if (!suite || suite === "conol") await runConol(browser);
+    if (!suite || suite === "dashboard") await run(browser);
   } finally {
     await browser.close();
   }

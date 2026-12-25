@@ -125,7 +125,7 @@ export function useHostHealth(
             reqController.signal,
             REQUEST_TIMEOUT_MS,
           );
-          if (lifecycle.signal.aborted || mySeq !== entry.seq) return;
+          if (lifecycle.signal.aborted || reqController.signal.aborted || mySeq !== entry.seq) return;
           const pts = res.series.find((s) => s.capability === HOST.cpu)?.points ?? [];
           const fetchedAt = Date.now();
           setFailedIds((prev) => (prev[id] ? { ...prev, [id]: false } : prev));
@@ -140,7 +140,7 @@ export function useHostHealth(
             },
           }));
         } catch {
-          if (lifecycle.signal.aborted || mySeq !== entry.seq) return;
+          if (lifecycle.signal.aborted || reqController.signal.aborted || mySeq !== entry.seq) return;
           // Preserve existing cached window so its fetchedAt TTL governs expiry; if none exists, mark failed.
           setFailedIds((prev) => (prev[id] ? prev : { ...prev, [id]: true }));
         } finally {
@@ -156,10 +156,18 @@ export function useHostHealth(
     }
   }, [token, activeHostIdsKey]);
 
-  // Resume all active pollers immediately when the tab becomes visible.
+  // Abort in-flight requests on hide and resume active pollers immediately when visible.
   useEffect(() => {
     const onVisible = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        for (const p of pollers.current.values()) {
+          if (p.active) {
+            p.active.abort();
+            p.active = null;
+          }
+        }
+        return;
+      }
       for (const p of pollers.current.values()) p.trigger();
     };
     document.addEventListener("visibilitychange", onVisible);

@@ -4,7 +4,7 @@ import { Battery } from "./Battery";
 import { AcPanel } from "./AcPanel";
 import { Activity } from "./Activity";
 import { ApiError, api, type Device, type Capability } from "./api";
-import { alignedTo, nearest } from "./chart";
+import { nearest } from "./chart";
 import { ClimateHistory, ClimateNow } from "./Climate";
 import type { ClimatePointSet } from "./ClimateChart";
 import { Connect } from "./Connect";
@@ -40,6 +40,7 @@ import { useHostHealth } from "./hostHealth";
 import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostView";
 import { type Cursor, MiniTrend, formatBucketSpan } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
+import { useTelemetryWindow } from "./useTelemetryWindow";
 
 const TOKEN_KEY = "penatia.token";
 const RANGE_KEY = "penatia.range";
@@ -522,9 +523,22 @@ function HostTile({
 }) {
   const caps = hostCapabilities(device);
   const ids = [HOST.cpu, HOST.memory, HOST.agents, CONOL.working].filter((id) => caps.has(id));
-  const history = usePoll(`tile:${device.id}`, 30_000, (signal) => {
-    const to = alignedTo(Date.now(), 60_000);
-    return api.telemetry(token, device.id, ids, to - HOUR.ms, to, 60, signal);
+  const idSet = new Set<string>(ids);
+  const miniMembershipKey = device.endpoints
+    .flatMap((e) => e.capabilities.filter((c) => idSet.has(c.id)).map((c) => `${e.number}:${c.id}`))
+    .join(",");
+  const history = useTelemetryWindow({
+    token,
+    deviceId: device.id,
+    stream: "mini",
+    rangeKey: HOUR.key,
+    membershipKey: miniMembershipKey,
+    capabilities: ids,
+    buckets: 60,
+    bucketMs: 60_000,
+    everyMs: 30_000,
+    enabled: ids.length > 0,
+    hideOnFailure: true,
   }).data;
   const live = connected && device.availability === "available";
   const list = health.signals;
@@ -670,10 +684,21 @@ function DeviceTile({ device, now, connected, token }: { device: Device; now: nu
   const live = connected && device.availability === "available";
   const all = capabilities(device);
   const latest = latestReport(device);
-  const history = usePoll(`tile:${device.id}`, 30_000, async (signal) => {
-    if (!sensor) return undefined;
-    const to = alignedTo(Date.now(), 60_000);
-    return api.telemetry(token, device.id, [CAP.temperature, CAP.humidity], to - HOUR.ms, to, 60, signal);
+  const sensorTileIds = sensor
+    ? [CAP.temperature, CAP.humidity].filter((id) => !!findCapability(sensor, id))
+    : [];
+  const history = useTelemetryWindow({
+    token,
+    deviceId: device.id,
+    stream: "mini",
+    rangeKey: HOUR.key,
+    membershipKey: sensor ? `${sensor.number}:${sensorTileIds.join(",")}` : "",
+    capabilities: sensorTileIds,
+    buckets: 60,
+    bucketMs: 60_000,
+    everyMs: 30_000,
+    enabled: !!sensor && sensorTileIds.length > 0,
+    hideOnFailure: true,
   }).data;
   const w = history && windowOf(history);
   const power = findCapability(ac, CAP.power);
@@ -766,18 +791,16 @@ function DevicePage(props: {
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
   const [range, setRange] = useState<Range>(() => initialRange(device.id));
-  const [climateCursor, setClimateCursor] = useState<Cursor | null>(null);
-  const [climateLocked, setClimateLocked] = useState<{
-    t: number;
-    bucketMs: number;
-    partialThrough: number | null;
-    set: ClimatePointSet;
+  const [climateCursorState, setClimateCursorState] = useState<{ key: string; cursor: Cursor } | null>(null);
+  const [climateLockedState, setClimateLockedState] = useState<{
+    key: string;
+    locked: {
+      t: number;
+      bucketMs: number;
+      partialThrough: number | null;
+      set: ClimatePointSet;
+    };
   } | null>(null);
-  useEffect(() => {
-    setClimateCursor(null);
-    setClimateLocked(null);
-  }, [range.key]);
-
   const caps = hostCapabilities(device);
   const series = other
     .flatMap((e) => e.capabilities)
@@ -785,27 +808,84 @@ function DevicePage(props: {
     .map((c) => c.id);
   if (sensor) series.push(CAP.temperature, CAP.humidity, CAP.pressure);
   if (host) {
+    // HOST.memory (%) stays in 1h mini-trends; main history uses memoryUsed/swapUsed.
     series.push(
-      ...[HOST.cpu, HOST.load1, HOST.load5, HOST.load15, HOST.memory, HOST.memoryUsed, HOST.swapUsed, HOST.rx, HOST.tx, HOST.read, HOST.write, HOST.diskFree, HOST.agents],
+      ...[HOST.cpu, HOST.load1, HOST.load5, HOST.load15, HOST.memoryUsed, HOST.swapUsed, HOST.rx, HOST.tx, HOST.read, HOST.write, HOST.diskFree, HOST.agents],
       ...[...caps.keys()].filter((id) => id.startsWith(AGENT_PREFIX)),
       ...CONOL_SERIES.filter((id) => caps.has(id)),
     );
   }
   const ids = [...new Set(series)].filter((id) => !host || caps.has(id) || !id.startsWith("x.host."));
+  const idSet = new Set<string>(ids);
+  const membershipKey = device.endpoints
+    .flatMap((e) => e.capabilities.filter((c) => idSet.has(c.id)).map((c) => `${e.number}:${c.id}`))
+    .join(",");
   const bucketMs = range.ms / range.buckets;
-  const telemetry = usePoll(`telemetry:${device.id}:${range.key}:${ids.join(",")}`, 10_000, async (signal) => {
-    if (!ids.length) return undefined;
-    const to = alignedTo(Date.now(), bucketMs);
-    return api.telemetry(token, device.id, ids, to - range.ms, to, range.buckets, signal);
+  const onAccessLoss = useCallback(
+    (status: number) => {
+      if (status === 401) props.onUnauthorized();
+      else props.reload();
+    },
+    [props.onUnauthorized, props.reload],
+  );
+  const telemetry = useTelemetryWindow({
+    token,
+    deviceId: device.id,
+    stream: "main",
+    rangeKey: range.key,
+    membershipKey,
+    capabilities: ids,
+    buckets: range.buckets,
+    bucketMs,
+    everyMs: 10_000,
+    enabled: ids.length > 0,
+    allowThreeBucketTail: range.key === "15m",
+    hideOnFailure: false,
+    onAccessLoss,
   });
 
   // Dedicated 1-hour mini-trend fetch for host summary tiles, independent of chart range tabs.
   const tileIds = host ? [HOST.cpu, HOST.memory, HOST.agents, CONOL.working].filter((id) => caps.has(id)) : [];
-  const hostTileHistory = usePoll(`host-tile:${device.id}:${tileIds.join(",")}`, 30_000, async (signal) => {
-    if (!host || !tileIds.length) return undefined;
-    const to = alignedTo(Date.now(), 60_000);
-    return api.telemetry(token, device.id, tileIds, to - HOUR.ms, to, 60, signal);
+  const tileIdSet = new Set<string>(tileIds);
+  const tileMembershipKey = device.endpoints
+    .flatMap((e) => e.capabilities.filter((c) => tileIdSet.has(c.id)).map((c) => `${e.number}:${c.id}`))
+    .join(",");
+  const hostTileHistory = useTelemetryWindow({
+    token,
+    deviceId: device.id,
+    stream: "mini",
+    rangeKey: HOUR.key,
+    membershipKey: tileMembershipKey,
+    capabilities: tileIds,
+    buckets: 60,
+    bucketMs: 60_000,
+    everyMs: 30_000,
+    enabled: host && tileIds.length > 0,
+    hideOnFailure: true,
+    onAccessLoss,
   }).data;
+
+  // Synchronously invalidate climate inspection state on key/schema change before displaying replacement data.
+  const climateInspectKey = `${device.id}\0${range.key}\0${membershipKey}\0${telemetry.resetCount}`;
+  const climateCursor =
+    climateCursorState && climateCursorState.key === climateInspectKey ? climateCursorState.cursor : null;
+  const climateLocked =
+    climateLockedState && climateLockedState.key === climateInspectKey ? climateLockedState.locked : null;
+
+  useEffect(() => {
+    setClimateCursorState(null);
+    setClimateLockedState(null);
+  }, [climateInspectKey]);
+
+  useEffect(() => {
+    const h = telemetry.data;
+    if (!h) return;
+    setClimateCursorState((cur) =>
+      cur && cur.key === climateInspectKey && !cur.cursor.pinned && (cur.cursor.t < h.from || cur.cursor.t > h.to)
+        ? null
+        : cur,
+    );
+  }, [telemetry.data, climateInspectKey]);
 
   const commands = writable(device);
   const audit = usePoll(`audit:${device.id}`, 10_000, async (signal) => (commands ? api.audit(token, device.id, signal) : []));
@@ -824,17 +904,18 @@ function DevicePage(props: {
     },
   };
   const history = telemetry.data;
-  const failed = telemetry.error !== undefined;
+  const failed = telemetry.failed;
   const ident = host ? identity(caps) : [device.vendor, device.model].filter(Boolean).join(" ") || device.plugin.split("@")[0];
 
   const sensorHistory =
     sensor && history ? { ...history, series: history.series.filter((s) => s.endpoint === sensor.number) } : undefined;
+  const partialCutoff = telemetry.dispatchAt ?? telemetry.loadedAt;
 
   const handleClimateCursor = useCallback(
     (next: Cursor | null) => {
-      setClimateCursor(next);
+      setClimateCursorState(next ? { key: climateInspectKey, cursor: next } : null);
       if (!next || !next.pinned || next.empty || !sensorHistory) {
-        setClimateLocked(null);
+        setClimateLockedState(null);
         return;
       }
       const reach = sensorHistory.bucket_ms * 0.75;
@@ -844,10 +925,13 @@ function DevicePage(props: {
         p: nearest(points(sensorHistory, CAP.pressure), next.t, reach),
       };
       const effBucket = next.bucketMs ?? sensorHistory.bucket_ms;
-      const partialThrough = telemetry.at && next.t + effBucket / 2 > telemetry.at + 1000 ? telemetry.at : null;
-      setClimateLocked({ t: next.t, bucketMs: effBucket, partialThrough, set });
+      const partialThrough = partialCutoff && next.t + effBucket / 2 > partialCutoff + 1000 ? partialCutoff : null;
+      setClimateLockedState({
+        key: climateInspectKey,
+        locked: { t: next.t, bucketMs: effBucket, partialThrough, set },
+      });
     },
-    [sensorHistory, telemetry.at],
+    [climateInspectKey, sensorHistory, partialCutoff],
   );
 
   const climateInspectData =
@@ -855,7 +939,8 @@ function DevicePage(props: {
       ? (() => {
           const effBucket = climateCursor.pinned && climateLocked ? climateLocked.bucketMs : (climateCursor.bucketMs ?? sensorHistory.bucket_ms);
           const fmt = effBucket < 60_000 ? timeWithSeconds : time;
-          if (climateCursor.empty) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
+          const outsideWindow = !!climateCursor.pinned && (climateCursor.t < sensorHistory.from || climateCursor.t > sensorHistory.to);
+          if (climateCursor.empty) return { empty: true as const, timeLabel: fmt(climateCursor.t), outsideWindow };
           const reach = sensorHistory.bucket_ms * 0.75;
           const set: ClimatePointSet =
             climateCursor.pinned && climateLocked
@@ -866,14 +951,15 @@ function DevicePage(props: {
                   p: nearest(points(sensorHistory, CAP.pressure), climateCursor.t, reach),
                 };
           const shown = climateCursor.source === "humidity" ? (set.h ?? set.t) : (set.t ?? set.h);
-          if (!shown) return { empty: true as const, timeLabel: fmt(climateCursor.t) };
-          const partialRef = climateCursor.pinned && climateLocked ? climateLocked.partialThrough : telemetry.at;
+          if (!shown) return { empty: true as const, timeLabel: fmt(climateCursor.t), outsideWindow };
+          const partialRef = climateCursor.pinned && climateLocked ? climateLocked.partialThrough : partialCutoff;
           const interval = formatBucketSpan(shown.t, effBucket, partialRef);
           return {
             empty: false as const,
             source: climateCursor.source,
             spanLabel: interval.span,
             partialLabel: interval.partial,
+            outsideWindow,
             samples: shown.n,
             set,
           };
@@ -882,12 +968,20 @@ function DevicePage(props: {
 
   const climateInspect = climateInspectData
     ? climateInspectData.empty
-      ? <span className="inspect figures"><span className="inspect-time">No readings at {climateInspectData.timeLabel}</span></span>
+      ? (
+          <span className="inspect figures">
+            <span className="inspect-time">
+              No readings at {climateInspectData.timeLabel}
+              {climateInspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
+            </span>
+          </span>
+        )
       : (
           <span className="inspect figures">
             <span className="inspect-time">
               Avg {climateInspectData.spanLabel}
               {climateInspectData.partialLabel && <span className="inspect-partial"> · {climateInspectData.partialLabel}</span>}
+              {climateInspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
             </span>
             <span>Temperature <b>{climateInspectData.set.t ? `${fixed(climateInspectData.set.t.v)}\u00a0°C` : "–"}</b></span>
             <span>Humidity <b>{climateInspectData.set.h ? `${fixed(climateInspectData.set.h.v)}%` : "–"}</b></span>
@@ -900,13 +994,19 @@ function DevicePage(props: {
 
   const climateInspectPanel = climateInspectData
     ? climateInspectData.empty
-      ? <span className="figures">No readings at {climateInspectData.timeLabel}.</span>
+      ? (
+          <span className="figures">
+            No readings at {climateInspectData.timeLabel}.
+            {climateInspectData.outsideWindow && " Outside current window."}
+          </span>
+        )
       : (
           <div className="inspect-grid figures">
             <div className="inspect-grid-head">
               <span className="inspect-time">
                 Avg {climateInspectData.spanLabel}
                 {climateInspectData.partialLabel && <span className="inspect-partial"> · {climateInspectData.partialLabel}</span>}
+                {climateInspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
               </span>
               <span className="quiet small">
                 Average of {climateInspectData.samples} {climateInspectData.samples === 1 ? "reading" : "readings"}
@@ -982,7 +1082,10 @@ function DevicePage(props: {
           history={history}
           tileHistory={hostTileHistory}
           historyFailed={failed}
-          historyAt={telemetry.at}
+          historyAt={telemetry.loadedAt}
+          historyDispatchAt={telemetry.dispatchAt}
+          historyResetCount={telemetry.resetCount}
+          membershipKey={membershipKey}
           range={range}
           onRange={pickRange}
           live={live}
@@ -996,7 +1099,7 @@ function DevicePage(props: {
             history={history}
             primary={history?.series.find((s) => s.capability === (sensor ? CAP.temperature : ids[0]))?.points ?? []}
             failed={failed}
-            loadedAt={telemetry.at}
+            loadedAt={telemetry.loadedAt}
             inspect={climateInspect}
             inspectPanel={climateInspectPanel}
             pinned={!!climateCursor?.pinned}
@@ -1023,7 +1126,7 @@ function DevicePage(props: {
             cursor={climateCursor}
             onCursor={handleClimateCursor}
             lockedAt={climateCursor?.pinned ? climateLocked?.set : undefined}
-            fetchedAt={telemetry.at}
+            fetchedAt={partialCutoff}
             lockedPartialThrough={climateCursor?.pinned ? climateLocked?.partialThrough ?? null : undefined}
           />
         )}
