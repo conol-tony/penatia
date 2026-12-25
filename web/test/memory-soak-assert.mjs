@@ -1,5 +1,7 @@
 // Pure evaluator and unit-testable acceptance assertion for CDP-free macOS memory soaks (Penatia #4).
 
+export const ACCEPTANCE_INTERVAL_SEC = 30;
+
 export const FORBIDDEN_FLAGS = [
   "--remote-debugging-port",
   "--remote-debugging-pipe",
@@ -89,8 +91,30 @@ function hasForbiddenFlagInText(text) {
   return null;
 }
 
+/** Validate that a sampled command line belongs to an eligible page tab renderer (not GPU/utility/extension/webui). */
+export function isEligibleTabRendererCommand(cmd) {
+  if (typeof cmd !== "string") return false;
+  if (!cmd.includes("--type=renderer")) return false;
+  if (
+    cmd.includes("--type=gpu-process") ||
+    cmd.includes("--type=utility") ||
+    cmd.includes("--top-chrome-webui") ||
+    cmd.includes("--extension-process") ||
+    cmd.includes("--instant-process") ||
+    cmd.includes("--utility-sub-type=")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 function classifyTelemetryEntry(e) {
-  const hasBounds = Number.isFinite(e.from) && Number.isFinite(e.to) && e.to > e.from && Number.isInteger(e.buckets) && e.buckets >= 1;
+  const hasBounds =
+    Number.isFinite(e.from) &&
+    Number.isFinite(e.to) &&
+    e.to > e.from &&
+    Number.isInteger(e.buckets) &&
+    e.buckets >= 1;
   const bucketMs = hasBounds ? (e.to - e.from) / e.buckets : null;
   const isCpu =
     e.isCpuStream === true ||
@@ -107,31 +131,55 @@ function classifyTelemetryEntry(e) {
 }
 
 /**
- * Verify visibility, navigation, and reload integrity from the forwarder's test-only
- * validity event log (never bundled in shipped app assets).
+ * Verify visibility, navigation, chart-in-viewport confirmation, and reload integrity
+ * from the forwarder's test-only validity event log (never bundled in shipped app assets).
  */
-export function analyzeValidityLog(events, { startTs, endTs, expectedHash }) {
+export function analyzeValidityLog(events, { startTs, endTs, expectedHash, expectedScrollTarget = null }) {
   const failures = [];
   if (!Array.isArray(events) || events.length === 0) {
     failures.push("missing visibility/navigation validity log");
-    return { failures, eventCount: 0 };
+    return { failures, eventCount: 0, chartConfirmed: false };
   }
 
-  // Must prove the page was visible on the expected route when sampling began.
-  const preOrAtStart = events.filter((e) => Number.isFinite(e.ts) && e.ts <= startTs + 1000);
-  const lastInitial = preOrAtStart.length > 0 ? preOrAtStart[preOrAtStart.length - 1] : null;
-  if (!lastInitial) {
-    failures.push("missing initial visibility/route confirmation before sampling start");
+  // Must prove the page emitted an explicit `ready` confirmation (not merely `load`) on the
+  // expected visible route before sampling began.
+  const preReady = events.filter(
+    (e) => Number.isFinite(e.ts) && e.ts <= startTs + 1000 && e.kind === "ready",
+  );
+  const lastReady = preReady.length > 0 ? preReady[preReady.length - 1] : null;
+  let chartConfirmed = false;
+  if (!lastReady) {
+    failures.push("missing explicit ready confirmation on visible route before sampling start");
   } else {
-    if (lastInitial.hidden === true || lastInitial.kind === "hidden") {
-      failures.push("tab was hidden at sampling start");
+    if (lastReady.hidden === true) {
+      failures.push("tab was hidden at ready confirmation");
     }
-    if (expectedHash && lastInitial.hash !== expectedHash) {
-      failures.push(`wrong initial route hash (${lastInitial.hash} !== ${expectedHash})`);
+    if (expectedHash && lastReady.hash !== expectedHash) {
+      failures.push(`wrong initial route hash (${lastReady.hash} !== ${expectedHash})`);
+    }
+    if (expectedScrollTarget) {
+      const okTarget =
+        lastReady.chartId === expectedScrollTarget && lastReady.chartInViewport === true;
+      if (!okTarget) {
+        failures.push(
+          `requested chart target ${expectedScrollTarget} was not confirmed in viewport (chartId=${String(lastReady.chartId)}, inViewport=${String(lastReady.chartInViewport)})`,
+        );
+      } else {
+        chartConfirmed = true;
+      }
+    } else {
+      chartConfirmed = lastReady.chartInViewport === true;
     }
   }
 
-  // During [startTs, endTs] — including the first 15 s — ANY hide, reload, unload, or route change fails!
+  // Also ensure the most recent pre-start event wasn't a hide or navigation away.
+  const preAll = events.filter((e) => Number.isFinite(e.ts) && e.ts <= startTs + 1000);
+  const lastPre = preAll.length > 0 ? preAll[preAll.length - 1] : null;
+  if (lastPre && (lastPre.hidden === true || lastPre.kind === "hidden" || lastPre.kind === "ready_timeout")) {
+    failures.push(`invalid state at sampling start (${lastPre.kind})`);
+  }
+
+  // During (startTs, endTs] — including the first 15 s — ANY hide, reload, unload, or route change fails!
   const inRun = events.filter((e) => Number.isFinite(e.ts) && e.ts > startTs && e.ts <= endTs);
   for (const ev of inRun) {
     if (ev.hidden === true || ev.kind === "hidden") {
@@ -148,7 +196,7 @@ export function analyzeValidityLog(events, { startTs, endTs, expectedHash }) {
     }
   }
 
-  return { failures, eventCount: events.length };
+  return { failures, eventCount: events.length, chartConfirmed };
 }
 
 /**
@@ -177,7 +225,6 @@ export function analyzeForwarderLog(
     };
   }
 
-  // Exclude setup phase (< startTs) and post-end tail (> endTs).
   const inRun = entries.filter((e) => Number.isFinite(e.ts) && e.ts >= startTs && e.ts <= endTs);
 
   // ANY document fetch during [startTs, endTs] — including the first 15 s — is a reload!
@@ -186,7 +233,9 @@ export function analyzeForwarderLog(
     failures.push(`reload detected (${reloads.length} document fetch(es) during measurement window)`);
   }
 
-  const telEntries = inRun.filter((e) => e.status === 200 && typeof e.pathname === "string" && e.pathname.endsWith("/telemetry"));
+  const telEntries = inRun.filter(
+    (e) => e.status === 200 && typeof e.pathname === "string" && e.pathname.endsWith("/telemetry"),
+  );
   const devicePolls = inRun.filter((e) => e.status === 200 && e.pathname === "/api/v1/devices");
 
   const classified = [];
@@ -220,7 +269,6 @@ export function analyzeForwarderLog(
       const allowedBuckets = new Set([expectedRangeBuckets, 2]);
       if (expectedRangeBuckets === 90) allowedBuckets.add(3);
 
-      // Every main request during the run must match the selected device, bucket width, and allowed bucket count!
       const wrongMain = mainEntries.find(
         ({ entry, bucketMs }) =>
           entry.device !== expectedDevice ||
@@ -247,7 +295,6 @@ export function analyzeForwarderLog(
         );
       }
 
-      // Every complete visible minute MUST contain a successful selected MAIN full or tail (CPU and mini excluded!).
       for (let m = 0; m < totalCompleteMinutes; m++) {
         const winStart = startTs + m * 60_000;
         const winEnd = winStart + 60_000;
@@ -269,7 +316,6 @@ export function analyzeForwarderLog(
       }
     }
   } else {
-    // Overview must NOT issue detail main telemetry, and MUST issue real tile mini streams + device polls every minute!
     if (mainEntries.length > 0) {
       failures.push(`wrong route: ${mainEntries.length} detail main telemetry request(s) observed on Overview`);
     }
@@ -319,10 +365,18 @@ export function evaluateSoakRun(run) {
   const warnings = [];
 
   if (run.diagnosticOnly) {
-    failures.push("arbitrary --pid run is diagnostic only (acceptance requires launched clean headed Incognito root)");
+    failures.push("run is diagnostic only (acceptance requires launched clean headed Incognito root at 30s cadence)");
   }
 
-  // Require launched headed Incognito root identity and clean settings proof.
+  // Acceptance sampling cadence is fixed at 30 s; other intervals are diagnostic only.
+  const declaredIntervalSec = run.intervalSec ?? ACCEPTANCE_INTERVAL_SEC;
+  if (declaredIntervalSec !== ACCEPTANCE_INTERVAL_SEC) {
+    failures.push(
+      `acceptance cadence must be ${ACCEPTANCE_INTERVAL_SEC}s (got ${declaredIntervalSec}s; diagnostic only)`,
+    );
+  }
+
+  // Require launched headed Incognito root identity and verified disposable profile cleanliness.
   if (!Number.isInteger(run.chromeRootPid) || run.chromeRootPid <= 0) {
     failures.push("missing valid launched Chrome root PID");
   }
@@ -333,7 +387,23 @@ export function evaluateSoakRun(run) {
     failures.push("missing launched Chrome root command line");
   }
   if (run.chromeSettingsVerified !== true) {
-    failures.push("missing clean Chrome profile/settings verification");
+    failures.push("disposable Chrome profile/remote-debugging cleanliness check failed or missing");
+  }
+
+  // Renderer candidate disambiguation (Astra #1 + Fable note).
+  const candidates = Array.isArray(run.rendererCandidates) ? run.rendererCandidates : null;
+  if (!candidates || candidates.length === 0) {
+    failures.push("missing eligible renderer candidate list");
+  } else if (candidates.length > 1 && run.taskManagerConfirmed !== true) {
+    failures.push(
+      `ambiguous renderer candidates (${candidates.length} eligible renderers without Task Manager confirmation)`,
+    );
+    const sorted = [...candidates].sort((a, b) => (b.rssMiB ?? 0) - (a.rssMiB ?? 0));
+    if (sorted[0].rssMiB > 0 && sorted[1].rssMiB * 2 >= sorted[0].rssMiB) {
+      failures.push(
+        `runner-up renderer RSS (${sorted[1].rssMiB} MiB) is within 2x of top candidate (${sorted[0].rssMiB} MiB)`,
+      );
+    }
   }
 
   const flags = Array.isArray(run.launchFlags) ? run.launchFlags : [];
@@ -352,14 +422,13 @@ export function evaluateSoakRun(run) {
 
   if (run.cdpDetected) failures.push("CDP / remote debugging connection detected");
   if (run.visibilityLost) failures.push("tab lost visibility during run");
-  if (run.sleepCheckPresent !== true) failures.push("missing OS sleep check evidence");
+  if (run.sleepCheckPresent !== true) failures.push("OS sleep check (pmset) unavailable or missing");
   if (run.sleepDetected) failures.push("system sleep detected during run");
   if (run.reloadDetected) failures.push("page reload detected during run");
   if (run.wrongRange) failures.push("wrong range or route detected");
 
   const samples = Array.isArray(run.samples) ? run.samples : [];
   const expectedMin = run.expectedMinutes ?? 60;
-  const intervalSec = run.intervalSec ?? 30;
   const maxGapSec = run.maxGapSec ?? 90;
 
   if (samples.length < 4) {
@@ -367,7 +436,7 @@ export function evaluateSoakRun(run) {
     return { pass: false, failures, warnings, metrics: null };
   }
 
-  // Positive, stable renderer PID and start time, monotone timestamps, and zero debugging throughout.
+  // Positive, stable renderer & root identity, eligible renderer type, monotone timestamps, and zero debugging throughout.
   const initialPid = samples[0].rendererPid;
   const initialStart = samples[0].rendererStartTime;
   if (!Number.isInteger(initialPid) || initialPid <= 0) {
@@ -401,12 +470,24 @@ export function evaluateSoakRun(run) {
       failures.push(`renderer process start time changed or missing (${initialStart} -> ${s.rendererStartTime})`);
       break;
     }
-    if (s.chromeRootPid !== undefined && s.chromeRootPid !== run.chromeRootPid) {
-      failures.push(`Chrome root PID changed (${run.chromeRootPid} -> ${s.chromeRootPid})`);
+    if (!isEligibleTabRendererCommand(s.rendererCommand)) {
+      failures.push(`sampled process is not an eligible tab renderer at index ${i}`);
       break;
     }
-    if (s.chromeRootStartTime !== undefined && s.chromeRootStartTime !== run.chromeRootStartTime) {
-      failures.push("Chrome root process start time changed");
+    if (s.chromeRootPid !== run.chromeRootPid || s.chromeRootStartTime !== run.chromeRootStartTime) {
+      failures.push(`Chrome root process missing or changed at index ${i}`);
+      break;
+    }
+    if (typeof s.chromeRootCommand !== "string" || s.chromeRootCommand.trim().length === 0) {
+      failures.push(`missing Chrome root command observation at index ${i}`);
+      break;
+    }
+    if (s.devToolsPortFilePresent === true) {
+      failures.push(`DevToolsActivePort file appeared in disposable profile at index ${i}`);
+      break;
+    }
+    if (s.debuggingListenerDetected === true) {
+      failures.push(`remote debugging listener detected at index ${i}`);
       break;
     }
     const badSampleCmd =
@@ -417,7 +498,7 @@ export function evaluateSoakRun(run) {
     }
   }
 
-  // Full elapsed duration check (require >= full expectedMin * 60 seconds).
+  // Full elapsed duration check (>= expectedMin * 60 seconds).
   const t0 = samples[0].elapsedSec;
   const tEnd = samples[samples.length - 1].elapsedSec;
   const durationSec = tEnd - t0;
@@ -427,15 +508,28 @@ export function evaluateSoakRun(run) {
     failures.push(`short run (${durationMin.toFixed(2)} min < ${expectedMin.toFixed(2)} min)`);
   }
 
-  // Valid measurement continuity: >= 90% of SCHEDULED 30s slots valid AND <= 90s between VALID measurements incl. edges!
-  const scheduledSlots = Math.floor(expectedSec / intervalSec) + 1;
+  // Distinct 30-second scheduled slot coverage (>= 90% of distinct 30 s slots valid)
+  // AND <= 90 s between valid measurements including leading and trailing edge gaps!
+  const scheduledSlots = Math.floor(expectedSec / ACCEPTANCE_INTERVAL_SEC) + 1;
   const validSamples = samples.filter(
     (s) => Number.isFinite(s.elapsedSec) && Number.isFinite(s.physFootprintMiB),
   );
-  const validSlotRatio = validSamples.length / scheduledSlots;
-  if (validSlotRatio < 0.9) {
+  const distinctSlots = new Set();
+  for (const s of validSamples) {
+    const rel = s.elapsedSec - t0;
+    const slotIdx = Math.round(rel / ACCEPTANCE_INTERVAL_SEC);
+    if (
+      slotIdx >= 0 &&
+      slotIdx < scheduledSlots &&
+      Math.abs(rel - slotIdx * ACCEPTANCE_INTERVAL_SEC) <= ACCEPTANCE_INTERVAL_SEC / 2
+    ) {
+      distinctSlots.add(slotIdx);
+    }
+  }
+  const distinctSlotRatio = distinctSlots.size / scheduledSlots;
+  if (distinctSlotRatio < 0.9) {
     failures.push(
-      `valid scheduled slot ratio ${(validSlotRatio * 100).toFixed(1)}% (${validSamples.length}/${scheduledSlots}) < 90%`,
+      `distinct 30s slot coverage ${(distinctSlotRatio * 100).toFixed(1)}% (${distinctSlots.size}/${scheduledSlots}) < 90%`,
     );
   }
 
@@ -443,7 +537,7 @@ export function evaluateSoakRun(run) {
   if (validSamples.length === 0) {
     failures.push("no valid physical footprint measurements");
   } else {
-    maxValidGapSec = validSamples[0].elapsedSec - t0; // leading edge gap
+    maxValidGapSec = validSamples[0].elapsedSec - t0;
     for (let i = 1; i < validSamples.length; i++) {
       const gap = validSamples[i].elapsedSec - validSamples[i - 1].elapsedSec;
       if (gap > maxValidGapSec) maxValidGapSec = gap;
@@ -468,9 +562,16 @@ export function evaluateSoakRun(run) {
   });
   for (const f of forwarder.failures) failures.push(f);
 
-  // Mandatory visibility/navigation/reload log verification.
-  const expectedHash = run.expectedHash ?? (run.isOverview ? "#/" : run.expectedDevice !== undefined ? `#/devices/${run.expectedDevice}` : undefined);
-  const validity = analyzeValidityLog(run.visibilityEvents, { startTs, endTs, expectedHash });
+  // Mandatory visibility/navigation/chart-in-viewport/reload log verification.
+  const expectedHash =
+    run.expectedHash ??
+    (run.isOverview ? "#/" : run.expectedDevice !== undefined ? `#/devices/${run.expectedDevice}` : undefined);
+  const validity = analyzeValidityLog(run.visibilityEvents, {
+    startTs,
+    endTs,
+    expectedHash,
+    expectedScrollTarget: run.expectedScrollTarget ?? null,
+  });
   for (const f of validity.failures) failures.push(f);
 
   // Signed OLS slope over the LAST TWO-THIRDS of the run.
@@ -497,8 +598,7 @@ export function evaluateSoakRun(run) {
     failures.push(`overnight median footprint delta ${medianDeltaMiB.toFixed(1)} MiB > 250 MiB`);
   }
 
-  // Rising GC troughs detector (10-minute rolling window minima after 5-min warm-up):
-  // catches slow rising sawtooths (e.g. +0.7 MiB/min) that pass 1-hour OLS under 0.5 MiB/min.
+  // Rising GC troughs detector (10-minute rolling window minima after 5-min warm-up).
   const troughWindows = [];
   const winSec = 600;
   for (let wStart = t0 + 300; wStart + winSec <= tEnd + 1; wStart += winSec) {
@@ -510,9 +610,7 @@ export function evaluateSoakRun(run) {
   }
   const troughSlopeMiBPerMin = troughWindows.length >= 3 ? olsSlope(troughWindows) : null;
   const troughDeltaMiB =
-    troughWindows.length >= 3
-      ? troughWindows[troughWindows.length - 1][1] - troughWindows[0][1]
-      : null;
+    troughWindows.length >= 3 ? troughWindows[troughWindows.length - 1][1] - troughWindows[0][1] : null;
   const risingTroughsFlag =
     troughSlopeMiBPerMin !== null &&
     Number.isFinite(troughSlopeMiBPerMin) &&
@@ -555,7 +653,8 @@ export function evaluateSoakRun(run) {
       sampleCount: samples.length,
       scheduledSlots,
       validCount: validSamples.length,
-      validSlotRatio: Number(validSlotRatio.toFixed(4)),
+      distinctValidSlots: distinctSlots.size,
+      distinctSlotRatio: Number(distinctSlotRatio.toFixed(4)),
       durationMin: Number(durationMin.toFixed(2)),
       maxValidGapSec: Number.isFinite(maxValidGapSec) ? Number(maxValidGapSec.toFixed(1)) : null,
       fpSlopeLastTwoThirdsMiBPerMin: Number.isFinite(fpSlope) ? Number(fpSlope.toFixed(4)) : null,

@@ -12,7 +12,7 @@ response bodies in `PartitionAlloc` (`App-Specific Tag 14`) and creates a false
 Playwright, no DevTools, no tracing, and no forced GC**.
 
 The byte budget (`<= 150,000 B/min` / `<= 4,500,000 B` per 30 visible minutes)
-is now measured directly on the mounted built UI in `web/test/dashboard.cjs`
+is measured directly on the mounted built UI in `web/test/dashboard.cjs`
 (`PENATIA_FIXTURE_SUITE=bytes`) and confirmed from decoded forwarder logs during
 live soaks. Note on the 15-minute range: `planTelemetryFetch` permits a
 3-bucket tail on a 2-bucket boundary jitter jump (re-reading the old open bucket
@@ -28,35 +28,51 @@ node web/test/memory-soak.mjs \
   --out /tmp/penatia-soak-dev5-24h \
   --minutes 60 \
   --device 5 \
-  --buckets 240
+  --buckets 240 \
+  --scroll-target chart-cpu
 
-# 8-hour overnight check (keep display awake with `caffeinate -d`):
-caffeinate -d node web/test/memory-soak.mjs \
+# 8-hour overnight check (keep display awake with `caffeinate -d -i`):
+caffeinate -d -i node web/test/memory-soak.mjs \
   --upstream http://127.0.0.1:18080 \
   --out /tmp/penatia-soak-dev5-24h-8h \
   --minutes 480 \
   --device 5 \
   --buckets 240 \
+  --scroll-target chart-cpu \
   --overnight
 ```
 
 Acceptance requires launching a clean headed Incognito root via `memory-soak.mjs`
-(passing `--pid` directly is diagnostic-only and fails acceptance).
+at the fixed 30-second sampling cadence (`--pid` or any non-30s `--interval` is
+diagnostic-only and fails acceptance).
 
 Steps when the clean headed Incognito window opens:
-1. Do **not** open DevTools. Log in normally with the owner token (or supply
-   `--auto-token-env PENATIA_OWNER_TOKEN` for unattended headed runs using a
-   one-time loopback-only bootstrap that never logs the token).
+1. Do **not** open DevTools. Log in normally with the owner token. For unattended
+   headed runs, `--auto-token-env PENATIA_OWNER_TOKEN` confines the real owner
+   bearer strictly inside the forwarder process (issuing only a one-time opaque
+   session token to the browser, substituting the real bearer only on allowlisted
+   upstream GET/HEAD API paths, stripping owner secrets from all child process
+   environments, and explicitly disclosing `loginMode: "auto-forwarder-bootstrap"`
+   in `summary.json`).
 2. Navigate to the target device/range and scroll `#chart-cpu` into view on host pages.
+   The forwarder's test-only readiness beacon confirms the visible route and
+   positive in-viewport bounding rect for `--scroll-target` before sampling begins
+   (failing on setup timeout).
 3. In interactive mode, open **Chrome Task Manager** (`Window → Task Manager`),
-   locate the tab's renderer PID, and enter it at the prompt.
+   locate the tab's renderer PID, and enter it at the prompt. In unattended mode,
+   `--disable-features=SpareRendererForSitePerProcess` avoids spare blank renderers;
+   all eligible renderer candidates and their RSS are recorded in `summary.json`,
+   and multiple unconfirmed eligible candidates (or a runner-up within 2× RSS) fail
+   acceptance.
 4. The sampler locks onto both the launched Chrome root `(PID, start time)` and
-   its child renderer `(PID, start time)`, schedules `vmmap -summary` + GPU/Network
-   RSS samples against absolute 30 s deadlines, injects a test-only visibility /
-   navigation / reload beacon strictly inside the forwarder's HTML response (never
-   in `web/src` or `web/dist`), checks macOS sleep via `pmset -g log` + monotonic
-   clock drift, records sanitized query classification with uncompressed decoded
-   byte lengths (`forwarder.jsonl`, `validity.jsonl`, no tokens or response bodies),
+   its eligible tab renderer `(PID, start time)` (never substituting initial root
+   identity if a later read fails), schedules `vmmap -summary` + GPU/Network RSS
+   samples against absolute 30 s deadlines (skipping missed slots rather than
+   bursting catch-ups), checks the disposable profile for `DevToolsActivePort` /
+   listening debug sockets on every sample, verifies macOS sleep via streaming
+   `pmset -g log` (propagating `pmsetChecked` truthfully) plus monotonic clock
+   drift, records sanitized query classification with uncompressed decoded byte
+   lengths (`forwarder.jsonl`, `validity.jsonl`, zero tokens or response bodies),
    and exits nonzero on any contamination or threshold failure:
    - Signed OLS slope of `Physical footprint` (MiB) over the **last two-thirds**
      of the run must be finite and `<= 0.5 MiB/min`.
@@ -65,21 +81,19 @@ Steps when the clean headed Incognito window opens:
    - Overnight runs (`--overnight` or duration `>= 180 min`) fail if
      `last_5min_median - first_5min_median > 250 MiB`; `--overnight` acceptance
      requires the full `480` minutes.
-   - Full elapsed duration (`>= expectedMinutes`), monotone timestamps, positive
-     stable root and renderer PID/start time, `>= 90%` of scheduled 30 s slots
-     valid, and `<= 90 s` between valid measurements including leading/trailing
-     edge gaps are all required.
+   - Full elapsed duration (`>= expectedMinutes`), strictly monotone timestamps,
+     positive stable root and eligible tab renderer PID/start time, `>= 90%` of
+     **distinct** scheduled 30 s slots valid, and `<= 90 s` between valid
+     measurements including leading/trailing edge gaps are all required.
    - Any wrong route or bucket width, missing in-run full resyncs, complete
      visible minute without the selected main stream (or Overview's real tile +
      registry streams on `--overview`), any hide/navigation/reload (including
-     during the first 15 s), OS sleep, missing log/identity evidence, or
-     debugging/tracing flag anywhere in root or renderer processes fails the run.
+     during the first 15 s), OS sleep, unavailable `pmset` proof, missing
+     log/identity evidence, or debugging/tracing flag/socket/file anywhere fails.
    - `Tag 14` (`PartitionAlloc`) byte slope and first/last 5-minute median region
      counts are reported and flagged on sustained increases.
 
-Run the assertion unit tests (including flat, measured healthy 45–123 MiB
-sawtooth across all phases, rising-sawtooth trough control, leaks, gaps, and
-all negative contamination cases):
+Run the assertion & harness unit tests:
 
 ```sh
 node web/test/memory-soak.test.mjs

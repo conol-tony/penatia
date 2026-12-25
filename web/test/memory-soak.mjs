@@ -2,38 +2,39 @@
 // CDP-free macOS external memory soak sampler & GET-only loopback forwarder (Penatia #4).
 //
 // Zero Playwright, zero DevTools, zero CDP flags/connections, zero shipped bundle instrumentation.
-// Test-only visibility/navigation/reload beacon lives strictly inside this forwarder's HTML response
-// (never in web/src or web/dist). Arbitrary --pid runs are marked diagnostic-only.
-//
-// Usage:
-//   node web/test/memory-soak.mjs \
-//     --upstream http://127.0.0.1:18080 \
-//     --out /tmp/penatia-soak-24h \
-//     --minutes 60 \
-//     --device 5 \
-//     --buckets 240 \
-//     [--range 24h] \
-//     [--overview] \
-//     [--overnight] \
-//     [--auto-token-env PENATIA_OWNER_TOKEN] \
-//     [--scroll-target chart-cpu] \
-//     [--pid <renderer_pid>]   # diagnostic only; fails acceptance
+// Test-only visibility/navigation/chart-in-viewport/reload beacon lives strictly inside this
+// forwarder's HTML response (never in web/src or web/dist).
+// In --auto-token-env mode, the real owner bearer NEVER leaves the forwarder process:
+//   - browser receives only a run-scoped opaque session token via one-time /__soak_bootstrap
+//   - forwarder swaps it for the real owner bearer ONLY on allowlisted upstream GET/HEAD API paths
+//   - child processes (Chrome, vmmap, ps, pmset) run with a sanitized env stripped of owner secrets
+//   - summary.json explicitly discloses auto-bootstrap vs manual login
 
 import { execFileSync, spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline/promises";
+import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
-import { FORBIDDEN_FLAGS, evaluateSoakRun, parseVmmapSummary } from "./memory-soak-assert.mjs";
+import {
+  ACCEPTANCE_INTERVAL_SEC,
+  FORBIDDEN_FLAGS,
+  evaluateSoakRun,
+  isEligibleTabRendererCommand,
+  parseVmmapSummary,
+} from "./memory-soak-assert.mjs";
 
-function parseArgs(argv) {
+const ALLOWLISTED_UPSTREAM_GET_PATH = /^\/api\/v1\/(devices(\/\d+(\/telemetry)?)?|provisioning|audit)$/;
+
+export function parseArgs(argv) {
   const args = {
     upstream: "http://127.0.0.1:18080",
     out: path.join(os.tmpdir(), `penatia-soak-${Date.now()}`),
     minutes: 60,
-    intervalSec: 30,
+    intervalSec: ACCEPTANCE_INTERVAL_SEC,
     device: 5,
     buckets: 240,
     rangeKey: null,
@@ -68,6 +69,59 @@ function parseArgs(argv) {
   return args;
 }
 
+/** Strip owner credential variables and any variable holding the secret value from child process env. */
+export function buildSanitizedChildEnv(parentEnv, { secretEnvName = null, secretValue = null } = {}) {
+  const clean = {};
+  for (const [k, v] of Object.entries(parentEnv)) {
+    if (k === "PENATIA_OWNER_TOKEN" || (secretEnvName && k === secretEnvName)) continue;
+    if (secretValue && typeof v === "string" && v.includes(secretValue)) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+/** Filter Chrome child processes strictly to eligible page tab renderers (no GPU/utility/extension/webui). */
+export function selectEligibleRenderers(children, rootPid) {
+  return children.filter((p) => p.ppid === rootPid && isEligibleTabRendererCommand(p.command));
+}
+
+/** Verify disposable profile has no DevToolsActivePort file or auto-open DevTools preferences, and root has no listening debug socket. */
+export function verifyDisposableProfileClean(userDataDir, rootPid, childEnv = process.env) {
+  const devToolsPortPath = userDataDir ? path.join(userDataDir, "DevToolsActivePort") : null;
+  const devToolsPortFilePresent = Boolean(devToolsPortPath && fs.existsSync(devToolsPortPath));
+  let prefsClean = true;
+  if (userDataDir) {
+    const prefsPath = path.join(userDataDir, "Default", "Preferences");
+    if (fs.existsSync(prefsPath)) {
+      try {
+        const raw = fs.readFileSync(prefsPath, "utf8");
+        if (/"auto_open_devtools_for_tabs"\s*:\s*true/i.test(raw)) prefsClean = false;
+      } catch {
+        prefsClean = false;
+      }
+    }
+  }
+  let debuggingListenerDetected = false;
+  if (Number.isInteger(rootPid) && rootPid > 0) {
+    try {
+      const out = execFileSync("lsof", ["-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
+        encoding: "utf8",
+        env: childEnv,
+        stdio: ["ignore", "pipe", "ignore"],
+      }).trim();
+      if (out.split("\n").length > 1) debuggingListenerDetected = true;
+    } catch {
+      // lsof exits 1 when there are zero matching listening TCP sockets (expected clean state).
+    }
+  }
+  return {
+    clean: !devToolsPortFilePresent && prefsClean && !debuggingListenerDetected,
+    devToolsPortFilePresent,
+    prefsClean,
+    debuggingListenerDetected,
+  };
+}
+
 function decompressBuffer(buf, encoding) {
   const enc = (encoding || "identity").toLowerCase().trim();
   if (enc === "gzip") return zlib.gunzipSync(buf);
@@ -76,15 +130,16 @@ function decompressBuffer(buf, encoding) {
   return buf;
 }
 
-function makeForwarderInjectedScript({ autoBootstrap, scrollTarget }) {
-  // Test-only visibility/navigation/reload logger injected strictly by the soak forwarder
-  // (NEVER in web/src or web/dist). Strictly GET-only beacons, zero tokens or bodies logged.
+function makeForwarderInjectedScript({ autoBootstrap, expectedHash, scrollTarget }) {
+  // Test-only visibility/navigation/chart-in-viewport/reload logger injected strictly by the soak
+  // forwarder (NEVER in web/src or web/dist). Strictly GET-only beacons, zero owner secrets.
   return `<script>(function(){
-    var send = function(kind){
+    var send = function(kind, extra){
       try {
         var q = "/__soak_event?kind=" + encodeURIComponent(kind)
           + "&hidden=" + (document.hidden ? "1" : "0")
-          + "&hash=" + encodeURIComponent(location.hash || "#/");
+          + "&hash=" + encodeURIComponent(location.hash || "#/")
+          + (extra || "");
         fetch(q, { cache: "no-store", keepalive: true }).catch(function(){});
       } catch(e){}
     };
@@ -109,27 +164,66 @@ function makeForwarderInjectedScript({ autoBootstrap, scrollTarget }) {
     window.addEventListener("beforeunload", function(){ send("beforeunload"); });
     window.addEventListener("load", function(){
       send("load");
-      ${
-        scrollTarget
-          ? `var tries = 0; var iv = setInterval(function(){
-              tries++;
-              var el = document.getElementById(${JSON.stringify(scrollTarget)});
-              if (el) { el.scrollIntoView({ behavior: "instant", block: "start" }); clearInterval(iv); send("ready"); }
-              else if (tries > 120) { clearInterval(iv); send("ready"); }
-            }, 250);`
-          : `setTimeout(function(){ send("ready"); }, 500);`
-      }
+      var targetId = ${JSON.stringify(scrollTarget || null)};
+      var expectedHash = ${JSON.stringify(expectedHash || "#/")};
+      var tries = 0;
+      var iv = setInterval(function(){
+        tries++;
+        var hashOk = (location.hash || "#/") === expectedHash;
+        if (hashOk && !document.hidden) {
+          if (targetId) {
+            var el = document.getElementById(targetId);
+            var hasChart = el && Boolean(el.querySelector("svg .line, svg path, svg"));
+            if (el && hasChart) {
+              el.scrollIntoView({ behavior: "instant", block: "start" });
+              var r = el.getBoundingClientRect();
+              var inView = r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < window.innerHeight;
+              if (inView) {
+                clearInterval(iv);
+                send("ready", "&chartId=" + encodeURIComponent(targetId) + "&chartInViewport=1");
+                return;
+              }
+            }
+          } else {
+            var content = document.querySelector(".tile, .device-tile, .panel, .chart-panel, .device-head, svg, main a");
+            if (content) {
+              clearInterval(iv);
+              send("ready", "&chartInViewport=1");
+              return;
+            }
+          }
+        }
+        if (tries >= 200) {
+          clearInterval(iv);
+          send("ready_timeout", "&chartId=" + encodeURIComponent(targetId || "") + "&chartInViewport=0");
+        }
+      }, 250);
     });
   })();</script>`;
 }
 
-function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts = {}) {
+export function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts = {}) {
   const upstream = new URL(upstreamBase);
   const entries = [];
   const validityEvents = [];
   let bootstrapUsed = false;
+
+  // Confine real owner token strictly to the forwarder process; browser only gets an opaque token.
+  const realOwnerToken = opts.realOwnerToken || null;
+  const browserOpaqueToken = realOwnerToken ? `soak-${crypto.randomBytes(24).toString("hex")}` : null;
+  const bootstrapPayload =
+    opts.bootstrapConfig && browserOpaqueToken
+      ? {
+          token: browserOpaqueToken,
+          hash: opts.bootstrapConfig.hash,
+          rangeStorageKey: opts.bootstrapConfig.rangeStorageKey,
+          rangeKey: opts.bootstrapConfig.rangeKey,
+        }
+      : null;
+
   const injectedTag = makeForwarderInjectedScript({
-    autoBootstrap: Boolean(opts.bootstrapPayload),
+    autoBootstrap: Boolean(bootstrapPayload),
+    expectedHash: opts.expectedHash || "#/",
     scrollTarget: opts.scrollTarget || null,
   });
 
@@ -141,35 +235,50 @@ function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts = {}) {
     }
     const url = new URL(req.url || "/", `http://${upstream.host}`);
 
-    // One-time test-only bootstrap (in-memory only, never logged).
     if (url.pathname === "/__soak_bootstrap") {
-      if (!opts.bootstrapPayload || bootstrapUsed) {
+      if (!bootstrapPayload || bootstrapUsed) {
         res.writeHead(404, { "Content-Type": "application/json", "Cache-Control": "no-store" });
         res.end("{}");
         return;
       }
       bootstrapUsed = true;
       res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify(opts.bootstrapPayload));
+      res.end(JSON.stringify(bootstrapPayload));
       return;
     }
 
-    // Test-only visibility/navigation/reload beacon (sanitized: kind, hidden, hash, ts only).
     if (url.pathname === "/__soak_event") {
       const ev = {
         ts: Date.now(),
         kind: url.searchParams.get("kind") || "unknown",
         hidden: url.searchParams.get("hidden") === "1",
         hash: url.searchParams.get("hash") || "#/",
+        chartId: url.searchParams.get("chartId") || null,
+        chartInViewport: url.searchParams.has("chartInViewport")
+          ? url.searchParams.get("chartInViewport") === "1"
+          : null,
       };
       validityEvents.push(ev);
-      fs.appendFileSync(validityPath, JSON.stringify(ev) + "\n");
+      if (validityPath) fs.appendFileSync(validityPath, JSON.stringify(ev) + "\n");
       res.writeHead(204, { "Cache-Control": "no-store" });
       res.end();
       return;
     }
 
     const proxyHeaders = { ...req.headers, host: upstream.host, "accept-encoding": "identity" };
+    // Substitute real owner bearer ONLY on allowlisted upstream GET/HEAD API paths when the browser
+    // presents the run-scoped opaque token. Never forward the real token anywhere else.
+    if (browserOpaqueToken && realOwnerToken) {
+      const auth = String(req.headers.authorization || "");
+      if (auth === `Bearer ${browserOpaqueToken}`) {
+        if (ALLOWLISTED_UPSTREAM_GET_PATH.test(url.pathname)) {
+          proxyHeaders.authorization = `Bearer ${realOwnerToken}`;
+        } else {
+          delete proxyHeaders.authorization;
+        }
+      }
+    }
+
     const proxyReq = http.request(
       {
         hostname: upstream.hostname,
@@ -260,7 +369,7 @@ function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts = {}) {
             format: url.searchParams.get("format"),
           };
           entries.push(entry);
-          fs.appendFileSync(logPath, JSON.stringify(entry) + "\n");
+          if (logPath) fs.appendFileSync(logPath, JSON.stringify(entry) + "\n");
         });
       },
     );
@@ -274,15 +383,16 @@ function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts = {}) {
   return new Promise((resolve) => {
     server.listen(0, "127.0.0.1", () => {
       const addr = server.address();
-      resolve({ server, port: addr.port, entries, validityEvents });
+      resolve({ server, port: addr.port, entries, validityEvents, browserOpaqueToken });
     });
   });
 }
 
-function readProcessInfo(pid) {
+function readProcessInfo(pid, childEnv = process.env) {
   try {
     const out = execFileSync("ps", ["-o", "pid=,ppid=,rss=,lstart=,command=", "-p", String(pid)], {
       encoding: "utf8",
+      env: childEnv,
     }).trim();
     if (!out) return null;
     const m = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+([A-Z][a-z]{2}\s+[A-Z][a-z]{2}\s+\d+\s+[\d:]+\s+\d{4})\s+(.*)$/.exec(out);
@@ -299,10 +409,11 @@ function readProcessInfo(pid) {
   }
 }
 
-function listChildProcesses(rootPid) {
+function listChildProcesses(rootPid, childEnv = process.env) {
   const out = execFileSync("ps", ["-axo", "pid=,ppid=,rss=,lstart=,command="], {
     encoding: "utf8",
     maxBuffer: 8 * 1024 * 1024,
+    env: childEnv,
   });
   const list = [];
   for (const line of out.trim().split("\n")) {
@@ -321,17 +432,17 @@ function listChildProcesses(rootPid) {
   return list;
 }
 
-function readAuxProcesses(chromeRootPid) {
+function readAuxProcesses(chromeRootPid, childEnv = process.env) {
   let gpuMiB = 0;
   let networkMiB = 0;
-  for (const proc of listChildProcesses(chromeRootPid)) {
+  for (const proc of listChildProcesses(chromeRootPid, childEnv)) {
     if (proc.command.includes("--type=gpu-process")) gpuMiB += proc.rssMiB;
     if (proc.command.includes("--utility-sub-type=network.mojom.NetworkService")) networkMiB += proc.rssMiB;
   }
   return { gpuMiB: Number(gpuMiB.toFixed(2)), networkMiB: Number(networkMiB.toFixed(2)) };
 }
 
-async function checkMacOsSleepBetween(startTs, endTs) {
+async function checkMacOsSleepBetween(startTs, endTs, childEnv = process.env) {
   return await new Promise((resolve) => {
     const events = [];
     let settled = false;
@@ -341,7 +452,10 @@ async function checkMacOsSleepBetween(startTs, endTs) {
       resolve({ checked, sleepEvents: events });
     };
     try {
-      const child = spawn("/usr/bin/pmset", ["-g", "log"], { stdio: ["ignore", "pipe", "ignore"] });
+      const child = spawn("/usr/bin/pmset", ["-g", "log"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        env: childEnv,
+      });
       let buf = "";
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk) => {
@@ -367,10 +481,11 @@ async function checkMacOsSleepBetween(startTs, endTs) {
   });
 }
 
-function captureVmmap(pid, dumpFile = null) {
+function captureVmmap(pid, dumpFile = null, childEnv = process.env) {
   const raw = execFileSync("vmmap", ["-summary", String(pid)], {
     encoding: "utf8",
     maxBuffer: 4 * 1024 * 1024,
+    env: childEnv,
   });
   if (dumpFile) fs.writeFileSync(dumpFile, raw);
   return parseVmmapSummary(raw);
@@ -378,6 +493,62 @@ function captureVmmap(pid, dumpFile = null) {
 
 function hasForbiddenFlag(cmd) {
   return FORBIDDEN_FLAGS.some((f) => typeof cmd === "string" && cmd.includes(f));
+}
+
+/** Pure sampler-to-evaluator input builder (exported for direct unit testing of truthful propagation). */
+export function buildEvaluationInput({
+  diagnosticOnly,
+  chromeRootProc,
+  profileCheck,
+  launchFlags,
+  cdpDetected,
+  pmsetSleep,
+  monoWallDriftSleep,
+  rendererCandidates,
+  taskManagerConfirmed,
+  samples,
+  args,
+  startTs,
+  endTs,
+  forwarderEntries,
+  validityEvents,
+  expectedHash,
+}) {
+  const sanitizedFlags = (launchFlags || []).map((f) =>
+    f.startsWith("--user-data-dir=") ? "--user-data-dir=<disposable>" : f,
+  );
+  const effectiveDiagnostic = Boolean(diagnosticOnly) || args.intervalSec !== ACCEPTANCE_INTERVAL_SEC;
+  return {
+    diagnosticOnly: effectiveDiagnostic,
+    chromeRootPid: chromeRootProc?.pid ?? null,
+    chromeRootStartTime: chromeRootProc?.startTime ?? null,
+    chromeRootCommand: chromeRootProc?.command ?? null,
+    chromeSettingsVerified: Boolean(profileCheck?.clean),
+    rendererCandidates: (rendererCandidates || []).map((c) => ({
+      pid: c.pid,
+      rssMiB: c.rssMiB,
+      startTime: c.startTime,
+    })),
+    taskManagerConfirmed: Boolean(taskManagerConfirmed),
+    launchFlags: sanitizedFlags,
+    cdpDetected: Boolean(cdpDetected),
+    // Propagate pmsetSleep.checked truthfully (never hardcode true); monotonic drift is a second check.
+    sleepCheckPresent: Boolean(pmsetSleep?.checked),
+    sleepDetected: Boolean(monoWallDriftSleep) || Boolean(pmsetSleep?.sleepEvents?.length),
+    samples,
+    expectedMinutes: args.minutes,
+    intervalSec: args.intervalSec,
+    overnight: Boolean(args.overnight),
+    startTs,
+    endTs,
+    forwarderEntries,
+    visibilityEvents: validityEvents,
+    expectedHash,
+    expectedScrollTarget: args.scrollTarget || null,
+    expectedDevice: args.overview ? undefined : args.device,
+    expectedRangeBuckets: args.overview ? undefined : args.buckets,
+    isOverview: Boolean(args.overview),
+  };
 }
 
 async function main() {
@@ -391,17 +562,21 @@ async function main() {
   fs.writeFileSync(sampleLog, "");
 
   const expectedHash = args.overview ? "#/" : `#/devices/${args.device}`;
-  let bootstrapPayload = null;
+  let realOwnerToken = null;
+  let bootstrapConfig = null;
   if (args.autoTokenEnv) {
-    const token = process.env[args.autoTokenEnv];
-    if (!token) throw new Error(`Environment variable ${args.autoTokenEnv} is not set`);
-    bootstrapPayload = {
-      token,
+    realOwnerToken = process.env[args.autoTokenEnv] || null;
+    if (!realOwnerToken) throw new Error(`Environment variable ${args.autoTokenEnv} is not set`);
+    bootstrapConfig = {
       hash: expectedHash,
       rangeStorageKey: args.overview ? null : `penatia.range.${args.device}`,
       rangeKey: args.overview ? null : args.rangeKey,
     };
   }
+  const childEnv = buildSanitizedChildEnv(process.env, {
+    secretEnvName: args.autoTokenEnv,
+    secretValue: realOwnerToken,
+  });
 
   let forwarder = null;
   let chromeChild = null;
@@ -409,7 +584,9 @@ async function main() {
 
   try {
     forwarder = await startGetOnlyForwarder(args.upstream, forwarderLog, validityLog, {
-      bootstrapPayload,
+      realOwnerToken,
+      bootstrapConfig,
+      expectedHash,
       scrollTarget: args.scrollTarget,
     });
     const url = `http://127.0.0.1:${forwarder.port}/${expectedHash}`;
@@ -418,14 +595,16 @@ async function main() {
     let launchFlags = [];
     let chromeVersion = "unknown";
     let chromeRootProc = null;
-    let chromeSettingsVerified = false;
-    const diagnosticOnly = Boolean(args.pid);
+    let profileCheck = { clean: false, devToolsPortFilePresent: false, prefsClean: false, debuggingListenerDetected: false };
+    let rendererCandidates = [];
+    let taskManagerConfirmed = false;
+    const diagnosticOnly = Boolean(args.pid) || args.intervalSec !== ACCEPTANCE_INTERVAL_SEC;
 
     try {
-      chromeVersion = execFileSync(args.chrome, ["--version"], { encoding: "utf8" }).trim();
+      chromeVersion = execFileSync(args.chrome, ["--version"], { encoding: "utf8", env: childEnv }).trim();
     } catch {}
 
-    if (diagnosticOnly) {
+    if (args.pid) {
       console.warn("WARNING: --pid mode is diagnostic only and will fail acceptance.");
     } else {
       userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-clean-profile-"));
@@ -433,47 +612,67 @@ async function main() {
         "--incognito",
         `--user-data-dir=${userDataDir}`,
         "--disable-extensions",
+        "--disable-features=SpareRendererForSitePerProcess",
         "--no-first-run",
         "--no-default-browser-check",
         "--window-size=1440,900",
         url,
       ];
-      chromeChild = spawn(args.chrome, launchFlags, { stdio: "ignore" });
+      chromeChild = spawn(args.chrome, launchFlags, { stdio: "ignore", env: childEnv });
       await new Promise((r) => setTimeout(r, 1500));
-      chromeRootProc = readProcessInfo(chromeChild.pid);
+      chromeRootProc = readProcessInfo(chromeChild.pid, childEnv);
       if (!chromeRootProc) throw new Error(`Launched Chrome root PID=${chromeChild.pid} exited early`);
       if (hasForbiddenFlag(chromeRootProc.command)) {
         throw new Error("Refusing instrumented Chrome root process");
       }
-      chromeSettingsVerified = true;
+      profileCheck = verifyDisposableProfileClean(userDataDir, chromeRootProc.pid, childEnv);
+      if (!profileCheck.clean) {
+        throw new Error(`Disposable Chrome profile failed cleanliness verification: ${JSON.stringify(profileCheck)}`);
+      }
       console.log(`Launched clean headed Incognito Chrome (root PID=${chromeRootProc.pid}, ${chromeVersion})`);
 
-      if (bootstrapPayload) {
-        // Wait until the tab signals ready AND has issued at least one telemetry/devices request.
+      if (bootstrapConfig) {
+        // Require explicit `ready` (including in-viewport chart confirmation when requested) + expected initial traffic.
         const deadline = Date.now() + 60_000;
+        let setupReady = false;
         while (Date.now() < deadline) {
-          const ready = forwarder.validityEvents.some((e) => e.kind === "ready" || e.kind === "load");
+          const timedOut = forwarder.validityEvents.some((e) => e.kind === "ready_timeout");
+          if (timedOut) {
+            throw new Error(`Page failed to confirm expected route/chart (${args.scrollTarget || expectedHash})`);
+          }
+          const readyEv = [...forwarder.validityEvents].reverse().find((e) => e.kind === "ready");
+          const readyOk =
+            readyEv &&
+            readyEv.hidden === false &&
+            readyEv.hash === expectedHash &&
+            (!args.scrollTarget || (readyEv.chartId === args.scrollTarget && readyEv.chartInViewport === true));
           const hasTraffic = forwarder.entries.some((e) =>
             args.overview
               ? e.status === 200 && e.isMiniStream
               : e.status === 200 && e.isMainStream && e.device === args.device && e.buckets === args.buckets,
           );
-          if (ready && hasTraffic) break;
+          if (readyOk && hasTraffic) {
+            setupReady = true;
+            break;
+          }
           await new Promise((r) => setTimeout(r, 500));
         }
-        // Identify the actual tab renderer process owned by our launched Chrome root!
-        const renderers = listChildProcesses(chromeRootProc.pid).filter(
-          (p) =>
-            p.command.includes("--type=renderer") &&
-            !p.command.includes("--top-chrome-webui") &&
-            !p.command.includes("--extension-process") &&
-            !p.command.includes("--instant-process"),
-        );
-        if (renderers.length === 0) throw new Error("No renderer child found under launched Chrome root");
-        // Pick the active highest-RSS renderer tab under our disposable root (Incognito single-tab).
-        renderers.sort((a, b) => b.rssMiB - a.rssMiB);
-        args.pid = renderers[0].pid;
-        // Wait 2 s after initial setup load so measurement window starts strictly after setup traffic.
+        if (!setupReady) {
+          throw new Error(`Setup readiness timeout waiting for visible route ${expectedHash} and target ${args.scrollTarget || "content"}`);
+        }
+
+        const children = listChildProcesses(chromeRootProc.pid, childEnv);
+        rendererCandidates = selectEligibleRenderers(children, chromeRootProc.pid);
+        if (rendererCandidates.length === 0) {
+          throw new Error("No eligible tab renderer child found under launched Chrome root");
+        }
+        rendererCandidates.sort((a, b) => b.rssMiB - a.rssMiB);
+        if (rendererCandidates.length > 1) {
+          console.warn(
+            `WARNING: ${rendererCandidates.length} eligible renderers under root ${chromeRootProc.pid}: ${JSON.stringify(rendererCandidates.map((c) => ({ pid: c.pid, rssMiB: c.rssMiB })))}`,
+          );
+        }
+        args.pid = rendererCandidates[0].pid;
         await new Promise((r) => setTimeout(r, 2000));
       } else {
         console.log("1. Log in normally in the opened window (do NOT open DevTools).");
@@ -483,6 +682,8 @@ async function main() {
         const answer = await rl.question("Renderer PID: ");
         rl.close();
         args.pid = Number(answer.trim());
+        rendererCandidates = selectEligibleRenderers(listChildProcesses(chromeRootProc.pid, childEnv), chromeRootProc.pid);
+        taskManagerConfirmed = rendererCandidates.some((c) => c.pid === args.pid);
       }
     }
 
@@ -490,10 +691,13 @@ async function main() {
       throw new Error(`Invalid renderer PID: ${args.pid}`);
     }
 
-    const initialProc = readProcessInfo(args.pid);
+    const initialProc = readProcessInfo(args.pid, childEnv);
     if (!initialProc) throw new Error(`Process ${args.pid} not found`);
-    if (!diagnosticOnly && chromeRootProc && initialProc.ppid !== chromeRootProc.pid) {
-      throw new Error(`Renderer PID ${args.pid} is not a child of launched Chrome root ${chromeRootProc.pid}`);
+    if (!args.pid || (!diagnosticOnly && chromeRootProc && initialProc.ppid !== chromeRootProc.pid)) {
+      throw new Error(`Renderer PID ${args.pid} is not a child of launched Chrome root ${chromeRootProc?.pid}`);
+    }
+    if (!isEligibleTabRendererCommand(initialProc.command)) {
+      throw new Error(`PID ${args.pid} is not an eligible tab renderer process`);
     }
 
     const cdpDetected =
@@ -503,7 +707,6 @@ async function main() {
       throw new Error("Refusing instrumented Chrome process with debugging/tracing flags");
     }
 
-    // Record an explicit visible state checkpoint at measurement start if ready event already fired.
     const startTs = Date.now();
     const startMono = process.hrtime.bigint();
     const totalSec = args.minutes * 60;
@@ -512,10 +715,11 @@ async function main() {
     let monoWallDriftSleep = false;
 
     console.log(
-      `Sampling locked renderer PID=${initialProc.pid} (started ${initialProc.startTime}) for ${args.minutes} min (${totalSlots + 1} scheduled slots @ ${args.intervalSec}s)`,
+      `Sampling locked renderer PID=${initialProc.pid} (started ${initialProc.startTime}, candidates=${rendererCandidates.length}) for ${args.minutes} min (${totalSlots + 1} scheduled slots @ ${args.intervalSec}s)`,
     );
 
-    for (let slot = 0; slot <= totalSlots; slot++) {
+    let slot = 0;
+    while (slot <= totalSlots) {
       const deadlineMs = startTs + slot * args.intervalSec * 1000;
       const waitMs = deadlineMs - Date.now();
       if (waitMs > 0) {
@@ -530,10 +734,13 @@ async function main() {
       }
 
       const elapsedSec = Number(((now - startTs) / 1000).toFixed(2));
-      const isFirst = slot === 0;
+      const isFirst = samples.length === 0;
       const isLast = slot === totalSlots;
-      const proc = readProcessInfo(args.pid);
-      const rootNow = chromeRootProc ? readProcessInfo(chromeRootProc.pid) : null;
+      const proc = readProcessInfo(args.pid, childEnv);
+      const rootNow = chromeRootProc ? readProcessInfo(chromeRootProc.pid, childEnv) : null;
+      const midProfileCheck = userDataDir
+        ? verifyDisposableProfileClean(userDataDir, chromeRootProc?.pid ?? null, childEnv)
+        : { devToolsPortFilePresent: false, debuggingListenerDetected: false };
 
       let vm = null;
       if (proc) {
@@ -541,19 +748,23 @@ async function main() {
           vm = captureVmmap(
             args.pid,
             isFirst ? path.join(args.out, "vmmap-start.txt") : isLast ? path.join(args.out, "vmmap-end.txt") : null,
+            childEnv,
           );
         } catch {}
       }
-      const aux = proc ? readAuxProcesses(proc.ppid) : { gpuMiB: null, networkMiB: null };
+      const aux = proc ? readAuxProcesses(proc.ppid, childEnv) : { gpuMiB: null, networkMiB: null };
       const sample = {
         ts: new Date(now).toISOString(),
         elapsedSec,
         rendererPid: proc?.pid ?? null,
         rendererStartTime: proc?.startTime ?? null,
         rendererCommand: proc?.command ?? null,
-        chromeRootPid: rootNow?.pid ?? chromeRootProc?.pid ?? null,
-        chromeRootStartTime: rootNow?.startTime ?? chromeRootProc?.startTime ?? null,
+        // Never substitute initial root identity if a live read fails!
+        chromeRootPid: rootNow?.pid ?? null,
+        chromeRootStartTime: rootNow?.startTime ?? null,
         chromeRootCommand: rootNow?.command ?? null,
+        devToolsPortFilePresent: midProfileCheck.devToolsPortFilePresent,
+        debuggingListenerDetected: midProfileCheck.debuggingListenerDetected,
         physFootprintMiB: vm?.physFootprintMiB ?? null,
         physPeakMiB: vm?.physPeakMiB ?? null,
         tag14MiB: vm?.tag14MiB ?? null,
@@ -569,52 +780,58 @@ async function main() {
       console.log(
         `slot=${slot}/${totalSlots} t=${elapsedSec}s fp=${sample.physFootprintMiB}MiB t14=${sample.tag14MiB}MiB/${sample.tag14Regions}r t16=${sample.tag16MiB}MiB rss=${sample.rendererRssMiB}MiB gpu=${sample.gpuRssMiB}MiB net=${sample.networkRssMiB}MiB`,
       );
+
+      if (slot === totalSlots) break;
+      // Advance to the next unmissed slot rather than firing rapid catch-up bursts into the same slot.
+      slot += 1;
+      while (slot < totalSlots && Date.now() > startTs + (slot + 1) * args.intervalSec * 1000) {
+        slot += 1;
+      }
     }
 
     const endTs = Date.now();
-    const pmsetSleep = await checkMacOsSleepBetween(startTs, endTs);
-    const sleepDetected = monoWallDriftSleep || pmsetSleep.sleepEvents.length > 0;
-
-    const sanitizedFlags = launchFlags.map((f) =>
-      f.startsWith("--user-data-dir=") ? "--user-data-dir=<disposable>" : f,
-    );
-    const evaluation = evaluateSoakRun({
+    const pmsetSleep = await checkMacOsSleepBetween(startTs, endTs, childEnv);
+    const evalInput = buildEvaluationInput({
       diagnosticOnly,
-      chromeRootPid: chromeRootProc?.pid ?? null,
-      chromeRootStartTime: chromeRootProc?.startTime ?? null,
-      chromeRootCommand: chromeRootProc?.command ?? null,
-      chromeSettingsVerified,
-      launchFlags: sanitizedFlags,
+      chromeRootProc,
+      profileCheck,
+      launchFlags,
       cdpDetected,
-      sleepCheckPresent: true,
-      sleepDetected,
+      pmsetSleep,
+      monoWallDriftSleep,
+      rendererCandidates,
+      taskManagerConfirmed,
       samples,
-      expectedMinutes: args.minutes,
-      intervalSec: args.intervalSec,
-      overnight: args.overnight,
+      args,
       startTs,
       endTs,
       forwarderEntries: forwarder.entries,
-      visibilityEvents: forwarder.validityEvents,
+      validityEvents: forwarder.validityEvents,
       expectedHash,
-      expectedDevice: args.overview ? undefined : args.device,
-      expectedRangeBuckets: args.overview ? undefined : args.buckets,
-      isOverview: args.overview,
     });
+    const evaluation = evaluateSoakRun(evalInput);
 
+    const loginMode = bootstrapConfig ? "auto-forwarder-bootstrap" : "manual";
     const report = {
       chromeVersion,
-      diagnosticOnly,
-      launchFlags: sanitizedFlags,
-      chromeRootPid: chromeRootProc?.pid ?? null,
-      chromeRootStartTime: chromeRootProc?.startTime ?? null,
+      diagnosticOnly: evalInput.diagnosticOnly,
+      loginMode,
+      loginDisclosure:
+        loginMode === "auto-forwarder-bootstrap"
+          ? "Page was authenticated via forwarder test-only opaque session token (not manual UI login); real owner bearer remained confined to forwarder upstream GETs."
+          : "Page was logged in manually by operator.",
+      launchFlags: evalInput.launchFlags,
+      chromeRootPid: evalInput.chromeRootPid,
+      chromeRootStartTime: evalInput.chromeRootStartTime,
+      profileCheck,
       rendererPid: initialProc.pid,
       rendererStartTime: initialProc.startTime,
+      rendererCandidates: evalInput.rendererCandidates,
+      taskManagerConfirmed,
       sleepCheck: {
-        checked: true,
-        monoWallDriftSleep,
         pmsetChecked: pmsetSleep.checked,
         pmsetEvents: pmsetSleep.sleepEvents,
+        monoWallDriftSleep,
       },
       evaluation,
     };
@@ -641,7 +858,9 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error(err.message);
-  process.exitCode = 1;
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error(err.message);
+    process.exitCode = 1;
+  });
+}
