@@ -59,7 +59,7 @@ and is typed, the thing behind it does not.
   no action" holds across the database. Location writes serialize on
   `app.location_revision FOR UPDATE` and append one `app.location_audit` row
   in the same transaction.
-* **HTTP app** (19 unit + 4 locations integration tests): token required;
+* **HTTP app** (19 unit + 5 locations integration tests): token required;
   grants filter what a caller sees; `POST /api/v1/commands` — grant, audit,
   dispatch to the plugin runner, bounded wait for the outcome; denials audited;
   `GET /api/v1/audit` for principals holding `manage`; `GET /api/v1/locations`,

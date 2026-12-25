@@ -59,6 +59,7 @@ struct MemoryLocationsState {
     denial_delay: Option<Duration>,
     op_delay: Option<Duration>,
     stall: Option<Arc<Notify>>,
+    entered_stall: Option<Arc<Notify>>,
     /// Devices in `Core` that have NOT yet been durably written to `app.devices`.
     pending_devices: Vec<DeviceId>,
 }
@@ -116,15 +117,19 @@ impl LocationsService for MemoryLocations {
     ) -> Pin<Box<dyn Future<Output = Result<LocationSnapshot, LocationServiceError>> + Send + '_>>
     {
         Box::pin(async move {
-            let (delay, stall) = {
+            let (delay, stall, entered) = {
                 let st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.clone())
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
             if let Some(n) = stall {
-                n.notified().await;
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
             }
             let st = self.0.lock().unwrap();
             if st.fail_all {
@@ -145,15 +150,19 @@ impl LocationsService for MemoryLocations {
     ) -> Pin<Box<dyn Future<Output = Result<LocationMutation, LocationServiceError>> + Send + '_>>
     {
         Box::pin(async move {
-            let (delay, stall) = {
+            let (delay, stall, entered) = {
                 let st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.clone())
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
             }
             if let Some(n) = stall {
-                n.notified().await;
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
             }
             let mut st = self.0.lock().unwrap();
             if st.fail_all {
@@ -352,9 +361,19 @@ impl LocationsService for MemoryLocations {
         Box<dyn Future<Output = Result<Vec<LocationAuditEvent>, LocationServiceError>> + Send + '_>,
     > {
         Box::pin(async move {
-            let delay = self.0.lock().unwrap().op_delay;
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
             }
             let st = self.0.lock().unwrap();
             if st.fail_all {
@@ -633,20 +652,78 @@ async fn locations_http_matrix() {
     )
     .await;
 
-    // Admin snapshot sees all sites (including empty), all rooms (including empty), revision, can_manage:true.
+    // Seed a durable-only device (DeviceId(99), absent from Core::visible_devices) placed in
+    // its own unique site/room path ("Hidden Site" / "Hidden Vault") to prove post-I/O visibility
+    // intersection and reader parent closure exclude invisible devices and their unique paths.
+    {
+        let mut st = svc.0.lock().unwrap();
+        let hidden_site = SiteId(st.next_site_id);
+        st.next_site_id += 1;
+        let hidden_room = RoomId(st.next_room_id);
+        st.next_room_id += 1;
+        st.catalog.sites.insert(
+            hidden_site,
+            Site {
+                id: hidden_site,
+                name: LocationName::parse("Hidden Site").unwrap(),
+            },
+        );
+        st.catalog.rooms.insert(
+            hidden_room,
+            Room {
+                id: hidden_room,
+                site_id: hidden_site,
+                name: LocationName::parse("Hidden Vault").unwrap(),
+            },
+        );
+        st.catalog
+            .placements
+            .insert(DeviceId(99), Placement::Room(hidden_site, hidden_room));
+    }
+
+    // Admin snapshot sees all sites (including empty and hidden-device site), all rooms, revision,
+    // can_manage:true, and ONLY exact visible device placements [1, 2] (durable-only 99 excluded).
     let (st, hdrs, snap) =
         json_call(&app, "GET", "/api/v1/locations", Some("admin-user"), None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
     assert_eq!(snap["can_manage"], true);
     assert_eq!(snap["revision"], 5);
-    assert_eq!(snap["sites"].as_array().unwrap().len(), 2);
-    assert_eq!(snap["rooms"].as_array().unwrap().len(), 2);
+    assert_eq!(snap["sites"].as_array().unwrap().len(), 3);
+    assert_eq!(snap["rooms"].as_array().unwrap().len(), 3);
+    let admin_ids: Vec<i64> = snap["placements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["device_id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(
+        admin_ids,
+        vec![1, 2],
+        "durable-only device 99 must be hidden"
+    );
+
+    let catalog_before_matrix = svc.0.lock().unwrap().catalog.clone();
+    let rev_before_matrix = svc.0.lock().unwrap().revision;
+
+    let assert_sanitized_denial = |events: &[LocationAuditEvent], expected_op: &str| {
+        let last = events.last().expect("denial event must be appended");
+        assert_eq!(last.outcome, "denied");
+        assert_eq!(last.op, expected_op);
+        assert_eq!(last.reason.as_deref(), Some("forbidden"));
+        assert!(
+            last.revision.is_none()
+                && last.target.is_none()
+                && last.before.is_none()
+                && last.after.is_none()
+        );
+    };
 
     // Permitted readers (View / Operate / Manage on All):
-    // - Snapshot succeeds with can_manage:false, NO revision key, ONLY referenced parent closure (s1, r1), NO empty site/room!
-    // - POST (all 7 ops) -> 403 + 1 sanitized denial event per call!
-    // - Audit GET -> 403 + 1 sanitized denial event!
+    // - Snapshot succeeds with can_manage:false, NO revision key, exact visible IDs [1, 2],
+    //   ONLY referenced parent closure (s1, r1), NO empty site/room, NO Hidden Site/Hidden Vault!
+    // - POST (all 7 ops) -> 403 + 1 sanitized denial event per call, zero mutations!
+    // - Audit GET -> 403 + 1 sanitized denial event, zero mutations!
     let all_ops = [
         json!({"op":"create_site","revision":5,"name":"X"}),
         json!({"op":"rename_site","revision":5,"site_id":s1,"name":"X"}),
@@ -673,7 +750,18 @@ async fn locations_http_matrix() {
             body["rooms"],
             json!([{"id": r1, "site_id": s1, "name": "Study"}])
         );
-        assert_eq!(body["placements"].as_array().unwrap().len(), 2);
+        let reader_ids: Vec<i64> = body["placements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["device_id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(reader_ids, vec![1, 2], "{reader} visible IDs");
+        let body_text = body.to_string();
+        assert!(
+            !body_text.contains("Hidden Site") && !body_text.contains("Hidden Vault"),
+            "{reader} must not see hidden device path: {body_text}"
+        );
         assert_eq!(svc.events().len(), before_events);
 
         for op in &all_ops {
@@ -691,16 +779,9 @@ async fn locations_http_matrix() {
             assert_eq!(err["code"], "forbidden");
             let events = svc.events();
             assert_eq!(events.len(), n + 1);
-            let last = events.last().unwrap();
-            assert_eq!(last.outcome, "denied");
-            assert_eq!(last.op, "change_locations");
-            assert_eq!(last.reason.as_deref(), Some("forbidden"));
-            assert!(
-                last.revision.is_none()
-                    && last.target.is_none()
-                    && last.before.is_none()
-                    && last.after.is_none()
-            );
+            assert_sanitized_denial(&events, "change_locations");
+            assert_eq!(svc.0.lock().unwrap().revision, rev_before_matrix);
+            assert_eq!(svc.0.lock().unwrap().catalog, catalog_before_matrix);
         }
 
         let n = svc.events().len();
@@ -711,13 +792,17 @@ async fn locations_http_matrix() {
         assert_eq!(err["code"], "forbidden");
         let events = svc.events();
         assert_eq!(events.len(), n + 1);
-        assert_eq!(events.last().unwrap().op, "read_audit");
+        assert_sanitized_denial(&events, "read_audit");
+        assert_eq!(svc.0.lock().unwrap().revision, rev_before_matrix);
+        assert_eq!(svc.0.lock().unwrap().catalog, catalog_before_matrix);
     }
 
-    // Forbidden callers: scoped-only user, expired user, revoked user, global Admin agent, global Admin integration.
+    // Forbidden callers: scoped-only user, expired user, revoked user, global Admin agent,
+    // global Admin integration.
     // - GET /api/v1/locations -> 403 and ZERO denial events logged!
-    // - POST /api/v1/locations -> 403 and 1 denial event (even with malformed body: auth precedes body parse!).
-    // - GET /api/v1/locations/audit -> 403 and 1 denial event.
+    // - POST /api/v1/locations (malformed non-JSON AND all 7 ops) -> 403 + 1 sanitized denial each!
+    // - GET /api/v1/locations/audit -> 403 + 1 sanitized denial!
+    // - Domain state and revision remain completely unchanged after every call!
     for caller in [
         "scoped-user",
         "expired-user",
@@ -737,7 +822,8 @@ async fn locations_http_matrix() {
         );
 
         // Send deliberately invalid non-JSON body to verify authorization precedes body parsing.
-        let (st, _, _) = raw_call(
+        let n = svc.events().len();
+        let (st, hdrs, bytes) = raw_call(
             &app,
             "POST",
             "/api/v1/locations",
@@ -746,15 +832,50 @@ async fn locations_http_matrix() {
             Some("not-json"),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN, "{caller} POST");
-        assert_eq!(svc.events().len(), before + 1);
-        assert_eq!(svc.events().last().unwrap().op, "change_locations");
+        assert_eq!(st, StatusCode::FORBIDDEN, "{caller} malformed POST");
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(
+            serde_json::from_slice::<Json_>(&bytes).unwrap()["code"],
+            "forbidden"
+        );
+        let events = svc.events();
+        assert_eq!(events.len(), n + 1);
+        assert_sanitized_denial(&events, "change_locations");
+        assert_eq!(svc.0.lock().unwrap().revision, rev_before_matrix);
+        assert_eq!(svc.0.lock().unwrap().catalog, catalog_before_matrix);
 
-        let (st, _, _) =
+        // Reuse all 7 structured ops for every forbidden caller class.
+        for op in &all_ops {
+            let n = svc.events().len();
+            let (st, hdrs, err) = json_call(
+                &app,
+                "POST",
+                "/api/v1/locations",
+                Some(caller),
+                Some(op.clone()),
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{caller} {op}");
+            assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+            assert_eq!(err["code"], "forbidden");
+            let events = svc.events();
+            assert_eq!(events.len(), n + 1);
+            assert_sanitized_denial(&events, "change_locations");
+            assert_eq!(svc.0.lock().unwrap().revision, rev_before_matrix);
+            assert_eq!(svc.0.lock().unwrap().catalog, catalog_before_matrix);
+        }
+
+        let n = svc.events().len();
+        let (st, hdrs, err) =
             json_call(&app, "GET", "/api/v1/locations/audit", Some(caller), None).await;
         assert_eq!(st, StatusCode::FORBIDDEN, "{caller} audit");
-        assert_eq!(svc.events().len(), before + 2);
-        assert_eq!(svc.events().last().unwrap().op, "read_audit");
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(err["code"], "forbidden");
+        let events = svc.events();
+        assert_eq!(events.len(), n + 1);
+        assert_sanitized_denial(&events, "read_audit");
+        assert_eq!(svc.0.lock().unwrap().revision, rev_before_matrix);
+        assert_eq!(svc.0.lock().unwrap().catalog, catalog_before_matrix);
     }
 
     // Unauthenticated / unknown bearer -> 401 and ZERO denial events!
@@ -1185,7 +1306,11 @@ async fn locations_http_status_contract() {
         .await;
         let err: Json_ = serde_json::from_slice(&bytes).expect("401 body must be JSON");
         assert_eq!(st, StatusCode::UNAUTHORIZED, "{label} 401");
-        assert_eq!(hdrs[header::CONTENT_TYPE], "application/json", "{label} 401");
+        assert_eq!(
+            hdrs[header::CONTENT_TYPE],
+            "application/json",
+            "{label} 401"
+        );
         assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} 401");
         assert_eq!(err["code"], "unauthorized", "{label} 401");
         assert_eq!(svc.events().len(), events_before);
@@ -1205,10 +1330,15 @@ async fn locations_http_status_contract() {
             let err: Json_ = serde_json::from_slice(&bytes).expect("403 body must be JSON");
             assert_eq!(st, StatusCode::FORBIDDEN, "{label} {forbidden}");
             assert_eq!(
-                hdrs[header::CONTENT_TYPE], "application/json",
+                hdrs[header::CONTENT_TYPE],
+                "application/json",
                 "{label} {forbidden}"
             );
-            assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} {forbidden}");
+            assert_eq!(
+                hdrs[header::CACHE_CONTROL],
+                "no-store",
+                "{label} {forbidden}"
+            );
             assert_eq!(err["code"], "forbidden", "{label} {forbidden}");
             let events = svc.events();
             assert_eq!(events.len(), events_before + 1, "{label} {forbidden}");
@@ -1237,7 +1367,8 @@ async fn locations_http_status_contract() {
         let err: Json_ = serde_json::from_slice(&bytes).expect("404 body must be JSON");
         assert_eq!(st, StatusCode::NOT_FOUND, "{label} disabled");
         assert_eq!(
-            hdrs[header::CONTENT_TYPE], "application/json",
+            hdrs[header::CONTENT_TYPE],
+            "application/json",
             "{label} disabled"
         );
         assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} disabled");
@@ -1256,7 +1387,11 @@ async fn locations_http_status_contract() {
         .await;
         let err: Json_ = serde_json::from_slice(&bytes).expect("400 body must be JSON");
         assert_eq!(st, StatusCode::BAD_REQUEST, "{label} admin");
-        assert_eq!(hdrs[header::CONTENT_TYPE], "application/json", "{label} admin");
+        assert_eq!(
+            hdrs[header::CONTENT_TYPE],
+            "application/json",
+            "{label} admin"
+        );
         assert_eq!(hdrs[header::CACHE_CONTROL], "no-store", "{label} admin");
         assert_eq!(err["code"], "bad_request", "{label} admin");
         assert_eq!(svc.events().len(), events_before);
@@ -1365,6 +1500,260 @@ async fn locations_stall_does_not_block_registry() {
     notify.notify_waiters();
     let (st, _, _) = stalled.await.unwrap();
     assert_eq!(st, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn locations_stalled_grant_recheck() {
+    // 1. Stall GET /api/v1/locations as global Admin; revoke grant before release ->
+    //    403 forbidden with ZERO denial logs.
+    {
+        let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+        let app = fixture_app(Some(Arc::new(svc.clone())));
+        let _ = json_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some(json!({"op":"create_site","revision":0,"name":"Home"})),
+        )
+        .await;
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st = svc.0.lock().unwrap();
+            st.stall = Some(release.clone());
+            st.entered_stall = Some(entered.clone());
+        }
+        let events_before = svc.events().len();
+        let app_clone = app.clone();
+        let stalled = tokio::spawn(async move {
+            json_call(
+                &app_clone,
+                "GET",
+                "/api/v1/locations",
+                Some("admin-user"),
+                None,
+            )
+            .await
+        });
+        entered.notified().await;
+
+        // Revoke every grant for User(1) while snapshot I/O is in flight.
+        {
+            let mut core = app.core.lock().unwrap();
+            let ids: Vec<_> = core
+                .grants()
+                .of(&Principal::User(1))
+                .map(|g| g.id)
+                .collect();
+            for id in ids {
+                core.grants_mut().revoke(id);
+            }
+        }
+        release.notify_waiters();
+        let (st, hdrs, err) = stalled.await.unwrap();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(err["code"], "forbidden");
+        assert_eq!(
+            svc.events().len(),
+            events_before,
+            "post-await snapshot 403 must NOT log a denial"
+        );
+    }
+
+    // 2. Stall GET /api/v1/locations as global Admin; downgrade grant to global View reader
+    //    before release -> 200 OK with newly filtered reader response (no revision, no empty site)
+    //    and ZERO denial logs.
+    {
+        let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+        let app = fixture_app(Some(Arc::new(svc.clone())));
+        let (_, _, s1) = json_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some(json!({"op":"create_site","revision":0,"name":"Home"})),
+        )
+        .await;
+        let s1_id = s1["id"].as_i64().unwrap();
+        let _ = json_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some(json!({"op":"create_site","revision":1,"name":"Admin Empty"})),
+        )
+        .await;
+        let _ = json_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some(json!({"op":"place","revision":2,"device_id":1,"site_id":s1_id,"room_id":null})),
+        )
+        .await;
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st = svc.0.lock().unwrap();
+            st.stall = Some(release.clone());
+            st.entered_stall = Some(entered.clone());
+        }
+        let events_before = svc.events().len();
+        let app_clone = app.clone();
+        let stalled = tokio::spawn(async move {
+            json_call(
+                &app_clone,
+                "GET",
+                "/api/v1/locations",
+                Some("admin-user"),
+                None,
+            )
+            .await
+        });
+        entered.notified().await;
+
+        {
+            let mut core = app.core.lock().unwrap();
+            let ids: Vec<_> = core
+                .grants()
+                .of(&Principal::User(1))
+                .map(|g| g.id)
+                .collect();
+            for id in ids {
+                core.grants_mut().revoke(id);
+            }
+            core.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::View, None);
+        }
+        release.notify_waiters();
+        let (st, hdrs, body) = stalled.await.unwrap();
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(body["can_manage"], false);
+        assert!(body.get("revision").is_none());
+        assert_eq!(body["sites"], json!([{"id": s1_id, "name": "Home"}]));
+        assert_eq!(svc.events().len(), events_before);
+    }
+
+    // 3. Stall GET /api/v1/locations as global Admin; downgrade to device-scoped Admin before
+    //    release -> 403 forbidden with ZERO denial logs.
+    {
+        let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+        let app = fixture_app(Some(Arc::new(svc.clone())));
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st = svc.0.lock().unwrap();
+            st.stall = Some(release.clone());
+            st.entered_stall = Some(entered.clone());
+        }
+        let events_before = svc.events().len();
+        let app_clone = app.clone();
+        let stalled = tokio::spawn(async move {
+            json_call(
+                &app_clone,
+                "GET",
+                "/api/v1/locations",
+                Some("admin-user"),
+                None,
+            )
+            .await
+        });
+        entered.notified().await;
+
+        {
+            let mut core = app.core.lock().unwrap();
+            let ids: Vec<_> = core
+                .grants()
+                .of(&Principal::User(1))
+                .map(|g| g.id)
+                .collect();
+            for id in ids {
+                core.grants_mut().revoke(id);
+            }
+            core.grants_mut().grant(
+                Principal::User(1),
+                Scope::Device(DeviceId(1)),
+                Privilege::Admin,
+                None,
+            );
+        }
+        release.notify_waiters();
+        let (st, hdrs, err) = stalled.await.unwrap();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(err["code"], "forbidden");
+        assert_eq!(svc.events().len(), events_before);
+    }
+
+    // 4. Hardening on GET /api/v1/locations/audit: stall audit read, downgrade/revoke Admin
+    //    before release -> 403 forbidden + exactly ONE sanitized `read_audit` denial logged!
+    {
+        let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+        let app = fixture_app(Some(Arc::new(svc.clone())));
+        let _ = json_call(
+            &app,
+            "POST",
+            "/api/v1/locations",
+            Some("admin-user"),
+            Some(json!({"op":"create_site","revision":0,"name":"Secret History"})),
+        )
+        .await;
+        let release = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st = svc.0.lock().unwrap();
+            st.stall = Some(release.clone());
+            st.entered_stall = Some(entered.clone());
+        }
+        let events_before = svc.events().len();
+        let app_clone = app.clone();
+        let stalled = tokio::spawn(async move {
+            json_call(
+                &app_clone,
+                "GET",
+                "/api/v1/locations/audit",
+                Some("admin-user"),
+                None,
+            )
+            .await
+        });
+        entered.notified().await;
+
+        {
+            let mut core = app.core.lock().unwrap();
+            let ids: Vec<_> = core
+                .grants()
+                .of(&Principal::User(1))
+                .map(|g| g.id)
+                .collect();
+            for id in ids {
+                core.grants_mut().revoke(id);
+            }
+            // Downgrade to reader: still NOT allowed to read audit!
+            core.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::View, None);
+        }
+        release.notify_waiters();
+        let (st, hdrs, err) = stalled.await.unwrap();
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(hdrs[header::CACHE_CONTROL], "no-store");
+        assert_eq!(err["code"], "forbidden");
+        let events = svc.events();
+        assert_eq!(events.len(), events_before + 1);
+        let last = events.last().unwrap();
+        assert_eq!(last.outcome, "denied");
+        assert_eq!(last.op, "read_audit");
+        assert_eq!(last.reason.as_deref(), Some("forbidden"));
+        assert!(
+            last.revision.is_none()
+                && last.target.is_none()
+                && last.before.is_none()
+                && last.after.is_none()
+        );
+    }
 }
 
 #[tokio::test]

@@ -799,15 +799,32 @@ pub(crate) async fn get_locations_audit(
         Ok(limit) => limit,
         Err(msg) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", msg),
     };
-    match tokio::time::timeout(LOCATIONS_TIMEOUT, service.audit(limit)).await {
-        Ok(Ok(events)) => json_no_store(StatusCode::OK, json!({ "events": events })),
-        Ok(Err(err)) => map_service_error(err),
-        Err(_) => loc_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "unavailable",
-            "locations storage is unavailable",
-        ),
+    let events = match tokio::time::timeout(LOCATIONS_TIMEOUT, service.audit(limit)).await {
+        Ok(Ok(events)) => events,
+        Ok(Err(err)) => return map_service_error(err),
+        Err(_) => {
+            return loc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "locations storage is unavailable",
+            );
+        }
+    };
+    let still_allowed = {
+        let Ok(core) = app.core.lock() else {
+            return loc_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                "the core is unavailable",
+            );
+        };
+        is_global_user_admin(&core, &principal, now())
+    };
+    if !still_allowed {
+        record_denial(&app, principal, LocationDenialOp::ReadAudit).await;
+        return loc_error(StatusCode::FORBIDDEN, "forbidden", "owner access required");
     }
+    json_no_store(StatusCode::OK, json!({ "events": events }))
 }
 
 #[cfg(test)]

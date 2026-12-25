@@ -9,8 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use penatia_core::locations::verify_support::{
-    MODEL_SEED, ModelAction, ModelError, ModelOutcome, ReferenceModel, generate_action,
-    name_corpus,
+    MODEL_SEED, ModelAction, ModelError, ModelOutcome, ReferenceModel, generate_action, name_corpus,
 };
 use penatia_core::locations::{
     LocationChange, MAX_ROOMS_PER_SITE, MAX_SITES, Placement, RoomId, SiteId, ascii_fold_key,
@@ -422,7 +421,10 @@ async fn locations_constraints() {
         assert_eq!(row.get::<_, Option<i64>>(4), None);
         assert_eq!(row.get::<_, Option<String>>(5), None);
         assert_eq!(row.get::<_, Option<String>>(6), None);
-        assert_eq!(row.get::<_, Option<String>>(7).as_deref(), Some("forbidden"));
+        assert_eq!(
+            row.get::<_, Option<String>>(7).as_deref(),
+            Some("forbidden")
+        );
     }
     // Append-only triggers block UPDATE, DELETE and TRUNCATE.
     assert!(
@@ -725,8 +727,7 @@ async fn location_store_sequences() {
                 // Capture whether a Place target is never-declared (pending) vs retired/active.
                 let pending_device = match change {
                     LocationChange::Place { device_id, .. } => {
-                        !model.devices.contains_key(device_id)
-                            && !model.removed.contains(device_id)
+                        !model.devices.contains_key(device_id) && !model.removed.contains(device_id)
                     }
                     _ => false,
                 };
@@ -1424,7 +1425,12 @@ fn snap_site(id: i64, name: &str) -> LocationAuditSnapshot {
     }
 }
 
-fn snap_room(site_id: i64, site_name: &str, room_id: i64, room_name: &str) -> LocationAuditSnapshot {
+fn snap_room(
+    site_id: i64,
+    site_name: &str,
+    room_id: i64,
+    room_name: &str,
+) -> LocationAuditSnapshot {
     LocationAuditSnapshot {
         site: Some(LocationAuditRef {
             id: site_id,
@@ -1437,6 +1443,7 @@ fn snap_room(site_id: i64, site_name: &str, room_id: i64, room_name: &str) -> Lo
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assert_audit_event(
     ev: &LocationAuditEvent,
     principal: &str,
@@ -1881,10 +1888,11 @@ async fn locations_races() {
         assert_eq!(both.len(), 2);
         tx.rollback().await.unwrap();
 
-        let (place_res, retire_res) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_place, t_retire) })
-                .await
-                .expect("retire race 4a timed out");
+        let (place_res, retire_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(t_place, t_retire)
+        })
+        .await
+        .expect("retire race 4a timed out");
         let placed = place_res.unwrap().unwrap();
         retire_res.unwrap().unwrap();
         assert!(placed.changed && placed.id == 2 && placed.revision == rev + 1);
@@ -1973,10 +1981,11 @@ async fn locations_races() {
         assert_eq!(both.len(), 2);
         tx.rollback().await.unwrap();
 
-        let (retire_res, place_res) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_retire, t_place) })
-                .await
-                .expect("retire race 4b timed out");
+        let (retire_res, place_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(t_retire, t_place)
+        })
+        .await
+        .expect("retire race 4b timed out");
         retire_res.unwrap().unwrap();
         assert!(
             matches!(place_res.unwrap(), Err(LocationStoreError::NotFound(_))),
@@ -2046,10 +2055,11 @@ async fn locations_races() {
         assert_eq!(both.len(), 2);
         tx.rollback().await.unwrap();
 
-        let (retire_res, place_res) =
-            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(t_retire, t_place) })
-                .await
-                .expect("retire race 4c timed out");
+        let (retire_res, place_res) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(t_retire, t_place)
+        })
+        .await
+        .expect("retire race 4c timed out");
         retire_res.unwrap().unwrap();
         assert!(
             matches!(place_res.unwrap(), Err(LocationStoreError::StaleRevision)),
@@ -2078,15 +2088,30 @@ async fn locations_races() {
     //     0 events for the unassigned device, and all 3 rows removed with NULL placement.
     {
         store
-            .save_device(&sample_device(21, "p_multi", "Multi Room", Lifecycle::Ready))
+            .save_device(&sample_device(
+                21,
+                "p_multi",
+                "Multi Room",
+                Lifecycle::Ready,
+            ))
             .await
             .unwrap();
         store
-            .save_device(&sample_device(22, "p_multi", "Multi Site", Lifecycle::Ready))
+            .save_device(&sample_device(
+                22,
+                "p_multi",
+                "Multi Site",
+                Lifecycle::Ready,
+            ))
             .await
             .unwrap();
         store
-            .save_device(&sample_device(23, "p_multi", "Multi Free", Lifecycle::Ready))
+            .save_device(&sample_device(
+                23,
+                "p_multi",
+                "Multi Free",
+                Lifecycle::Ready,
+            ))
             .await
             .unwrap();
         let mut rev = store.locations_snapshot().await.unwrap().revision;
