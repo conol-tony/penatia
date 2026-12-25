@@ -310,8 +310,10 @@ async function test() {
   const frozenTo = Date.now();
   const frozenFrom = frozenTo - 120000;
   const frozenBuckets = 12;
-  // Wait briefly past frozenTo so no subsequent poll samples can enter [frozenFrom, frozenTo).
-  await sleep(250);
+  // Wait past one full 1 s telemetry batch flush so every reading with ts < frozenTo is
+  // committed to PostgreSQL before capturing telemetryBefore, and no later reading can
+  // land inside [frozenFrom, frozenTo).
+  await sleep(1500);
   const frozenQuery = `capabilities=${encodeURIComponent(frozenCap)}&from=${frozenFrom}&to=${frozenTo}&buckets=${frozenBuckets}`;
   const telemetryBefore = await api(`devices/${device.id}/telemetry?${frozenQuery}`);
   assert.equal(telemetryBefore.device, device.id);
