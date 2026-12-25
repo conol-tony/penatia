@@ -579,6 +579,8 @@ struct TelemetryQuery {
     from: Option<String>,
     to: Option<String>,
     buckets: Option<u32>,
+    /// Optional wire encoding (`compact-v1`). Absent keeps legacy object points.
+    format: Option<String>,
 }
 
 /// `GET /api/v1/devices/{id}/telemetry?capabilities=…&from=…&to=…&buckets=…`
@@ -612,6 +614,11 @@ async fn telemetry(
         Some(text) => parse_time(text)
             .map(Some)
             .ok_or_else(|| bad(&format!("`{name}` is not RFC 3339 or Unix milliseconds"))),
+    };
+    let compact = match query.format.as_deref() {
+        None => false,
+        Some("compact-v1") => true,
+        Some(_) => return Err(bad("`format` must be `compact-v1` when specified")),
     };
     let now = now();
     let window = Window::plan(
@@ -698,26 +705,47 @@ async fn telemetry(
             let points: Vec<Json_> = buckets
                 .iter()
                 .map(|bucket| {
-                    json!({
-                        "t": window.midpoint(bucket.index),
-                        "v": bucket.avg,
-                        "min": bucket.min,
-                        "max": bucket.max,
-                        "n": bucket.samples,
-                    })
+                    if compact {
+                        json!([
+                            bucket.index,
+                            bucket.avg,
+                            bucket.min,
+                            bucket.max,
+                            bucket.samples,
+                        ])
+                    } else {
+                        json!({
+                            "t": window.midpoint(bucket.index),
+                            "v": bucket.avg,
+                            "min": bucket.min,
+                            "max": bucket.max,
+                            "n": bucket.samples,
+                        })
+                    }
                 })
                 .collect();
             description["points"] = Json_::Array(points);
             description
         })
         .collect();
-    Ok(Json(json!({
-        "device": id,
-        "from": window.from,
-        "to": window.to,
-        "bucket_ms": window.bucket_ms(),
-        "series": series,
-    })))
+    if compact {
+        Ok(Json(json!({
+            "format": "compact-v1",
+            "device": id,
+            "from": window.from,
+            "to": window.to,
+            "bucket_ms": window.bucket_ms(),
+            "series": series,
+        })))
+    } else {
+        Ok(Json(json!({
+            "device": id,
+            "from": window.from,
+            "to": window.to,
+            "bucket_ms": window.bucket_ms(),
+            "series": series,
+        })))
+    }
 }
 
 // ---- the web UI ------------------------------------------------------------

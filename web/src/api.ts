@@ -1,5 +1,7 @@
 // The gateway's HTTP API, as the web UI uses it. Same origin, bearer token.
 
+import { type ExpectedTelemetry, decodeTelemetry } from "./telemetry";
+
 export type Scalar = boolean | number | string | null;
 
 export interface Capability {
@@ -52,10 +54,12 @@ export interface Series {
   endpoint: number;
   capability: string;
   unit: string | null;
+  fidelity?: "reported" | "assumed";
   points: Point[];
 }
 
 export interface Telemetry {
+  device?: number;
   from: number;
   to: number;
   bucket_ms: number;
@@ -192,14 +196,23 @@ export const api = {
     buckets: number,
     signal?: AbortSignal,
     timeoutMs?: number,
+    expected?: ExpectedTelemetry,
   ) => {
     const query = new URLSearchParams({
       capabilities: capabilities.join(","),
       from: String(from),
       to: String(to),
       buckets: String(buckets),
+      format: "compact-v1",
     });
-    return request<Telemetry>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal }, timeoutMs);
+    const check: ExpectedTelemetry | undefined =
+      expected ??
+      (to > from && buckets > 0
+        ? { device, from, to, buckets, bucketMs: (to - from) / buckets }
+        : undefined);
+    return request<unknown>(token, `/api/v1/devices/${device}/telemetry?${query}`, { signal }, timeoutMs).then(
+      (raw) => decodeTelemetry(raw, check),
+    );
   },
 
   audit: (token: string, device: number, signal?: AbortSignal) =>

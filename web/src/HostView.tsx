@@ -215,6 +215,10 @@ interface Props {
   tileHistory: Telemetry | undefined;
   historyFailed: boolean;
   historyAt: number | undefined;
+  /** Dispatch timestamp A of last accepted request, for "Partial · through HH:MM:SS". */
+  historyDispatchAt?: number | undefined;
+  /** Increments when unexpected tail series/metadata change forces a pin reset. */
+  historyResetCount?: number;
   range: Range;
   onRange: (range: Range) => void;
   /** The device and gateway are both online: values are current. */
@@ -223,7 +227,19 @@ interface Props {
   health: HostHealth;
 }
 
-export function HostView({ device, history, tileHistory, historyFailed, historyAt, range, onRange, live, health }: Props) {
+export function HostView({
+  device,
+  history,
+  tileHistory,
+  historyFailed,
+  historyAt,
+  historyDispatchAt,
+  historyResetCount = 0,
+  range,
+  onRange,
+  live,
+  health,
+}: Props) {
   const [cursor, setCursor] = useState<Cursor | null>(null);
   const [locked, setLocked] = useState<PinnedSnapshot | null>(null);
   const [picked, setPicked] = useState<Scope>("all");
@@ -231,7 +247,14 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
   useEffect(() => {
     setCursor(null);
     setLocked(null);
-  }, [range.key]);
+  }, [device.id, range.key, historyResetCount]);
+
+  useEffect(() => {
+    if (!history) return;
+    setCursor((cur) => (cur && !cur.pinned && (cur.t < history.from || cur.t > history.to) ? null : cur));
+  }, [history]);
+
+  const partialCutoff = historyDispatchAt ?? historyAt;
 
   const caps = hostCapabilities(device);
   const get = (id: string) => reading(caps, id);
@@ -266,10 +289,10 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
       ];
       for (const id of ids) snap[id] = nearest(points(history, id), next.t, reach);
       const effBucket = next.bucketMs ?? history.bucket_ms;
-      const partialThrough = historyAt && next.t + effBucket / 2 > historyAt + 1000 ? historyAt : null;
+      const partialThrough = partialCutoff && next.t + effBucket / 2 > partialCutoff + 1000 ? partialCutoff : null;
       setLocked({ t: next.t, bucketMs: effBucket, partialThrough, points: snap });
     },
-    [history, historyAt, kinds],
+    [history, partialCutoff, kinds],
   );
 
   const n = cores(caps);
@@ -330,7 +353,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
       onCursor: handleCursor,
       historyStart: start,
       live,
-      fetchedAt: historyAt,
+      fetchedAt: partialCutoff,
       lockedPartialThrough,
     };
     charts.push(
@@ -720,9 +743,10 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
     cursor && history
       ? (() => {
           const bucketMs = cursor.pinned && locked ? locked.bucketMs : (cursor.bucketMs ?? history.bucket_ms);
+          const outsideWindow = !!cursor.pinned && (cursor.t < history.from || cursor.t > history.to);
           // A session pin is judged by the selected scope, which can change after pinning.
           if (cursor.empty && cursor.source !== "conol") {
-            return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span };
+            return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span, outsideWindow };
           }
           const reach = (history.bucket_ms * 3) / 4;
           const pt = (id: string) => (cursor.pinned && locked ? locked.points[id] ?? null : nearest(p(id), cursor.t, reach));
@@ -767,8 +791,8 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
           })();
           // Session counts have real gaps: never describe one with another reading's samples.
           const anchor = source === "conol" ? primaryAnchor : primaryAnchor ?? cpuPt ?? l1Pt ?? memPt ?? rxPt ?? rdPt ?? diskPt ?? agPt;
-          if (!anchor) return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span };
-          const partialRef = cursor.pinned && locked ? locked.partialThrough : historyAt;
+          if (!anchor) return { empty: true as const, timeLabel: formatBucketSpan(cursor.t, bucketMs).span, outsideWindow };
+          const partialRef = cursor.pinned && locked ? locked.partialThrough : partialCutoff;
           const interval = formatBucketSpan(anchor.t, bucketMs, partialRef);
           const countFmt = (v: number) => (Number.isInteger(v) ? String(v) : `avg ${v.toFixed(1)}`);
           const spreadStr = (point: Point | null, f: (v: number) => string) =>
@@ -843,6 +867,7 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
             source,
             spanLabel: interval.span,
             partialLabel: interval.partial,
+            outsideWindow,
             samples: anchor.n,
             sampleSummary,
             shortSample,
@@ -869,12 +894,20 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 
   const inspect = inspectData
     ? inspectData.empty
-      ? <span className="inspect figures"><span className="inspect-time">No readings for {inspectData.timeLabel}</span></span>
+      ? (
+          <span className="inspect figures">
+            <span className="inspect-time">
+              No readings for {inspectData.timeLabel}
+              {inspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
+            </span>
+          </span>
+        )
       : (
           <span className="inspect figures">
             <span className="inspect-time">
               Avg {inspectData.spanLabel}
               {inspectData.partialLabel && <span className="inspect-partial"> · {inspectData.partialLabel}</span>}
+              {inspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
             </span>
             {inspectData.primaryItems.map((item) => (
               <span key={item.label} className="inspect-item">
@@ -963,13 +996,19 @@ export function HostView({ device, history, tileHistory, historyFailed, historyA
 
   const inspectPanel = inspectData
     ? inspectData.empty
-      ? <span className="figures">No readings for {inspectData.timeLabel}.</span>
+      ? (
+          <span className="figures">
+            No readings for {inspectData.timeLabel}.
+            {inspectData.outsideWindow && " Outside current window."}
+          </span>
+        )
       : (
           <div className="inspect-grid figures">
             <div className="inspect-grid-head">
               <span className="inspect-time">
                 Avg {inspectData.spanLabel}
                 {inspectData.partialLabel && <span className="inspect-partial"> · {inspectData.partialLabel}</span>}
+                {inspectData.outsideWindow && <span className="inspect-partial"> · Outside current window</span>}
               </span>
               <span className="quiet small">{inspectData.sampleSummary}</span>
             </div>

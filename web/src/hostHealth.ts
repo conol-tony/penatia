@@ -156,10 +156,18 @@ export function useHostHealth(
     }
   }, [token, activeHostIdsKey]);
 
-  // Resume all active pollers immediately when the tab becomes visible.
+  // Abort in-flight requests on hide and resume active pollers immediately when visible.
   useEffect(() => {
     const onVisible = () => {
-      if (document.hidden) return;
+      if (document.hidden) {
+        for (const p of pollers.current.values()) {
+          if (p.active) {
+            p.active.abort();
+            p.active = null;
+          }
+        }
+        return;
+      }
       for (const p of pollers.current.values()) p.trigger();
     };
     document.addEventListener("visibilitychange", onVisible);
