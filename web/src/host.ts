@@ -266,7 +266,7 @@ export function hostVolumes(caps: Map<string, Capability>): Volume[] {
   add("disk", "/");
   for (const [id, cap] of caps) {
     const slug = /^x\.host\.disk-([a-z0-9_-]+)-mount$/.exec(id)?.[1];
-    if (!slug || typeof cap.value !== "string" || !cap.value.startsWith("/")) continue;
+    if (!slug || typeof cap.value !== "string" || !(cap.value.startsWith("/") || /^[A-Z]:\\$/.test(cap.value))) continue;
     // All observations from a host report have the same timestamp. Ignore
     // historical mounts left behind across a gateway restart.
     const rootTime = caps.get(HOST.diskFree)?.reported_at;

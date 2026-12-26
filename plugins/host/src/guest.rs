@@ -174,7 +174,7 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
 // including the escape character, so similar paths never share history.
 fn disk_prefix(path: &str) -> String {
     let mut name = String::from("disk-");
-    for b in path[1..].bytes() {
+    for b in path.strip_prefix('/').unwrap_or(path).bytes() {
         if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
             name.push(char::from(b));
         } else {

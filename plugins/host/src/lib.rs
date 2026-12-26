@@ -41,7 +41,11 @@ pub struct Report {
     /// Available and total bytes on /.
     pub root: [u64; 2],
     /// Additional mounts only. Root retains its original wire field.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "decode_volumes"
+    )]
     pub volumes: Vec<Volume>,
     /// Receive/send and read/write bytes per second.
     pub network: [u64; 2],
@@ -49,9 +53,43 @@ pub struct Report {
     pub agents: [u32; KINDS.len()],
 }
 
+fn drive(path: &str) -> bool {
+    matches!(path.as_bytes(), [b'A'..=b'Z', b':', b'\\'])
+}
+
+// The original Windows port includes the system drive in a map. Its
+// capacity is also in root, so publish it only once.
+fn decode_volumes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Volume>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Volumes {
+        Mounts(Vec<Volume>),
+        Drives(std::collections::BTreeMap<String, [u64; 2]>),
+    }
+    match Volumes::deserialize(d)? {
+        Volumes::Mounts(mounts) => Ok(mounts),
+        Volumes::Drives(drives) => drives
+            .into_iter()
+            .map(|(mount, [free, total])| {
+                if !drive(&mount) {
+                    return Err(serde::de::Error::custom("invalid drive"));
+                }
+                Ok(Volume { mount, free, total })
+            })
+            .collect(),
+    }
+}
+
 impl Report {
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let r: Self = serde_json::from_slice(bytes).ok()?;
+        let mut r: Self = serde_json::from_slice(bytes).ok()?;
+        if let Some(i) = r
+            .volumes
+            .iter()
+            .position(|v| drive(&v.mount) && [v.free, v.total] == r.root)
+        {
+            r.volumes.remove(i);
+        }
         ((0.0..=100.0).contains(&r.cpu)
             && r.load.iter().all(|v| *v >= 0.0)
             && r.memory[1] > 0
@@ -61,7 +99,7 @@ impl Report {
             && r.root[0] <= r.root[1]
             && r.volumes.len() <= MAX_VOLUMES
             && r.volumes.iter().enumerate().all(|(i, v)| {
-                v.mount.starts_with('/')
+                (v.mount.starts_with('/') || drive(&v.mount))
                     && v.mount != "/"
                     && !v.mount.contains(char::is_control)
                     && v.free > 0
@@ -84,6 +122,10 @@ mod tests {
         });
         let parse = |r: &serde_json::Value| Report::parse(&serde_json::to_vec(r).unwrap());
         assert_eq!(parse(&report).unwrap().cpu_count, None);
+        report["volumes"] = serde_json::json!({"C:\\": [5,8], "D:\\": [2,9]});
+        let windows = parse(&report).unwrap();
+        assert_eq!(windows.volumes.len(), 1);
+        assert_eq!(windows.volumes[0].mount, "D:\\");
         report["cpu_count"] = 8.into();
         assert_eq!(parse(&report).unwrap().cpu_count.unwrap().get(), 8);
         for invalid in [0.into(), (-1).into(), 1.5.into(), "8".into()] {

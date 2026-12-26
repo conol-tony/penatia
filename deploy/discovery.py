@@ -22,7 +22,7 @@ def forward(bind=LAN, gateway=GATEWAY):
             try:
                 data, src = event.fileobj.recvfrom(384)
                 if event.fileobj is lan:
-                    match = re.fullmatch(rb"PD2 ([a-f0-9]{32}) (?:daikin-remote sf32|host (?:macos|linux)) 2 [a-f0-9]{128}", data)
+                    match = re.fullmatch(rb"PD2 ([a-f0-9]{32}) (?:daikin-remote sf32|host (?:macos|linux|windows)) 2 [a-f0-9]{128}", data)
                     if match:
                         now = time.monotonic()
                         peers = {k: p for k, p in peers.items() if now - p[1] < 5}

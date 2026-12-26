@@ -26,7 +26,7 @@ struct Profile {
     label: &'static str,
 }
 
-const PROFILES: [Profile; 3] = [
+const PROFILES: [Profile; 4] = [
     Profile {
         kind: "daikin-remote",
         model: "sf32",
@@ -44,6 +44,12 @@ const PROFILES: [Profile; 3] = [
         model: "linux",
         plugin: HOST,
         label: "Linux",
+    },
+    Profile {
+        kind: "host",
+        model: "windows",
+        plugin: HOST,
+        label: "Windows",
     },
 ];
 const TTL: Duration = Duration::from_secs(150);
@@ -458,6 +464,7 @@ mod tests {
         let host = packet.replace("daikin-remote sf32", "host macos");
         let (_, mac) = announcement(&host).unwrap();
         assert!(announcement(&host.replace("macos", "linux")).is_some());
+        assert!(announcement(&host.replace("macos", "windows")).is_some());
         assert!(announcement(&host.replace("macos", "other")).is_none());
         assert!(
             issue(

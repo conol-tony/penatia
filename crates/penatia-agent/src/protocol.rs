@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 // Hex MAC, separator and newline.
 const FRAMING: usize = 66;
 
+#[cfg(any(unix, test))]
 pub fn encode_host(mut report: penatia_plugin_host_monitor::Report) -> Result<String> {
     // A long or heavily escaped path must never break the entire session.
     let volumes = std::mem::take(&mut report.volumes);
