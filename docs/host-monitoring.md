@@ -260,7 +260,9 @@ and applies the 85% and 95% used thresholds to each mount independently.
   autofs, FUSE, debugfs, tracefs, binfmt_misc, nsfs, pstore and efivarfs.
 - On macOS, the agent reads the mounted filesystem list with `getfsstat`.
   It includes local disks under `/Volumes` and skips devfs, autofs and
-  `/System/Volumes/` helpers in the boot APFS container. APFS volumes
+  `/System/Volumes/` helpers in the boot APFS container. Hidden system mounts
+  such as simulator images and Recovery are excluded. Hidden external
+  disks under `/Volumes` are retained. APFS volumes
   can share free space. Used includes reserved space and space taken by
   siblings, so adding the displayed capacities can overstate storage.
 

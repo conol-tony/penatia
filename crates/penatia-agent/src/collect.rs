@@ -154,26 +154,29 @@ fn mounts() -> Vec<String> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn mac_mounts(entries: &[(String, String, String)]) -> Vec<String> {
+fn mac_mounts(entries: &[(String, String, String, bool)]) -> Vec<String> {
     // /dev/disk3s1s1 (sealed snapshot) and /dev/disk3s5 share disk3.
     fn container(source: &str) -> Option<&str> {
         Some(source.strip_prefix("/dev/disk")?.split_once('s')?.0)
     }
     let boot = entries
         .iter()
-        .find(|(path, _, kind)| path == "/" && kind == "apfs")
-        .and_then(|(_, source, _)| container(source));
+        .find(|(path, _, kind, _)| path == "/" && kind == "apfs")
+        .and_then(|(_, source, _, _)| container(source));
     entries
         .iter()
-        .filter(|(path, source, kind)| {
+        .filter(|(path, source, kind, hidden)| {
             source.starts_with("/dev/disk")
                 && !matches!(kind.as_str(), "autofs" | "devfs")
+                // Apple also mounts simulator runtimes, cryptexes and
+                // auxiliary partitions as hidden local disks.
+                && (!hidden || (path.starts_with("/Volumes/") && container(source) != boot))
                 && !(path.starts_with("/System/Volumes/")
                     && kind == "apfs"
                     && boot.is_some()
                     && container(source) == boot)
         })
-        .map(|(path, _, _)| path.clone())
+        .map(|(path, _, _, _)| path.clone())
         .collect()
 }
 
@@ -211,6 +214,7 @@ fn mounts() -> Vec<String> {
                     field(&fs.f_mntonname),
                     field(&fs.f_mntfromname),
                     field(&fs.f_fstypename),
+                    fs.f_flags & libc::MNT_DONTBROWSE as u32 != 0,
                 )
             })
             .collect::<Vec<_>>(),
@@ -394,10 +398,20 @@ mod tests {
             ("/", "/dev/disk3s1s1", "apfs"),
             ("/System/Volumes/Data", "/dev/disk3s5", "apfs"),
             ("/Volumes/Backup", "/dev/disk4s1", "apfs"),
+            ("/Volumes/Recovery", "/dev/disk3s3", "apfs"),
+            ("/System/Volumes/Hardware", "/dev/disk1s1", "apfs"),
+            ("/Library/Developer/Simulator", "/dev/disk5s1", "apfs"),
             ("/dev", "devfs", "devfs"),
             ("/home", "map auto_home", "autofs"),
         ]
-        .map(|(a, b, c)| (a.into(), b.into(), c.into()));
+        .map(|(a, b, c)| {
+            (
+                a.into(),
+                b.into(),
+                c.into(),
+                !matches!(a, "/" | "/System/Volumes/Data"),
+            )
+        });
         assert_eq!(mac_mounts(&entries), ["/", "/Volumes/Backup"]);
     }
 
