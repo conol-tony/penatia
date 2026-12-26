@@ -274,7 +274,6 @@ impl Collector {
             cpu_model: system.cpus().first().and_then(|cpu| identity(cpu.brand())),
             os_version: System::long_os_version().as_deref().and_then(identity),
             system,
-            volumes: volumes(mounts()),
             network,
             net_bytes,
             disk_bytes: disks(),
