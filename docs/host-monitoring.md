@@ -1,6 +1,6 @@
 # Monitoring a computer
 
-Run one native `penatia-agent` on each Mac or Linux machine. It needs no
+Run one native `penatia-agent` on each Mac, Linux or Windows machine. It needs no
 owner token, root access, inbound TCP port or local database. Run it on the
 host so it can see the machine's processes, network interfaces and volumes.
 
@@ -33,6 +33,40 @@ host so it can see the machine's processes, network interfaces and volumes.
    (covering all host endpoints and optional Conol session series); network,
    hostname, IP, agent reports and Conol production/staging role codes never
    alter placement.
+
+### Windows
+
+Use Windows PowerShell 5.1 as the user who will run the agent. Build with
+Rust for x64 MSVC and the Visual Studio C++ build tools. From the repo root,
+replace the example gateway with your controller's device address.
+
+```powershell
+cargo build --locked --release -p penatia-agent
+cargo test --locked -p penatia-agent
+.\target\release\penatia-agent.exe --sample
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\deploy\install-agent-windows.ps1 -Gateway 192.168.1.21:14626
+Get-Content "$env:LOCALAPPDATA\penatia-agent\agent.log" -Encoding UTF8 -Tail 10
+```
+
+The installer copies the binary to `%LOCALAPPDATA%\penatia-agent` and
+starts the **Penatia Agent** scheduled task. It runs hidden at logon with
+limited privileges while that user is signed in. Its launcher sets
+`PENATIA_GATEWAY`, appends output to `agent.log` and restarts the process
+15 seconds after exit. Task Scheduler also retries a failed launcher.
+To upgrade, run `schtasks /End /TN "Penatia Agent"` and rerun the installer.
+To uninstall, end the task and run `schtasks /Delete /TN "Penatia Agent" /F`.
+The private directory remains. Keep its `gateway.json` secret.
+
+Match the latest **Ready to adopt** ID under **Discovered devices → Remote TCP**.
+Restarting before adoption generates a new ID. The gateway needs the
+`host windows` provisioning profile. Older builds reject the claim even
+when the TCP port is reachable. Explicit TCP enrollment needs no UDP relay.
+
+Windows reports fixed drive letters in `volumes` as available and total bytes.
+`root` always describes the system drive. Older guests use only `root`.
+If the signed line would exceed the protocol limit, the agent omits the
+extra map for that sample. Disk I/O is unavailable and Conol session
+monitoring is disabled on Windows.
 
 ### Remote gateway
 
