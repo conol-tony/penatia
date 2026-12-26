@@ -16,7 +16,7 @@ import {
   agentTone,
   cores,
   cpuCoverageLabel,
-  diskUsedPercent,
+  hostVolumes,
   hostCapabilities,
   isMacOs,
   offenders,
@@ -337,7 +337,7 @@ export function HostView({
   const [memUsed, memTotal] = [get(HOST.memoryUsed), get(HOST.memoryTotal)];
   const [swapUsed, swapTotal] = [get(HOST.swapUsed), get(HOST.swapTotal)];
   const [free, total] = [get(HOST.diskFree), get(HOST.diskTotal)];
-  const used = diskUsedPercent(caps);
+  const volumes = hostVolumes(caps);
   const swap = swapPercent(caps);
   const [rx, tx, rd, wr] = [get(HOST.rx), get(HOST.tx), get(HOST.read), get(HOST.write)];
   const diskRates = caps.has(HOST.read) || caps.has(HOST.write);
@@ -705,33 +705,34 @@ export function HostView({
         <section className="panel chart-panel chart-panel-wide" id="chart-disk" key="disk">
           <header className="panel-head">
             <div>
-              <h2>Disk space · /</h2>
+              <h2>{volumes.length > 1 ? "Disk space" : "Disk space · /"}</h2>
               <p className="quiet">
                 {isMacOs(caps)
                   ? "On APFS, free space is shared across volumes, and used includes reserved space."
-                  : "Space available to unprivileged users on /. Filesystem reserved blocks are excluded from available space."}
+                  : "Space available to unprivileged users. Filesystem reserved blocks are excluded from available space."}
               </p>
             </div>
           </header>
-          {free !== null && total ? (
-            <div className={`capacity level-${status("disk") ?? "ok"}`}>
-              <div className="capacity-bar" role="img" aria-label={`${percent(used!, 1)} of ${bytes(total)} used`}>
-                <span style={{ width: `${used}%` }} />
+          {volumes.map(({ key, mount, used, total, free, percentUsed }) => (
+            <div key={key} className={`capacity level-${status(key) ?? "ok"}`}>
+              <div className="capacity-bar" role="img" aria-label={`${mount} · ${percent(percentUsed, 1)} of ${bytes(total)} used`}>
+                <span style={{ width: `${percentUsed}%` }} />
               </div>
               <div className="capacity-legend figures">
                 <span>
-                  <b>{bytes(free)}</b> available of {bytes(total)}
+                  <b>{mount}</b> · {bytes(used)} / {bytes(total)} · {bytes(free)} available
                 </span>
                 <span>
-                  {percent(100 - used!, 1)} free <Mark level={status("disk")} />
+                  {percent(percentUsed, 1)} used <Mark level={status(key)} />
                 </span>
               </div>
             </div>
-          ) : null}
+          ))}
+          {volumes.length > 1 && <h3>Available space · /</h3>}
           <TimeChart
             {...common}
             id="disk"
-            name={`Disk space available, ${range.name}`}
+            name={`Disk space available on /, ${range.name}`}
             series={[
               {
                 key: "free",
@@ -1117,24 +1118,25 @@ export function HostView({
             onOpen={() => scroll("chart-memory")}
           />
         )}
-        {used !== null && (
+        {volumes.map(({ key, mount, used, total, free, percentUsed }) => (
           <Tile
-            id="disk"
-            title="Disk /"
-            borderLevel={status("disk")}
-            headLevel={status("disk")}
-            valueLevel={status("disk")}
-            value={pct(used)}
+            key={key}
+            id={key}
+            title={`Disk ${mount}`}
+            borderLevel={status(key)}
+            headLevel={status(key)}
+            valueLevel={status(key)}
+            value={pct(percentUsed)}
             unit="used"
-            lines={[`${bytes(free!)} available`, `of ${bytes(total!)} · ${percent(100 - used, 1)} free`]}
+            lines={[`${bytes(used)} / ${bytes(total)}`, `${bytes(free)} available`]}
             trend={
-              <span className={`capacity-bar capacity-mini level-${status("disk") ?? "ok"}`} aria-hidden="true">
-                <span style={{ width: `${used}%` }} />
+              <span className={`capacity-bar capacity-mini level-${status(key) ?? "ok"}`} aria-hidden="true">
+                <span style={{ width: `${percentUsed}%` }} />
               </span>
             }
             onOpen={() => scroll("chart-disk")}
           />
-        )}
+        ))}
         {(rx !== null || tx !== null) && (
           <Tile
             id="io"

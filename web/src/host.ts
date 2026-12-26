@@ -69,7 +69,7 @@ export const THRESHOLDS: Record<"disk" | "memory" | "swap" | "load" | "cpu", Thr
   cpu: { warn: 80, warnClear: 77, crit: 95, critClear: 92 },
 };
 
-export type SignalKey = keyof typeof THRESHOLDS;
+export type SignalKey = keyof typeof THRESHOLDS | `disk-${string}`;
 
 export const LEVEL_WORD: Record<Level, string> = { ok: "Normal", warn: "High", crit: "Critical" };
 
@@ -245,10 +245,35 @@ export function cpuCoverageLabel(cpu: CpuWindowState): string | null {
   return `Partial · ${mins} min`;
 }
 
-export function diskUsedPercent(caps: Map<string, Capability>): number | null {
-  const free = reading(caps, HOST.diskFree);
-  const total = reading(caps, HOST.diskTotal);
-  return free !== null && total ? ((total - free) / total) * 100 : null;
+interface Volume {
+  key: "disk" | `disk-${string}`;
+  mount: string;
+  free: number;
+  total: number;
+  used: number;
+  percentUsed: number;
+}
+
+export function hostVolumes(caps: Map<string, Capability>): Volume[] {
+  const volumes: Volume[] = [];
+  const add = (key: Volume["key"], mount: string) => {
+    const free = reading(caps, `x.host.${key}-free`);
+    const total = reading(caps, `x.host.${key}-total`);
+    if (free === null || !total || free < 0 || free > total) return;
+    const used = total - free;
+    volumes.push({ key, mount, free, total, used, percentUsed: (used / total) * 100 });
+  };
+  add("disk", "/");
+  for (const [id, cap] of caps) {
+    const slug = /^x\.host\.disk-([a-z0-9_-]+)-mount$/.exec(id)?.[1];
+    if (!slug || typeof cap.value !== "string" || !cap.value.startsWith("/")) continue;
+    // All observations from a host report have the same timestamp. Ignore
+    // historical mounts left behind across a gateway restart.
+    const rootTime = caps.get(HOST.diskFree)?.reported_at;
+    if (rootTime != null && (cap.reported_at ?? 0) < rootTime) continue;
+    add(`disk-${slug}`, cap.value);
+  }
+  return volumes.sort((a, b) => (a.mount < b.mount ? -1 : a.mount > b.mount ? 1 : 0));
 }
 
 export function swapPercent(caps: Map<string, Capability>): number | null {
@@ -273,12 +298,12 @@ export function signals(
   previous?: HysteresisMemory,
 ): Signal[] {
   const out: Signal[] = [];
-  const disk = diskUsedPercent(caps);
-  if (disk !== null) {
+  const volumes = hostVolumes(caps);
+  for (const { key, mount, percentUsed } of volumes) {
     out.push({
-      key: "disk",
-      level: levelWithHysteresis(disk, THRESHOLDS.disk, previous?.disk),
-      phrase: `Disk ${percent(disk)} full`,
+      key,
+      level: levelWithHysteresis(percentUsed, THRESHOLDS.disk, previous?.[key]),
+      phrase: `Disk ${volumes.length > 1 || mount !== "/" ? mount + " " : ""}${percent(percentUsed)} full`,
     });
   }
   const memory = reading(caps, HOST.memory);
@@ -340,6 +365,7 @@ export function evaluateHostHealth(
 const RANK: Record<Level, number> = { crit: 0, warn: 1, ok: 2 };
 /** Within one level: running out of space first, then memory, then compute. */
 const ORDER: SignalKey[] = ["disk", "memory", "swap", "load", "cpu"];
+const priority = (key: SignalKey) => key.startsWith("disk-") ? 0 : ORDER.indexOf(key);
 
 export function worst(list: Signal[]): Level {
   return list.reduce<Level>((w, s) => (RANK[s.level] < RANK[w] ? s.level : w), "ok");
@@ -349,7 +375,7 @@ export function worst(list: Signal[]): Level {
 export function offenders(list: Signal[]): Signal[] {
   return list
     .filter((s) => s.level !== "ok")
-    .sort((a, b) => RANK[a.level] - RANK[b.level] || ORDER.indexOf(a.key) - ORDER.indexOf(b.key));
+    .sort((a, b) => RANK[a.level] - RANK[b.level] || priority(a.key) - priority(b.key));
 }
 
 export function signal(list: Signal[], key: SignalKey): Signal | undefined {
@@ -395,7 +421,9 @@ export function identity(caps: Map<string, Capability>): string {
   const memory = reading(caps, HOST.memoryTotal);
   if (memory) parts.push(`${bytes(memory, "B", true).replace(/\.0+(?=\u00a0)/, "")} RAM`);
   const disk = reading(caps, HOST.diskTotal);
-  if (disk) parts.push(`${bytes(disk)} disk`);
+  const count = hostVolumes(caps).length;
+  if (count > 1) parts.push(`${count} volumes`);
+  else if (disk) parts.push(`${bytes(disk)} disk`);
   const os = osVersion(caps);
   if (os) parts.push(os.replace(/^(\S+)\s+(\d)/, "$1\u00a0$2"));
   return parts.join(" · ");

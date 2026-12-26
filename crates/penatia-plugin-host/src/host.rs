@@ -19,13 +19,16 @@ pub mod bindings {
     wasmtime::component::bindgen!({ path: "../../wit", world: "device-plugin" });
 }
 
-use bindings::penatia::plugin::types::{BytesIn, Error, ErrorCode, Event, Observation};
+use bindings::penatia::plugin::types::{
+    BytesIn, CapabilityDecl, Error, ErrorCode, Event, Observation,
+};
 use bindings::penatia::plugin::{clock, emit, kv, log, net, secrets, serial, stream, timer, types};
 
 /// What a call asked for that only takes effect if the call returns.
 #[derive(Default)]
 pub(crate) struct Pending {
     pub observations: Vec<Observation>,
+    pub extensions: Vec<(String, u16, Vec<CapabilityDecl>)>,
     pub timers: Vec<TimerRequest>,
 }
 
@@ -206,6 +209,12 @@ impl secrets::Host for HostState {
 }
 
 impl emit::Host for HostState {
+    fn extend(&mut self, device: String, endpoint: u16, capabilities: Vec<CapabilityDecl>) {
+        self.pending
+            .extensions
+            .push((device, endpoint, capabilities));
+    }
+
     fn observations(&mut self, batch: Vec<Observation>) {
         self.pending.observations.extend(batch);
     }
