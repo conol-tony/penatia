@@ -58,7 +58,7 @@ fn sample(
         .as_mut()
         .map(|r| serde_json::to_string(&r.sample()))
         .transpose()?;
-    Ok((serde_json::to_string(&collector.sample()?)?, conol))
+    Ok((protocol::encode_host(collector.sample()?)?, conol))
 }
 
 // Success means the authenticated controller explicitly ended the pairing.

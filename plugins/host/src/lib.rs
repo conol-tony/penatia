@@ -18,6 +18,15 @@ pub const KINDS: [&str; 8] = [
     "aider",
 ];
 
+pub const MAX_VOLUMES: usize = 12;
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Volume {
+    pub mount: String,
+    pub free: u64,
+    pub total: u64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Report {
     pub cpu: f32,
@@ -31,6 +40,9 @@ pub struct Report {
     pub swap: [u64; 2],
     /// Available and total bytes on /.
     pub root: [u64; 2],
+    /// Additional mounts only. Root retains its original wire field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<Volume>,
     /// Receive/send and read/write bytes per second.
     pub network: [u64; 2],
     pub disk: Option<[u64; 2]>,
@@ -46,8 +58,17 @@ impl Report {
             && r.memory[0] <= r.memory[1]
             && r.swap[0] <= r.swap[1]
             && r.root[1] > 0
-            && r.root[0] <= r.root[1])
-            .then_some(r)
+            && r.root[0] <= r.root[1]
+            && r.volumes.len() <= MAX_VOLUMES
+            && r.volumes.iter().enumerate().all(|(i, v)| {
+                v.mount.starts_with('/')
+                    && v.mount != "/"
+                    && !v.mount.contains(char::is_control)
+                    && v.free > 0
+                    && v.free <= v.total
+                    && !r.volumes[..i].iter().any(|other| other.mount == v.mount)
+            }))
+        .then_some(r)
     }
 }
 
@@ -81,6 +102,21 @@ mod tests {
         let valid = |r: &Report| Report::parse(&serde_json::to_vec(r).unwrap()).is_some();
         assert!(valid(&r));
         assert!(Report::parse(b"{}").is_none());
+        for (mount, free, ok) in [
+            ("/data", 1, true),
+            ("", 1, false),
+            ("/", 1, false),
+            ("/data", 0, false),
+            ("/data", 9, false),
+        ] {
+            r.volumes = vec![Volume {
+                mount: mount.into(),
+                free,
+                total: 8,
+            }];
+            assert_eq!(valid(&r), ok);
+        }
+        r.volumes.clear();
         r.cpu = 100.1;
         assert!(!valid(&r));
         r.cpu = 99.9;

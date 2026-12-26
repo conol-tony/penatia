@@ -6,6 +6,23 @@ use anyhow::{Context, Result, bail, ensure};
 use penatia_wire::{self as wire, Mac};
 use serde::{Deserialize, Serialize};
 
+// Hex MAC, separator and newline.
+const FRAMING: usize = 66;
+
+pub fn encode_host(mut report: penatia_plugin_host_monitor::Report) -> Result<String> {
+    // A long or heavily escaped path must never break the entire session.
+    let volumes = std::mem::take(&mut report.volumes);
+    let mut size = serde_json::to_vec(&report)?.len() + FRAMING + r#","volumes":[]"#.len();
+    for volume in volumes {
+        let cost = serde_json::to_vec(&volume)?.len() + usize::from(!report.volumes.is_empty());
+        if size + cost <= wire::MAX_LINE {
+            size += cost;
+            report.volumes.push(volume);
+        }
+    }
+    Ok(serde_json::to_string(&report)?)
+}
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL: &str = std::env::consts::OS;
 
@@ -256,7 +273,7 @@ impl<'a> Session<'a> {
 
     fn exchange(&mut self, data: &str) -> Result<Reply> {
         ensure!(
-            data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
+            data.len() + FRAMING <= wire::MAX_LINE && !data.contains('\n'),
             "Invalid report size"
         );
         let key = &self.gateway.key;
