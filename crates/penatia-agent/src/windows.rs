@@ -63,7 +63,7 @@ pub fn private_dir() -> Result<PathBuf> {
             $acl = [Security.AccessControl.DirectorySecurity]::new()
             $acl.SetAccessRuleProtection($true, $false)
             $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
-            Set-Acl -LiteralPath $dir -AclObject $acl
+            [IO.Directory]::SetAccessControl($dir, $acl)
         "#])
         .env("PENATIA_CONFIG_DIR", &dir)
         .status()?;

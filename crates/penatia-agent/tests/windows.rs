@@ -26,3 +26,26 @@ fn sample_is_local_and_contains_only_the_host() {
     assert_eq!(json["volumes"][system], json["root"]);
     assert!(!dir.path().join("penatia-agent").exists());
 }
+
+#[test]
+fn startup_locks_config_before_reading_the_saved_gateway() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("penatia-agent");
+    std::fs::create_dir(&dir).unwrap();
+    // Fail locally after taking the lock, without starting discovery.
+    std::fs::write(dir.join("gateway.json"), b"{}").unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_penatia-agent"))
+            .env("LOCALAPPDATA", temp.path())
+            .env("PENATIA_GATEWAY", "invalid")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let invalid = run(&[]);
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("Expected gateway"));
+    let output = run(&["--gateway", "127.0.0.1:14626"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("missing field"), "{error}");
+    assert!(dir.join("lock").exists());
+}

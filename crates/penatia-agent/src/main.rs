@@ -156,11 +156,15 @@ fn main() -> Result<()> {
     };
     #[cfg(windows)]
     let dir = windows::private_dir()?;
+    // Windows cannot lock an append-only handle.
     let lock = private_file()
         .create(true)
-        .append(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
         .open(dir.join("lock"))?;
-    lock.try_lock().context("Another agent is running")?;
+    lock.try_lock()
+        .context("Cannot lock agent directory (another agent may be running)")?;
     let path = dir.join("gateway.json");
     let mut readers = readers();
     eprintln!("Penatia agent started · {}", std::env::consts::OS);
