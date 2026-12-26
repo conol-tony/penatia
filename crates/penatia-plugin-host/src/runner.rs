@@ -25,7 +25,9 @@ use crate::host::Inbox;
 use crate::io::{KvStore, MemoryKv, SerialBackend};
 use crate::manifest::Manifest;
 use crate::runtime::{Applied, CallError, HostConfig, PluginInstance, PluginRuntime, TimerRequest};
-use crate::types::{Command, DeviceDecl, Effect, Event, Observation, Outcome};
+use crate::types::{
+    Access, CapabilityId, Command, DeviceDecl, Effect, Event, Observation, Outcome,
+};
 
 /// How the runner restarts a failed instance.
 #[derive(Clone, Copy, Debug)]
@@ -158,6 +160,7 @@ pub fn spawn(
         receiver,
         sink,
         generation: 0,
+        devices: Vec::new(),
         events: VecDeque::new(),
         commands: VecDeque::new(),
         timers: HashMap::new(),
@@ -191,6 +194,7 @@ struct Runner {
     receiver: Receiver<Message>,
     sink: Box<dyn Sink>,
     generation: u64,
+    devices: Vec<DeviceDecl>,
     events: VecDeque<Event>,
     commands: VecDeque<Command>,
     timers: HashMap<u32, Timer>,
@@ -259,7 +263,8 @@ impl Runner {
             };
         match instance.init(self.config.settings.clone()) {
             Ok(applied) => {
-                self.sink.declared(&applied.value.devices);
+                self.devices.clone_from(&applied.value.devices);
+                self.sink.declared(&self.devices);
                 self.after_call(&applied, &[]);
             }
             Err(err) => return Exit::Failed(format!("init: {err}")),
@@ -364,6 +369,44 @@ impl Runner {
                 TimerRequest::Cancel { id } => {
                     self.timers.remove(&id);
                 }
+            }
+        }
+        // Reuse the declaration sink so the registry and persistent series
+        // exist before ingest. Never create a device or endpoint here.
+        for (key, number, capabilities) in &applied.extensions {
+            let Some(device) = self.devices.iter().find(|d| d.key == *key) else {
+                continue;
+            };
+            let Some(endpoint) = device.endpoints.iter().find(|e| e.number == *number) else {
+                continue;
+            };
+            let mut delta = endpoint.clone();
+            delta.capabilities = capabilities
+                .iter()
+                .filter(|c| {
+                    let CapabilityId::Extension(id) = &c.id else {
+                        return false;
+                    };
+                    !c.access.contains(Access::WRITABLE)
+                        && self
+                            .config
+                            .manifest
+                            .provides
+                            .extensions
+                            .iter()
+                            .any(|pattern| {
+                                pattern
+                                    .strip_suffix('*')
+                                    .map_or(pattern == id, |prefix| id.starts_with(prefix))
+                            })
+                })
+                .cloned()
+                .collect();
+            if !delta.capabilities.is_empty() {
+                self.sink.declared(&[DeviceDecl {
+                    endpoints: vec![delta],
+                    ..device.clone()
+                }]);
             }
         }
         if !effects.is_empty() || !applied.observations.is_empty() {

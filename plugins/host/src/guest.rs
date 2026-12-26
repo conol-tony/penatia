@@ -2,21 +2,24 @@
 
 use super::conol::{self, ConolReportV1, Counts, HARNESSES, SLOTS};
 use super::{KINDS, Report};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::fmt::Write;
 
 wit_bindgen::generate!({ world: "device-plugin", path: "../../wit" });
 use exports::penatia::plugin::plugin::Guest;
 use penatia::plugin::types::*;
-use penatia::plugin::{serial, timer};
+use penatia::plugin::{emit, serial, timer};
 
 const DEVICE: &str = "host";
 const WATCHDOG: u32 = 1;
 const CONOL_WATCHDOG: u32 = 2;
 /// Each record type is stale after this long without a valid one.
 const EXPIRY_MS: u32 = 25_000;
+const STORAGE: u16 = 4;
 const AGENTS_ENDPOINT: u16 = 5;
 
 thread_local! {
+    static MOUNTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static PORT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Conol values were reported since they were last cleared.
     static CONOL_SET: Cell<bool> = const { Cell::new(false) };
@@ -155,7 +158,7 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
             ],
         ),
         (
-            4,
+            STORAGE,
             "Root volume · /",
             vec![
                 number("disk-free", "B", free as f64),
@@ -165,6 +168,60 @@ fn groups(r: &Report) -> [(u16, &'static str, Vec<Metric>); 5] {
         ),
         (AGENTS_ENDPOINT, "Coding agent processes", agents),
     ]
+}
+
+// Retain simple names like disk-data. Escape every other UTF-8 byte,
+// including the escape character, so similar paths never share history.
+fn disk_prefix(path: &str) -> String {
+    let mut name = String::from("disk-");
+    for b in path[1..].bytes() {
+        if b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' {
+            name.push(char::from(b));
+        } else {
+            write!(name, "_{b:02x}").unwrap();
+        }
+    }
+    name
+}
+
+fn volume_metrics(path: &str, space: Option<[u64; 2]>) -> Vec<Metric> {
+    let prefix = disk_prefix(path);
+    let [free, total] = space.unwrap_or_default();
+    let mut metrics = vec![
+        text(&format!("{prefix}-mount"), space.map(|_| path)),
+        number(&format!("{prefix}-free"), "B", free as f64),
+        number(&format!("{prefix}-used"), "B", (total - free) as f64),
+        number(&format!("{prefix}-total"), "B", total as f64),
+    ];
+    if space.is_none() {
+        for m in &mut metrics {
+            m.value = Value::Null;
+        }
+    }
+    metrics
+}
+
+fn observe_volumes(report: &Report, effects: &mut Vec<Effect>) {
+    MOUNTS.with_borrow_mut(|previous| {
+        let mut declarations = Vec::new();
+        let mut current = Vec::new();
+        let mut push =
+            |metrics: Vec<Metric>| effects.extend(metrics.into_iter().map(|m| observe(STORAGE, m)));
+        for v in &report.volumes {
+            if !previous.contains(&v.mount) {
+                declarations.extend(volume_metrics(&v.mount, None).iter().map(Metric::declare));
+            }
+            current.push(v.mount.clone());
+            push(volume_metrics(&v.mount, Some([v.free, v.total])));
+        }
+        for path in previous.iter().filter(|path| !current.contains(path)) {
+            push(volume_metrics(path, None));
+        }
+        if !declarations.is_empty() {
+            emit::extend(DEVICE, STORAGE, &declarations);
+        }
+        *previous = current;
+    });
 }
 
 // Declared with, and cleared by, `None`: every value is then null. They extend
@@ -311,6 +368,7 @@ impl Guest for Host {
                 for (endpoint, _, metrics) in groups(&report) {
                     effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
                 }
+                observe_volumes(&report, &mut effects);
                 Ok(effects)
             }
             Event::SerialClosed(handle) if Some(handle) == PORT.get() => {

@@ -247,7 +247,11 @@ interface secrets {
 /// coalesces per series when full, and counts drops. Buffered until the
 /// current call returns; a trap discards them, like returned effects.
 interface emit {
-    use types.{observation};
+    use types.{observation, capability-decl};
+
+    /// Add read-only extensions to an endpoint declared at init. Applied
+    /// before observations from the same successful call.
+    extend: func(device: string, endpoint: u16, capabilities: list<capability-decl>);
 
     observations: func(batch: list<observation>);
 }

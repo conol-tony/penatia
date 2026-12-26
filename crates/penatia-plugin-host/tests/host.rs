@@ -293,3 +293,57 @@ fn a_paired_computer_gains_conol_and_keeps_its_ids() {
         assert_eq!(core.telemetry_mut().drain(100).len(), samples);
     }
 }
+
+#[test]
+fn paired_host_adds_mounts_without_replacing_root_or_reusing_history() {
+    let (mut instance, mut device, _) = start();
+    let mut core = Core::in_memory();
+    let id = core
+        .declare(bridge::device_spec(PLUGIN, &device).unwrap())
+        .unwrap();
+    core.adopt(id).unwrap();
+    let root = core.registry().device(id).unwrap().endpoints[3].capabilities[0].series;
+    let report = HOST.replace(r#""cpu":9"#, r#""cpu":9,"volumes":[{"mount":"/data","free":3,"total":10},{"mount":"/Data","free":1,"total":2}]"#);
+    let call = instance.on_event(&line(1, &report)).unwrap();
+    let [(key, endpoint, added)] = call.extensions.as_slice() else {
+        panic!("expected storage extension")
+    };
+    assert_eq!((key.as_str(), *endpoint, added.len()), ("host", 4, 8));
+    assert!(
+        added
+            .iter()
+            .all(|c| c.access.contains(Access::NULLABLE | Access::READABLE)
+                && !c.access.contains(Access::WRITABLE))
+    );
+    device.endpoints.retain(|e| e.number == *endpoint);
+    device.endpoints[0].capabilities.clone_from(added);
+    assert_eq!(
+        id,
+        core.declare(bridge::device_spec(PLUGIN, &device).unwrap())
+            .unwrap()
+    );
+    let storage = &core.registry().device(id).unwrap().endpoints[3];
+    assert_eq!(storage.capabilities[0].series, root);
+    assert_eq!(storage.capabilities.len(), 11);
+    assert_eq!(
+        bridge::apply_effects(&mut core, PLUGIN, &call.value, 1000),
+        0
+    );
+    let values = observed(&call.value);
+    assert_eq!(values["x.host.disk-free"], "5");
+    assert_eq!(values["x.host.disk-data-used"], "7");
+    assert_eq!(values["x.host.disk-_44ata-mount"], "/Data");
+    assert!(
+        instance
+            .on_event(&line(1, &report))
+            .unwrap()
+            .extensions
+            .is_empty()
+    );
+    let removed = instance.on_event(&line(1, HOST)).unwrap();
+    assert_eq!(
+        bridge::apply_effects(&mut core, PLUGIN, &removed.value, 2000),
+        0
+    );
+    assert_eq!(observed(&removed.value)["x.host.disk-data-free"], "null");
+}
