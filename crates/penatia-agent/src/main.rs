@@ -1,11 +1,15 @@
 //! One outbound, read-only device per computer.
 mod agents;
 mod collect;
+#[cfg(unix)]
 mod conol;
 mod protocol;
+#[cfg(windows)]
+mod windows;
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
+#[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::thread::sleep;
@@ -13,14 +17,36 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use collect::Collector;
+#[cfg(unix)]
 use conol::Readers;
+#[cfg(windows)]
+type Readers = ();
 use protocol::{Address, Gateway, Reply};
 
 const INTERVAL: Duration = Duration::from_secs(6);
 
+fn readers() -> Option<Readers> {
+    #[cfg(unix)]
+    return std::env::home_dir().as_deref().and_then(Readers::load);
+    #[cfg(windows)]
+    None
+}
+
+fn private_file() -> OpenOptions {
+    #[cfg(unix)]
+    {
+        let mut options = OpenOptions::new();
+        options.mode(0o600);
+        options
+    }
+    #[cfg(windows)]
+    OpenOptions::new()
+}
+
 fn enroll(path: &Path, target: Option<&Address>) -> Result<Gateway> {
     match fs::File::open(path) {
         Ok(file) => {
+            #[cfg(unix)]
             ensure!(
                 file.metadata()?.permissions().mode() & 0o077 == 0,
                 "Set permissions to 0600 on {}",
@@ -36,11 +62,7 @@ fn enroll(path: &Path, target: Option<&Address>) -> Result<Gateway> {
         Err(e) if e.kind() == ErrorKind::NotFound => {
             let gateway = protocol::discover(target)?;
             let tmp = path.with_extension(format!("{}.tmp", gateway.id));
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut file = private_file().write(true).create_new(true).open(&tmp)?;
             file.write_all(&serde_json::to_vec(&gateway)?)?;
             file.sync_all()?;
             fs::rename(tmp, path)?;
@@ -54,11 +76,17 @@ fn sample(
     collector: &mut Collector,
     readers: &mut Option<Readers>,
 ) -> Result<(String, Option<String>)> {
+    #[cfg(unix)]
     let conol = readers
         .as_mut()
         .map(|r| serde_json::to_string(&r.sample()))
         .transpose()?;
-    Ok((serde_json::to_string(&collector.sample()?)?, conol))
+    #[cfg(windows)]
+    let conol = {
+        let _ = readers;
+        None
+    };
+    Ok((collector.host_json()?, conol))
 }
 
 // Success means the authenticated controller explicitly ended the pairing.
@@ -85,13 +113,16 @@ fn main() -> Result<()> {
     let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
         Some("--setup-conol") => {
+            #[cfg(windows)]
+            anyhow::bail!("Conol session monitoring is unavailable on Windows");
+            #[cfg(unix)]
             return conol::setup(
                 &std::env::home_dir().context("No home directory")?,
                 args.collect(),
             );
         }
         Some("--sample") if args.next().is_none() => {
-            let mut readers = std::env::home_dir().as_deref().and_then(Readers::load);
+            let mut readers = readers();
             let mut collector = Collector::new();
             sleep(Duration::from_secs(1));
             let (host, conol) = sample(&mut collector, &mut readers)?;
@@ -113,20 +144,26 @@ fn main() -> Result<()> {
     };
     ensure!(args.next().is_none(), usage);
     let target = gateway.as_deref().map(str::parse::<Address>).transpose()?;
-    let home = std::env::home_dir().context("No home directory")?;
-    let dir = home.join(".config/penatia-agent");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let lock = OpenOptions::new()
+    #[cfg(unix)]
+    let dir = {
+        let home = std::env::home_dir().context("No home directory")?;
+        let dir = home.join(".config/penatia-agent");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        dir
+    };
+    #[cfg(windows)]
+    let dir = windows::private_dir()?;
+    let lock = private_file()
         .create(true)
         .append(true)
-        .mode(0o600)
         .open(dir.join("lock"))?;
     lock.try_lock().context("Another agent is running")?;
     let path = dir.join("gateway.json");
-    let mut readers = Readers::load(&home);
+    let mut readers = readers();
+    eprintln!("Penatia agent started · {}", std::env::consts::OS);
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);

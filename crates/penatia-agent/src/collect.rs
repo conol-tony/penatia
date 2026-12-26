@@ -10,6 +10,11 @@ use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKin
 
 type Counters = HashMap<String, [u64; 2]>;
 
+#[cfg(windows)]
+fn disks() -> Option<Counters> {
+    None
+}
+
 /// Difference each interface/drive separately. A newly attached device has no
 /// baseline, and removing one must not cancel traffic on the others.
 fn rates(before: &Counters, after: &Counters, seconds: f64) -> [u64; 2] {
@@ -98,6 +103,8 @@ fn identity(value: &str) -> Option<String> {
 }
 
 pub struct Collector {
+    #[cfg(windows)]
+    volumes: crate::windows::Volumes,
     cpu_model: Option<String>,
     os_version: Option<String>,
     system: System,
@@ -128,6 +135,8 @@ impl Collector {
         let mut network = Networks::new();
         let net_bytes = network_bytes(&mut network);
         Self {
+            #[cfg(windows)]
+            volumes: Default::default(),
             cpu_model: system.cpus().first().and_then(|cpu| identity(cpu.brand())),
             os_version: System::long_os_version().as_deref().and_then(identity),
             system,
@@ -136,6 +145,14 @@ impl Collector {
             disk_bytes: disks(),
             previous: Instant::now(),
         }
+    }
+
+    pub fn host_json(&mut self) -> Result<String> {
+        let report = self.sample()?;
+        #[cfg(windows)]
+        return crate::windows::encode(&report, &self.volumes);
+        #[cfg(unix)]
+        Ok(serde_json::to_string(&report)?)
     }
 
     pub fn sample(&mut self) -> Result<Report> {
@@ -155,7 +172,10 @@ impl Collector {
             .zip(io.as_ref())
             .map(|(a, b)| rates(a, b, elapsed));
         self.disk_bytes = io;
+        #[cfg(unix)]
         let fs = rustix::fs::statvfs("/")?;
+        #[cfg(windows)]
+        let root = crate::windows::refresh(&mut self.volumes)?;
         sys.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
@@ -171,7 +191,10 @@ impl Collector {
             load: [load.one, load.five, load.fifteen],
             memory: [sys.used_memory(), sys.total_memory()],
             swap: [sys.used_swap(), sys.total_swap()],
+            #[cfg(unix)]
             root: [fs.f_bavail * fs.f_frsize, fs.f_blocks * fs.f_frsize],
+            #[cfg(windows)]
+            root,
             network,
             disk,
             agents: crate::agents::counts(sys.processes()),

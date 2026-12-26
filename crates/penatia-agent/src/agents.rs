@@ -6,6 +6,17 @@ use penatia_plugin_host_monitor::KINDS;
 use sysinfo::{Pid, Process, ProcessStatus};
 
 fn basename(path: &str) -> &str {
+    #[cfg(windows)]
+    {
+        let file = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        if let Some((stem, ext)) = file.rsplit_once('.')
+            && ext.eq_ignore_ascii_case("exe")
+        {
+            return stem;
+        }
+        file
+    }
+    #[cfg(unix)]
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -38,6 +49,10 @@ fn entry<'a>(name: &'a str, argv: &mut impl Iterator<Item = &'a str>) -> Option<
             script => break script,
         }
     };
+    #[cfg(windows)]
+    let normalized = script.replace('\\', "/");
+    #[cfg(windows)]
+    let script = normalized.as_str();
     if script.ends_with("/@anthropic-ai/claude-code/cli.js") {
         return Some("claude");
     }
@@ -106,7 +121,11 @@ fn roots(
 }
 
 fn name(p: &Process) -> &str {
-    p.name().to_str().unwrap_or_default()
+    let name = p.name().to_str().unwrap_or_default();
+    #[cfg(windows)]
+    return basename(name);
+    #[cfg(unix)]
+    name
 }
 
 pub fn counts(processes: &HashMap<Pid, Process>) -> [u32; KINDS.len()] {
@@ -134,6 +153,20 @@ mod tests {
     fn classify(parent: &str, args: &[&str]) -> Option<&'static str> {
         let argv = args.iter().map(OsString::from).collect::<Vec<_>>();
         agent(basename(args[0]), &argv, parent).map(|i| KINDS[i])
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn windows_paths_and_node_shims() {
+        assert_eq!(classify("", &[r"C:\bin\codex.EXE"]), Some("codex"));
+        assert_eq!(
+            classify(
+                "",
+                &[r"C:\node.exe", r"C:\npm\@anthropic-ai\claude-code\cli.js"]
+            ),
+            Some("claude")
+        );
+        assert_eq!(classify("", &[r"C:\bin\codex.exe", "app-server"]), None);
     }
 
     #[test]
