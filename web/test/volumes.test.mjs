@@ -5,6 +5,7 @@ import { createServer } from "vite";
 
 const server = await createServer({
   configFile: false,
+  optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, hmr: false, watch: null },
 });
 after(() => server.close());
