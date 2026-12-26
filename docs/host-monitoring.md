@@ -242,15 +242,40 @@ judged when the agent reports that count; the dashboard never guesses it.
 | 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version` | Aggregate CPU usage, raw load averages, logical CPU count and optional CPU and OS descriptions |
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
-| 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
+| 4 Storage | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
+| 4 Additional volumes | `disk-<id>-mount`, `disk-<id>-free`, `disk-<id>-used`, `disk-<id>-total` | Mount path and the same byte counts per filesystem |
 | 5 Coding agent processes | `agents`, `agents-<kind>` | Top-level coding CLI processes, total and by kind |
 
 Endpoint 5 also declares the `x.conol.*` readings described under
 [Conol sessions](#conol-sessions).
 
-The first version tracks only / and aggregate CPU. On APFS, free space
-is shared across volumes. Used includes reserved space and space taken
-by sibling volumes. Network totals exclude loopback and include virtual
+The agent always samples `/`. The dashboard keeps the root history chart
+and applies the 85% and 95% used thresholds to each mount independently.
+
+- On Linux, the agent reads `/proc/self/mountinfo` for local storage with a
+  `/dev/` source, including ext4, XFS and Btrfs arrays such as `/dev/md100`
+  mounted at `/data`. It collapses bind mounts of the same device and
+  Btrfs mounts with the same source. It skips virtual and network mounts,
+  including proc, sysfs, tmpfs, devtmpfs, cgroups, overlay, squashfs,
+  autofs, FUSE, debugfs, tracefs, binfmt_misc, nsfs, pstore and efivarfs.
+- On macOS, the agent reads the mounted filesystem list with `getfsstat`.
+  It includes local disks under `/Volumes` and skips devfs, autofs and
+  `/System/Volumes/` helpers in the boot APFS container. APFS volumes
+  can share free space. Used includes reserved space and space taken by
+  siblings, so adding the displayed capacities can overstate storage.
+
+Additional paths are sorted and sampled with `statvfs`. An unreadable
+mount, a path with control characters or a volume reporting zero available
+bytes is omitted. A missing mount clears its current readings on the next
+report. Its historical series remain available if the path returns.
+Deploy the gateway with the updated plugin before upgrading agents.
+Endpoint 4 gains read-only extensions on first observation without pairing
+again. For example, `/data` produces `x.host.disk-data-free`. After the
+leading slash, lowercase ASCII letters, digits and hyphens are kept.
+Other UTF-8 bytes become an underscore and two hex digits. The mount
+reading carries the original path for display.
+
+Network totals exclude loopback and include virtual
 interfaces, so traffic over tunnels or bridges can appear twice. Disk I/O
 covers all visible block storage drivers on macOS (IORegistry) or whole
 devices on Linux (/proc/diskstats with /sys/block device links). Unavailable
@@ -345,9 +370,14 @@ Existing computers pick up the new capabilities without re-adoption.
 `root` is [free, total], `network` is [rx, tx], and `disk` is [read, write]
 or null. The fixed order of `agents` is claude, codex, cursor-agent, grok,
 opencode, agy, gemini, aider. The guest derives totals and percentages.
-With all 26 numeric readings available, each host adds 374,400 samples per
-day at full cadence. The two text fields have no numeric history. Monitor
-database space when enrolling multiple computers.
+The optional `volumes` array contains up to 12 additional mounts, for
+example `[{"mount":"/data","free":300000000000,"total":1900000000000}]`.
+The agent skips entries that would exceed the signed 1,024-byte line
+budget. Older agents continue to send only `root` for storage.
+
+With all 26 base numeric readings available, each host adds 374,400 samples
+per day at full cadence. Each additional mount adds three numeric series
+(43,200 samples per day). Text fields have no numeric history.
 
 The guest marks the computer offline on disconnect or after 25 seconds
 without a valid report. The agent expects signed acknowledgements and
