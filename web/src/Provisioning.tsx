@@ -9,8 +9,9 @@ interface Actions {
 
 function Adoption({ candidate, token, reload }: Actions & { candidate: Candidate }) {
   const host = candidate.kind === "host";
-  const model = host ? (candidate.model === "macos" ? "macOS" : "Linux") : "SF32";
-  const name = host ? (candidate.model === "macos" ? "Mac" : "Linux") : "Daikin remote";
+  const platform = candidate.model === "windows" ? "Windows" : "Linux";
+  const model = host ? (candidate.model === "macos" ? "macOS" : platform) : "SF32";
+  const name = host ? (candidate.model === "macos" ? "Mac" : platform) : "Daikin remote";
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function submit(event: FormEvent<HTMLFormElement>) {
