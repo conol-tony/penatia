@@ -23,7 +23,7 @@ import {
   agentKindLabel,
   agentKinds,
   cpuCoverageLabel,
-  diskUsedPercent,
+  hostVolumes,
   evaluateCpuWindow,
   evaluateHostHealth,
   hostCapabilities,
@@ -548,8 +548,7 @@ function HostTile({
   const ratio = loadRatio(caps);
   const cpuNote = live ? cpuCoverageLabel(health.cpu) : null;
   const memory = reading(caps, HOST.memory);
-  const used = diskUsedPercent(caps);
-  const free = reading(caps, HOST.diskFree);
+  const volumes = hostVolumes(caps);
   const swap = swapPercent(caps);
   const agents = caps.get(HOST.agents);
   const conol = live ? summarize(caps) : null;
@@ -605,20 +604,20 @@ function HostTile({
             {w && <MiniTrend points={points(history, HOST.memory)} window={w} max={100} tone="s3" caption="1 h" />}
           </div>
         )}
-        {used !== null && (
-          <div className="cell-disk">
+        {volumes.map(({ key, mount, used, total, percentUsed }) => (
+          <div key={key} className="cell-disk">
             <dt>
-              <span>Disk /</span> <Mark level={level("disk")} />
+              <span>Disk {mount}</span> <Mark level={level(key)} />
             </dt>
             <dd>
-              {percent(used)} <span className="cell-unit">used</span>
+              {percent(percentUsed)} <span className="cell-unit">used</span>
             </dd>
-            {free !== null && <span className="cell-line">{bytes(free)} free</span>}
-            <span className={`capacity-bar capacity-mini level-${level("disk") ?? "ok"}`} aria-hidden="true">
-              <span style={{ width: `${used}%` }} />
+            <span className="cell-line cell-line-wrap">{bytes(used)} / {bytes(total)}</span>
+            <span className={`capacity-bar capacity-mini level-${level(key) ?? "ok"}`} aria-hidden="true">
+              <span style={{ width: `${percentUsed}%` }} />
             </span>
           </div>
-        )}
+        ))}
         {conol && (
           <div className="cell-wide">
             <dt>Coding agents</dt>

@@ -1371,6 +1371,7 @@ input[aria-invalid="true"] {
 .summary-tile.level-warn { border-color: color-mix(in oklch, var(--warn) 45%, transparent); }
 .summary-tile.level-crit { border-color: color-mix(in oklch, var(--crit) 55%, transparent); }
 .summary-head { display: flex; justify-content: space-between; align-items: baseline; gap: 6px; }
+.summary-title, .cell-disk dt, .capacity-legend, .verdict-item { overflow-wrap: anywhere; max-width: 100%; }
 .summary-title { font-size: var(--fs-13); color: var(--muted); font-weight: 550; }
 .summary-value { font-size: var(--fs-32); line-height: 1.2; font-weight: 550; letter-spacing: -0.02em; white-space: nowrap; }
 .summary-unit { font-size: var(--fs-15); color: var(--muted); font-weight: 400; margin-left: 5px; letter-spacing: 0; }
