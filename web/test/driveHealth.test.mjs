@@ -14,6 +14,7 @@ import {
   driveRowStatus,
   driveSignals,
   driveSignature,
+  driveVerdictText,
   drivesForMount,
   drivesForRoot,
   readDrives,
@@ -161,12 +162,93 @@ test("rejects_malformed_metadata_even_with_alarming_metrics", () => {
   assert.equal(readDrives(hugeCaps, NOW).drives.length, 0);
   assert.deepEqual(driveSignals(hugeCaps, undefined, NOW), []);
 
-  // Null info reported_at is treated as stale and produces NO signals.
-  const nullStamp = makeDriveCaps("222222222222", base, { health: false, temperature: 75 }, null);
-  const res = readDrives(nullStamp, NOW);
-  assert.equal(res.drives.length, 1);
-  assert.equal(res.drives[0].stale, true);
-  assert.deepEqual(driveSignals(nullStamp, undefined, NOW), []);
+  // Null, undefined, or non-finite info reported_at is treated as stale and produces NO signals.
+  for (const [idx, badStamp] of [
+    ["222222222222", null],
+    ["333333333333", undefined],
+    ["444444444444", Number.NaN],
+  ]) {
+    const badCaps = makeDriveCaps(idx, base, { health: false, temperature: 75 }, NOW);
+    const infoCap = badCaps.get(`x.host.drive-${idx}-info`);
+    if (badStamp === undefined) {
+      delete infoCap.reported_at;
+    } else {
+      infoCap.reported_at = badStamp;
+    }
+    const res = readDrives(badCaps, NOW);
+    assert.equal(res.drives.length, 1);
+    assert.equal(res.drives[0].stale, true, `stamp ${String(badStamp)} must be stale`);
+    assert.deepEqual(driveSignals(badCaps, undefined, NOW), [], `stamp ${String(badStamp)} must emit no signals`);
+  }
+});
+
+test("verdict_shows_concurrent_faults_and_dates_retained_warnings", () => {
+  // 1. SMART passed + NVMe temperature warning (bit 1 = 0x2)
+  const cwTempCaps = makeDriveCaps(
+    "aaaaaaaaaaaa",
+    { v: 1, node: "nvme0n1", sn: "1111", bus: "nvme", kind: "ssd", state: "ok", src: "smartctl", age: 2, mounts: [] },
+    { health: true, "critical-warning": 2 },
+  );
+  const cwTempDrive = readDrives(cwTempCaps, NOW).drives[0];
+  const cwTempSigs = driveSignals(cwTempCaps, undefined, NOW);
+  assert.equal(driveRowStatus(cwTempDrive, cwTempSigs, true), "warn");
+  const cwTempVerdict = driveVerdictText(cwTempDrive, NOW);
+  assert.match(cwTempVerdict, /SMART passed/);
+  assert.match(cwTempVerdict, /NVMe temperature warning/);
+
+  // 2. SMART passed + macOS Failing (concurrent OS fault)
+  const osFailCaps = makeDriveCaps(
+    "bbbbbbbbbbbb",
+    {
+      v: 1,
+      node: "disk0",
+      sn: "2222",
+      bus: "nvme",
+      kind: "ssd",
+      state: "ok",
+      src: "smartctl",
+      os: "failing",
+      age: 2,
+      mounts: [],
+    },
+    { health: true },
+  );
+  const osFailDrive = readDrives(osFailCaps, NOW).drives[0];
+  const osFailSigs = driveSignals(osFailCaps, undefined, NOW);
+  assert.equal(driveRowStatus(osFailDrive, osFailSigs, true), "crit");
+  assert.ok(osFailSigs.some((s) => s.level === "crit" && s.phrase.includes("macOS reports Failing")));
+  const osFailVerdict = driveVerdictText(osFailDrive, NOW);
+  assert.match(osFailVerdict, /SMART passed/);
+  assert.match(osFailVerdict, /macOS reports Failing/);
+
+  // 3. Asleep drive with fresh poll (3 s ago) and day-old NVMe critical warning 0x4
+  const dayAgo = NOW - 24 * 3_600_000;
+  const asleepCritCaps = makeDriveCaps(
+    "cccccccccccc",
+    { v: 1, node: "nvme1n1", sn: "3333", bus: "nvme", kind: "ssd", state: "asleep", src: "smartctl", age: 3, mounts: [] },
+    { "critical-warning": 4 },
+    NOW,
+    dayAgo,
+  );
+  const asleepCritDrive = readDrives(asleepCritCaps, NOW).drives[0];
+  const asleepCritSigs = driveSignals(asleepCritCaps, undefined, NOW);
+  assert.equal(driveRowStatus(asleepCritDrive, asleepCritSigs, true), "crit");
+  const asleepCritVerdict = driveVerdictText(asleepCritDrive, NOW);
+  assert.match(asleepCritVerdict, /NVMe critical warning 0x4/);
+  assert.match(asleepCritVerdict, /last read 24 h ago/);
+
+  // 4. Asleep drive with expired temperature-only bit (0x2, 2 h old) must NOT show warning
+  const asleepExpTempCaps = makeDriveCaps(
+    "dddddddddddd",
+    { v: 1, node: "nvme2n1", sn: "4444", bus: "nvme", kind: "ssd", state: "asleep", src: "smartctl", age: 3, mounts: [] },
+    { health: true, "critical-warning": 2 },
+    NOW,
+    NOW - 2 * 3_600_000,
+  );
+  const asleepExpDrive = readDrives(asleepExpTempCaps, NOW).drives[0];
+  const asleepExpSigs = driveSignals(asleepExpTempCaps, undefined, NOW);
+  assert.equal(driveRowStatus(asleepExpDrive, asleepExpSigs, true), "asleep");
+  assert.doesNotMatch(driveVerdictText(asleepExpDrive, NOW), /NVMe temperature warning/);
 });
 
 test("stale_drives_produce_no_signals", () => {

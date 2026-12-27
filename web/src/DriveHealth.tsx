@@ -7,6 +7,7 @@ import {
   type DriveRowBadgeStatus,
   driveCoverageNote,
   driveRowStatus,
+  driveVerdictText,
   isMetricStale,
   readDrives,
   sortDrives,
@@ -75,28 +76,6 @@ function reasonText(
     default:
       return "SMART unavailable";
   }
-}
-
-function verdictText(d: Drive, now: number): string {
-  if (d.stale) return "Last check expired";
-  const flags = d.info.flags ?? 0;
-  const smartStamp =
-    d.info.state === "asleep" && d.health.reportedAt !== null
-      ? ` (last read ${ago(d.health.reportedAt, now)})`
-      : "";
-  if (d.health.value === false || (flags & 0x08) !== 0) return `SMART failed${smartStamp}`;
-  if ((flags & 0x10) !== 0) return `SMART prefail threshold${smartStamp}`;
-  if (d.criticalWarning.value !== null && (Math.trunc(d.criticalWarning.value) & 0x1d) !== 0) {
-    return `NVMe critical warning 0x${Math.trunc(d.criticalWarning.value).toString(16)}`;
-  }
-  if (d.health.value === true) return `SMART passed${smartStamp}`;
-  if (d.info.os === "verified") return "macOS reports Verified";
-  if (d.info.os === "failing") return "macOS reports Failing";
-  if (d.info.os === "healthy") return "Windows reports Healthy";
-  if (d.info.os === "warning") return "Windows reports Warning";
-  if (d.info.os === "unhealthy") return "Windows reports Unhealthy";
-  if (d.info.state === "asleep") return "Asleep · no SMART reading yet";
-  return "No overall result";
 }
 
 function infoFlagNotes(flags: number | undefined): string[] {
@@ -374,7 +353,7 @@ function DriveRow({
             {drive.info.cap !== undefined && <span className="quiet small figures">{bytes(drive.info.cap)}</span>}
           </div>
           <div className="drive-row-sub quiet small">
-            <span>{verdictText(drive, now)}</span>
+            <span>{driveVerdictText(drive, now)}</span>
             <span>·</span>
             <span>Source: {drive.info.src}</span>
             {lastCheckAge && (
@@ -444,8 +423,10 @@ function DriveRow({
           type="button"
           className="chip drive-row-toggle"
           aria-expanded={expanded}
-          aria-controls={trendId}
-          aria-label={`${expanded ? "Hide" : "Show"} 7-day trend for ${drive.info.model ?? drive.info.node}`}
+          aria-controls={expanded ? trendId : undefined}
+          aria-label={`${expanded ? "Hide" : "Show"} 7-day trend for ${
+            drive.info.model ? `${drive.info.model} (${drive.info.node})` : drive.info.node
+          }`}
           onClick={() => setExpanded((v) => !v)}
         >
           {expanded ? "Hide trend ▴" : "Trend ▾"}

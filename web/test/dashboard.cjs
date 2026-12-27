@@ -2398,11 +2398,15 @@ async function runDrives(browser) {
   assert.equal(await page.locator("section.endpoint").count(), 0);
   assert.equal(driveTelemRequests.length, 0, "collapsed rows must not fetch drive history");
 
-  // 3. Keyboard Enter on Trend toggle fires 168-bucket hourly request and draws SVG points.
+  // 3. Keyboard Enter on Trend toggle fires 168-bucket hourly request and draws SVG points,
+  // and accessible naming includes the node while omitting aria-controls when collapsed.
   const firstToggle = rows.nth(0).locator(".drive-row-toggle");
+  assert.equal(await firstToggle.getAttribute("aria-controls"), null);
+  assert.match(await firstToggle.getAttribute("aria-label"), /\(sdb\)$/);
   await firstToggle.focus();
   await page.keyboard.press("Enter");
   assert.equal(await firstToggle.getAttribute("aria-expanded"), "true");
+  assert.equal(await firstToggle.getAttribute("aria-controls"), "drive-trend-0a1b2c3d4e5f");
   await page.locator(".drive-trend-svg circle").first().waitFor();
   assert.ok(
     driveTelemRequests.some(
@@ -2413,6 +2417,7 @@ async function runDrives(browser) {
   await firstToggle.focus();
   await page.keyboard.press("Enter");
   assert.equal(await firstToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await firstToggle.getAttribute("aria-controls"), null);
 
   // 4. Mounted hysteresis (temp 60->58 stays crit, wear 100->99 stays crit) and offline badge.
   const stepA = structuredClone(driveHost);
@@ -2462,6 +2467,92 @@ async function runDrives(browser) {
     await page.locator('[data-drive-id="0a1b2c3d4e5f"]').getAttribute("data-drive-status"),
     "offline",
   );
+
+  // 4b. Concurrent faults alongside SMART passed & dated retained warnings on asleep drives.
+  const faultHost = quietHost(99020, "NAS storage host");
+  const ep4Fault = faultHost.endpoints.find((e) => e.number === 4);
+  const dayAgo = now - 24 * 3_600_000;
+  ep4Fault.capabilities.push(
+    mkCap("x.host.drive-scan", "text", JSON.stringify({ v: 1, state: "ok", n: 3, more: false })),
+    // A: SMART passed + NVMe warning byte 2 (temperature warning)
+    mkCap(
+      "x.host.drive-aaaa00000001-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "nvme0n1",
+        model: "Fast NVMe 2TB",
+        sn: "A001",
+        bus: "nvme",
+        kind: "ssd",
+        state: "ok",
+        src: "smartctl",
+        age: 2,
+        mounts: [],
+      }),
+    ),
+    mkCap("x.host.drive-aaaa00000001-health", "bool", true),
+    mkCap("x.host.drive-aaaa00000001-critical-warning", "int", 2),
+    // B: SMART passed + macOS Failing
+    mkCap(
+      "x.host.drive-bbbb00000002-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "disk0",
+        model: "Apple SSD 1TB",
+        sn: "B002",
+        bus: "nvme",
+        kind: "ssd",
+        state: "ok",
+        src: "smartctl",
+        os: "failing",
+        age: 2,
+        mounts: [],
+      }),
+    ),
+    mkCap("x.host.drive-bbbb00000002-health", "bool", true),
+    // C: Asleep drive with fresh poll (3 s ago) + day-old NVMe critical warning 0x4
+    mkCap(
+      "x.host.drive-cccc00000003-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "nvme1n1",
+        model: "Cold NVMe 4TB",
+        sn: "C003",
+        bus: "nvme",
+        kind: "ssd",
+        state: "asleep",
+        src: "smartctl",
+        age: 3,
+        mounts: [],
+      }),
+    ),
+    {
+      ...mkCap("x.host.drive-cccc00000003-critical-warning", "int", 4),
+      reported_at: dayAgo,
+    },
+  );
+  currentDevices = [faultHost, oldAgentHost];
+  await page.locator('[data-drive-id="aaaa00000001"]').waitFor({ timeout: 10000 });
+  const rowA = page.locator('[data-drive-id="aaaa00000001"]');
+  assert.equal(await rowA.getAttribute("data-drive-status"), "warn");
+  const textA = await rowA.innerText();
+  assert.match(textA, /SMART passed/);
+  assert.match(textA, /NVMe temperature warning/);
+
+  const rowB = page.locator('[data-drive-id="bbbb00000002"]');
+  assert.equal(await rowB.getAttribute("data-drive-status"), "crit");
+  const textB = await rowB.innerText();
+  assert.match(textB, /SMART passed/);
+  assert.match(textB, /macOS reports Failing/);
+
+  const rowC = page.locator('[data-drive-id="cccc00000003"]');
+  assert.equal(await rowC.getAttribute("data-drive-status"), "crit");
+  const textC = await rowC.innerText();
+  assert.match(textC, /NVMe critical warning 0x4/);
+  assert.match(textC, /last read 24 h ago/);
 
   // 5. Mobile width (390px) stacks cleanly with zero horizontal overflow even with 128-byte mount.
   currentDevices = [driveHost, oldAgentHost];

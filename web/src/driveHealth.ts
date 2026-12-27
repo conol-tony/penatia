@@ -1,6 +1,7 @@
 // Pure per-drive SMART health model, strict parser, alert rules, and volume join (Penatia #12).
 
 import type { Capability } from "./api";
+import { ago } from "./format.ts";
 
 export const DRIVE_CAP =
   /^x\.host\.drive-(?:scan$|([0-9a-f]{12})-(info|health|temperature|wear|reallocated|pending|uncorrectable|media-errors|critical-warning|power-on-hours|written)$)/;
@@ -192,6 +193,10 @@ function isValidMount(s: string): boolean {
   return /^[A-Za-z]:\\$/.test(s);
 }
 
+function finiteTimestamp(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}
+
 function parseScan(cap: Capability | undefined): DriveScan | null {
   if (!cap || typeof cap.value !== "string" || utf8Len(cap.value) > 256) return null;
   let parsed: unknown;
@@ -222,7 +227,7 @@ function parseScan(cap: Capability | undefined): DriveScan | null {
     n: parsed.n,
     more: parsed.more,
     reason,
-    reportedAt: cap.reported_at,
+    reportedAt: finiteTimestamp(cap.reported_at),
   };
 }
 
@@ -350,17 +355,19 @@ function parseInfo(raw: unknown): DriveInfo | null {
 }
 
 function numMetric(cap: Capability | undefined): DriveMetric<number> {
+  const reportedAt = finiteTimestamp(cap?.reported_at);
   if (!cap || typeof cap.value !== "number" || !Number.isFinite(cap.value)) {
-    return { value: null, reportedAt: cap?.reported_at ?? null };
+    return { value: null, reportedAt };
   }
-  return { value: cap.value, reportedAt: cap.reported_at };
+  return { value: cap.value, reportedAt };
 }
 
 function boolMetric(cap: Capability | undefined): DriveMetric<boolean> {
+  const reportedAt = finiteTimestamp(cap?.reported_at);
   if (!cap || typeof cap.value !== "boolean") {
-    return { value: null, reportedAt: cap?.reported_at ?? null };
+    return { value: null, reportedAt };
   }
-  return { value: cap.value, reportedAt: cap.reported_at };
+  return { value: cap.value, reportedAt };
 }
 
 export function isMetricStale(metric: { reportedAt: number | null }, now: number): boolean {
@@ -386,7 +393,7 @@ export function readDrives(
     if (!infoCap) continue;
     const info = parseInfo(infoCap.value);
     if (!info) continue;
-    const infoReportedAt = infoCap.reported_at;
+    const infoReportedAt = finiteTimestamp(infoCap.reported_at);
     const checkedAt = infoReportedAt !== null ? infoReportedAt - info.age * 1000 : null;
     // A missing timestamp can never be treated as current evidence.
     const stale = checkedAt === null || now - checkedAt > DRIVE_STALE_MS;
@@ -498,7 +505,9 @@ export function driveSignals(
     // 2. OS verdict.
     if (d.info.os) {
       const osOrigin =
-        d.info.src === "diskutil" ? "macOS" : d.info.src === "windows" ? "Windows" : "OS";
+        d.info.os === "verified" || d.info.os === "failing"
+          ? "macOS"
+          : "Windows";
       if (d.info.os === "failing") {
         out.push({
           key: `drive-${d.id}-os`,
@@ -610,6 +619,64 @@ export function drivesForRoot(drives: Drive[]): Drive[] {
 /** Whether a drive currently holds a measured overall health result. */
 export function hasMeasuredHealth(d: Drive): boolean {
   return d.health.value !== null || d.info.os !== undefined;
+}
+
+/**
+ * Human-readable verdict summary for a drive row. Always surfaces concurrent
+ * OS faults and active NVMe critical/temperature warnings alongside SMART
+ * pass/fail, and dates retained warnings from the metric's own timestamp.
+ */
+export function driveVerdictText(d: Drive, now: number): string {
+  if (d.stale) return "Last check expired";
+  const retainedStamp = (metric: { reportedAt: number | null }): string => {
+    if (metric.reportedAt === null) return "";
+    if (
+      d.info.state === "asleep" ||
+      (d.checkedAt !== null && d.checkedAt - metric.reportedAt > 60_000)
+    ) {
+      return ` (last read ${ago(metric.reportedAt, now)})`;
+    }
+    return "";
+  };
+
+  const parts: string[] = [];
+  const flags = d.info.flags ?? 0;
+  const smartStamp = retainedStamp(d.health);
+  if (d.health.value === false || (flags & 0x08) !== 0) {
+    parts.push(`SMART failed${smartStamp}`);
+  } else if ((flags & 0x10) !== 0) {
+    parts.push(`SMART prefail threshold${smartStamp}`);
+  } else if (d.health.value === true) {
+    parts.push(`SMART passed${smartStamp}`);
+  }
+
+  if (d.info.os === "failing") {
+    parts.push("macOS reports Failing");
+  } else if (d.info.os === "unhealthy") {
+    parts.push("Windows reports Unhealthy");
+  } else if (d.info.os === "warning") {
+    parts.push("Windows reports Warning");
+  } else if (parts.length === 0) {
+    if (d.info.os === "verified") parts.push("macOS reports Verified");
+    else if (d.info.os === "healthy") parts.push("Windows reports Healthy");
+  }
+
+  if (d.criticalWarning.value !== null) {
+    const cw = Math.trunc(d.criticalWarning.value);
+    const critBits = cw & 0x1d;
+    const tempBit = cw & 0x02;
+    const cwStamp = retainedStamp(d.criticalWarning);
+    const cwTempExpired = d.info.state === "asleep" && isMetricStale(d.criticalWarning, now);
+    if (critBits !== 0) {
+      parts.push(`NVMe critical warning 0x${cw.toString(16)}${cwStamp}`);
+    } else if (tempBit !== 0 && !cwTempExpired) {
+      parts.push(`NVMe temperature warning${cwStamp}`);
+    }
+  }
+
+  if (parts.length > 0) return parts.join(" · ");
+  if (d.info.state === "asleep") return "Asleep · no SMART reading yet";
+  return "No overall result";
 }
 
 /** Neutral coverage summary for Overview tile secondary text and section header. */
