@@ -1809,3 +1809,170 @@ input[aria-invalid="true"] {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+
+/* ---- GPU monitoring section (Penatia #13) ------------------------------- */
+
+.gpu-section {
+  margin-top: 22px;
+}
+.gpu-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 16px;
+  margin-bottom: 12px;
+}
+.gpu-section-head h2 {
+  margin: 0;
+  font-size: var(--fs-18);
+  font-weight: 600;
+}
+.gpu-help {
+  text-decoration: none;
+}
+.gpu-help:hover {
+  text-decoration: underline;
+}
+.gpu-empty,
+.gpu-more {
+  margin: 8px 0 0;
+}
+.gpu-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr));
+  gap: 16px;
+}
+.gpu-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+.gpu-card-head {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.gpu-title-wrap {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.gpu-model {
+  margin: 0;
+  font-size: var(--fs-15);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+.gpu-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  flex: none;
+}
+.gpu-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: var(--fs-12);
+  color: var(--muted);
+  background: var(--raised);
+  border: 1px solid var(--line-soft);
+}
+.gpu-chip-asleep {
+  color: var(--text);
+}
+.gpu-driver,
+.gpu-state-note,
+.gpu-note {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.gpu-meters {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.gpu-meter-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.gpu-meter-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  font-size: var(--fs-13);
+}
+.gpu-meter-val {
+  font-weight: 550;
+}
+.gpu-bar {
+  display: block;
+  position: relative;
+  height: 10px;
+  border-radius: 5px;
+  background: var(--raised);
+  overflow: hidden;
+}
+.gpu-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--s1);
+  border-radius: 5px 0 0 5px;
+}
+.gpu-bar-mem > span {
+  background: var(--s3);
+}
+.stale .gpu-bar {
+  opacity: 0.5;
+}
+.stale .gpu-bar > span {
+  background: var(--muted);
+}
+.gpu-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 14px;
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+.gpu-metrics dt {
+  font-size: var(--fs-12);
+  color: var(--muted);
+}
+.gpu-metrics dd {
+  margin: 2px 0 0;
+  font-size: var(--fs-13);
+  font-weight: 550;
+  overflow-wrap: anywhere;
+}
+.gpu-metrics dd.level-warn {
+  color: var(--warn);
+}
+.gpu-metrics dd.level-crit {
+  color: var(--crit);
+}
+.gpu-charts {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+.tile-gpu {
+  margin: 10px 0 0;
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  .gpu-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}

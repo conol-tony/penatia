@@ -160,6 +160,56 @@ mod guest {
                     }]);
                     Ok(Vec::new())
                 }
+                7 => {
+                    let ro = Access::READABLE | Access::REPORTABLE | Access::NULLABLE;
+                    let rw = ro | Access::WRITABLE;
+                    emit::extend(
+                        DEVICE,
+                        1,
+                        &[
+                            CapabilityDecl {
+                                id: CapabilityId::Extension("x.allowed.ro".into()),
+                                value_type: ValueType::Number,
+                                access: ro,
+                                unit: Some("%".into()),
+                                min: Some(0.0),
+                                max: Some(100.0),
+                                fidelity: Fidelity::Reported,
+                            },
+                            CapabilityDecl {
+                                id: CapabilityId::Extension("x.allowed.rw".into()),
+                                value_type: ValueType::Number,
+                                access: rw,
+                                unit: None,
+                                min: None,
+                                max: None,
+                                fidelity: Fidelity::Reported,
+                            },
+                            CapabilityDecl {
+                                id: CapabilityId::Extension("x.denied.ro".into()),
+                                value_type: ValueType::Number,
+                                access: ro,
+                                unit: None,
+                                min: None,
+                                max: None,
+                                fidelity: Fidelity::Reported,
+                            },
+                            CapabilityDecl {
+                                id: CapabilityId::Matter(MatterId {
+                                    cluster: 0x0402,
+                                    attribute: 0x0000,
+                                }),
+                                value_type: ValueType::Number,
+                                access: ro,
+                                unit: Some("°C".into()),
+                                min: None,
+                                max: None,
+                                fidelity: Fidelity::Reported,
+                            },
+                        ],
+                    );
+                    Ok(Vec::new())
+                }
                 _ => Ok(vec![Effect::Observe(observation(Value::Boolean(true)))]),
             }
         }

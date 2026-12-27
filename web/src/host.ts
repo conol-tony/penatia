@@ -4,6 +4,7 @@
 import type { Capability, Device, Point } from "./api";
 import { DRIVE_CAP, driveSignals } from "./driveHealth.ts";
 import { bytes, percent } from "./format.ts";
+import { GPU_CAP, gpuSignals } from "./gpu.ts";
 
 export const HOST = {
   cpu: "x.host.cpu-percent",
@@ -70,7 +71,7 @@ export const THRESHOLDS: Record<"disk" | "memory" | "swap" | "load" | "cpu", Thr
   cpu: { warn: 80, warnClear: 77, crit: 95, critClear: 92 },
 };
 
-export type SignalKey = keyof typeof THRESHOLDS | `disk-${string}` | `drive-${string}`;
+export type SignalKey = keyof typeof THRESHOLDS | `disk-${string}` | `drive-${string}` | `gpu-${string}`;
 
 export const LEVEL_WORD: Record<Level, string> = { ok: "Normal", warn: "High", crit: "Critical" };
 
@@ -153,6 +154,7 @@ export function consumed(caps: Map<string, Capability>): Set<string> {
       id.startsWith("x.conol.") ||
       id.startsWith(AGENT_PREFIX) ||
       DRIVE_CAP.test(id) ||
+      GPU_CAP.test(id) ||
       CORES.test(id) ||
       CPU_MODEL.test(id) ||
       OS_VERSION.test(id) ||
@@ -370,6 +372,7 @@ export function signals(
       phrase: `CPU ${percent(cpuMean)} over 5 min`,
     });
   }
+  out.push(...gpuSignals(caps, previous));
   return out;
 }
 
@@ -385,10 +388,10 @@ export function evaluateHostHealth(
 ): { health: HostHealth; nextLevels: HysteresisMemory } {
   const readyCpuMean = cpu.status === "ready" ? cpu.mean : null;
   const list = signals(caps, readyCpuMean, previous, now);
-  // Retain fixed-signal hysteresis memory; drop volume and drive keys when absent, stale or replaced.
+  // Retain fixed-signal and GPU hysteresis memory; drop volume and drive keys when absent, stale or replaced.
   const nextLevels: HysteresisMemory = {};
-  for (const k of ["disk", "memory", "swap", "load", "cpu"] as const) {
-    if (previous?.[k] !== undefined) nextLevels[k] = previous[k];
+  for (const k of Object.keys(previous ?? {}) as SignalKey[]) {
+    if (!k.startsWith("disk-") && !k.startsWith("drive-")) nextLevels[k] = previous?.[k];
   }
   for (const s of list) nextLevels[s.key] = s.level;
   const hasCpuCap = caps.has(HOST.cpu);
@@ -400,7 +403,7 @@ export function evaluateHostHealth(
 }
 
 const RANK: Record<Level, number> = { crit: 0, warn: 1, ok: 2 };
-/** Within one level: volume fullness, then drive health, then memory, then compute. */
+/** Within one level: volume fullness, then drive health, then memory, then compute, then GPU. */
 function signalOrder(key: SignalKey): number {
   if (key === "disk" || key.startsWith("disk-")) return 0;
   if (key.startsWith("drive-")) return 1;

@@ -509,3 +509,56 @@ fn real_board_reports_state_and_room_climate() {
     eprintln!("real board: set-point {setpoint:?}");
     handle.shutdown();
 }
+
+#[test]
+fn extend_drops_writable_denied_and_matter_capabilities() {
+    let runtime = Arc::new(PluginRuntime::new().unwrap());
+    let built = common::build(&xtask::TEST_FIXTURE);
+    let component = common::compile(&runtime, &built);
+    let mut manifest = built.manifest;
+    manifest.provides.extensions = vec!["x.allowed.*".to_owned()];
+
+    let mut core = Core::in_memory();
+    core.grants_mut()
+        .grant(OWNER, Scope::All, Privilege::Admin, None);
+    let core = Arc::new(Mutex::new(core));
+    let handle = runner::spawn(
+        runtime,
+        component,
+        RunnerConfig {
+            instance: "fixture-extend".to_owned(),
+            manifest,
+            settings: vec![("arm".to_owned(), "7".to_owned())],
+            serial: Box::new(|| Box::new(SystemSerial)),
+            kv: runner::memory_kv(),
+            restart: RestartPolicy::default(),
+        },
+        Box::new(CoreSink::new(core.clone(), "fixture-extend", true)),
+    )
+    .unwrap();
+
+    let allowed = CapabilityId::extension("x.allowed.ro").unwrap();
+    wait_for("permitted read-only extension capability", || {
+        let core = core.lock().unwrap();
+        let dev = core.registry().devices().next()?;
+        dev.endpoints[0]
+            .capabilities
+            .iter()
+            .any(|c| c.schema.id == allowed)
+            .then_some(())
+    });
+
+    let core_guard = core.lock().unwrap();
+    let dev = core_guard.registry().devices().next().unwrap();
+    let ids: Vec<&CapabilityId> = dev.endpoints[0]
+        .capabilities
+        .iter()
+        .map(|c| &c.schema.id)
+        .collect();
+    assert!(ids.contains(&&allowed));
+    assert!(!ids.contains(&&CapabilityId::extension("x.allowed.rw").unwrap()));
+    assert!(!ids.contains(&&CapabilityId::extension("x.denied.ro").unwrap()));
+    assert!(!ids.contains(&&ROOM_TEMPERATURE));
+    drop(core_guard);
+    handle.shutdown();
+}

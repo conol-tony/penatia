@@ -4,6 +4,7 @@ use std::num::NonZeroU32;
 
 pub mod conol;
 pub mod drive;
+pub mod gpu;
 #[cfg(target_arch = "wasm32")]
 mod guest;
 
@@ -21,14 +22,14 @@ pub const KINDS: [&str; 8] = [
 
 pub const MAX_VOLUMES: usize = 12;
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Volume {
     pub mount: String,
     pub free: u64,
     pub total: u64,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Report {
     pub cpu: f32,
     /// Older agents omit the logical CPU count and identity fields.
@@ -108,6 +109,34 @@ impl Report {
                     && !r.volumes[..i].iter().any(|other| other.mount == v.mount)
             }))
         .then_some(r)
+    }
+}
+
+/// Shared serial-line routing outcome used by both the Wasm guest and property tests.
+#[derive(Debug)]
+pub enum IncomingLine {
+    Gpu(gpu::Record),
+    GpuMalformed,
+    Conol(Option<conol::ConolReportV1>),
+    Host(Report),
+    Unknown,
+}
+
+/// Route one authenticated P1 line in the exact guest priority order:
+/// GPU envelope -> Conol envelope -> host report.
+pub fn route_serial_line(data: &[u8]) -> IncomingLine {
+    if gpu::envelope(data) {
+        return match gpu::Record::parse(data) {
+            Some(record) => IncomingLine::Gpu(record),
+            None => IncomingLine::GpuMalformed,
+        };
+    }
+    if let Some(record) = conol::envelope(data) {
+        return IncomingLine::Conol(conol::ConolReportV1::decode(&record));
+    }
+    match Report::parse(data) {
+        Some(report) => IncomingLine::Host(report),
+        None => IncomingLine::Unknown,
     }
 }
 

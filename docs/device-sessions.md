@@ -63,3 +63,13 @@ report is acknowledged:
 Older host guests ignore unknown envelopes while the session still acknowledges
 them with `.`. Older agents never send drive lines, so no per-drive
 capabilities are declared. See [hard drive health monitoring](disk-health.md).
+
+### Host GPU lines
+
+Host agents may also send signed extra JSON lines after the host report is
+acknowledged, such as `{"conol":{"v":1,…}}` and `{"gpu":{"v":1,…}}` (see
+[GPU monitoring](gpu-monitoring.md)). Each line is bounded by the same
+1024-byte P1 limit (958 payload bytes after the 64-byte MAC, space, and LF).
+Older guests that do not recognize an envelope ignore the payload while the
+session still acknowledges it with `.`, so newer agents remain compatible with
+older gateways.

@@ -21,6 +21,7 @@ deadline_ms = 200
 "x.host.cpu-count" = { label = "Logical CPUs" }
 "x.host.cpu-model" = { label = "CPU model" }
 "x.host.os-version" = { label = "OS version" }
+"x.host.gpu-scan" = { label = "GPU scan" }
 "x.host.memory-percent" = { label = "Memory" }
 "x.host.memory-used" = { label = "Memory used" }
 "x.host.memory-total" = { label = "Memory total" }

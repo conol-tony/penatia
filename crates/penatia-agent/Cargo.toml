@@ -29,6 +29,14 @@ rustix = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }

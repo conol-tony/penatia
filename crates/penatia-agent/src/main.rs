@@ -4,7 +4,9 @@ mod collect;
 #[cfg(unix)]
 mod conol;
 mod drive_health;
+mod gpu;
 mod protocol;
+mod run;
 #[cfg(windows)]
 mod windows;
 
@@ -96,12 +98,14 @@ fn run(
     delay: &mut u64,
     readers: &mut Option<Readers>,
     drives: &drive_health::Monitor,
+    gpu_sampler: &mut gpu::Sampler,
 ) -> Result<()> {
     let mut session = gateway.connect()?;
     if matches!(session.hello()?, Reply::Removed) {
         return Ok(());
     }
     let mut outbox = drives.outbox();
+    gpu_sampler.reset_connection();
     let mut collector = Collector::new();
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
     loop {
@@ -115,6 +119,11 @@ fn run(
         {
             return Ok(());
         }
+        if let Some(gpu_line) = gpu_sampler.next_wire_line()
+            && matches!(session.extra(&gpu_line)?, Reply::Removed)
+        {
+            return Ok(());
+        }
         *delay = 1;
         sleep(INTERVAL.saturating_sub(start.elapsed()));
     }
@@ -122,7 +131,7 @@ fn run(
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --sample-drives | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
+    let usage = "Usage: penatia-agent [--sample | --sample-drives | --sample-gpu | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
         Some("--setup-conol") => {
             #[cfg(windows)]
@@ -146,6 +155,13 @@ fn main() -> Result<()> {
         }
         Some("--sample-drives") if args.next().is_none() => {
             for line in drive_health::sample_drives() {
+                println!("{line}");
+            }
+            return Ok(());
+        }
+        Some("--sample-gpu") if args.next().is_none() => {
+            let mut gpu_sampler = gpu::Sampler::new();
+            if let Some(line) = gpu_sampler.sample_blocking() {
                 println!("{line}");
             }
             return Ok(());
@@ -186,13 +202,20 @@ fn main() -> Result<()> {
     let path = dir.join("gateway.json");
     let mut readers = readers();
     let mut drives: Option<drive_health::Monitor> = None;
+    let mut gpu_sampler = gpu::Sampler::new();
     eprintln!("Penatia agent started · {}", std::env::consts::OS);
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
         let monitor = drives.get_or_insert_with(drive_health::Monitor::spawn);
         let mut delay = 1;
-        while let Err(e) = run(&gateway, &mut delay, &mut readers, monitor) {
+        while let Err(e) = run(
+            &gateway,
+            &mut delay,
+            &mut readers,
+            monitor,
+            &mut gpu_sampler,
+        ) {
             eprintln!("{e}. Retrying in {delay}s");
             sleep(Duration::from_secs(delay));
             delay = (delay * 2).min(60);

@@ -1,0 +1,6 @@
++-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x10000042a, registered, matched, active, busy 0 (12 ms), retain 42>
+    {
+      "IOClass" = "AGXAcceleratorG17G"
+      "model" = "Apple M5"
+      "PerformanceStatistics" = {"Alloc system memory"=3221225472,"Device Utilization %"=47,"In use system memory"=2021539840,"Renderer Utilization %"=20,"Tiler Utilization %"=15,"recoveryCount"=0}
+    }

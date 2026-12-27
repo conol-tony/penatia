@@ -1,0 +1,24 @@
+{
+  "valid": [
+    { "name": "x.host.gpu-scan", "id": null, "suffix": null },
+    { "name": "x.host.gpu-3f9c0a17b2e4-info", "id": "3f9c0a17b2e4", "suffix": "info" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-utilization", "id": "3f9c0a17b2e4", "suffix": "utilization" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-awake", "id": "3f9c0a17b2e4", "suffix": "awake" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-vram-used", "id": "3f9c0a17b2e4", "suffix": "vram-used" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-shared-used", "id": "3f9c0a17b2e4", "suffix": "shared-used" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-temperature", "id": "3f9c0a17b2e4", "suffix": "temperature" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-power", "id": "3f9c0a17b2e4", "suffix": "power" },
+    { "name": "x.host.gpu-3f9c0a17b2e4-clock", "id": "3f9c0a17b2e4", "suffix": "clock" }
+  ],
+  "invalid": [
+    "x.host.gpu-3F9C0A17B2E4-info",
+    "x.host.gpu-3f9c0a17b2e-info",
+    "x.host.gpu-3f9c0a17b2e40-info",
+    "x.host.gpu-3f9c0a17b2e4-uuid",
+    "x.host.gpu-3f9c0a17b2e4-vram-percent",
+    "x.host.gpu-count",
+    "x.host.gpu-scan-extra",
+    "x.host.gpu-",
+    "x.conol.gpu-3f9c0a17b2e4-info"
+  ]
+}

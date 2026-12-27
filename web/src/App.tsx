@@ -15,6 +15,8 @@ import { Lead } from "./ConolPanel";
 import { DriveHealthSection } from "./DriveHealth";
 import { driveCoverageNote, readDrives } from "./driveHealth";
 import { ago, bytes, fixed, percent, time, timeWithSeconds } from "./format";
+import { gpuSummary } from "./gpu";
+import { GpuSection } from "./GpuSection";
 import { useNow, usePoll } from "./hooks";
 import { CAP, capabilities, display, findCapability, label, numeric, presentation, warnings } from "./model";
 import { EndpointPanel } from "./EndpointPanel";
@@ -395,9 +397,9 @@ function severityRank(device: Device, connected: boolean, health?: HostHealth): 
 }
 
 function latestReport(device: Device) {
-  // Clearing the Conol counts or drive values stamps them too, and that is not a report.
+  // Clearing the Conol counts, drive or GPU values stamps them too, and that is not a report.
   return capabilities(device)
-    .filter((c) => !c.id.startsWith("x.conol.") && !c.id.startsWith("x.host.drive-"))
+    .filter((c) => !c.id.startsWith("x.conol.") && !c.id.startsWith("x.host.drive-") && !c.id.startsWith("x.host.gpu-"))
     .reduce((last, c) => Math.max(last, c.reported_at ?? 0), 0);
 }
 
@@ -631,6 +633,7 @@ function HostTile({
   const conol = live ? summarize(caps) : null;
   const driveSummary = live ? readDrives(caps, now) : null;
   const driveNote = driveSummary ? driveCoverageNote(driveSummary.scan, driveSummary.drives) : null;
+  const gpuLine = gpuSummary(caps);
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
     .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
@@ -753,6 +756,7 @@ function HostTile({
       ) : (
         <p className="quiet tile-note">No readings yet</p>
       )}
+      {gpuLine && <p className="quiet small tile-gpu figures">{gpuLine}</p>}
     </TileFrame>
   );
 }
@@ -1182,6 +1186,15 @@ function DevicePage(props: {
             health={health}
           />
           <DriveHealthSection device={device} token={token} now={now} live={live} signals={health.signals} />
+          <GpuSection
+            device={device}
+            token={token}
+            range={range}
+            now={now}
+            live={live}
+            health={health}
+            onAccessLoss={onAccessLoss}
+          />
         </>
       ) : (
         ids.length > 0 && (
