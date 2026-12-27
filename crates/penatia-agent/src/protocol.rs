@@ -254,6 +254,10 @@ impl<'a> Session<'a> {
         }
     }
 
+    pub fn extra(&mut self, line: &str) -> Result<Reply> {
+        self.exchange(line)
+    }
+
     fn exchange(&mut self, data: &str) -> Result<Reply> {
         ensure!(
             data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
@@ -455,5 +459,120 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    #[test]
+    fn drive_lines_follow_host_and_conol_in_order() {
+        const CONOL: &str = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
+        const DRIVE: &str = r#"{"drives":{"v":1,"g":1,"n":0,"state":"ok"}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = Gateway {
+            key: "a".repeat(64),
+            id: "b".repeat(32),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let server = thread::spawn(move || {
+            let mut r = BufReader::new(listener.accept().unwrap().0);
+            r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+            let challenge = nonce();
+            writeln!(r.get_mut(), "{challenge}").unwrap();
+            let nonces = challenge + &line(&mut r).unwrap();
+            let key = "a".repeat(64);
+            let sign = |dir: char, seq: u32, body: &str| {
+                let tag = wire::tag(&key, &format!("P1{dir}{nonces}{seq:08x}{body}"));
+                format!("{tag} {body}")
+            };
+            assert_eq!(
+                line(&mut r).unwrap(),
+                sign('D', 0, &format!("hello {}", "b".repeat(32)))
+            );
+            writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
+            for (seq, expected) in [(1, "{}"), (2, CONOL), (3, DRIVE)] {
+                assert_eq!(line(&mut r).unwrap(), sign('D', seq, expected));
+                writeln!(r.get_mut(), "{}", sign('G', seq, ".")).unwrap();
+            }
+        });
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        assert!(matches!(s.report("{}", Some(CONOL)), Ok(Reply::Accepted)));
+        assert!(matches!(s.extra(DRIVE), Ok(Reply::Accepted)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn removal_during_a_drive_line_ends_the_pairing() {
+        const DRIVE: &str = r#"{"drives":{"v":1,"g":1,"n":0,"state":"ok"}}"#;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = Gateway {
+            key: "a".repeat(64),
+            id: "b".repeat(32),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let server = thread::spawn(move || {
+            let mut r = BufReader::new(listener.accept().unwrap().0);
+            r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+            let challenge = nonce();
+            writeln!(r.get_mut(), "{challenge}").unwrap();
+            let nonces = challenge + &line(&mut r).unwrap();
+            let key = "a".repeat(64);
+            let sign = |dir: char, seq: u32, body: &str| {
+                let tag = wire::tag(&key, &format!("P1{dir}{nonces}{seq:08x}{body}"));
+                format!("{tag} {body}")
+            };
+            assert_eq!(
+                line(&mut r).unwrap(),
+                sign('D', 0, &format!("hello {}", "b".repeat(32)))
+            );
+            writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
+            assert_eq!(line(&mut r).unwrap(), sign('D', 1, "{}"));
+            writeln!(r.get_mut(), "{}", sign('G', 1, ".")).unwrap();
+            assert_eq!(line(&mut r).unwrap(), sign('D', 2, DRIVE));
+            writeln!(r.get_mut(), "{}", sign('G', 2, "leave")).unwrap();
+        });
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        assert!(matches!(s.report("{}", None), Ok(Reply::Accepted)));
+        assert!(matches!(s.extra(DRIVE), Ok(Reply::Removed)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_extra_is_rejected_locally() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = Gateway {
+            key: "a".repeat(64),
+            id: "b".repeat(32),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let max_ok = "x".repeat(wire::MAX_LINE - 66);
+        let max_ok_srv = max_ok.clone();
+        let server = thread::spawn(move || {
+            let mut r = BufReader::new(listener.accept().unwrap().0);
+            r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+            let challenge = nonce();
+            writeln!(r.get_mut(), "{challenge}").unwrap();
+            let nonces = challenge + &line(&mut r).unwrap();
+            let key = "a".repeat(64);
+            let sign = |dir: char, seq: u32, body: &str| {
+                let tag = wire::tag(&key, &format!("P1{dir}{nonces}{seq:08x}{body}"));
+                format!("{tag} {body}")
+            };
+            assert_eq!(
+                line(&mut r).unwrap(),
+                sign('D', 0, &format!("hello {}", "b".repeat(32)))
+            );
+            writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
+            assert_eq!(line(&mut r).unwrap(), sign('D', 1, &max_ok_srv));
+            writeln!(r.get_mut(), "{}", sign('G', 1, ".")).unwrap();
+        });
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        assert!(matches!(s.extra(&max_ok), Ok(Reply::Accepted)));
+        let too_big = "x".repeat(wire::MAX_LINE - 65);
+        assert!(s.extra(&too_big).is_err());
+        server.join().unwrap();
     }
 }

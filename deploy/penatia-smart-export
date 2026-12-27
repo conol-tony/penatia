@@ -1,0 +1,20 @@
+#!/bin/sh
+# Read-only SMART export for the unprivileged Penatia agent. Run as root.
+set -eu
+umask 022
+out=/run/penatia-smart
+mkdir -p "$out"
+for sys in /sys/block/*; do
+    name=${sys##*/}
+    [ -e "$sys/device" ] || continue
+    [ "$(cat "$sys/removable" 2>/dev/null || echo 1)" = 0 ] || continue
+    case "$name" in
+        loop*|ram*|zram*|sr*|dm-*|md*) continue ;;
+        nvme*) set -- --json=c -x ;;
+        *) set -- --json=c -n standby -x ;;
+    esac
+    # Nonzero exit statuses carry valid JSON; keep whatever was written.
+    timeout 30 smartctl "$@" "/dev/$name" > "$out/.$name.tmp" 2>/dev/null || true
+    if [ -s "$out/.$name.tmp" ]; then mv -f "$out/.$name.tmp" "$out/$name.json"; else rm -f "$out/.$name.tmp"; fi
+done
+find "$out" -maxdepth 1 -name '*.json' -mmin +30 -delete

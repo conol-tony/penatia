@@ -18,10 +18,12 @@ rand.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
 uuid = { version = "1", default-features = false }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [lints]

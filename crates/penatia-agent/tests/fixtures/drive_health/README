@@ -1,0 +1,18 @@
+# Drive health test fixtures
+
+Each fixture below is used by unit and integration tests in `penatia-agent`.
+`smartctl` was not installed on the build host during implementation; the tool
+outputs below are documentation-derived/synthetic (matching the smartmontools
+7.4 JSON schema, macOS `system_profiler`/`diskutil` schemas, and Windows
+PowerShell Storage module projections), with synthetic serial numbers and WWNs.
+
+| File | Tool / Platform | Provenance |
+| --- | --- | --- |
+| `smartctl_nvme_ok.json` | smartmontools 7.4 (`--json=c -x`), Linux NVMe | documentation-derived / synthetic |
+| `smartctl_ata_ok.json` | smartmontools 7.4 (`--json=c -x`), Linux SATA HDD | documentation-derived / synthetic |
+| `smartctl_ata_failing.json` | smartmontools 7.4 (`--json=c -x`), Linux SATA HDD failing | documentation-derived / synthetic |
+| `smartctl_standby.json` | smartmontools 7.4 (`--json=c -n standby -x`), Linux SATA standby | documentation-derived / synthetic |
+| `smartctl_permission.json` | smartmontools 7.4 (`--json=c -x`), Linux permission denied | documentation-derived / synthetic |
+| `macos_system_profiler.json` | macOS `system_profiler -json SPNVMeDataType SPSerialATADataType` | documentation-derived / synthetic |
+| `macos_diskutil_root.json` | macOS `diskutil info -plist / \| plutil -convert json -o - -` | documentation-derived / synthetic |
+| `windows_storage.json` | Windows PowerShell `Get-PhysicalDisk` / `Get-Partition` / `Get-Disk` | documentation-derived / synthetic |
