@@ -11,14 +11,14 @@ not been probed on live hardware are marked **fixture-only (unverified)**.
 
 | Platform / driver | Metrics collected | Memory model | Verification status |
 | --- | --- | --- | --- |
-| Linux · Mali (`mali` / `panfrost` via `devfreq`) | Utilization (`load`), clock (`cur_freq`/`max_freq`), unique `gpu-thermal` temperature | Integrated / shared (no VRAM) | **Verified** (RK3568 Mali-G52, Linux 5.10.110) |
-| Linux · Intel `i915` | RC6 **Powered up** (`awake`), clock (`rps_act_freq_mhz`/`rps_max_freq_mhz`) | Integrated / shared (no VRAM) | **Verified** (Raptor Lake-P `8086:a7a8`, Jasper Lake `8086:4e71`) |
-| macOS · Apple Silicon (`IOAccelerator` via `/usr/sbin/ioreg`) | Utilization (`Device Utilization %`), shared memory in use (`In use system memory`) | Integrated / shared (no total) | **Verified** (Apple M5) |
+| Linux · Mali (`mali` via `devfreq`) | Utilization (`load`), clock (`cur_freq`/`max_freq`), unique `gpu-thermal` temperature | Integrated / shared (no VRAM) | **Verified at idle** (RK3568 Mali-G52, Linux 5.10.110; `panfrost` and non-zero load unverified) |
+| Linux · Intel `i915` | RC6 **Powered up** (`awake`), clock (`rps_act_freq_mhz`/`rps_max_freq_mhz`) | Integrated / shared (no VRAM) | **Verified source** (Raptor Lake-P `8086:a7a8`, Jasper Lake `8086:4e71`) |
+| macOS · Apple Silicon (`IOAccelerator` via `/usr/sbin/ioreg`) | Utilization (`Device Utilization %`), shared memory in use (`In use system memory`) | Integrated / shared (no total) | **Verified source** (Apple M5 probe) |
 | Linux · Intel `xe` | RC6/gtidle **Powered up** (`awake`), clock (`act_freq`/`max_freq`) | Integrated or discrete | **Fixture-only (unverified)** |
-| Linux · AMD `amdgpu` | Utilization (`gpu_busy_percent`), VRAM (discrete only), hwmon temp / power / clock | Dedicated (discrete) or unknown (APU) | **Fixture-only (unverified)** |
+| Linux · AMD `amdgpu` | Utilization (`gpu_busy_percent`), VRAM (discrete only, requiring non-`unknown` `mem_info_vram_vendor`), hwmon temp / power / clock | Dedicated (discrete) or unknown (APU) | **Fixture-only (unverified)** |
 | Linux / Windows · NVIDIA (`nvidia-smi`) | Utilization, dedicated VRAM, temperature, power draw/limit, graphics clock | Discrete / dedicated | **Fixture-only (unverified)** |
 | Linux · NVIDIA Jetson (`tegra` sysfs) | Utilization (`load / 10`), `GPU-therm` / `gpu-thermal` temperature | Integrated / shared | **Fixture-only (unverified)** |
-| Windows · DXGI + PDH | Busiest GPU engine type utilization, dedicated VRAM usage (discrete only) | Dedicated or shared | **Fixture-only (unverified)** — runs after Windows agent lands |
+| Windows · DXGI + PDH | Busiest GPU engine type utilization, dedicated VRAM usage (positively discrete NVIDIA only) | Dedicated or unknown | **Fixture-only (unverified)** — runs after Windows agent lands |
 
 ## Why Intel iGPUs show "Powered up" instead of utilization
 
@@ -69,16 +69,16 @@ telemetry rows.
 Each GPU ID is the first 12 lowercase hex characters of
 `SHA-256("penatia-gpu-v1\0" + kind + "\0" + value)`:
 
-- `pci`: `<dddd:bb:dd.f>\0<vvvv>:<dddd>` (lowercase) — PCI GPUs on Linux and NVIDIA via `pci.bus_id`.
+- `pci`: `<dddd:bb:dd.f>\0<vvvv>:<dddd>` (lowercase) — PCI GPUs on Linux.
 - `of`: `<device name>\0<first compatible>` — SoC GPUs (for example `fde60000.gpu\0arm,mali-bifrost`).
-- `apple`: `<model>\0<IOAccelerator index>` — Apple Silicon.
-- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal by LUID>` — Windows adapters without a PCI address.
+- `apple`: `<model>\0<IOAccelerator service ordinal>` — Apple Silicon.
+- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal sorted by LUID>` — all Windows DXGI adapters (stable whether or not `nvidia-smi` succeeds).
 
-Identity never depends on DRM card numbering or whether a sensor/CLI succeeded.
+Identity never depends on DRM card numbering or whether a sensor or CLI succeeded.
 Moving a card to a different PCI slot starts a new series; installing an
 identical card in the same slot continues the existing series; two identical
-Windows adapters without PCI addresses may swap histories across boots because
-LUIDs are assigned per boot.
+Windows adapters may swap histories across boots because LUIDs are assigned per
+boot.
 
 ## Wire protocol, 958-byte budget, cadence, and storage cost
 
@@ -87,25 +87,30 @@ the host report (and optional Conol record) is accepted:
 
 - **958-byte payload limit** (`penatia_wire::MAX_LINE - 66`): enforced in code
   by deterministic degradation — (1) drop `drv`, (2) shorten `model` to 16
-  bytes, (3) drop trailing GPUs and increment `more`. Typical sizes pinned by
-  unit tests: single Mali GPU ~180 B, single full discrete NVIDIA GPU ~255 B,
-  four realistic discrete GPUs fit within 958 B (dropping `drv`, keeping all 4
-  GPUs), and two worst-case GPUs fit intact.
+  bytes, (3) drop trailing GPUs and increment `more`. Exact sizes pinned by unit
+  tests: single Mali GPU `202 B`, single full discrete NVIDIA GPU `287 B`, four
+  realistic full NVIDIA GPUs `957 B` (after dropping `drv` and shortening
+  `model` to 16 bytes, keeping all 4 GPUs), and two worst-case GPUs `723 B`
+  intact.
 - **Cadence and expiry:** hosts with at least one GPU send one line every 6 s
   tick (25 s guest watchdog expiry). Hosts with no GPU send one empty record
   `{"gpu":{"v":1,"g":[]}}` per connection (and once if GPUs disappear), storing
-  zero telemetry rows. Enumeration errors send nothing so the watchdog ages out
+  zero telemetry rows. Enumeration errors (including before the first successful
+  macOS `ioreg` or Windows DXGI scan) send nothing so the watchdog ages out
   stale values rather than reporting "No GPU detected".
 - **Storage and retention:** at 6 s cadence (14,400 samples/day per live
   numeric series), a Mali SoC adds ~43,200 rows/day, an Intel i915 host adds
   ~28,800 rows/day, an Apple Silicon Mac adds ~28,800 rows/day, and a fully
   instrumented discrete card adds ~72,000 rows/day. GPU rows follow the same
   retention as host telemetry rows.
-- **Runtime power management:** before spawning `nvidia-smi` or reading discrete
-  `amdgpu` hwmon, the agent checks `power/runtime_status`; suspended GPUs are
-  reported as `asleep` without waking them. Command-backed providers (`ioreg`,
-  `nvidia-smi`, Windows PDH) run on a single background worker thread with a
-  1.5 s deadline and never block host reports.
+- **Runtime power management:** before spawning `nvidia-smi`, the agent checks
+  `power/runtime_status` for every Linux NVIDIA PCI card and skips the spawn
+  when **all** NVIDIA cards are `suspended` (reporting them `asleep`). On a
+  mixed host with one active and one suspended NVIDIA card, `nvidia-smi` still
+  runs for the active card. Discrete `amdgpu` cards skip hwmon reads when
+  `suspended`. Command-backed providers (`ioreg`, `nvidia-smi`, Windows PDH) run
+  on a single background worker thread with a hard 1.5 s process-group deadline
+  (no console window on Windows) and never block host reports.
 
 ## Alerts
 
