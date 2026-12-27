@@ -3,6 +3,7 @@ use std::net::{Ipv4Addr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use penatia_wire::release::{ControlRequest, ControlResponse, MAX_BODY};
 use penatia_wire::{self as wire, Mac};
 use serde::{Deserialize, Serialize};
 
@@ -201,7 +202,12 @@ fn read_line(reader: &mut BufReader<TcpStream>, timeout: Duration) -> Result<Str
     let until = Instant::now() + timeout;
     let mut line = Vec::new();
     loop {
-        ensure!(Instant::now() < until, "Gateway timed out");
+        let Some(remaining) = until.checked_duration_since(Instant::now()) else {
+            bail!("Gateway timed out");
+        };
+        let _ = reader
+            .get_ref()
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))));
         let chunk = reader.fill_buf()?;
         ensure!(!chunk.is_empty(), "Gateway disconnected");
         let end = chunk.iter().position(|&b| b == b'\n');
@@ -215,9 +221,22 @@ fn read_line(reader: &mut BufReader<TcpStream>, timeout: Duration) -> Result<Str
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     Accepted,
     Removed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlOutcome {
+    Removed,
+    Unsupported,
+    Response(ControlResponse),
+}
+
+enum RawReply {
+    Removed,
+    Frame(String),
 }
 
 pub struct Session<'a> {
@@ -244,25 +263,65 @@ impl<'a> Session<'a> {
     }
 
     pub fn hello(&mut self) -> Result<Reply> {
-        self.exchange(&format!("hello {}", self.gateway.id))
+        ensure!(self.seq == 0, "hello only valid at seq 0");
+        match self.exchange_raw(&format!("hello {}", self.gateway.id))? {
+            RawReply::Removed => Ok(Reply::Removed),
+            RawReply::Frame(body) if body == "ready" => Ok(Reply::Accepted),
+            RawReply::Frame(_) => bail!("Expected ready"),
+        }
     }
 
     pub fn report(&mut self, host: &str, conol: Option<&str>) -> Result<Reply> {
-        match (self.exchange(host)?, conol) {
-            (Reply::Accepted, Some(record)) => self.exchange(record),
+        match (self.send_record(host)?, conol) {
+            (Reply::Accepted, Some(record)) => self.send_record(record),
             (reply, _) => Ok(reply),
         }
     }
 
-    fn exchange(&mut self, data: &str) -> Result<Reply> {
+    pub fn send_record(&mut self, data: &str) -> Result<Reply> {
+        ensure!(self.seq > 0, "record before hello");
+        match self.exchange_raw(data)? {
+            RawReply::Removed => Ok(Reply::Removed),
+            RawReply::Frame(body) if body == "." => Ok(Reply::Accepted),
+            RawReply::Frame(_) => bail!("Expected acknowledgement"),
+        }
+    }
+
+    pub fn exchange_control(&mut self, req: &ControlRequest) -> Result<ControlOutcome> {
+        ensure!(self.seq > 0, "control before hello");
+        let encoded = req.encode().context("encoding au1 control request")?;
+        let raw = match self.exchange_raw(&encoded)? {
+            RawReply::Removed => return Ok(ControlOutcome::Removed),
+            RawReply::Frame(body) => body,
+        };
+        if raw == "." {
+            return Ok(ControlOutcome::Unsupported);
+        }
+        let resp = ControlResponse::decode(raw.as_bytes()).context("invalid au1 control reply")?;
+        let valid_reply = matches!(
+            (req, &resp),
+            (
+                ControlRequest::Check(_),
+                ControlResponse::None | ControlResponse::Offer(_) | ControlResponse::Busy,
+            ) | (
+                ControlRequest::Get { .. },
+                ControlResponse::Data { .. } | ControlResponse::Gone | ControlResponse::Busy,
+            )
+        );
+        ensure!(valid_reply, "unexpected au1 control reply variant");
+        Ok(ControlOutcome::Response(resp))
+    }
+
+    fn exchange_raw(&mut self, data: &str) -> Result<RawReply> {
         ensure!(
-            data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
+            data.len() <= MAX_BODY && !data.contains('\n') && !data.contains('\r'),
             "Invalid report size"
         );
         let key = &self.gateway.key;
         let tag = wire::record(key, &self.nonces, 'D', self.seq, data.as_bytes())
             .finalize()
             .into_bytes();
+        self.reader.get_ref().set_write_timeout(Some(TIMEOUT))?;
         writeln!(self.reader.get_mut(), "{} {data}", hex::encode(tag))?;
         let response = line(&mut self.reader)?;
         let (tag, body) = response.split_once(' ').context("Invalid gateway reply")?;
@@ -271,7 +330,7 @@ impl<'a> Session<'a> {
                 wire::verified(key, &format!("remove {}", self.gateway.id), body),
                 "Invalid release token"
             );
-            return Ok(Reply::Removed);
+            return Ok(RawReply::Removed);
         }
         ensure!(
             wire::is_hex(tag, 64)
@@ -280,15 +339,11 @@ impl<'a> Session<'a> {
                     .is_ok(),
             "Gateway authentication failed"
         );
-        match (self.seq, body) {
-            (0, "ready") => (),
-            (0, _) => bail!("Expected ready"),
-            (_, "leave") => return Ok(Reply::Removed),
-            (_, ".") => (),
-            _ => bail!("Expected acknowledgement"),
+        if self.seq > 0 && body == "leave" {
+            return Ok(RawReply::Removed);
         }
         self.seq = self.seq.checked_add(1).context("Session complete")?;
-        Ok(Reply::Accepted)
+        Ok(RawReply::Frame(body.to_owned()))
     }
 }
 

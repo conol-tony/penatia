@@ -3,6 +3,7 @@ mod agents;
 mod collect;
 mod conol;
 mod protocol;
+mod update;
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -14,7 +15,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use collect::Collector;
 use conol::Readers;
+use penatia_plugin_host_monitor::Report;
 use protocol::{Address, Gateway, Reply};
+use update::{TickAction, Updater};
 
 const INTERVAL: Duration = Duration::from_secs(6);
 
@@ -61,11 +64,29 @@ fn sample(
     Ok((serde_json::to_string(&collector.sample()?)?, conol))
 }
 
-// Success means the authenticated controller explicitly ended the pairing.
-fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Result<()> {
+enum SessionEnd {
+    Removed,
+    ExecRestart {
+        install_path: std::path::PathBuf,
+        args: Vec<String>,
+        fallback_state: Box<(std::path::PathBuf, String, penatia_wire::release::Version)>,
+    },
+}
+
+// Ok(SessionEnd::Removed) means the authenticated controller explicitly ended the pairing.
+fn run(
+    gateway: &Gateway,
+    delay: &mut u64,
+    readers: &mut Option<Readers>,
+    updater: &mut Updater,
+) -> Result<SessionEnd> {
     let mut session = gateway.connect()?;
     if matches!(session.hello()?, Reply::Removed) {
-        return Ok(());
+        return Ok(SessionEnd::Removed);
+    }
+    updater.on_new_session();
+    if matches!(updater.pre_report_probation(&mut session)?, Reply::Removed) {
+        return Ok(SessionEnd::Removed);
     }
     let mut collector = Collector::new();
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
@@ -73,21 +94,85 @@ fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Res
         let start = Instant::now();
         let (host, conol) = sample(&mut collector, readers)?;
         if matches!(session.report(&host, conol.as_deref())?, Reply::Removed) {
-            return Ok(());
+            return Ok(SessionEnd::Removed);
         }
+        updater.confirm_probation_if_pending();
         *delay = 1;
+        match updater.tick(&mut session, start)? {
+            TickAction::Continue => {}
+            TickAction::Removed => return Ok(SessionEnd::Removed),
+            TickAction::ExecRestart {
+                install_path,
+                args,
+                fallback_state,
+            } => {
+                return Ok(SessionEnd::ExecRestart {
+                    install_path,
+                    args,
+                    fallback_state,
+                });
+            }
+        }
         sleep(INTERVAL.saturating_sub(start.elapsed()));
     }
 }
 
+fn self_test() -> Result<()> {
+    let mut collector = Collector::new();
+    sleep(Duration::from_secs(1));
+    let report = collector.sample()?;
+    let json = serde_json::to_string(&report)?;
+    ensure!(
+        json.len() <= penatia_wire::release::MAX_BODY && Report::parse(json.as_bytes()).is_some(),
+        "self-test report failed validation"
+    );
+    println!(
+        "penatia-agent {} {}",
+        update::VERSION_STR,
+        update::platform_string()
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
-    let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
-    let gateway = match args.next().as_deref() {
+    let orig_args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = orig_args.iter().map(String::as_str);
+    let usage = "Usage: penatia-agent [--version | --self-test | --update-status | --rollback | --sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
+    let gateway = match args.next() {
+        Some("--version") if args.next().is_none() => {
+            println!(
+                "penatia-agent {} {} {}",
+                update::VERSION_STR,
+                update::platform_string(),
+                update::BUILD_ID
+            );
+            return Ok(());
+        }
+        Some("--self-test") if args.next().is_none() => {
+            return self_test();
+        }
+        Some("--update-status") if args.next().is_none() => {
+            let home = std::env::home_dir().context("No home directory")?;
+            let exe = std::env::current_exe().context("Could not determine executable path")?;
+            return update::print_update_status(&home, &exe);
+        }
+        Some("--rollback") if args.next().is_none() => {
+            let home = std::env::home_dir().context("No home directory")?;
+            let exe = std::env::current_exe().context("Could not determine executable path")?;
+            let dir = home.join(".config/penatia-agent");
+            let lock = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(dir.join("lock"))?;
+            lock.try_lock()
+                .context("Stop the penatia-agent service before running --rollback")?;
+            return update::offline_rollback(&home, &exe);
+        }
         Some("--setup-conol") => {
             return conol::setup(
                 &std::env::home_dir().context("No home directory")?,
-                args.collect(),
+                args.map(str::to_owned).collect(),
             );
         }
         Some("--sample") if args.next().is_none() => {
@@ -101,9 +186,11 @@ fn main() -> Result<()> {
             }
             return Ok(());
         }
-        Some("--gateway") => Some(args.next().context(usage)?),
+        Some("--gateway") => Some(args.next().context(usage)?.to_owned()),
         Some("--help" | "-h") => {
-            println!("{usage}\nGateway defaults to PENATIA_GATEWAY, then LAN discovery.");
+            println!(
+                "{usage}\nGateway defaults to PENATIA_GATEWAY, then LAN discovery.\nLocal update mode defaults to PENATIA_UPDATE, then ~/.config/penatia-agent/update.json, then auto."
+            );
             return Ok(());
         }
         Some(_) => anyhow::bail!(usage),
@@ -114,6 +201,7 @@ fn main() -> Result<()> {
     ensure!(args.next().is_none(), usage);
     let target = gateway.as_deref().map(str::parse::<Address>).transpose()?;
     let home = std::env::home_dir().context("No home directory")?;
+    let exe = std::env::current_exe().context("Could not determine executable path")?;
     let dir = home.join(".config/penatia-agent");
     fs::DirBuilder::new()
         .recursive(true)
@@ -125,17 +213,41 @@ fn main() -> Result<()> {
         .mode(0o600)
         .open(dir.join("lock"))?;
     lock.try_lock().context("Another agent is running")?;
+    let mut updater = Updater::boot(&home, &exe, orig_args, update::default_trusted_keys())?;
     let path = dir.join("gateway.json");
     let mut readers = Readers::load(&home);
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
         let mut delay = 1;
-        while let Err(e) = run(&gateway, &mut delay, &mut readers) {
-            eprintln!("{e}. Retrying in {delay}s");
-            sleep(Duration::from_secs(delay));
-            delay = (delay * 2).min(60);
+        loop {
+            match run(&gateway, &mut delay, &mut readers, &mut updater) {
+                Ok(SessionEnd::Removed) => {
+                    let _ = fs::remove_file(&path);
+                    updater.on_removed();
+                    break;
+                }
+                Ok(SessionEnd::ExecRestart {
+                    install_path,
+                    args,
+                    fallback_state,
+                }) => {
+                    // Release lock before exec so the successor process can acquire it.
+                    drop(lock);
+                    let err = update::install::exec_installed(&install_path, &args);
+                    eprintln!("Exec restart failed ({err}); restoring previous binary");
+                    let (install_dir, exe_name, to_ver) = *fallback_state;
+                    updater.handle_exec_failure(&install_dir, &exe_name, to_ver);
+                    // Re-exec known-good restored image with original arguments.
+                    let err2 = update::install::exec_installed(&install_path, &args);
+                    anyhow::bail!("Could not re-exec restored binary: {err2}");
+                }
+                Err(e) => {
+                    eprintln!("{e}. Retrying in {delay}s");
+                    sleep(Duration::from_secs(delay));
+                    delay = (delay * 2).min(60);
+                }
+            }
         }
-        fs::remove_file(&path)?;
     }
 }

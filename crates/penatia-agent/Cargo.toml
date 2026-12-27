@@ -9,6 +9,10 @@ repository.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+test-fixtures = []
+
 [dependencies]
 anyhow.workspace = true
 hex.workspace = true
@@ -18,11 +22,14 @@ rand.workspace = true
 rustix = { workspace = true, features = ["process"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
 uuid = { version = "1", default-features = false }
 
 [dev-dependencies]
-tempfile = "3"
+ed25519-dalek.workspace = true
+proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

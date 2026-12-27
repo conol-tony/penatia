@@ -293,3 +293,106 @@ fn a_paired_computer_gains_conol_and_keeps_its_ids() {
         assert_eq!(core.telemetry_mut().drain(100).len(), samples);
     }
 }
+
+const AGENT: &str = r#"{"agent":{"v":1,"version":"0.2.0","platform":"linux-x86_64","build":"012345abcdef","mode":"auto","state":"downloading","to":"0.2.1","code":null}}"#;
+
+#[test]
+fn agent_record_isolated_from_host_and_conol() {
+    let (mut instance, _, _) = start();
+
+    // Valid agent record emits 7 observations on endpoint 1, no availability, no timers.
+    let res = instance.on_event(&line(1, AGENT)).unwrap();
+    assert!(
+        res.timers.is_empty(),
+        "agent record must not touch watchdogs"
+    );
+    assert!(
+        res.value
+            .iter()
+            .all(|e| matches!(e, Effect::Observe(o) if o.endpoint == 1)),
+        "agent record must only observe endpoint 1"
+    );
+    let values = observed(&res.value);
+    assert_eq!(values.len(), 7);
+    assert_eq!(values["x.host.agent-version"], "0.2.0");
+    assert_eq!(values["x.host.agent-platform"], "linux-x86_64");
+    assert_eq!(values["x.host.agent-build"], "012345abcdef");
+    assert_eq!(values["x.host.agent-update-mode"], "auto");
+    assert_eq!(values["x.host.agent-update"], "downloading");
+    assert_eq!(values["x.host.agent-update-version"], "0.2.1");
+    assert_eq!(values["x.host.agent-update-code"], "null");
+
+    // Invalid or mixed agent frames are ignored completely (no availability, no timers, no nulls).
+    for bad in [
+        r#"{"agent":null}"#.to_owned(),
+        r#"{"agent":{"v":2,"version":"0.2.0","platform":"linux-x86_64","build":"unknown","mode":"auto","state":"idle","to":null,"code":null}}"#.to_owned(),
+        HOST.replacen('{', r#"{"agent":null,"#, 1),
+    ] {
+        let bad_res = instance.on_event(&line(1, &bad)).unwrap();
+        assert!(bad_res.value.is_empty(), "bad frame emitted effects: {bad}");
+        assert!(bad_res.timers.is_empty(), "bad frame set timers: {bad}");
+    }
+
+    // Ordinary host report does NOT overwrite agent capabilities with nulls.
+    let host_res = instance.on_event(&line(1, HOST)).unwrap();
+    let host_obs = observed(&host_res.value);
+    assert!(
+        !host_obs.keys().any(|k| k.starts_with("x.host.agent-")),
+        "ordinary host report must not emit x.host.agent-*"
+    );
+
+    // SerialClosed does NOT clear last-known agent fields.
+    let closed = instance.on_event(&Event::SerialClosed(1)).unwrap();
+    let closed_obs = observed(&closed.value);
+    assert!(!closed_obs.keys().any(|k| k.starts_with("x.host.agent-")));
+    instance.teardown().unwrap();
+}
+
+#[test]
+fn paired_host_gains_agent_fields_without_series_churn() {
+    let (mut instance, decl, _) = start();
+    let is_agent = |id: &CapabilityId| matches!(id, CapabilityId::Extension(s) if s.starts_with("x.host.agent-"));
+    let mut old = decl.clone();
+    for endpoint in &mut old.endpoints {
+        endpoint.capabilities.retain(|c| !is_agent(&c.id));
+    }
+    let added: Vec<_> = decl.endpoints[0]
+        .capabilities
+        .iter()
+        .filter(|c| is_agent(&c.id))
+        .collect();
+    assert_eq!(added.len(), 7);
+    assert!(added.iter().all(|c| {
+        matches!(c.value_type, ValueType::Text)
+            && c.access.contains(Access::NULLABLE | Access::READABLE)
+            && !c.access.contains(Access::WRITABLE)
+    }));
+
+    let mut core = Core::in_memory();
+    let id = core
+        .declare(bridge::device_spec(PLUGIN, &old).unwrap())
+        .unwrap();
+    core.adopt(id).unwrap();
+    let series = |core: &Core, id: DeviceId| -> Vec<_> {
+        let device = core.registry().device(id).unwrap();
+        device
+            .endpoints
+            .iter()
+            .flat_map(|e| &e.capabilities)
+            .map(|c| (c.series, c.schema.id.clone()))
+            .collect()
+    };
+    let before = series(&core, id);
+    let upgraded = core.declare(bridge::device_spec(PLUGIN, &decl).unwrap());
+    assert_eq!(upgraded.unwrap(), id);
+    let after = series(&core, id);
+    assert_eq!(after.len(), before.len() + 7);
+    assert!(before.iter().all(|s| after.contains(s)));
+
+    // Agent text observations generate 0 numeric telemetry samples; host keeps 25.
+    for (record, samples) in [(HOST, 25), (AGENT, 0), (HOST, 25)] {
+        let effects = instance.on_event(&line(1, record)).unwrap().value;
+        assert_eq!(bridge::apply_effects(&mut core, PLUGIN, &effects, 1000), 0);
+        assert_eq!(core.telemetry_mut().drain(100).len(), samples);
+    }
+}
