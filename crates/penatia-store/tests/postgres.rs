@@ -15,7 +15,27 @@ use penatia_core::model::{
 };
 use penatia_core::registry::{Capability, Device, Endpoint};
 use penatia_store::{DbConfig, MIGRATIONS, Pairing, Store};
+use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::NoTls;
+
+/// Serialize `Store::connect` across all tests in this binary so concurrent
+/// `CREATE ROLE` / `ALTER ROLE` statements in `0001_roles_and_schemas.sql`
+/// never collide on cluster-wide `pg_authid` tuples.
+static CONNECT_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+async fn connect_serialized(config: &DbConfig) -> (Store, Vec<&'static str>) {
+    let _guard = CONNECT_LOCK.lock().await;
+    for attempt in 0..8 {
+        match Store::connect(config).await {
+            Ok(ok) => return ok,
+            Err(err) if attempt < 7 && format!("{err:?}").contains("tuple concurrently updated") => {
+                tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
+            }
+            Err(err) => panic!("Store::connect failed: {err:?}"),
+        }
+    }
+    unreachable!()
+}
 
 fn device() -> Device {
     let capability = |series, id, writable, fidelity, unit: &str| Capability {
@@ -80,9 +100,9 @@ async fn the_store_round_trips_everything_it_persists() {
     };
 
     // Migrations apply once; a second start applies nothing.
-    let (_, applied) = Store::connect(&config).await.unwrap();
+    let (_, applied) = connect_serialized(&config).await;
     assert_eq!(applied.len(), MIGRATIONS.len());
-    let (store, applied) = Store::connect(&config).await.unwrap();
+    let (store, applied) = connect_serialized(&config).await;
     assert!(applied.is_empty());
 
     // Registry: the device comes back identical, ids included.
@@ -290,12 +310,10 @@ async fn the_store_round_trips_everything_it_persists() {
 mod gpu_isolated {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::sync::Mutex as AsyncMutex;
 
     const APP_PASSWORD: &str = "app' password";
     const TELEMETRY_PASSWORD: &str = "telemetry-password";
     static DB_SEQ: AtomicU64 = AtomicU64::new(1);
-    static CONNECT_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
 
     pub(super) struct IsolatedDb {
         admin_url: String,
@@ -336,26 +354,12 @@ mod gpu_isolated {
         }
 
         pub(super) async fn connect_store(&self) -> (Store, Vec<&'static str>) {
-            let _guard = CONNECT_LOCK.lock().await;
             let config = DbConfig {
                 owner_url: self.owner_url.clone(),
                 app_password: APP_PASSWORD.to_owned(),
                 telemetry_password: TELEMETRY_PASSWORD.to_owned(),
             };
-            for attempt in 0..8 {
-                match Store::connect(&config).await {
-                    Ok(ok) => return ok,
-                    Err(err)
-                        if attempt < 7
-                            && format!("{err:?}").contains("tuple concurrently updated") =>
-                    {
-                        tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1)))
-                            .await;
-                    }
-                    Err(err) => panic!("Store::connect failed: {err:?}"),
-                }
-            }
-            unreachable!()
+            connect_serialized(&config).await
         }
 
         pub(super) async fn drop_db(self) {
