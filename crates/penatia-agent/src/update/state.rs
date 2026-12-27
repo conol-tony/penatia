@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 pub const CONFIG_FILE_NAME: &str = "update.json";
 pub const STATE_FILE_NAME: &str = "update-state.json";
 pub const LOCK_FILE_NAME: &str = "lock";
+pub const PREV_FILE_NAME: &str = "penatia-agent.prev";
 pub const MAX_CONFIG_BYTES: u64 = 512;
 pub const MAX_STATE_BYTES: u64 = 16 * 1024;
 pub const MAX_BAD_ENTRIES: usize = 16;
@@ -64,12 +65,38 @@ pub enum PendingPhase {
     Restore,
 }
 
+/// Returns true iff `name` is an exact managed temp backup filename
+/// (`penatia-agent.prev.tmp-<16 lowercase hex>`).
+pub fn is_managed_backup_tmp(name: &str) -> bool {
+    let Some(hex_part) = name.strip_prefix("penatia-agent.prev.tmp-") else {
+        return false;
+    };
+    penatia_wire::is_hex(hex_part, 16)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupMeta {
     pub version: String,
     pub sha256: String,
     pub size: u32,
+}
+
+/// Recorded ownership proof for an in-flight temporary backup file
+/// (`penatia-agent.prev.tmp-<16-hex>`) so boot/removal cleanup ONLY removes
+/// files explicitly created by this updater and NEVER touches unrelated files
+/// matching the filename pattern (R4-2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackupTempRecord {
+    pub name: String,
+    pub version: String,
+    pub sha256: String,
+    pub size: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ino: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,6 +142,8 @@ pub struct UpdateStateFile {
     #[serde(default)]
     pub live_sha256: Option<String>,
     pub backup: Option<BackupMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_tmp: Option<BackupTempRecord>,
     pub pending: Option<PendingMeta>,
     pub last: Option<LastResult>,
     // Required field (no #[serde(default)]): a journal missing `bad` is corrupt
@@ -129,6 +158,7 @@ impl UpdateStateFile {
             install_path,
             live_sha256,
             backup: None,
+            backup_tmp: None,
             pending: None,
             last: None,
             bad: Vec::new(),
@@ -148,6 +178,16 @@ impl UpdateStateFile {
             && (b.version.parse::<Version>().is_err()
                 || !penatia_wire::is_hex(&b.sha256, 64)
                 || b.size == 0)
+        {
+            return Err(ReasonCode::History);
+        }
+        if let Some(ref bt) = self.backup_tmp
+            && (!is_managed_backup_tmp(&bt.name)
+                || bt.version.parse::<Version>().is_err()
+                || !penatia_wire::is_hex(&bt.sha256, 64)
+                || bt.size == 0
+                || bt.dev.is_some() != bt.ino.is_some()
+                || self.bad.is_empty())
         {
             return Err(ReasonCode::History);
         }
@@ -1035,7 +1075,9 @@ pub fn run_commit_swap(
     }
 
     // 3. Persist backup proof and install intent (`starts=0`, deadline) BEFORE live rename!
+    //    `backup_tmp` has already been promoted to `.prev`, so clear its temp record here.
     let to_str = target_version.to_string();
+    state.backup_tmp = None;
     state.backup = Some(backup_meta.clone());
     state.pending = Some(PendingMeta {
         phase: PendingPhase::Install,
@@ -1256,18 +1298,24 @@ mod tests {
                 Self::Corrupt => 99,
             }
         }
+        /// Distinct inode assigned to a copied backup so simulated copies NEVER
+        /// share an inode with the live executable (R4-3).
+        fn copy_ino(&self) -> u64 {
+            self.ino() + 1000
+        }
     }
 
     /// Simulated filesystem executing the EXACT production `run_boot_recovery`,
     /// `run_commit_swap`, `run_confirm_probation`, and `run_restore_backup`,
     /// capturing every intermediate crash snapshot (including pre-sync durable
-    /// loss and journal temp write/sync/rename boundaries).
+    /// loss, journal temp write/sync/rename boundaries, and distinct copy inodes).
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
     struct SimDisk {
         live: Option<SimFile>,
         prev: Option<SimFile>,
-        prev_hardlinked_to_live: bool,
+        prev_is_copy: bool,
         backup_tmp: Option<SimFile>,
+        backup_tmp_is_copy: bool,
         staged: Option<SimFile>,
         journal: String, // serialized UpdateStateFile JSON
         gateway_cred: String,
@@ -1278,7 +1326,6 @@ mod tests {
         disk: SimDisk,
         now: i64,
         snapshots: Vec<SimDisk>,
-        force_copy: bool,
         fail_save: bool,
         fail_sync_install: bool,
         fail_sync_after_live_rename: bool,
@@ -1291,7 +1338,6 @@ mod tests {
                 snapshots: vec![disk.clone()],
                 disk,
                 now,
-                force_copy: false,
                 fail_save: false,
                 fail_sync_install: false,
                 fail_sync_after_live_rename: false,
@@ -1301,14 +1347,24 @@ mod tests {
         fn record(&mut self) {
             self.snapshots.push(self.disk.clone());
         }
-        fn image_of(f: &SimFile, nlink: u64) -> ImageIdentity {
+        fn image_of_ino(f: &SimFile, ino: u64, nlink: u64) -> ImageIdentity {
             ImageIdentity {
                 dev: 1,
-                ino: f.ino(),
+                ino,
                 size: u64::from(f.size()),
                 sha256: f.sha(),
                 nlink,
             }
+        }
+        fn live_nlink(&self, live: &SimFile) -> u64 {
+            let mut n = 1u64;
+            if !self.disk.prev_is_copy && self.disk.prev.as_ref() == Some(live) {
+                n += 1;
+            }
+            if !self.disk.backup_tmp_is_copy && self.disk.backup_tmp.as_ref() == Some(live) {
+                n += 1;
+            }
+            n
         }
     }
 
@@ -1318,12 +1374,7 @@ mod tests {
         }
         fn read_live_image(&self) -> Result<ImageIdentity, ReasonCode> {
             let f = self.disk.live.as_ref().ok_or(ReasonCode::Io)?;
-            let nlink = if self.disk.prev_hardlinked_to_live {
-                2
-            } else {
-                1
-            };
-            Ok(Self::image_of(f, nlink))
+            Ok(Self::image_of_ino(f, f.ino(), self.live_nlink(f)))
         }
         fn check_live_matches(&self, expected: &ImageIdentity) -> Result<(), ReasonCode> {
             let cur = self.read_live_image()?;
@@ -1334,12 +1385,17 @@ mod tests {
         }
         fn read_prev_image(&self) -> Result<Option<ImageIdentity>, ReasonCode> {
             Ok(self.disk.prev.as_ref().map(|f| {
-                let nlink = if self.disk.prev_hardlinked_to_live {
-                    2
+                let (ino, nlink) = if self.disk.prev_is_copy {
+                    (f.copy_ino(), 1)
                 } else {
-                    1
+                    let n = if self.disk.live.as_ref() == Some(f) {
+                        self.live_nlink(f)
+                    } else {
+                        1
+                    };
+                    (f.ino(), n)
                 };
-                Self::image_of(f, nlink)
+                Self::image_of_ino(f, ino, nlink)
             }))
         }
         fn check_staged_matches(
@@ -1364,7 +1420,12 @@ mod tests {
             expected_meta: &BackupMeta,
         ) -> Result<(), ReasonCode> {
             let f = self.disk.backup_tmp.as_ref().ok_or(ReasonCode::Io)?;
-            if f.ino() != expected_ino || f.size() != expected_meta.size {
+            let actual_ino = if self.disk.backup_tmp_is_copy {
+                f.copy_ino()
+            } else {
+                f.ino()
+            };
+            if actual_ino != expected_ino || f.size() != expected_meta.size {
                 return Err(ReasonCode::History);
             }
             Ok(())
@@ -1394,9 +1455,10 @@ mod tests {
         fn rename_backup_tmp_to_prev(&mut self, _tmp_name: &str) -> Result<(), ReasonCode> {
             let before = self.disk.clone();
             let f = self.disk.backup_tmp.take().ok_or(ReasonCode::Swap)?;
-            let linked = !self.force_copy && self.disk.live.as_ref() == Some(&f);
+            let is_copy = self.disk.backup_tmp_is_copy;
+            self.disk.backup_tmp_is_copy = false;
             self.disk.prev = Some(f);
-            self.disk.prev_hardlinked_to_live = linked;
+            self.disk.prev_is_copy = is_copy;
             // Pre-sync crash can observe EITHER post-rename OR pre-rename state!
             self.snapshots.push(before);
             self.record();
@@ -1406,7 +1468,6 @@ mod tests {
             let before = self.disk.clone();
             let f = self.disk.staged.take().ok_or(ReasonCode::Swap)?;
             self.disk.live = Some(f);
-            self.disk.prev_hardlinked_to_live = false;
             self.live_renamed = true;
             // Pre-sync crash can observe EITHER post-rename OR pre-rename state!
             self.snapshots.push(before);
@@ -1419,8 +1480,8 @@ mod tests {
         fn rename_prev_to_live(&mut self) -> Result<(), ReasonCode> {
             let before = self.disk.clone();
             let f = self.disk.prev.take().ok_or(ReasonCode::Swap)?;
+            self.disk.prev_is_copy = false;
             self.disk.live = Some(f);
-            self.disk.prev_hardlinked_to_live = false;
             self.snapshots.push(before);
             self.record();
             Ok(())
@@ -1428,7 +1489,7 @@ mod tests {
         fn unlink_prev(&mut self) -> Result<(), ReasonCode> {
             let before = self.disk.clone();
             self.disk.prev = None;
-            self.disk.prev_hardlinked_to_live = false;
+            self.disk.prev_is_copy = false;
             self.snapshots.push(before);
             self.record();
             Ok(())
@@ -1463,8 +1524,9 @@ mod tests {
         let init_disk = SimDisk {
             live: Some(SimFile::Old),
             prev: None,
-            prev_hardlinked_to_live: false,
+            prev_is_copy: false,
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: None,
             journal: serde_json::to_string(&clean_journal).unwrap(),
             gateway_cred: "cred-unchanged".into(),
@@ -1497,7 +1559,8 @@ mod tests {
         let mut saw_applied_new = false;
         let mut saw_applied_higher = false;
         let mut saw_rolled_back = false;
-        let mut saw_interrupted_swap_failed = false;
+        let mut saw_link_interrupted_recovery = false;
+        let mut saw_copy_interrupted_recovery = false;
         let mut saw_exhausted_attempts = false;
 
         while let Some(disk) = queue.pop_front() {
@@ -1549,47 +1612,108 @@ mod tests {
                 }
             };
 
-            // Action 0: Stage + charge attempt + prepare backup (link & copy)
-            // for Old->New (including cooldown retry cycle up to 3 attempts!)
-            // and New->Higher!
-            if st_check.pending.is_none() && disk.staged.is_none() && disk.backup_tmp.is_none() {
-                let target_spec = match disk.live {
-                    Some(SimFile::Old) => Some((SimFile::Old, SimFile::New, Version(0, 2, 1))),
-                    Some(SimFile::New) => Some((SimFile::New, SimFile::Higher, Version(0, 2, 2))),
+            // Action 0a: Stage verified candidate (BEFORE charging or preparing backup — §8.1).
+            if st_check.pending.is_none()
+                && disk.staged.is_none()
+                && disk.backup_tmp.is_none()
+                && st_check.backup_tmp.is_none()
+            {
+                let target_img = match disk.live {
+                    Some(SimFile::Old) => Some(SimFile::New),
+                    Some(SimFile::New) => Some(SimFile::Higher),
                     _ => None,
                 };
-                if let Some((from_img, to_img, to_ver)) = target_spec {
-                    let existing_attempts = st_check
-                        .bad
-                        .iter()
-                        .find(|b| b.version == to_ver.to_string())
-                        .map_or(0, |b| b.attempts);
-                    // Canonical per-attempt clock after cooldown expires (strictly finite!).
-                    let base_t = if from_img == SimFile::Old { 1000 } else { 2000 };
-                    let attempt_now = base_t + i64::from(existing_attempts) * (COOLDOWN_SECS + 10);
-                    let mut st_try = parse_journal(&disk.journal);
-                    match st_try.charge_attempt(to_ver, from_img.version(), attempt_now) {
-                        Ok(()) => {
-                            let mut d_prep = disk.clone();
-                            d_prep.staged = Some(to_img);
-                            d_prep.backup_tmp = Some(from_img);
-                            d_prep.journal = serde_json::to_string(&st_try).unwrap();
-                            enqueue("stage_charge_prepare", vec![d_prep]);
-                        }
-                        Err(_) if existing_attempts >= MAX_INSTALL_ATTEMPTS => {
-                            saw_exhausted_attempts = true;
-                        }
-                        Err(_) => {}
-                    }
+                if let Some(to_img) = target_img {
+                    let mut d_stage = disk.clone();
+                    d_stage.staged = Some(to_img);
+                    enqueue("stage_verified", vec![d_stage]);
                 }
             }
 
-            // Action 1: Commit swap (both hard-link and copy modes!).
+            // Action 0b: Charge install attempt + record `backup_tmp` durably
+            // (separate persistence edge before creating temp backup file — §8.1).
+            if st_check.pending.is_none()
+                && let (Some(from_img), Some(to_img)) = (&disk.live, &disk.staged)
+                && to_img.version() > from_img.version()
+                && disk.backup_tmp.is_none()
+                && st_check.backup_tmp.is_none()
+            {
+                let to_ver = to_img.version();
+                let existing_attempts = st_check
+                    .bad
+                    .iter()
+                    .find(|b| b.version == to_ver.to_string())
+                    .map_or(0, |b| b.attempts);
+                let base_t = if *from_img == SimFile::Old {
+                    1000
+                } else {
+                    2000
+                };
+                let attempt_now = base_t + i64::from(existing_attempts) * (COOLDOWN_SECS + 10);
+                let mut st_try = parse_journal(&disk.journal);
+                match st_try.charge_attempt(to_ver, from_img.version(), attempt_now) {
+                    Ok(()) => {
+                        st_try.backup_tmp = Some(BackupTempRecord {
+                            name: "penatia-agent.prev.tmp-0123456789abcdef".into(),
+                            version: from_img.version().to_string(),
+                            sha256: from_img.sha(),
+                            size: from_img.size(),
+                            dev: None,
+                            ino: None,
+                        });
+                        let mut ops = RecordingSimOps::new(disk.clone(), attempt_now);
+                        ops.save_journal(&st_try).unwrap();
+                        enqueue("charge_and_record_backup_tmp", ops.snapshots);
+                    }
+                    Err(_) if existing_attempts >= MAX_INSTALL_ATTEMPTS => {
+                        saw_exhausted_attempts = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+
+            // Action 0c: Create temporary backup file as EITHER hard link
+            // (`backup_tmp_is_copy = false`, same inode as live) OR distinct-inode
+            // copy (`backup_tmp_is_copy = true`, `ino = live.ino + 1000` — R4-3)!
+            if st_check.pending.is_none()
+                && let (Some(from_img), Some(to_img)) = (&disk.live, &disk.staged)
+                && to_img.version() > from_img.version()
+                && disk.backup_tmp.is_none()
+                && st_check.backup_tmp.is_some()
+            {
+                for is_copy in [false, true] {
+                    let mut d_prep = disk.clone();
+                    d_prep.backup_tmp = Some(from_img.clone());
+                    d_prep.backup_tmp_is_copy = is_copy;
+                    let mut st_dev = parse_journal(&disk.journal);
+                    if let Some(ref mut bt) = st_dev.backup_tmp {
+                        bt.dev = Some(1);
+                        bt.ino = Some(if is_copy {
+                            from_img.copy_ino()
+                        } else {
+                            from_img.ino()
+                        });
+                    }
+                    let mut ops = RecordingSimOps::new(d_prep.clone(), 1000);
+                    ops.save_journal(&st_dev).unwrap();
+                    enqueue(
+                        if is_copy {
+                            "prepare_backup_copy"
+                        } else {
+                            "prepare_backup_link"
+                        },
+                        ops.snapshots,
+                    );
+                }
+            }
+
+            // Action 1: Commit swap using the prepared hard-link OR distinct-inode copy backup!
             if st_check.pending.is_none()
                 && let (Some(live_img), Some(staged_img), Some(btmp_img)) =
                     (&disk.live, &disk.staged, &disk.backup_tmp)
                 && *btmp_img == *live_img
                 && staged_img.version() > live_img.version()
+                && st_check.backup_tmp.is_some()
             {
                 let attempts_now = st_check
                     .bad
@@ -1603,62 +1727,64 @@ mod tests {
                 };
                 let commit_now =
                     base_t + i64::from(attempts_now.saturating_sub(1)) * (COOLDOWN_SECS + 10);
-                for force_copy in [false, true] {
-                    let mut ops = RecordingSimOps::new(disk.clone(), commit_now);
-                    ops.force_copy = force_copy;
-                    let mut st = parse_journal(&disk.journal);
-                    let live_id = ops.read_live_image().unwrap();
-                    let bmeta = BackupMeta {
-                        version: live_img.version().to_string(),
-                        sha256: live_img.sha(),
-                        size: live_img.size(),
-                    };
-                    let outcome = run_commit_swap(
-                        &mut ops,
-                        &mut st,
-                        &live_id,
-                        "stage.part",
-                        1,
-                        staged_img.ino(),
-                        staged_img.size(),
-                        &staged_img.sha(),
-                        "prev.tmp",
-                        1,
-                        live_img.ino(),
-                        &bmeta,
-                        live_img.version(),
-                        staged_img.version(),
-                        600,
-                    );
-                    assert_eq!(
-                        outcome,
-                        CommitOutcome::SwappedExec,
-                        "commit failed along trace: {}",
-                        format_trace(&predecessors, &from_key)
-                    );
-                    let live_swap_idx = ops
-                        .snapshots
-                        .iter()
-                        .position(|s| s.live.as_ref() == Some(staged_img))
-                        .expect("live must become staged");
-                    let intent_idx = ops
-                        .snapshots
-                        .iter()
-                        .position(|s| parse_journal(&s.journal).pending.is_some())
-                        .expect("install intent must be journaled");
-                    assert!(
-                        intent_idx < live_swap_idx,
-                        "install intent MUST be persisted BEFORE staged->live rename!"
-                    );
-                    enqueue(
-                        if force_copy {
-                            "commit_copy"
-                        } else {
-                            "commit_link"
-                        },
-                        ops.snapshots,
-                    );
-                }
+                let mut ops = RecordingSimOps::new(disk.clone(), commit_now);
+                let mut st = parse_journal(&disk.journal);
+                let live_id = ops.read_live_image().unwrap();
+                let btmp_ino = if disk.backup_tmp_is_copy {
+                    live_img.copy_ino()
+                } else {
+                    live_img.ino()
+                };
+                let bmeta = BackupMeta {
+                    version: live_img.version().to_string(),
+                    sha256: live_img.sha(),
+                    size: live_img.size(),
+                };
+                let outcome = run_commit_swap(
+                    &mut ops,
+                    &mut st,
+                    &live_id,
+                    "stage.part",
+                    1,
+                    staged_img.ino(),
+                    staged_img.size(),
+                    &staged_img.sha(),
+                    "penatia-agent.prev.tmp-0123456789abcdef",
+                    1,
+                    btmp_ino,
+                    &bmeta,
+                    live_img.version(),
+                    staged_img.version(),
+                    600,
+                );
+                assert_eq!(
+                    outcome,
+                    CommitOutcome::SwappedExec,
+                    "commit failed along trace: {}",
+                    format_trace(&predecessors, &from_key)
+                );
+                let live_swap_idx = ops
+                    .snapshots
+                    .iter()
+                    .position(|s| s.live.as_ref() == Some(staged_img))
+                    .expect("live must become staged");
+                let intent_idx = ops
+                    .snapshots
+                    .iter()
+                    .position(|s| parse_journal(&s.journal).pending.is_some())
+                    .expect("install intent must be journaled");
+                assert!(
+                    intent_idx < live_swap_idx,
+                    "install intent MUST be persisted BEFORE staged->live rename!"
+                );
+                enqueue(
+                    if disk.backup_tmp_is_copy {
+                        "commit_copy"
+                    } else {
+                        "commit_link"
+                    },
+                    ops.snapshots,
+                );
             }
 
             // Action 2: REAL `run_boot_recovery` under bounded clock regimes!
@@ -1696,14 +1822,21 @@ mod tests {
                         code: Some(ReasonCode::Swap),
                         ..
                     } => {
-                        // R3-3: First recovery of interrupted swap MUST clear backup proof
-                        // for BOTH hard-link AND copy backups!
+                        // R3-3 + R4-3: First recovery of interrupted swap MUST clear backup proof
+                        // for BOTH hard-link (`prev.ino == live.ino`) AND distinct-inode copy
+                        // (`prev.ino != live.ino`) backups!
                         assert!(
                             st.backup.is_none(),
                             "stale backup metadata survived first-boot recovery along trace: {}",
                             format_trace(&predecessors, &from_key)
                         );
-                        saw_interrupted_swap_failed = true;
+                        if disk.prev.is_some() {
+                            if disk.prev_is_copy {
+                                saw_copy_interrupted_recovery = true;
+                            } else {
+                                saw_link_interrupted_recovery = true;
+                            }
+                        }
                     }
                     BootOutcome::Ready {
                         state: UpdateState::RolledBack,
@@ -1775,7 +1908,14 @@ mod tests {
         assert!(saw_applied_new);
         assert!(saw_applied_higher);
         assert!(saw_rolled_back);
-        assert!(saw_interrupted_swap_failed);
+        assert!(
+            saw_link_interrupted_recovery,
+            "BFS must exercise same-inode hard-link interrupted-swap recovery"
+        );
+        assert!(
+            saw_copy_interrupted_recovery,
+            "BFS must exercise distinct-inode copy interrupted-swap recovery"
+        );
         assert!(
             saw_exhausted_attempts,
             "BFS must explore retry+cooldown exhaustion up to MAX_INSTALL_ATTEMPTS"
@@ -1809,8 +1949,9 @@ mod tests {
         let mut disk = SimDisk {
             live: Some(SimFile::New),
             prev: Some(SimFile::Old),
-            prev_hardlinked_to_live: false,
+            prev_is_copy: true,
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: None,
             journal: serde_json::to_string(&st).unwrap(),
             gateway_cred: "c".into(),
@@ -1875,8 +2016,9 @@ mod tests {
         let bad_restore_disk = SimDisk {
             live: Some(SimFile::Corrupt), // same version 0.2.1, DIFFERENT bytes!
             prev: Some(SimFile::Old),
-            prev_hardlinked_to_live: false,
+            prev_is_copy: true,
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: None,
             journal: serde_json::to_string(&restore_st).unwrap(),
             gateway_cred: "c".into(),
@@ -1926,8 +2068,9 @@ mod tests {
         let disk_commit = SimDisk {
             live: Some(SimFile::Old),
             prev: None,
-            prev_hardlinked_to_live: false,
+            prev_is_copy: false,
             backup_tmp: Some(SimFile::Old),
+            backup_tmp_is_copy: false,
             staged: Some(SimFile::New),
             journal: serde_json::to_string(&st_commit).unwrap(),
             gateway_cred: "c".into(),
@@ -2078,8 +2221,9 @@ mod tests {
         let disk = SimDisk {
             live: Some(SimFile::Corrupt),
             prev: Some(SimFile::Old),
-            prev_hardlinked_to_live: false,
+            prev_is_copy: true,
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: None,
             journal: serde_json::to_string(&st).unwrap(),
             gateway_cred: "gw".into(),
@@ -2110,8 +2254,9 @@ mod tests {
         let disk = SimDisk {
             live: Some(SimFile::Old),
             prev: Some(SimFile::Old),
-            prev_hardlinked_to_live: false,
+            prev_is_copy: true,
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: None,
             journal: serde_json::to_string(&st).unwrap(),
             gateway_cred: "gw".into(),
@@ -2175,14 +2320,21 @@ mod tests {
         let disk = SimDisk {
             live: Some(SimFile::Old),
             prev: Some(SimFile::Old),
-            prev_hardlinked_to_live: false, // COPY backup, not hard link!
+            prev_is_copy: true, // DISTINCT-inode copy backup (`prev.ino != live.ino`)!
             backup_tmp: None,
+            backup_tmp_is_copy: false,
             staged: Some(SimFile::New),
             journal: serde_json::to_string(&st).unwrap(),
             gateway_cred: "gw".into(),
             conol_cfg: "conol".into(),
         };
         let mut ops = RecordingSimOps::new(disk.clone(), 1100);
+        // R4-3: Explicitly assert simulated copy has a DISTINCT inode from live!
+        assert_ne!(
+            ops.read_prev_image().unwrap().unwrap().ino,
+            ops.read_live_image().unwrap().ino,
+            "simulated copy backup MUST have distinct inode from live"
+        );
         let mut st1 = st.clone();
         let out = run_boot_recovery(&mut ops, Version(0, 2, 0), &mut st1);
         assert_eq!(

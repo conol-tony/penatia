@@ -22,8 +22,8 @@ use super::state::{
     BackupMeta, CommitOutcome, ImageIdentity, UpdateOps, UpdateStateFile, check_private_file,
     open_dir_nofollow_checked, run_commit_swap, run_restore_backup, save_state, sha256_opened,
 };
+pub use super::state::{PREV_FILE_NAME, is_managed_backup_tmp};
 
-pub const PREV_FILE_NAME: &str = "penatia-agent.prev";
 pub const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 const SELF_TEST_MAX_OUTPUT: usize = 4096;
 const INSTALL_RESERVE_BYTES: u64 = 4 * 1024 * 1024;
@@ -42,34 +42,169 @@ pub struct InstallIdentity {
     pub image: ImageIdentity,
 }
 
-/// Returns true iff `name` is an exact managed temp backup filename
+/// Generate a fresh managed temporary backup filename
 /// (`penatia-agent.prev.tmp-<16 lowercase hex>`).
-pub fn is_managed_backup_tmp(name: &str) -> bool {
-    let Some(hex_part) = name.strip_prefix("penatia-agent.prev.tmp-") else {
-        return false;
-    };
-    penatia_wire::is_hex(hex_part, 16)
+pub fn generate_backup_tmp_name() -> String {
+    format!("{PREV_FILE_NAME}.tmp-{:016x}", rand::random::<u64>())
 }
 
-/// Remove any stray `penatia-agent.prev.tmp-<16-hex>` files left by an
-/// interrupted worker or crash. Never touches unrelated files.
-pub fn cleanup_stale_backup_tmps(install_dir: &Path) {
-    let Ok(dir_fd) = open_dir_nofollow_checked(install_dir, false, false) else {
-        return;
-    };
-    let Ok(entries) = std::fs::read_dir(install_dir) else {
-        return;
-    };
-    let mut removed = false;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(s) = name.to_str() else { continue };
-        if is_managed_backup_tmp(s) && rfs::unlinkat(&dir_fd, s, AtFlags::empty()).is_ok() {
-            removed = true;
+/// Returns true iff every byte of `candidate` matches the corresponding prefix
+/// of `reference` (and `candidate` is no longer than `reference`).
+fn file_is_prefix_of(candidate: &File, reference: &File) -> io::Result<bool> {
+    use std::io::Seek;
+    let mut c = candidate.try_clone()?;
+    let mut r = reference.try_clone()?;
+    c.seek(io::SeekFrom::Start(0))?;
+    r.seek(io::SeekFrom::Start(0))?;
+    let mut cbuf = [0u8; 8192];
+    let mut rbuf = [0u8; 8192];
+    loop {
+        let n = c.read(&mut cbuf)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        let mut got = 0usize;
+        while got < n {
+            let m = r.read(&mut rbuf[got..n])?;
+            if m == 0 {
+                return Ok(false);
+            }
+            got += m;
+        }
+        if cbuf[..n] != rbuf[..n] {
+            return Ok(false);
         }
     }
-    if removed {
-        let _ = dir_fd.sync_all();
+}
+
+/// Remove ONLY a temporary backup file explicitly recorded in `st.backup_tmp`
+/// after verifying ownership evidence (`!st.bad.is_empty()`, matching live
+/// digest/version/size, and either recorded `(dev, ino)` or same-inode / exact
+/// byte-prefix of `live_file` if interrupted before `(dev, ino)` was persisted).
+/// Never scans the directory and NEVER removes unrelated files (R4-2).
+pub fn cleanup_recorded_backup_tmp(
+    install_dir: &Path,
+    exe_name: &str,
+    config_dir_fd: &File,
+    st: &mut UpdateStateFile,
+    current_version: Version,
+) -> Result<(), ReasonCode> {
+    let Some(rec) = st.backup_tmp.clone() else {
+        return Ok(());
+    };
+    if st.bad.is_empty()
+        || !is_managed_backup_tmp(&rec.name)
+        || rec.version != current_version.to_string()
+    {
+        return Ok(());
+    }
+    let dir_fd = match open_dir_nofollow_checked(install_dir, false, false) {
+        Ok(fd) => fd,
+        Err(_) => return Ok(()),
+    };
+    let euid = rustix::process::geteuid().as_raw();
+    let live_file = match rfs::openat(
+        &dir_fd,
+        exe_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        RMode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(_) => return Ok(()),
+    };
+    let Ok(live_meta) = live_file.metadata() else {
+        return Ok(());
+    };
+    if !live_meta.is_file() || live_meta.uid() != euid {
+        return Ok(());
+    }
+    let Ok((live_sha, live_sz)) = sha256_opened(&live_file) else {
+        return Ok(());
+    };
+    if st.live_sha256.as_deref() != Some(live_sha.as_str())
+        || rec.sha256 != live_sha
+        || u64::from(rec.size) != live_sz
+    {
+        return Ok(());
+    }
+
+    match rfs::openat(
+        &dir_fd,
+        &rec.name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        RMode::empty(),
+    ) {
+        Ok(fd) => {
+            let tf = File::from(fd);
+            let Ok(tmeta) = tf.metadata() else {
+                return Ok(());
+            };
+            if !tmeta.is_file() || tmeta.uid() != euid {
+                return Ok(());
+            }
+            let verified = match (rec.dev, rec.ino) {
+                (Some(d), Some(i)) => {
+                    tmeta.dev() == d && tmeta.ino() == i && tmeta.len() == u64::from(rec.size)
+                }
+                _ => {
+                    let same_inode =
+                        tmeta.dev() == live_meta.dev() && tmeta.ino() == live_meta.ino();
+                    let matching_copy = !same_inode
+                        && tmeta.len() <= live_sz
+                        && file_is_prefix_of(&tf, &live_file).unwrap_or(false);
+                    same_inode || matching_copy
+                }
+            };
+            if !verified {
+                // Path does not match recorded ownership evidence: preserve it untouched!
+                return Ok(());
+            }
+            rfs::unlinkat(&dir_fd, &rec.name, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
+            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+            st.backup_tmp = None;
+            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
+        }
+        Err(rustix::io::Errno::NOENT) => {
+            // Already promoted or never created: clear stale temp record.
+            st.backup_tmp = None;
+            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
+        }
+        Err(_) => {
+            // Symlink or inaccessible entry at that name: never unlink!
+        }
+    }
+    Ok(())
+}
+
+/// Remove a specific temporary backup file ONLY if its opened `(dev, ino)`
+/// still matches the handle created by this updater.
+pub fn cleanup_verified_backup_tmp(
+    install_dir_fd: &File,
+    tmp_name: &str,
+    expected_dev: u64,
+    expected_ino: u64,
+) {
+    if !is_managed_backup_tmp(tmp_name) {
+        return;
+    }
+    let Ok(fd) = rfs::openat(
+        install_dir_fd,
+        tmp_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        RMode::empty(),
+    ) else {
+        return;
+    };
+    let f = File::from(fd);
+    let Ok(meta) = f.metadata() else {
+        return;
+    };
+    if meta.is_file()
+        && meta.dev() == expected_dev
+        && meta.ino() == expected_ino
+        && rfs::unlinkat(install_dir_fd, tmp_name, AtFlags::empty()).is_ok()
+    {
+        let _ = install_dir_fd.sync_all();
     }
 }
 
@@ -165,6 +300,11 @@ pub fn reconcile_interrupted_backup_before_eligibility(
     if st.pending.is_some() {
         return Ok(());
     }
+    // First reconcile any explicitly recorded temporary backup file (R4-2),
+    // which may also hold an extra hard link on `live` if interrupted before
+    // `rename(backup_tmp, .prev)`.
+    cleanup_recorded_backup_tmp(install_dir, exe_name, config_dir_fd, st, current_version)?;
+
     let dir_fd = match open_dir_nofollow_checked(install_dir, false, false) {
         Ok(fd) => fd,
         Err(_) => return Ok(()),
@@ -714,17 +854,21 @@ pub struct VerifiedBackupTmp {
     pub meta: BackupMeta,
 }
 
-/// Prepare a verified temporary backup `penatia-agent.prev.tmp-<rand>` in the
-/// executable directory by hard link or verified copy, confirming the opened
-/// live binary still matches `expected_live` and returning the open verified
-/// handle (R2-4).
+/// Prepare a verified temporary backup at the pre-recorded `tmp_name`
+/// (`penatia-agent.prev.tmp-<rand>`) in the executable directory by hard link
+/// or verified copy, confirming the opened live binary still matches
+/// `expected_live` and returning the open verified handle (R2-4, R4-2).
 pub fn prepare_backup_tmp(
     install_dir_fd: &File,
     live_name: &str,
+    tmp_name: &str,
     expected_live: &ImageIdentity,
     live_version: Version,
     force_copy: bool,
 ) -> Result<VerifiedBackupTmp, ReasonCode> {
+    if !is_managed_backup_tmp(tmp_name) {
+        return Err(ReasonCode::Io);
+    }
     let live_fd = rfs::openat(
         install_dir_fd,
         live_name,
@@ -745,7 +889,7 @@ pub fn prepare_backup_tmp(
         return Err(ReasonCode::Swap);
     }
     let live_size_u32 = u32::try_from(live_size).map_err(|_| ReasonCode::Size)?;
-    let tmp_name = format!("{PREV_FILE_NAME}.tmp-{:016x}", rand::random::<u64>());
+    let tmp_name = tmp_name.to_owned();
 
     let linked = !force_copy
         && rfs::linkat(
@@ -842,10 +986,6 @@ pub fn prepare_backup_tmp(
     })
 }
 
-pub fn cleanup_backup_tmp(install_dir_fd: &File, tmp_name: &str) {
-    let _ = rfs::unlinkat(install_dir_fd, tmp_name, AtFlags::empty());
-}
-
 /// Output of Phase 1 (artifact verification ONLY — runs BEFORE charging any
 /// lifetime install attempt so corrupt downloads never consume attempts, R2-3!).
 /// Carries the original verified read-only `File` descriptor (R2-4!).
@@ -912,6 +1052,7 @@ pub struct PreparedCandidate {
 pub fn prepare_verified_staged(
     ident: &InstallIdentity,
     verified: VerifiedStaged,
+    backup_tmp_name: &str,
     current_version: Version,
     self_test_timeout: Duration,
     job_id: u64,
@@ -984,6 +1125,7 @@ pub fn prepare_verified_staged(
     let backup = prepare_backup_tmp(
         &install_dir_fd,
         &ident.exe_name,
+        backup_tmp_name,
         &ident.image,
         current_version,
         false,
@@ -1107,21 +1249,34 @@ pub struct WatchdogHandoff {
 
 impl WatchdogHandoff {
     /// Acquire the final handoff lock, re-check whether authenticated removal
-    /// arrived at any time (including during restore), durably delete + sync
-    /// credentials if so (propagating errors and refusing `do_exec` on failure),
-    /// and invoke `do_exec` while still holding the handoff lock.
-    pub fn finalize_before_exec<D, E>(&self, delete_cred: D, do_exec: E) -> io::Result<()>
+    /// arrived at any time (including during successful OR failed restore),
+    /// durably delete + sync credentials if so (propagating errors), and invoke
+    /// `do_terminal(cred_res)` while STILL holding the handoff lock so neither
+    /// `exec` nor `process::exit(1)` can cut off an in-flight credential
+    /// removal (R3-1, R4-1).
+    pub fn finalize_before_terminal<D, T>(&self, delete_cred: D, do_terminal: T) -> io::Result<()>
     where
         D: FnOnce() -> io::Result<()>,
-        E: FnOnce(),
+        T: FnOnce(io::Result<()>),
     {
         let _handoff = self.handoff_lock.lock().unwrap();
         let removal_pending = self.state.0.lock().unwrap().removal_requested;
-        if removal_pending {
-            delete_cred()?;
+        let cred_res = if removal_pending {
+            delete_cred()
+        } else {
+            Ok(())
+        };
+        match cred_res {
+            Ok(()) => {
+                do_terminal(Ok(()));
+                Ok(())
+            }
+            Err(err) => {
+                let copy = io::Error::new(err.kind(), err.to_string());
+                do_terminal(Err(copy));
+                Err(err)
+            }
         }
-        do_exec();
-        Ok(())
     }
 }
 
@@ -1303,8 +1458,8 @@ pub fn remaining_probation(
 mod tests {
     use super::*;
     use crate::update::state::{
-        BootOutcome, MAX_PROBATION_STARTS, StateLoad, load_state, run_boot_recovery,
-        run_confirm_probation,
+        BackupTempRecord, BootOutcome, MAX_PROBATION_STARTS, PendingMeta, PendingPhase, StateLoad,
+        load_state, run_boot_recovery, run_confirm_probation,
     };
     use penatia_wire::release::UpdateState;
     use std::os::unix::fs::symlink;
@@ -1323,6 +1478,7 @@ mod tests {
         now: i64,
         op_count: usize,
         fail_at_op: Option<usize>,
+        fault_hits: usize,
     }
 
     impl<'a> FaultRealOps<'a> {
@@ -1332,11 +1488,13 @@ mod tests {
                 now,
                 op_count: 0,
                 fail_at_op,
+                fault_hits: 0,
             }
         }
         fn step(&mut self) -> Result<(), ReasonCode> {
             self.op_count += 1;
             if self.fail_at_op == Some(self.op_count) {
+                self.fault_hits += 1;
                 return Err(ReasonCode::Io);
             }
             Ok(())
@@ -1467,7 +1625,7 @@ mod tests {
                 b_start.wait();
                 // Wait while removal arrives mid-restore!
                 b_rel.wait();
-                let res = handoff.finalize_before_exec(
+                let res = handoff.finalize_before_terminal(
                     || {
                         match std::fs::remove_file(&cred_wd) {
                             Ok(()) => {}
@@ -1477,7 +1635,8 @@ mod tests {
                         File::open(cred_wd.parent().unwrap())?.sync_all()?;
                         Ok(())
                     },
-                    || {
+                    |cred_res| {
+                        assert!(cred_res.is_ok());
                         exec_called_bg.store(true, Ordering::SeqCst);
                         exec_flag.store(!cred_wd.exists(), Ordering::SeqCst);
                     },
@@ -1519,7 +1678,7 @@ mod tests {
             let exec_flag = Arc::clone(&cred_absent_at_exec);
             let gate = ProbationGate::start(Duration::from_millis(30), move |handoff| {
                 handoff
-                    .finalize_before_exec(
+                    .finalize_before_terminal(
                         || {
                             match std::fs::remove_file(&cred_wd) {
                                 Ok(()) => {}
@@ -1529,7 +1688,8 @@ mod tests {
                             File::open(cred_wd.parent().unwrap())?.sync_all()?;
                             Ok(())
                         },
-                        || {
+                        |cred_res| {
+                            assert!(cred_res.is_ok());
                             exec_flag.store(!cred_wd.exists(), Ordering::SeqCst);
                         },
                     )
@@ -1561,10 +1721,12 @@ mod tests {
             let saw_err_bg = Arc::clone(&saw_err);
 
             let gate = ProbationGate::start(Duration::from_millis(30), move |handoff| {
-                let res = handoff.finalize_before_exec(
+                let res = handoff.finalize_before_terminal(
                     || Err(io::Error::other("simulated sync failure")),
-                    || {
-                        exec_called_bg.store(true, Ordering::SeqCst);
+                    |cred_res| {
+                        if cred_res.is_ok() {
+                            exec_called_bg.store(true, Ordering::SeqCst);
+                        }
                     },
                 );
                 if res.is_err() {
@@ -1737,55 +1899,327 @@ mod tests {
     fn real_directory_fault_injection_replays_every_commit_and_recovery_boundary() {
         let old_bytes = b"#!/bin/sh\necho penatia-agent 0.2.0\n".to_vec();
         let new_bytes = b"#!/bin/sh\necho penatia-agent 0.2.1\n".to_vec();
+        let staged_name =
+            "stage-0000000000000000000000000000000000000000000000000000000000000001.part";
+
+        let setup_dir = |force_copy: bool| {
+            let (_tmp, root) = canonical_temp();
+            let bin_dir = root.join("bin");
+            let cfg_dir = root.join("cfg");
+            std::fs::create_dir_all(&bin_dir).unwrap();
+            std::fs::create_dir_all(&cfg_dir).unwrap();
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+            let live_path = bin_dir.join("penatia-agent");
+            std::fs::write(&live_path, &old_bytes).unwrap();
+            std::fs::set_permissions(&live_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let gw_path = cfg_dir.join("gateway.json");
+            let conol_path = cfg_dir.join("conol.json");
+            std::fs::write(&gw_path, b"{\"id\":\"keep\"}").unwrap();
+            std::fs::write(&conol_path, b"{\"keep\":true}").unwrap();
+            // Place an unrelated file matching the temp-backup pattern so EVERY
+            // recovery path proves it NEVER touches untracked files (R4-2)!
+            let unrelated_marker = bin_dir.join("penatia-agent.prev.tmp-0123456789abcdef");
+            std::fs::write(&unrelated_marker, b"unrelated-keep").unwrap();
+
+            let ident = inspect_install_readonly(&live_path, Some(&live_path)).unwrap();
+            let staging = StagingDir::open_in(&bin_dir).unwrap();
+            let staged_path = staging.path().join(staged_name);
+            std::fs::write(&staged_path, &new_bytes).unwrap();
+            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let staged_meta = std::fs::metadata(&staged_path).unwrap();
+            let new_sha = super::super::state::sha256_file(&staged_path).unwrap().0;
+
+            let install_dir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
+            let cfg_dir_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+            let tmp_name = generate_backup_tmp_name();
+            let mut st = UpdateStateFile::empty(
+                live_path.to_string_lossy().into_owned(),
+                Some(ident.image.sha256.clone()),
+            );
+            st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: tmp_name.clone(),
+                version: "0.2.0".into(),
+                sha256: ident.image.sha256.clone(),
+                size: old_bytes.len() as u32,
+                dev: None,
+                ino: None,
+            });
+            save_state(&cfg_dir_fd, &st).unwrap();
+            let backup = prepare_backup_tmp(
+                &install_dir_fd,
+                "penatia-agent",
+                &tmp_name,
+                &ident.image,
+                Version(0, 2, 0),
+                force_copy,
+            )
+            .unwrap();
+            if force_copy {
+                assert_ne!(
+                    backup.ino, ident.image.ino,
+                    "real copy backup MUST have distinct inode from live"
+                );
+            } else {
+                assert_eq!(
+                    backup.ino, ident.image.ino,
+                    "real link backup MUST share inode with live"
+                );
+            }
+            if let Some(ref mut bt) = st.backup_tmp {
+                bt.dev = Some(backup.dev);
+                bt.ino = Some(backup.ino);
+            }
+            save_state(&cfg_dir_fd, &st).unwrap();
+
+            (
+                _tmp,
+                bin_dir,
+                cfg_dir,
+                live_path,
+                gw_path,
+                conol_path,
+                unrelated_marker,
+                ident,
+                staged_meta,
+                new_sha,
+                install_dir_fd,
+                cfg_dir_fd,
+                backup,
+                st,
+            )
+        };
 
         for force_copy in [false, true] {
-            for fail_at in 1..=8usize {
-                let (_tmp, root) = canonical_temp();
-                let bin_dir = root.join("bin");
-                let cfg_dir = root.join("cfg");
-                std::fs::create_dir_all(&bin_dir).unwrap();
-                std::fs::create_dir_all(&cfg_dir).unwrap();
-                std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-                std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-
-                let live_path = bin_dir.join("penatia-agent");
-                std::fs::write(&live_path, &old_bytes).unwrap();
-                std::fs::set_permissions(&live_path, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-                let gw_path = cfg_dir.join("gateway.json");
-                let conol_path = cfg_dir.join("conol.json");
-                std::fs::write(&gw_path, b"{\"id\":\"keep\"}").unwrap();
-                std::fs::write(&conol_path, b"{\"keep\":true}").unwrap();
-
-                let ident = inspect_install_readonly(&live_path, Some(&live_path)).unwrap();
-                let staging = StagingDir::open_in(&bin_dir).unwrap();
-                let staged_name =
-                    "stage-0000000000000000000000000000000000000000000000000000000000000001.part";
-                let staged_path = staging.path().join(staged_name);
-                std::fs::write(&staged_path, &new_bytes).unwrap();
-                std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o700))
-                    .unwrap();
-                let staged_meta = std::fs::metadata(&staged_path).unwrap();
-                let new_sha = super::super::state::sha256_file(&staged_path).unwrap().0;
-
-                let install_dir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
-                let cfg_dir_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
-                let backup = prepare_backup_tmp(
-                    &install_dir_fd,
+            // 1. Preparation crash boundaries (R4-2, R4-3): crash after creating
+            //    `backup_tmp` BEFORE rename to `.prev` (both with and without
+            //    persisted `(dev, ino)`). Reconciliation MUST clean `backup_tmp`,
+            //    preserve `unrelated_marker`, and restore `nlink == 1`!
+            for record_dev_ino in [false, true] {
+                let (
+                    _tmp,
+                    bin_dir,
+                    _cfg_dir,
+                    live_path,
+                    _gw,
+                    _conol,
+                    unrelated_marker,
+                    _ident,
+                    _sm,
+                    _new_sha,
+                    _idir,
+                    cfg_dir_fd,
+                    backup,
+                    mut st,
+                ) = setup_dir(force_copy);
+                if !record_dev_ino {
+                    if let Some(ref mut bt) = st.backup_tmp {
+                        bt.dev = None;
+                        bt.ino = None;
+                    }
+                    save_state(&cfg_dir_fd, &st).unwrap();
+                }
+                let tmp_path = bin_dir.join(&backup.tmp_name);
+                assert!(tmp_path.exists());
+                reconcile_interrupted_backup_before_eligibility(
+                    &bin_dir,
                     "penatia-agent",
-                    &ident.image,
+                    &cfg_dir_fd,
+                    &mut st,
                     Version(0, 2, 0),
-                    force_copy,
                 )
                 .unwrap();
+                assert!(!tmp_path.exists(), "recorded backup_tmp must be cleaned");
+                assert!(st.backup_tmp.is_none());
+                assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
+                assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
+            }
 
-                let mut st = UpdateStateFile::empty(
-                    live_path.to_string_lossy().into_owned(),
-                    Some(ident.image.sha256.clone()),
+            // 2. TRUE sudden-crash snapshot right AFTER `rename_backup_tmp_to_prev`
+            //    + `sync_install_dir` and BEFORE `save_journal(install_intent)`
+            //    (NO error compensation!). Verify distinct inode in copy mode and
+            //    first-boot reconciliation restores single-link eligibility!
+            {
+                let (
+                    _tmp,
+                    bin_dir,
+                    _cfg_dir,
+                    live_path,
+                    _gw,
+                    _conol,
+                    unrelated_marker,
+                    ident,
+                    _sm,
+                    _new_sha,
+                    _idir,
+                    cfg_dir_fd,
+                    backup,
+                    mut st,
+                ) = setup_dir(force_copy);
+                let mut ops = RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, true).unwrap();
+                ops.rename_backup_tmp_to_prev(&backup.tmp_name).unwrap();
+                ops.sync_install_dir().unwrap();
+                let prev_meta = std::fs::metadata(bin_dir.join(PREV_FILE_NAME)).unwrap();
+                if force_copy {
+                    assert_ne!(prev_meta.ino(), ident.image.ino);
+                } else {
+                    assert_eq!(prev_meta.ino(), ident.image.ino);
+                }
+                reconcile_interrupted_backup_before_eligibility(
+                    &bin_dir,
+                    "penatia-agent",
+                    &cfg_dir_fd,
+                    &mut st,
+                    Version(0, 2, 0),
+                )
+                .unwrap();
+                assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                assert!(st.backup_tmp.is_none());
+                assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
+                assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
+            }
+
+            // 3. TRUE sudden-crash snapshot right AFTER durable `save_journal(install_intent)`
+            //    and BEFORE `rename_staged_to_live` (NO error compensation!) -> replay
+            //    a SECOND crash during boot recovery cleanup at EVERY op boundary
+            //    (1: unlink_prev, 2: sync_install_dir, 3: save_journal), asserting
+            //    `fault_hits == 1` on EVERY SINGLE ONE! (R4-3)
+            let mut cleanup_fault_hits = 0usize;
+            for cleanup_fail_op in 1..=3usize {
+                let (
+                    _tmp,
+                    bin_dir,
+                    _cfg_dir,
+                    live_path,
+                    gw_path,
+                    conol_path,
+                    unrelated_marker,
+                    ident,
+                    _sm,
+                    new_sha,
+                    _idir,
+                    cfg_dir_fd,
+                    backup,
+                    mut st,
+                ) = setup_dir(force_copy);
+                let mut ops = RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, true).unwrap();
+                ops.rename_backup_tmp_to_prev(&backup.tmp_name).unwrap();
+                ops.sync_install_dir().unwrap();
+                st.backup_tmp = None;
+                st.backup = Some(backup.meta.clone());
+                st.pending = Some(PendingMeta {
+                    phase: PendingPhase::Install,
+                    from: "0.2.0".into(),
+                    to: "0.2.1".into(),
+                    sha256: new_sha,
+                    abandoned_sha256: None,
+                    started_at: 1000,
+                    deadline: 1600,
+                    starts: 0,
+                    reason: None,
+                });
+                ops.save_journal(&st).unwrap();
+                // Sudden SIGKILL / power loss BEFORE `rename_staged_to_live`!
+                assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
+                let prev_meta = std::fs::metadata(bin_dir.join(PREV_FILE_NAME)).unwrap();
+                if force_copy {
+                    assert_ne!(
+                        prev_meta.ino(),
+                        ident.image.ino,
+                        "copy snapshot MUST exercise distinct-inode recovery branch"
+                    );
+                } else {
+                    assert_eq!(
+                        prev_meta.ino(),
+                        ident.image.ino,
+                        "link snapshot MUST exercise same-inode recovery branch"
+                    );
+                }
+
+                // Boot #1 crashes during recovery cleanup at `cleanup_fail_op`!
+                let StateLoad::Loaded(mut loaded1) =
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                else {
+                    panic!("journal unreadable");
+                };
+                let mut crash_cleanup = FaultRealOps::wrap(
+                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                    1100,
+                    Some(cleanup_fail_op),
                 );
-                st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
-                    .unwrap();
-                save_state(&cfg_dir_fd, &st).unwrap();
+                let out1 = run_boot_recovery(&mut crash_cleanup, Version(0, 2, 0), &mut loaded1);
+                assert_eq!(
+                    crash_cleanup.fault_hits, 1,
+                    "cleanup fault {cleanup_fail_op} MUST actually be hit (force_copy={force_copy})"
+                );
+                assert!(matches!(
+                    out1,
+                    BootOutcome::ManualRequired {
+                        code: ReasonCode::Io,
+                        ..
+                    }
+                ));
+                cleanup_fault_hits += crash_cleanup.fault_hits;
+                if cleanup_fail_op == 3 {
+                    // `.prev` was already unlinked before save_journal failed!
+                    assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                }
+
+                // Boot #2 reloads from disk and completes recovery cleanly!
+                let StateLoad::Loaded(mut loaded2) =
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                else {
+                    panic!("journal unreadable after cleanup crash");
+                };
+                let mut boot_ops = FaultRealOps::wrap(
+                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                    1150,
+                    None,
+                );
+                let out2 = run_boot_recovery(&mut boot_ops, Version(0, 2, 0), &mut loaded2);
+                assert_eq!(
+                    out2,
+                    BootOutcome::Ready {
+                        state: UpdateState::Failed,
+                        subject: Some(Version(0, 2, 1)),
+                        code: Some(ReasonCode::Swap),
+                    }
+                );
+                assert!(loaded2.backup.is_none());
+                assert!(loaded2.pending.is_none());
+                assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
+                assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
+                assert_eq!(std::fs::read(&gw_path).unwrap(), b"{\"id\":\"keep\"}");
+                assert_eq!(std::fs::read(&conol_path).unwrap(), b"{\"keep\":true}");
+            }
+            assert_eq!(cleanup_fault_hits, 3);
+
+            // 4. Error-compensation sweep across ALL 7 operations inside `run_commit_swap`
+            //    (1: invalidate old backup journal, 2: rename backup_tmp->.prev,
+            //     3: sync_install_dir, 4: save install intent journal,
+            //     5: rename staged->live, 6: sync_staging_dir, 7: sync_install_dir),
+            //    asserting `fault_hits >= 1` for EVERY single boundary!
+            for fail_at in 1..=7usize {
+                let (
+                    _tmp,
+                    bin_dir,
+                    _cfg_dir,
+                    live_path,
+                    gw_path,
+                    conol_path,
+                    unrelated_marker,
+                    ident,
+                    staged_meta,
+                    new_sha,
+                    _idir,
+                    cfg_dir_fd,
+                    backup,
+                    mut st,
+                ) = setup_dir(force_copy);
 
                 let real = RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, true).unwrap();
                 let mut fops = FaultRealOps::wrap(real, 1000, Some(fail_at));
@@ -1806,12 +2240,13 @@ mod tests {
                     Version(0, 2, 1),
                     600,
                 );
+                assert_eq!(
+                    fops.fault_hits, 1,
+                    "commit fault fail_at={fail_at} MUST actually be hit (force_copy={force_copy})"
+                );
 
                 let live_on_disk = std::fs::read(&live_path).unwrap();
-                assert!(
-                    live_on_disk == old_bytes || live_on_disk == new_bytes,
-                    "live corrupted at fail_at={fail_at} force_copy={force_copy}"
-                );
+                assert!(live_on_disk == old_bytes || live_on_disk == new_bytes);
                 let running_ver = if live_on_disk == old_bytes {
                     Version(0, 2, 0)
                 } else {
@@ -1824,10 +2259,10 @@ mod tests {
                     ));
                 }
 
-                // Reconcile any interrupted backup promotion BEFORE eligibility check (R2-6, R3-2)!
-                let mut loaded = match load_state(&cfg_dir_fd, &live_path.to_string_lossy()) {
-                    StateLoad::Loaded(s) => *s,
-                    _ => panic!("journal unreadable after crash at fail_at={fail_at}"),
+                let StateLoad::Loaded(mut loaded) =
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                else {
+                    panic!("journal unreadable after fail_at={fail_at}");
                 };
                 reconcile_interrupted_backup_before_eligibility(
                     &bin_dir,
@@ -1837,28 +2272,6 @@ mod tests {
                     running_ver,
                 )
                 .unwrap();
-                // Clean stale `prev.tmp-*` before eligibility check, mirroring `Updater::boot`.
-                cleanup_stale_backup_tmps(&bin_dir);
-
-                // For interrupted pre-rename swaps with pending install, ALSO replay a
-                // second crash during recovery cleanup (fail after unlink_prev, before
-                // save_journal) before completing recovery cleanly (R3-3, R3-4)!
-                if loaded.pending.is_some() && live_on_disk == old_bytes {
-                    let mut crash_cleanup = FaultRealOps::wrap(
-                        RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
-                        1100,
-                        Some(3), // fail save_journal right after unlink_prev + sync_install_dir!
-                    );
-                    let mut st_tmp = loaded.clone();
-                    let _ = run_boot_recovery(&mut crash_cleanup, running_ver, &mut st_tmp);
-                    // Reload journal from disk and run normal recovery on next boot.
-                    let StateLoad::Loaded(reloaded) =
-                        load_state(&cfg_dir_fd, &live_path.to_string_lossy())
-                    else {
-                        panic!("journal unreadable after interrupted cleanup");
-                    };
-                    loaded = *reloaded;
-                }
 
                 let mut boot_ops = FaultRealOps::wrap(
                     RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
@@ -1869,17 +2282,10 @@ mod tests {
                 match boot_out {
                     BootOutcome::Ready { .. } => {
                         assert_eq!(live_on_disk, old_bytes);
-                        // R3-3: First recovery MUST clear BOTH backup metadata AND `.prev`
-                        // for BOTH hard-link AND copy backups!
-                        assert!(
-                            loaded.backup.is_none(),
-                            "stale backup metadata must be cleared on first boot (force_copy={force_copy}, fail_at={fail_at})"
-                        );
-                        assert!(
-                            !bin_dir.join(PREV_FILE_NAME).exists(),
-                            "redundant .prev must be removed on first boot (force_copy={force_copy}, fail_at={fail_at})"
-                        );
-                        // After reconciliation, live MUST be eligible again (`nlink == 1`)!
+                        assert!(loaded.backup.is_none());
+                        assert!(loaded.backup_tmp.is_none());
+                        assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                        assert!(!bin_dir.join(&backup.tmp_name).exists());
                         assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
                     }
                     BootOutcome::Probation {
@@ -1888,109 +2294,164 @@ mod tests {
                         ..
                     } => {
                         assert_eq!(live_on_disk, new_bytes);
-                        if fail_at % 2 == 0 {
-                            // R3-4: Inject a fault on confirm journal save FIRST, verify
-                            // pending stays armed, then retry cleanly!
-                            let mut fail_confirm = FaultRealOps::wrap(
-                                RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false)
-                                    .unwrap(),
-                                1100,
-                                Some(1),
-                            );
-                            assert!(
-                                run_confirm_probation(
-                                    &mut fail_confirm,
-                                    &mut loaded,
-                                    &live_image,
-                                    Version(0, 2, 1),
-                                )
-                                .is_err()
-                            );
-                            assert!(loaded.pending.is_some());
-
+                        // Fault during confirm save_journal (assert hit!) -> retry succeeds!
+                        let mut fail_confirm = FaultRealOps::wrap(
+                            RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                            1100,
+                            Some(1),
+                        );
+                        assert!(
                             run_confirm_probation(
-                                &mut boot_ops,
+                                &mut fail_confirm,
                                 &mut loaded,
                                 &live_image,
                                 Version(0, 2, 1),
                             )
-                            .unwrap();
-                            assert_eq!(
-                                loaded.last.as_ref().unwrap().state,
-                                UpdateState::Applied.as_str()
-                            );
-                        } else {
-                            for s in 2..=MAX_PROBATION_STARTS {
-                                let out =
-                                    run_boot_recovery(&mut boot_ops, Version(0, 2, 1), &mut loaded);
-                                assert!(
-                                    matches!(out, BootOutcome::Probation { starts, .. } if starts == s)
-                                );
-                            }
-                            // R3-4: Inject second crashes at restore journal save, restore
-                            // rename, AND post-rename finalization!
-                            for restore_fail in [1usize, 3, 5] {
-                                let mut crash_restore = FaultRealOps::wrap(
-                                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false)
-                                        .unwrap(),
-                                    1100,
-                                    Some(restore_fail),
-                                );
-                                let StateLoad::Loaded(mut st_step) =
-                                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
-                                else {
-                                    panic!("journal unreadable before restore fault");
-                                };
-                                let cur_v = if std::fs::read(&live_path).unwrap() == old_bytes {
-                                    Version(0, 2, 0)
-                                } else {
-                                    Version(0, 2, 1)
-                                };
-                                let _ = run_boot_recovery(&mut crash_restore, cur_v, &mut st_step);
-                            }
-                            // Next boot completes the interrupted restore cleanly!
-                            let StateLoad::Loaded(mut reloaded) =
-                                load_state(&cfg_dir_fd, &live_path.to_string_lossy())
-                            else {
-                                panic!("journal unreadable after interrupted restore");
-                            };
-                            let cur_v = if std::fs::read(&live_path).unwrap() == old_bytes {
-                                Version(0, 2, 0)
-                            } else {
-                                Version(0, 2, 1)
-                            };
-                            let out_final = run_boot_recovery(&mut boot_ops, cur_v, &mut reloaded);
-                            assert!(matches!(
-                                out_final,
-                                BootOutcome::RestoredExec { .. }
-                                    | BootOutcome::Ready {
-                                        state: UpdateState::RolledBack,
-                                        ..
-                                    }
-                            ));
-                            assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
-                            assert!(!bin_dir.join(PREV_FILE_NAME).exists());
-                        }
-                    }
-                    other => {
-                        panic!("unexpected boot recovery outcome {other:?} at fail_at={fail_at}")
-                    }
-                }
+                            .is_err()
+                        );
+                        assert_eq!(fail_confirm.fault_hits, 1);
+                        assert!(loaded.pending.is_some());
 
+                        run_confirm_probation(
+                            &mut boot_ops,
+                            &mut loaded,
+                            &live_image,
+                            Version(0, 2, 1),
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            loaded.last.as_ref().unwrap().state,
+                            UpdateState::Applied.as_str()
+                        );
+                    }
+                    other => panic!("unexpected boot outcome {other:?} at fail_at={fail_at}"),
+                }
+                assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
                 assert_eq!(std::fs::read(&gw_path).unwrap(), b"{\"id\":\"keep\"}");
                 assert_eq!(std::fs::read(&conol_path).unwrap(), b"{\"keep\":true}");
-                fs_cleanup_marker(&bin_dir);
+            }
+
+            // 5. EVERY restore persistence boundary (1: ensure_prev_executable,
+            //    2: save_journal Restore intent, 3: rename_prev_to_live,
+            //    4: sync_install_dir, 5: save_journal finalize rolled-back) tested
+            //    independently from a fresh start-cap-reached probation snapshot,
+            //    asserting `fault_hits == 1` on ALL FIVE and clean next-boot recovery! (R4-3)
+            for restore_fail_op in 1..=5usize {
+                let (
+                    _tmp,
+                    bin_dir,
+                    cfg_dir,
+                    live_path,
+                    gw_path,
+                    conol_path,
+                    unrelated_marker,
+                    ident,
+                    staged_meta,
+                    new_sha,
+                    _idir,
+                    cfg_dir_fd,
+                    backup,
+                    mut st,
+                ) = setup_dir(force_copy);
+                // 0. Real-directory journal temp-write crash boundary (§8.1):
+                //    a stray `.update-state.json.tmp-*` left before atomic rename
+                //    MUST NOT corrupt the previous durable `update-state.json`!
+                let stray_journal_tmp = cfg_dir.join(".update-state.json.tmp-0123456789abcdef");
+                std::fs::write(&stray_journal_tmp, b"{truncated-mid-write").unwrap();
+                assert!(matches!(
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy()),
+                    StateLoad::Loaded(_)
+                ));
+                let _ = std::fs::remove_file(&stray_journal_tmp);
+
+                let mut ops = FaultRealOps::wrap(
+                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, true).unwrap(),
+                    1000,
+                    None,
+                );
+                assert_eq!(
+                    run_commit_swap(
+                        &mut ops,
+                        &mut st,
+                        &ident.image,
+                        staged_name,
+                        staged_meta.dev(),
+                        staged_meta.ino(),
+                        new_bytes.len() as u32,
+                        &new_sha,
+                        &backup.tmp_name,
+                        backup.dev,
+                        backup.ino,
+                        &backup.meta,
+                        Version(0, 2, 0),
+                        Version(0, 2, 1),
+                        600,
+                    ),
+                    CommitOutcome::SwappedExec
+                );
+                let mut boot_ops = FaultRealOps::wrap(
+                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                    1100,
+                    None,
+                );
+                for s in 1..=MAX_PROBATION_STARTS {
+                    let out = run_boot_recovery(&mut boot_ops, Version(0, 2, 1), &mut st);
+                    assert!(matches!(out, BootOutcome::Probation { starts, .. } if starts == s));
+                }
+
+                // 4th boot hits `restore_fail_op` inside `run_restore_backup`!
+                let mut crash_restore = FaultRealOps::wrap(
+                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                    1100,
+                    Some(restore_fail_op),
+                );
+                let StateLoad::Loaded(mut st_step) =
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                else {
+                    panic!("journal unreadable before restore fault {restore_fail_op}");
+                };
+                let out_fail =
+                    run_boot_recovery(&mut crash_restore, Version(0, 2, 1), &mut st_step);
+                assert_eq!(
+                    crash_restore.fault_hits, 1,
+                    "restore fault op {restore_fail_op} MUST actually be hit (force_copy={force_copy})"
+                );
+                assert!(matches!(
+                    out_fail,
+                    BootOutcome::ManualRequired {
+                        code: ReasonCode::Io,
+                        ..
+                    }
+                ));
+
+                // Next boot reloads from disk and finishes recovery cleanly!
+                let StateLoad::Loaded(mut reloaded) =
+                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                else {
+                    panic!("journal unreadable after restore fault {restore_fail_op}");
+                };
+                let cur_v = if std::fs::read(&live_path).unwrap() == old_bytes {
+                    Version(0, 2, 0)
+                } else {
+                    Version(0, 2, 1)
+                };
+                let out_final = run_boot_recovery(&mut boot_ops, cur_v, &mut reloaded);
+                assert!(matches!(
+                    out_final,
+                    BootOutcome::RestoredExec { .. }
+                        | BootOutcome::Ready {
+                            state: UpdateState::RolledBack,
+                            ..
+                        }
+                ));
+                assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
+                assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                assert!(reloaded.pending.is_none());
+                assert!(reloaded.backup.is_none());
+                assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
+                assert_eq!(std::fs::read(&gw_path).unwrap(), b"{\"id\":\"keep\"}");
+                assert_eq!(std::fs::read(&conol_path).unwrap(), b"{\"keep\":true}");
             }
         }
-    }
-
-    fn fs_cleanup_marker(bin_dir: &Path) {
-        cleanup_stale_backup_tmps(bin_dir);
-        let remaining: Vec<_> = std::fs::read_dir(bin_dir)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(is_managed_backup_tmp))
-            .collect();
-        assert!(remaining.is_empty());
     }
 }

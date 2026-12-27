@@ -28,17 +28,18 @@ use crate::protocol::{ControlOutcome, Reply, Session};
 use download::{DownloadJob, StagingDir};
 use install::{
     InstallIdentity, PreparedCandidate, ProbationGate, RealOps, RemovalClaim, SELF_TEST_TIMEOUT,
-    VerifiedStaged, check_disk_space, cleanup_backup_tmp, cleanup_stale_backup_tmps, commit_swap,
-    exec_installed, inspect_install_readonly, prepare_verified_staged, probe_install_writable,
+    VerifiedStaged, WatchdogHandoff, check_disk_space, cleanup_recorded_backup_tmp,
+    cleanup_verified_backup_tmp, commit_swap, exec_installed, generate_backup_tmp_name,
+    inspect_install_readonly, prepare_verified_staged, probe_install_writable,
     reconcile_interrupted_backup_before_eligibility, remaining_probation, restore_verified_backup,
     unix_now_secs, verify_completed_staged,
 };
 #[cfg(not(feature = "test-fixtures"))]
 use state::DEFAULT_PROBATION_SECS;
 use state::{
-    BootOutcome, CommitOutcome, ImageIdentity, LastResult, LocalModeSetting, ModeSource,
-    PendingPhase, StateLoad, UpdateStateFile, check_install_path_policy, load_config, load_state,
-    open_dir_nofollow_checked, run_boot_recovery, run_confirm_probation, save_state,
+    BackupTempRecord, BootOutcome, CommitOutcome, ImageIdentity, LastResult, LocalModeSetting,
+    ModeSource, PendingPhase, StateLoad, UpdateStateFile, check_install_path_policy, load_config,
+    load_state, open_dir_nofollow_checked, run_boot_recovery, run_confirm_probation, save_state,
 };
 
 #[cfg(penatia_require_trusted_keys)]
@@ -439,6 +440,77 @@ pub enum TickAction {
     },
 }
 
+/// Production probation watchdog timeout callback (R3-1, R4-1).
+/// Routes EVERY terminal outcome — BOTH successful verified restore (`do_exec`)
+/// AND failed recovery (`do_exit(1)`) — through `WatchdogHandoff::finalize_before_terminal`
+/// so an in-flight authenticated removal holding `handoff_lock` always finishes
+/// deleting and syncing `gateway.json` before the process exits or execs.
+#[allow(clippy::too_many_arguments)]
+fn run_watchdog_timeout<E, X>(
+    handoff: WatchdogHandoff,
+    wd_cfg_path: &Path,
+    wd_install_dir: &Path,
+    wd_exe_name: &str,
+    wd_exe_str: &str,
+    wd_expected_live: &str,
+    tv: Version,
+    do_exec: E,
+    do_exit: X,
+) where
+    E: FnOnce(),
+    X: FnOnce(i32),
+{
+    eprintln!("Update probation deadline elapsed for {tv}; restoring previous version");
+    let cfg_fd = open_dir_nofollow_checked(wd_cfg_path, false, true);
+    let restored = match &cfg_fd {
+        Ok(fd) => match load_state(fd, wd_exe_str) {
+            StateLoad::Loaded(mut s) => restore_verified_backup(
+                wd_install_dir,
+                wd_exe_name,
+                fd,
+                &mut s,
+                wd_expected_live,
+                tv,
+                ReasonCode::Probation,
+            )
+            .is_ok(),
+            _ => false,
+        },
+        Err(_) => false,
+    };
+    let _ = handoff.finalize_before_terminal(
+        || {
+            if let Ok(ref fd) = cfg_fd {
+                match rfs::unlinkat(fd, "gateway.json", AtFlags::empty()) {
+                    Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                    Err(err) => return Err(std::io::Error::from(err)),
+                }
+                fd.sync_all()
+            } else {
+                let gw_path = wd_cfg_path.join("gateway.json");
+                match std::fs::remove_file(&gw_path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+                File::open(wd_cfg_path)?.sync_all()
+            }
+        },
+        |cred_res| match cred_res {
+            Ok(()) => {
+                if restored {
+                    do_exec();
+                }
+                do_exit(1);
+            }
+            Err(err) => {
+                eprintln!("Watchdog refused exec after credential removal/sync failure: {err}");
+                do_exit(1);
+            }
+        },
+    );
+}
+
 /// Long-lived update coordinator surviving reconnects.
 pub struct Updater {
     version: Version,
@@ -595,17 +667,17 @@ impl Updater {
             }
         };
 
-        // Reconcile stray `penatia-agent.prev.tmp-*` or provably redundant `.prev`
-        // links left by an interrupted commit BEFORE single-link eligibility (R2-6),
-        // ONLY when a loaded journal matches THIS managed install path (R3-2)!
-        // With no journal or an ineligible path, never remove any file!
+        // Reconcile any explicitly recorded `backup_tmp` or provably redundant
+        // `.prev` left by an interrupted commit BEFORE single-link eligibility
+        // (R2-6, R3-2, R4-2), ONLY when THIS path passes install-path policy
+        // AND a loaded journal matches THIS install path! Never scans for
+        // untracked filenames and never removes unrelated files.
         if let (Some(install_dir), Some(exe_name)) = (
             exe_path.parent(),
             exe_path.file_name().and_then(|s| s.to_str()),
         ) && check_install_path_policy(home, exe_path, true).is_ok()
             && let StateLoad::Loaded(mut st) = load_state(&config_dir, &exe_str)
         {
-            cleanup_stale_backup_tmps(install_dir);
             let _ = reconcile_interrupted_backup_before_eligibility(
                 install_dir,
                 exe_name,
@@ -631,15 +703,13 @@ impl Updater {
         let mut subject = None;
         let mut code = mode_reason;
 
-        // Clean up stray `penatia-agent.prev.tmp-*` files and stale partials (> 7 days)
-        // ONLY when authorized over this install (valid ident or matching durable state, R2-5).
-        if (ident.is_some() || durable.is_some())
-            && let Some(install_dir) = exe_path.parent()
+        // Clean up stale staged partials (> 7 days) inside `.penatia-agent-update`
+        // ONLY for an eligible managed install (R2-5, R4-2). Never scans the
+        // executable directory for arbitrary `.prev.tmp-*` names!
+        if let Some(ref id) = ident
+            && let Ok(staging) = StagingDir::open_existing_in(&id.install_dir)
         {
-            cleanup_stale_backup_tmps(install_dir);
-            if let Ok(staging) = StagingDir::open_existing_in(install_dir) {
-                staging.gc(None, SystemTime::now());
-            }
+            staging.gc(None, SystemTime::now());
         }
 
         // Recovery of an already-swapped binary remains enabled in ALL modes
@@ -690,46 +760,20 @@ impl Updater {
                             .map(|p| p.sha256.clone())
                             .unwrap_or_else(|| live_image.sha256.clone());
                         match ProbationGate::start(rem, move |handoff| {
-                            eprintln!(
-                                "Update probation deadline elapsed for {tv}; restoring previous version"
+                            run_watchdog_timeout(
+                                handoff,
+                                &wd_cfg_path,
+                                &wd_install_dir,
+                                &wd_exe_name,
+                                &wd_exe_str,
+                                &wd_expected_live,
+                                tv,
+                                || {
+                                    let err = exec_installed(&wd_exe_path, &wd_args);
+                                    eprintln!("Watchdog rollback exec failed: {err}");
+                                },
+                                |exit_code| std::process::exit(exit_code),
                             );
-                            if let Ok(cfg_fd) = open_dir_nofollow_checked(&wd_cfg_path, false, true)
-                                && let StateLoad::Loaded(mut s) = load_state(&cfg_fd, &wd_exe_str)
-                                && restore_verified_backup(
-                                    &wd_install_dir,
-                                    &wd_exe_name,
-                                    &cfg_fd,
-                                    &mut s,
-                                    &wd_expected_live,
-                                    tv,
-                                    ReasonCode::Probation,
-                                )
-                                .is_ok()
-                            {
-                                let res = handoff.finalize_before_exec(
-                                    || {
-                                        match rfs::unlinkat(
-                                            &cfg_fd,
-                                            "gateway.json",
-                                            AtFlags::empty(),
-                                        ) {
-                                            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-                                            Err(err) => return Err(std::io::Error::from(err)),
-                                        }
-                                        cfg_fd.sync_all()
-                                    },
-                                    || {
-                                        let err = exec_installed(&wd_exe_path, &wd_args);
-                                        eprintln!("Watchdog rollback exec failed: {err}");
-                                    },
-                                );
-                                if let Err(err) = res {
-                                    eprintln!(
-                                        "Watchdog refused exec after credential removal/sync failure: {err}"
-                                    );
-                                }
-                            }
-                            std::process::exit(1);
                         }) {
                             Ok(gate) => {
                                 probation_gate = Some(gate);
@@ -1026,9 +1070,17 @@ impl Updater {
             _ => None,
         };
 
-        // Clean verified updater temporaries in install dir if known.
+        // Clean ONLY recorded/managed updater temporaries in install dir if known (R4-2).
         if let Some(ref ident) = self.ident {
-            cleanup_stale_backup_tmps(&ident.install_dir);
+            if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut()) {
+                let _ = cleanup_recorded_backup_tmp(
+                    &ident.install_dir,
+                    &ident.exe_name,
+                    cfg_fd,
+                    st,
+                    self.version,
+                );
+            }
             if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
                 staging.discard_all_managed();
             }
@@ -1582,6 +1634,12 @@ impl Updater {
 
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1);
+        let backup_tmp_name = generate_backup_tmp_name();
+        let Ok(live_size_u32) = u32::try_from(ident.image.size) else {
+            self.active_offer = None;
+            self.set_failed(Some(ver), ReasonCode::Size);
+            return;
+        };
         if let Some(ref mut st) = self.durable {
             if let Err(code) = st.charge_attempt(ver, self.version, unix_now_secs()) {
                 if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
@@ -1592,7 +1650,18 @@ impl Updater {
                 self.schedule_next_poll();
                 return;
             }
+            // Durably record temporary backup ownership BEFORE creating the temp
+            // file so recovery NEVER relies on filename-pattern scanning (R4-2).
+            st.backup_tmp = Some(BackupTempRecord {
+                name: backup_tmp_name.clone(),
+                version: self.version.to_string(),
+                sha256: ident.image.sha256.clone(),
+                size: live_size_u32,
+                dev: None,
+                ino: None,
+            });
             if save_state(cfg_fd, st).is_err() {
+                st.backup_tmp = None;
                 if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
                     staging.discard(&sha);
                 }
@@ -1615,6 +1684,7 @@ impl Updater {
                 let res = prepare_verified_staged(
                     &ident_clone,
                     verified,
+                    &backup_tmp_name,
                     current_version,
                     SELF_TEST_TIMEOUT,
                     job_id,
@@ -1632,6 +1702,11 @@ impl Updater {
                 });
             }
             Err(_) => {
+                if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
+                {
+                    st.backup_tmp = None;
+                    let _ = save_state(cfg_fd, st);
+                }
                 self.charged_job = None;
                 self.active_offer = None;
                 self.set_failed(Some(ver), ReasonCode::Io);
@@ -1708,6 +1783,17 @@ impl Updater {
                 };
                 match res {
                     Ok(prepared) => {
+                        // Record exact `(dev, ino)` of the verified temporary backup in
+                        // the journal before exposing `Ready` (R4-2).
+                        if let (Some(cfg_fd), Some(st)) =
+                            (self.config_dir.as_ref(), self.durable.as_mut())
+                            && let Some(ref mut bt) = st.backup_tmp
+                            && bt.name == prepared.backup_tmp_name
+                        {
+                            bt.dev = Some(prepared.backup_tmp_dev);
+                            bt.ino = Some(prepared.backup_tmp_ino);
+                            let _ = save_state(cfg_fd, st);
+                        }
                         // Candidate passed full SHA-256 + ELF/Mach-O + self-test: real progress!
                         self.backoff_secs =
                             self.poll_interval.as_secs().clamp(1, INITIAL_BACKOFF_SECS);
@@ -1719,7 +1805,21 @@ impl Updater {
                     Err(code) => {
                         self.active_offer = None;
                         self.charged_job = None;
+                        if let (Some(ident), Some(cfg_fd), Some(st)) = (
+                            self.ident.as_ref(),
+                            self.config_dir.as_ref(),
+                            self.durable.as_mut(),
+                        ) {
+                            let _ = cleanup_recorded_backup_tmp(
+                                &ident.install_dir,
+                                &ident.exe_name,
+                                cfg_fd,
+                                st,
+                                self.version,
+                            );
+                        }
                         if let Some(ref mut st) = self.durable {
+                            st.backup_tmp = None;
                             st.record_failure_cooldown(ver, unix_now_secs());
                             if let Some(ref cfg_fd) = self.config_dir {
                                 let _ = save_state(cfg_fd, st);
@@ -1916,14 +2016,25 @@ impl Updater {
         Ok(())
     }
 
-    fn discard_prepared(&self, prepared: &PreparedCandidate) {
+    fn discard_prepared(&mut self, prepared: &PreparedCandidate) {
         if let Some(ref ident) = self.ident {
             if let Ok(dir_fd) = open_dir_nofollow_checked(&ident.install_dir, false, false) {
-                cleanup_backup_tmp(&dir_fd, &prepared.backup_tmp_name);
+                cleanup_verified_backup_tmp(
+                    &dir_fd,
+                    &prepared.backup_tmp_name,
+                    prepared.backup_tmp_dev,
+                    prepared.backup_tmp_ino,
+                );
             }
             if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
                 staging.discard(&prepared.signed.manifest.sha256);
             }
+        }
+        if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
+            && st.backup_tmp.is_some()
+        {
+            st.backup_tmp = None;
+            let _ = save_state(cfg_fd, st);
         }
     }
 
@@ -2849,9 +2960,11 @@ mod tests {
             let st_meta = st_file.metadata().unwrap();
             let ident = inspect_install_readonly(&exe, Some(&exe)).unwrap();
             let dir_fd = open_dir_nofollow_checked(exe.parent().unwrap(), false, false).unwrap();
+            let tmp_name_gen = install::generate_backup_tmp_name();
             let backup = install::prepare_backup_tmp(
                 &dir_fd,
                 "penatia-agent",
+                &tmp_name_gen,
                 &ident.image,
                 agent_version(),
                 true,
@@ -3438,6 +3551,414 @@ mod tests {
             assert!(after.pending.is_none());
             assert!(after.backup.is_none());
         }
+
+        // R4-2 + Fable note 1 Case 4: Unrelated `penatia-agent.prev.tmp-<16-hex>`
+        // marker files MUST be preserved across ALL unauthorized cases:
+        //  (a) standard install with no journal
+        //  (b) ineligible path WITH a loaded matching journal, non-empty `bad`,
+        //      hard-linked `.prev`, AND recorded `backup_tmp` (catches removing
+        //      `check_install_path_policy` in `Updater::boot_with_options`!)
+        //  (c) eligible path WITH a loaded matching journal and EMPTY `bad`
+        //      (catches removing `!st.bad.is_empty()` in `reconcile_interrupted_backup_before_eligibility`!)
+        //  (d) eligible path WITH a loaded matching journal, non-empty `bad`, and
+        //      a recorded `backup_tmp` for a DIFFERENT name (and replaced content
+        //      at the recorded name) -> only genuinely owned recorded temp is removed!
+        {
+            // (a) Standard install with NO journal + marker temp file.
+            let (_tmp, home, exe) = setup_home();
+            let marker = exe
+                .parent()
+                .unwrap()
+                .join("penatia-agent.prev.tmp-0123456789abcdef");
+            fs::write(&marker, b"unrelated-marker-no-journal").unwrap();
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Auto);
+            assert_eq!(
+                fs::read(&marker).unwrap(),
+                b"unrelated-marker-no-journal",
+                "standard install with no journal MUST preserve unrelated prev.tmp-* file"
+            );
+        }
+        {
+            // (b) Ineligible path `alt/agent` WITH loaded matching journal,
+            // non-empty `bad`, hard-linked `.prev`, recorded `backup_tmp`, AND
+            // an unrelated marker file! Removing `check_install_path_policy`
+            // from boot reconciliation MUST fail this test!
+            let (_tmp, home, _exe) = setup_home();
+            let alt_dir = home.join("alt");
+            fs::create_dir_all(&alt_dir).unwrap();
+            fs::set_permissions(&alt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let alt_exe = alt_dir.join("agent");
+            let alt_bytes = make_valid_elf(128);
+            let alt_sha = hex::encode(Sha256::digest(&alt_bytes));
+            fs::write(&alt_exe, &alt_bytes).unwrap();
+            fs::set_permissions(&alt_exe, fs::Permissions::from_mode(0o700)).unwrap();
+            let alt_prev = alt_dir.join(install::PREV_FILE_NAME);
+            fs::hard_link(&alt_exe, &alt_prev).unwrap();
+            let rec_tmp_name = "penatia-agent.prev.tmp-1111222233334444";
+            let rec_tmp = alt_dir.join(rec_tmp_name);
+            fs::hard_link(&alt_exe, &rec_tmp).unwrap();
+            let marker = alt_dir.join("penatia-agent.prev.tmp-0123456789abcdef");
+            fs::write(&marker, b"unrelated-marker-ineligible").unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st = UpdateStateFile::empty(
+                alt_exe.to_string_lossy().into_owned(),
+                Some(alt_sha.clone()),
+            );
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            let tmeta = fs::metadata(&rec_tmp).unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_tmp_name.into(),
+                version: agent_version().to_string(),
+                sha256: alt_sha,
+                size: alt_bytes.len() as u32,
+                dev: Some(tmeta.dev()),
+                ino: Some(tmeta.ino()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &alt_exe,
+                Some(&alt_exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Manual);
+            assert!(
+                alt_prev.exists(),
+                "ineligible path WITH matching journal MUST NOT reconcile .prev"
+            );
+            assert!(
+                rec_tmp.exists(),
+                "ineligible path WITH matching journal MUST NOT reconcile backup_tmp"
+            );
+            assert_eq!(
+                fs::read(&marker).unwrap(),
+                b"unrelated-marker-ineligible",
+                "ineligible path WITH matching journal MUST preserve unrelated prev.tmp-*"
+            );
+        }
+        {
+            // (c) Eligible `~/.local/bin/penatia-agent` WITH loaded matching
+            // journal (`live_sha256` matching) and EMPTY `bad: []`, plus a
+            // hard-linked `.prev` and marker temp file! Removing `!st.bad.is_empty()`
+            // from `reconcile_interrupted_backup_before_eligibility` MUST fail this test!
+            let (_tmp, home, exe) = setup_home();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::hard_link(&exe, &prev).unwrap();
+            let marker = exe
+                .parent()
+                .unwrap()
+                .join("penatia-agent.prev.tmp-0123456789abcdef");
+            fs::write(&marker, b"unrelated-marker-empty-bad").unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let st = UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha));
+            assert!(st.bad.is_empty());
+            save_state(&cfg_dir, &st).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Manual);
+            assert!(
+                prev.exists(),
+                "eligible path with empty attempt history (`bad: []`) MUST NOT unlink .prev"
+            );
+            assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
+            assert_eq!(
+                fs::read(&marker).unwrap(),
+                b"unrelated-marker-empty-bad",
+                "eligible path with empty attempt history MUST preserve unrelated prev.tmp-*"
+            );
+        }
+        {
+            // (d) Eligible path WITH matching journal, non-empty `bad`, AND a
+            // recorded `backup_tmp` pointing to an interrupted hard-link temp,
+            // sitting beside an unrelated `penatia-agent.prev.tmp-0123456789abcdef`:
+            // ONLY the recorded temp is cleaned (restoring `auto` + `nlink == 1`),
+            // while the unrelated marker is preserved! And if an unrelated file
+            // occupies the recorded name with different content/inode, it too is preserved!
+            let (_tmp, home, exe) = setup_home();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let rec_name = "penatia-agent.prev.tmp-aaaabbbbccccdddd";
+            let rec_path = exe.parent().unwrap().join(rec_name);
+            fs::hard_link(&exe, &rec_path).unwrap();
+            let marker = exe
+                .parent()
+                .unwrap()
+                .join("penatia-agent.prev.tmp-0123456789abcdef");
+            fs::write(&marker, b"unrelated-marker-sibling").unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: live_sha.clone(),
+                size: live_bytes.len() as u32,
+                dev: None,
+                ino: None,
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                u.mode,
+                Mode::Auto,
+                "cleaning interrupted hard-link backup_tmp must restore auto eligibility"
+            );
+            assert!(!rec_path.exists());
+            assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
+            assert_eq!(
+                fs::read(&marker).unwrap(),
+                b"unrelated-marker-sibling",
+                "sibling unrelated prev.tmp-* must survive recorded cleanup"
+            );
+
+            // Now verify an unrelated file placed at the recorded name (mismatched bytes/inode)
+            // is NEVER unlinked!
+            let hijacked = exe.parent().unwrap().join(rec_name);
+            fs::write(&hijacked, b"user-file-at-same-name").unwrap();
+            let mut st2 =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha.clone()));
+            st2.charge_attempt(Version(9, 2, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st2.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: live_sha,
+                size: live_bytes.len() as u32,
+                dev: None,
+                ino: None,
+            });
+            save_state(&cfg_dir, &st2).unwrap();
+            let _u2 = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                fs::read(&hijacked).unwrap(),
+                b"user-file-at-same-name",
+                "file with non-matching content at recorded backup_tmp name MUST NOT be deleted"
+            );
+        }
+    }
+
+    #[test]
+    fn failed_watchdog_restore_serializes_exit_with_in_flight_removal() {
+        // R4-1 regression test: exercise the EXACT production `run_watchdog_timeout`
+        // when backup is MISSING (restore fails!) while authenticated removal holds
+        // `handoff_lock` with a simulated delay before deleting + syncing `gateway.json`.
+        // The watchdog MUST NOT exit until removal finishes deleting `gateway.json`,
+        // MUST NOT call exec, and MUST preserve the failed probation journal!
+        let (_tmp, home, exe) = setup_home();
+        let cfg_path = home.join(".config/penatia-agent");
+        let cred_path = cfg_path.join("gateway.json");
+        fs::write(&cred_path, b"{\"id\":\"revoked-cred\"}").unwrap();
+        let cfg_dir = open_dir_nofollow_checked(&cfg_path, false, true).unwrap();
+
+        let new_bytes = fs::read(&exe).unwrap();
+        let new_sha = hex::encode(Sha256::digest(&new_bytes));
+        let mut st =
+            UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some("0".repeat(64)));
+        st.charge_attempt(Version(9, 1, 0), Version(9, 0, 0), unix_now_secs())
+            .unwrap();
+        st.backup = Some(state::BackupMeta {
+            version: "9.0.0".into(),
+            sha256: "a".repeat(64),
+            size: 128,
+        });
+        st.pending = Some(state::PendingMeta {
+            phase: PendingPhase::Install,
+            from: "9.0.0".into(),
+            to: "9.1.0".into(),
+            sha256: new_sha.clone(),
+            abandoned_sha256: None,
+            started_at: unix_now_secs(),
+            deadline: unix_now_secs() + 600,
+            starts: 1,
+            reason: None,
+        });
+        save_state(&cfg_dir, &st).unwrap();
+        // Deliberately DO NOT create `.prev` so `restore_verified_backup` FAILS!
+
+        // Ordering A: `on_removed` holds `handoff_lock` across a delay while
+        // watchdog's failed restore tries to exit.
+        let exec_called = Arc::new(AtomicBool::new(false));
+        let exit_called = Arc::new(AtomicBool::new(false));
+        let cred_absent_at_exit = Arc::new(AtomicBool::new(false));
+        let exec_bg = Arc::clone(&exec_called);
+        let exit_bg = Arc::clone(&exit_called);
+        let absent_bg = Arc::clone(&cred_absent_at_exit);
+        let wd_cfg = cfg_path.clone();
+        let wd_dir = exe.parent().unwrap().to_path_buf();
+        let wd_exe_str = exe.to_string_lossy().into_owned();
+        let wd_live_sha = new_sha.clone();
+        let cred_check = cred_path.clone();
+        let started_barrier = Arc::new(std::sync::Barrier::new(2));
+        let sb_bg = Arc::clone(&started_barrier);
+
+        let gate = ProbationGate::start(Duration::from_millis(15), move |handoff| {
+            sb_bg.wait();
+            run_watchdog_timeout(
+                handoff,
+                &wd_cfg,
+                &wd_dir,
+                "penatia-agent",
+                &wd_exe_str,
+                &wd_live_sha,
+                Version(9, 1, 0),
+                move || {
+                    exec_bg.store(true, Ordering::SeqCst);
+                },
+                move |code| {
+                    assert_eq!(code, 1);
+                    absent_bg.store(!cred_check.exists(), Ordering::SeqCst);
+                    exit_bg.store(true, Ordering::SeqCst);
+                },
+            );
+        })
+        .unwrap();
+
+        started_barrier.wait();
+        let RemovalClaim::WatchdogWon(lock) = gate.request_removal() else {
+            panic!("expected WatchdogWon after timeout fired");
+        };
+        {
+            let _guard = lock.lock().unwrap();
+            // Hold the lock across a 120 ms delay before deleting `gateway.json`;
+            // failed watchdog MUST either wait for this deletion or have already
+            // deleted `gateway.json` itself before calling `do_exit(1)`.
+            thread::sleep(Duration::from_millis(120));
+            let _ = fs::remove_file(&cred_path);
+            File::open(&cfg_path).unwrap().sync_all().unwrap();
+        }
+        gate.join_watchdog();
+        assert!(
+            !exec_called.load(Ordering::SeqCst),
+            "failed restore must NOT call exec"
+        );
+        assert!(exit_called.load(Ordering::SeqCst));
+        assert!(
+            cred_absent_at_exit.load(Ordering::SeqCst),
+            "gateway.json MUST be durably deleted BEFORE failed watchdog exits!"
+        );
+        assert!(!cred_path.exists());
+        let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+            panic!("expected journal preserved after failed restore");
+        };
+        assert!(after.pending.is_some());
+
+        // Ordering B: `gateway.json` still exists and watchdog acquires `handoff_lock`
+        // AFTER `request_removal` set `removal_requested = true` — watchdog's
+        // failed-restore handoff MUST delete + sync `gateway.json` itself before exiting!
+        fs::write(&cred_path, b"{\"id\":\"revoked-cred-2\"}").unwrap();
+        let exit2 = Arc::new(AtomicBool::new(false));
+        let absent2 = Arc::new(AtomicBool::new(false));
+        let exit2_bg = Arc::clone(&exit2);
+        let absent2_bg = Arc::clone(&absent2);
+        let wd_cfg2 = cfg_path.clone();
+        let wd_dir2 = exe.parent().unwrap().to_path_buf();
+        let wd_exe_str2 = exe.to_string_lossy().into_owned();
+        let cred_check2 = cred_path.clone();
+        let restore_gate = Arc::new(std::sync::Barrier::new(2));
+        let rg_bg = Arc::clone(&restore_gate);
+        let release_gate = Arc::new(std::sync::Barrier::new(2));
+        let rel_bg = Arc::clone(&release_gate);
+
+        let gate2 = ProbationGate::start(Duration::from_millis(10), move |handoff| {
+            rg_bg.wait();
+            rel_bg.wait();
+            run_watchdog_timeout(
+                handoff,
+                &wd_cfg2,
+                &wd_dir2,
+                "penatia-agent",
+                &wd_exe_str2,
+                &new_sha,
+                Version(9, 1, 0),
+                || panic!("failed restore must not exec"),
+                move |code| {
+                    assert_eq!(code, 1);
+                    absent2_bg.store(!cred_check2.exists(), Ordering::SeqCst);
+                    exit2_bg.store(true, Ordering::SeqCst);
+                },
+            );
+        })
+        .unwrap();
+        restore_gate.wait();
+        let RemovalClaim::WatchdogWon(_) = gate2.request_removal() else {
+            panic!("expected WatchdogWon");
+        };
+        release_gate.wait();
+        // Do NOT delete `cred_path` on main thread — verify watchdog itself deletes it!
+        gate2.join_watchdog();
+        assert!(exit2.load(Ordering::SeqCst));
+        assert!(
+            absent2.load(Ordering::SeqCst),
+            "watchdog failed-restore handoff MUST delete pending removal credential before exiting"
+        );
+        assert!(!cred_path.exists());
     }
 
     #[test]
@@ -3497,7 +4018,10 @@ mod tests {
             writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 3, ".")).unwrap();
             let get0 = read_line(r);
             assert!(get0.ends_with(" 0"), "{get0}");
-            thread::sleep(Duration::from_millis(250));
+            // Sleep past the remaining CHUNK_CUTOFF window (1500 ms headroom +
+            // 1650 ms sleep > 4000 ms cutoff) so chunk 0 ALWAYS finishes cleanly
+            // even under heavy CI CPU load and the loop exits after chunk 0!
+            thread::sleep(Duration::from_millis(1650));
             let d0 = ControlResponse::Data {
                 offset: 0,
                 bytes: p1[..CHUNK_SIZE].to_vec(),
@@ -3520,7 +4044,8 @@ mod tests {
         .unwrap();
         let mut s1 = gw1.connect().unwrap();
         s1.hello().unwrap();
-        u.tick(&mut s1, Instant::now() - Duration::from_millis(3850))
+        // Leave 1500 ms headroom before the 4000 ms CHUNK_CUTOFF (Fable R4 note 2).
+        u.tick(&mut s1, Instant::now() - Duration::from_millis(2500))
             .unwrap();
         srv1.join().unwrap();
         assert_eq!(u.download.as_ref().unwrap().offset(), CHUNK_SIZE as u32);
@@ -3609,8 +4134,9 @@ mod tests {
             writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
             seq += 1;
             let _ = read_line(r); // au1 get 0
-            // Delay 2.6 s — past `cycle_deadline` (which is only ~2.2 s away)!
-            thread::sleep(Duration::from_millis(2600));
+            // Delay 3.2 s with 1.0 s headroom before CHUNK_CUTOFF -> finishes at
+            // ~6.2 s, safely past the 6 s REPORT_BUDGET even under heavy load!
+            thread::sleep(Duration::from_millis(3200));
             let d0 = ControlResponse::Data {
                 offset: 0,
                 bytes: p_clone[..CHUNK_SIZE].to_vec(),
@@ -3643,7 +4169,7 @@ mod tests {
         .unwrap();
         let mut s = gw.connect().unwrap();
         s.hello().unwrap();
-        let fake_start = Instant::now() - Duration::from_millis(3800);
+        let fake_start = Instant::now() - Duration::from_millis(3000);
         u.tick(&mut s, fake_start).unwrap();
         assert_eq!(u.download.as_ref().unwrap().offset(), CHUNK_SIZE as u32);
         let conol = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
