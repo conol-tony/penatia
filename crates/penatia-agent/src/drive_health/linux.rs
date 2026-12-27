@@ -67,6 +67,21 @@ fn read_vpd_pg80(path: &Path) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+fn is_mmc_hardware_area(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("mmcblk") else {
+        return false;
+    };
+    let digits_end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits_end == 0 {
+        return false;
+    }
+    let suffix = &rest[digits_end..];
+    suffix
+        .strip_prefix("boot")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        || suffix == "rpmb"
+}
+
 fn skip_block_name(name: &str) -> bool {
     name.starts_with("loop")
         || name.starts_with("ram")
@@ -74,6 +89,7 @@ fn skip_block_name(name: &str) -> bool {
         || name.starts_with("sr")
         || name.starts_with("dm-")
         || name.starts_with("md")
+        || is_mmc_hardware_area(name)
 }
 
 fn detect_bus(node: &str, device_path: &Path) -> Bus {
@@ -1035,6 +1051,26 @@ mod tests {
         assert_eq!(disks[0].bus, Bus::Nvme);
         assert_eq!(disks[0].kind, Kind::Ssd);
         assert_eq!(disks[0].cap, Some(2_000_409_264 * 512));
+    }
+
+    #[test]
+    fn inventory_skips_emmc_boot_and_rpmb_hardware_areas() {
+        let dir = TempDir::new().unwrap();
+        make_block(dir.path(), "mmcblk0", "0", "61071360", "0");
+        make_block(dir.path(), "mmcblk0boot0", "0", "8192", "0");
+        make_block(dir.path(), "mmcblk0boot1", "0", "8192", "0");
+        make_block(dir.path(), "mmcblk0rpmb", "0", "8192", "0");
+        make_block(dir.path(), "mmcblk1", "0", "122142720", "0");
+        make_block(dir.path(), "mmcblk1boot0", "0", "8192", "0");
+
+        let disks = scan_sysfs(dir.path()).unwrap();
+        let nodes: Vec<&str> = disks.iter().map(|d| d.node.as_str()).collect();
+        assert_eq!(nodes, vec!["mmcblk0", "mmcblk1"]);
+        assert_eq!(disks[0].bus, Bus::Mmc);
+        assert_eq!(disks[0].kind, Kind::Ssd);
+        assert_eq!(disks[0].cap, Some(61_071_360 * 512));
+        assert_eq!(disks[1].bus, Bus::Mmc);
+        assert_eq!(disks[1].kind, Kind::Ssd);
     }
 
     #[test]

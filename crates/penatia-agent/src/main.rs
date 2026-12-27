@@ -12,6 +12,8 @@ mod update;
 #[cfg(windows)]
 #[path = "update_windows.rs"]
 mod update;
+#[cfg(all(test, not(windows)))]
+mod update_windows;
 #[cfg(windows)]
 mod windows;
 
@@ -157,7 +159,6 @@ fn run(
         }
         match updater.tick(&mut session, start)? {
             TickAction::Continue => {}
-            #[cfg(unix)]
             TickAction::Removed => return Ok(SessionEnd::Removed),
             #[cfg(unix)]
             TickAction::ExecRestart {
@@ -339,7 +340,7 @@ fn main() -> Result<()> {
             .open(dir.join("lock"))?;
         lock.try_lock()
             .context("Cannot lock agent directory (another agent may be running)")?;
-        (dir, lock, Updater)
+        (dir, lock, Updater::new())
     };
     let path = dir.join("gateway.json");
     let mut readers = readers();

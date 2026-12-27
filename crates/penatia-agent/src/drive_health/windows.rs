@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::{IdentityInput, assign_ids};
 
-#[cfg(windows)]
-const PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'; $sys = if ($env:SystemDrive) { ($env:SystemDrive -replace ':','') } else { [System.Environment]::SystemDirectory.Substring(0,1) }; $disks = @(Get-PhysicalDisk | ForEach-Object { $rc = $null; try { $rc = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}; [pscustomobject]@{ DeviceId = "$($_.DeviceId)"; FriendlyName = "$($_.FriendlyName)"; SerialNumber = "$($_.SerialNumber)"; UniqueId = "$($_.UniqueId)"; Size = [uint64]$_.Size; MediaType = [int]$_.MediaType; BusType = [int]$_.BusType; HealthStatus = [int]$_.HealthStatus; Temperature = if ($rc) { $rc.Temperature } else { $null }; Wear = if ($rc) { $rc.Wear } else { $null }; PowerOnHours = if ($rc) { $rc.PowerOnHours } else { $null } } }); $diskInfo = @{}; Get-Disk | ForEach-Object { $diskInfo["$($_.Number)"] = @{ Serial = "$($_.SerialNumber)"; BusType = [int]$_.BusType } }; $parts = @(Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object { $di = $diskInfo["$($_.DiskNumber)"]; [pscustomobject]@{ DriveLetter = "$($_.DriveLetter)"; DiskNumber = [int]$_.DiskNumber; SerialNumber = if ($di) { $di.Serial } else { "" }; DiskBusType = if ($di) { $di.BusType } else { $null } } }); [pscustomobject]@{ disks = $disks; parts = $parts; system = $sys } | ConvertTo-Json -Depth 4 -Compress"#;
+#[cfg(any(windows, test))]
+const PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'; $sys = if ($env:SystemDrive) { ($env:SystemDrive -replace ':','') } else { [System.Environment]::SystemDirectory.Substring(0,1) }; $disks = @(Get-PhysicalDisk | ForEach-Object { $rc = $null; try { $rc = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}; [pscustomobject]@{ DeviceId = "$($_.DeviceId)"; FriendlyName = "$($_.FriendlyName)"; SerialNumber = "$($_.SerialNumber)"; UniqueId = "$($_.UniqueId)"; Size = if ($null -ne $_.Size) { [uint64]$_.Size } else { $null }; MediaType = if ($null -ne $_.MediaType) { "$($_.MediaType)" } else { $null }; BusType = if ($null -ne $_.BusType) { "$($_.BusType)" } else { $null }; HealthStatus = if ($null -ne $_.HealthStatus) { "$($_.HealthStatus)" } else { $null }; Temperature = if ($rc) { $rc.Temperature } else { $null }; Wear = if ($rc) { $rc.Wear } else { $null }; PowerOnHours = if ($rc) { $rc.PowerOnHours } else { $null } } }); $diskInfo = @{}; Get-Disk | ForEach-Object { $diskInfo["$($_.Number)"] = @{ Serial = "$($_.SerialNumber)"; BusType = if ($null -ne $_.BusType) { "$($_.BusType)" } else { $null } } }; $parts = @(Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object { $di = $diskInfo["$($_.DiskNumber)"]; [pscustomobject]@{ DriveLetter = "$($_.DriveLetter)"; DiskNumber = [int]$_.DiskNumber; SerialNumber = if ($di) { $di.Serial } else { "" }; DiskBusType = if ($di) { $di.BusType } else { $null } } }); [pscustomobject]@{ disks = $disks; parts = $parts; system = $sys } | ConvertTo-Json -Depth 4 -Compress"#;
 
 fn disks_array(val: &Value) -> Option<Vec<&Value>> {
     match val {
@@ -39,38 +39,107 @@ fn str_field(obj: &serde_json::Map<String, Value>, key: &str) -> Option<String> 
         .map(str::to_owned)
 }
 
-fn map_media_type(raw: Option<u64>) -> Kind {
+fn map_media_type_code(code: u64) -> Kind {
+    match code {
+        3 => Kind::Hdd,
+        4 | 5 => Kind::Ssd,
+        _ => Kind::Unknown,
+    }
+}
+
+/// Microsoft MSFT_PhysicalDisk MediaType values (numeric CIM codes or PowerShell string enums):
+/// 0=Unspecified, 3=HDD, 4=SSD, 5=SCM (Storage Class Memory).
+fn map_media_type(raw: Option<&Value>) -> Kind {
     match raw {
-        Some(3) => Kind::Hdd,
-        Some(4) => Kind::Ssd,
+        Some(Value::Number(n)) => n.as_u64().map_or(Kind::Unknown, map_media_type_code),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Ok(code) = trimmed.parse::<u64>() {
+                return map_media_type_code(code);
+            }
+            match trimmed.to_ascii_lowercase().as_str() {
+                "hdd" => Kind::Hdd,
+                "ssd" | "scm" => Kind::Ssd,
+                "unspecified" | "" => Kind::Unknown,
+                _ => Kind::Unknown,
+            }
+        }
         _ => Kind::Unknown,
     }
 }
 
 /// Microsoft MSFT_Disk / MSFT_PhysicalDisk BusType values:
 /// 7=USB, 10=SAS, 11=SATA, 12/13=SD/MMC, 14=Virtual, 15=File-Backed Virtual,
-/// 16=Storage Spaces, 17=NVMe.
-fn map_bus_type(raw: Option<u64>) -> Bus {
-    match raw {
-        Some(17) => Bus::Nvme,
-        Some(11) => Bus::Sata,
-        Some(10) => Bus::Sas,
-        Some(7) => Bus::Usb,
-        Some(12 | 13) => Bus::Mmc,
-        Some(14..=16) => Bus::Virtual,
+/// 16=Storage Spaces ("Spaces"), 17=NVMe.
+fn map_bus_type_code(code: u64) -> Bus {
+    match code {
+        17 => Bus::Nvme,
+        11 => Bus::Sata,
+        10 => Bus::Sas,
+        7 => Bus::Usb,
+        12 | 13 => Bus::Mmc,
+        14..=16 => Bus::Virtual,
         _ => Bus::Other,
     }
 }
 
-fn is_virtual_bus(raw: Option<u64>) -> bool {
-    matches!(raw, Some(14..=16))
+fn parse_bus_type(raw: Option<&Value>) -> Option<Bus> {
+    match raw {
+        Some(Value::Number(n)) => n.as_u64().map(map_bus_type_code),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(code) = trimmed.parse::<u64>() {
+                return Some(map_bus_type_code(code));
+            }
+            let normalized: String = trimmed
+                .chars()
+                .filter(|c| !matches!(c, ' ' | '-' | '_'))
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            let bus = match normalized.as_str() {
+                "nvme" => Bus::Nvme,
+                "sata" => Bus::Sata,
+                "sas" => Bus::Sas,
+                "usb" => Bus::Usb,
+                "sd" | "mmc" => Bus::Mmc,
+                "virtual" | "filebackedvirtual" | "spaces" | "storagespaces" => Bus::Virtual,
+                _ => Bus::Other,
+            };
+            Some(bus)
+        }
+        _ => None,
+    }
 }
 
-fn map_health_status(raw: Option<u64>) -> Option<OsVerdict> {
+fn map_health_status_code(code: u64) -> Option<OsVerdict> {
+    match code {
+        0 => Some(OsVerdict::Healthy),
+        1 => Some(OsVerdict::Warning),
+        2 => Some(OsVerdict::Unhealthy),
+        _ => None,
+    }
+}
+
+/// Microsoft MSFT_PhysicalDisk HealthStatus values (numeric CIM codes or PowerShell string enums):
+/// 0=Healthy, 1=Warning, 2=Unhealthy, 5=Unknown.
+fn map_health_status(raw: Option<&Value>) -> Option<OsVerdict> {
     match raw {
-        Some(0) => Some(OsVerdict::Healthy),
-        Some(1) => Some(OsVerdict::Warning),
-        Some(2) => Some(OsVerdict::Unhealthy),
+        Some(Value::Number(n)) => n.as_u64().and_then(map_health_status_code),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if let Ok(code) = trimmed.parse::<u64>() {
+                return map_health_status_code(code);
+            }
+            match trimmed.to_ascii_lowercase().as_str() {
+                "healthy" => Some(OsVerdict::Healthy),
+                "warning" => Some(OsVerdict::Warning),
+                "unhealthy" => Some(OsVerdict::Unhealthy),
+                _ => None,
+            }
+        }
         _ => None,
     }
 }
@@ -134,14 +203,13 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
             .get("Size")
             .and_then(Value::as_u64)
             .filter(|&c| c > 0 && c <= MAX_SAFE_INT);
-        let kind = map_media_type(d.get("MediaType").and_then(Value::as_u64));
-        let bus_raw = d.get("BusType").and_then(Value::as_u64);
-        let bus = map_bus_type(bus_raw);
-        let is_storage_space = is_virtual_bus(bus_raw)
+        let kind = map_media_type(d.get("MediaType"));
+        let bus = parse_bus_type(d.get("BusType")).unwrap_or(Bus::Other);
+        let is_storage_space = bus == Bus::Virtual
             || model
                 .as_deref()
                 .is_some_and(|m| m.to_ascii_lowercase().contains("storage space"));
-        let os_verdict = map_health_status(d.get("HealthStatus").and_then(Value::as_u64));
+        let os_verdict = map_health_status(d.get("HealthStatus"));
         let temp = d
             .get("Temperature")
             .and_then(Value::as_f64)
@@ -194,8 +262,8 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
                 continue;
             };
             // Exclude partitions backed by virtual/Storage Spaces logical disks before BOTH joins.
-            let part_bus = p.get("DiskBusType").and_then(Value::as_u64);
-            if is_virtual_bus(part_bus) {
+            let part_bus = parse_bus_type(p.get("DiskBusType"));
+            if part_bus == Some(Bus::Virtual) {
                 continue;
             }
             let Some(letter) = str_field(p, "DriveLetter")
@@ -206,10 +274,14 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
                 continue;
             };
             let part_serial = str_field(p, "SerialNumber");
-            let part_disk_num = p
-                .get("DiskNumber")
-                .and_then(Value::as_u64)
-                .map(|n| n.to_string());
+            let part_disk_num = p.get("DiskNumber").and_then(|v| {
+                v.as_u64().map(|n| n.to_string()).or_else(|| {
+                    v.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+            });
 
             let matched = part_serial
                 .as_deref()
@@ -458,6 +530,151 @@ mod tests {
             "parts":[]
         }"#;
         assert!(parse_storage_json(dup, 1).is_none());
+    }
+
+    #[test]
+    fn ps_script_does_not_cast_string_enums_to_int() {
+        let lower = PS_SCRIPT.to_ascii_lowercase();
+        for forbidden in [
+            "[int]$_.mediatype",
+            "[int]$_.bustype",
+            "[int]$_.healthstatus",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "PS_SCRIPT must not cast string enum property via {forbidden}"
+            );
+        }
+        assert!(PS_SCRIPT.contains("$_.MediaType"));
+        assert!(PS_SCRIPT.contains("$_.BusType"));
+        assert!(PS_SCRIPT.contains("$_.HealthStatus"));
+    }
+
+    #[test]
+    fn parses_windows_powershell_5_1_string_enums() {
+        // Real Windows PowerShell 5.1 output where Get-PhysicalDisk and Get-Disk
+        // emit string enum names ("SSD", "NVMe", "Healthy", "Spaces", etc.).
+        let sample = br#"{
+            "disks":[
+                {"DeviceId":"0","FriendlyName":"WDC PC SN530 SDBPNPZ-512G","SerialNumber":"20451A800123","UniqueId":"eui.001b448b49001234","Size":512110190592,"MediaType":"SSD","BusType":"NVMe","HealthStatus":"Healthy","Temperature":38,"Wear":4,"PowerOnHours":9120},
+                {"DeviceId":"1","FriendlyName":"ST4000VN008-2DR166","SerialNumber":"ZDH00001","UniqueId":"5000C500A0000001","Size":4000787030016,"MediaType":"HDD","BusType":"SATA","HealthStatus":"Warning","Temperature":null,"Wear":null,"PowerOnHours":null},
+                {"DeviceId":"2","FriendlyName":"Intel Optane PMem","SerialNumber":"OPT00002","UniqueId":"u-scm","Size":128000000000,"MediaType":"SCM","BusType":"SAS","HealthStatus":"Unhealthy","Temperature":41,"Wear":1,"PowerOnHours":500},
+                {"DeviceId":"3","FriendlyName":"Microsoft Storage Space Device","SerialNumber":"","UniqueId":"{11111111-2222-3333-4444-555555555555}","Size":2000000000000,"MediaType":"Unspecified","BusType":"Spaces","HealthStatus":"Unknown","Temperature":null,"Wear":null,"PowerOnHours":null},
+                {"DeviceId":"4","FriendlyName":"External USB Drive","SerialNumber":"","UniqueId":"u-usb","Size":64000000000,"MediaType":"Unspecified","BusType":"USB","HealthStatus":"Healthy","Temperature":null,"Wear":null,"PowerOnHours":null},
+                {"DeviceId":"5","FriendlyName":"Embedded eMMC","SerialNumber":"MMC12345","UniqueId":"u-mmc","Size":32000000000,"MediaType":"SSD","BusType":"MMC","HealthStatus":"Healthy","Temperature":null,"Wear":null,"PowerOnHours":null},
+                {"DeviceId":"6","FriendlyName":"Virtual VHDX","SerialNumber":"VHD00001","UniqueId":"u-vhd","Size":50000000000,"MediaType":"Unspecified","BusType":"File Backed Virtual","HealthStatus":null,"Temperature":null,"Wear":null,"PowerOnHours":null},
+                {"DeviceId":"7","FriendlyName":"Hardware RAID Volume","SerialNumber":"RAID0001","UniqueId":"u-raid","Size":1000000000000,"MediaType":"FutureMediaType","BusType":"RAID","HealthStatus":"FutureHealth","Temperature":null,"Wear":null,"PowerOnHours":null}
+            ],
+            "parts":[
+                {"DriveLetter":"C","DiskNumber":0,"SerialNumber":"20451A800123","DiskBusType":"NVMe"},
+                {"DriveLetter":"D","DiskNumber":1,"SerialNumber":"ZDH00001","DiskBusType":"SATA"},
+                {"DriveLetter":"E","DiskNumber":3,"SerialNumber":"","DiskBusType":"Spaces"},
+                {"DriveLetter":"F","DiskNumber":4,"SerialNumber":"","DiskBusType":"USB"},
+                {"DriveLetter":"G","DiskNumber":6,"SerialNumber":"VHD00001","DiskBusType":"File Backed Virtual"}
+            ],
+            "system":"C"
+        }"#;
+
+        let (recs, more) = parse_storage_json(sample, 1).unwrap();
+        assert!(!more);
+        assert_eq!(recs.len(), 8);
+        assert!(recs.iter().all(DriveRecord::is_valid));
+
+        let by_node = |n: &str| recs.iter().find(|r| r.node == n).unwrap();
+
+        let d0 = by_node("pd0");
+        assert_eq!(d0.kind, Kind::Ssd);
+        assert_eq!(d0.bus, Bus::Nvme);
+        assert_eq!(d0.os, Some(OsVerdict::Healthy));
+        assert_eq!(d0.root, Some(true));
+        assert!(d0.mounts.is_empty());
+        assert_eq!(d0.m.as_ref().unwrap().temp, Some(38.0));
+
+        let d1 = by_node("pd1");
+        assert_eq!(d1.kind, Kind::Hdd);
+        assert_eq!(d1.bus, Bus::Sata);
+        assert_eq!(d1.os, Some(OsVerdict::Warning));
+        assert_eq!(d1.mounts, vec!["D:\\"]);
+
+        let d2 = by_node("pd2");
+        assert_eq!(d2.kind, Kind::Ssd);
+        assert_eq!(d2.bus, Bus::Sas);
+        assert_eq!(d2.os, Some(OsVerdict::Unhealthy));
+
+        let d3 = by_node("pd3");
+        assert_eq!(d3.kind, Kind::Unknown);
+        assert_eq!(d3.bus, Bus::Virtual);
+        assert_eq!(d3.os, None);
+        assert!(d3.mounts.is_empty());
+
+        let d4 = by_node("pd4");
+        assert_eq!(d4.kind, Kind::Unknown);
+        assert_eq!(d4.bus, Bus::Usb);
+        assert_eq!(d4.os, Some(OsVerdict::Healthy));
+        assert_eq!(d4.mounts, vec!["F:\\"]);
+
+        let d5 = by_node("pd5");
+        assert_eq!(d5.kind, Kind::Ssd);
+        assert_eq!(d5.bus, Bus::Mmc);
+
+        let d6 = by_node("pd6");
+        assert_eq!(d6.bus, Bus::Virtual);
+        assert_eq!(d6.os, None);
+        assert!(d6.mounts.is_empty());
+
+        let d7 = by_node("pd7");
+        assert_eq!(d7.kind, Kind::Unknown);
+        assert_eq!(d7.bus, Bus::Other);
+        assert_eq!(d7.os, None);
+    }
+
+    #[test]
+    fn parses_pwsh_string_enums_and_stringified_or_numeric_codes() {
+        let mixed = br#"{
+            "disks":[
+                {"DeviceId":"0","FriendlyName":"Pwsh NVMe","SerialNumber":"PWSH0001","UniqueId":"u0","Size":500000000000,"MediaType":"ssd","BusType":"nvme","HealthStatus":"healthy"},
+                {"DeviceId":"1","FriendlyName":"Stringified Ints","SerialNumber":"NUM00001","UniqueId":"u1","Size":500000000000,"MediaType":"3","BusType":"11","HealthStatus":"1"},
+                {"DeviceId":"2","FriendlyName":"Pwsh SD","SerialNumber":"SD000001","UniqueId":"u2","Size":64000000000,"MediaType":"5","BusType":"SD","HealthStatus":"2"},
+                {"DeviceId":"3","FriendlyName":"Pwsh Virtual","SerialNumber":"VIRT0001","UniqueId":"u3","Size":100000000000,"MediaType":"0","BusType":"FileBackedVirtual","HealthStatus":"5"},
+                {"DeviceId":"4","FriendlyName":"Pwsh Spaces","SerialNumber":"SPC00001","UniqueId":"u4","Size":100000000000,"MediaType":"","BusType":"StorageSpaces","HealthStatus":""}
+            ],
+            "parts":[
+                {"DriveLetter":"C","DiskNumber":0,"SerialNumber":"PWSH0001","DiskBusType":"NVMe"},
+                {"DriveLetter":"D","DiskNumber":1,"SerialNumber":"NUM00001","DiskBusType":"11"},
+                {"DriveLetter":"E","DiskNumber":3,"SerialNumber":"VIRT0001","DiskBusType":"FileBackedVirtual"},
+                {"DriveLetter":"F","DiskNumber":4,"SerialNumber":"SPC00001","DiskBusType":"Storage Spaces"}
+            ],
+            "system":"C"
+        }"#;
+
+        let (recs, _) = parse_storage_json(mixed, 2).unwrap();
+        assert_eq!(recs.len(), 5);
+        assert!(recs.iter().all(DriveRecord::is_valid));
+
+        let by_node = |n: &str| recs.iter().find(|r| r.node == n).unwrap();
+        assert_eq!(by_node("pd0").kind, Kind::Ssd);
+        assert_eq!(by_node("pd0").bus, Bus::Nvme);
+        assert_eq!(by_node("pd0").os, Some(OsVerdict::Healthy));
+        assert_eq!(by_node("pd0").root, Some(true));
+
+        assert_eq!(by_node("pd1").kind, Kind::Hdd);
+        assert_eq!(by_node("pd1").bus, Bus::Sata);
+        assert_eq!(by_node("pd1").os, Some(OsVerdict::Warning));
+        assert_eq!(by_node("pd1").mounts, vec!["D:\\"]);
+
+        assert_eq!(by_node("pd2").kind, Kind::Ssd);
+        assert_eq!(by_node("pd2").bus, Bus::Mmc);
+        assert_eq!(by_node("pd2").os, Some(OsVerdict::Unhealthy));
+
+        assert_eq!(by_node("pd3").kind, Kind::Unknown);
+        assert_eq!(by_node("pd3").bus, Bus::Virtual);
+        assert_eq!(by_node("pd3").os, None);
+        assert!(by_node("pd3").mounts.is_empty());
+
+        assert_eq!(by_node("pd4").kind, Kind::Unknown);
+        assert_eq!(by_node("pd4").bus, Bus::Virtual);
+        assert_eq!(by_node("pd4").os, None);
+        assert!(by_node("pd4").mounts.is_empty());
     }
 
     #[test]
