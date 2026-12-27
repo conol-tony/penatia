@@ -4367,6 +4367,122 @@ mod tests {
     }
 
     #[test]
+    fn start_background_prepare_persists_backup_tmp_before_creating_file() {
+        // Fable R5 note 2: verifies that `start_background_prepare` durably
+        // persists `backup_tmp` in `update-state.json` BEFORE `prepare_backup_tmp`
+        // creates the temporary backup file on disk! Removing the pre-spawn
+        // `st.backup_tmp = Some(...)` + `save_state` assignment MUST fail this test!
+        let (_tmp, home, exe) = setup_home();
+        let bin_dir = exe.parent().unwrap().to_path_buf();
+        let cfg_path = home.join(".config/penatia-agent");
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[42u8; 32]);
+        let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
+
+        let started_flag = home.join("selftest.started");
+        let release_flag = home.join("selftest.release");
+        let script = format!(
+            "#!/bin/sh\n\
+             touch '{}'\n\
+             while [ ! -f '{}' ]; do sleep 0.02; done\n\
+             printf 'penatia-agent 9.1.0 {}\\n'\n",
+            started_flag.display(),
+            release_flag.display(),
+            target,
+        );
+        let payload = script.into_bytes();
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let m = Manifest::new(Version(9, 1, 0), target, payload.len() as u32, digest).unwrap();
+        let signed = SignedRelease::sign(&signing, m);
+
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            keys,
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        assert_eq!(u.mode, Mode::Auto);
+
+        let staging = StagingDir::open_in(&bin_dir).unwrap();
+        let staged_name = StagingDir::partial_name(&digest);
+        let staged_path = staging.path().join(&staged_name);
+        fs::write(&staged_path, &payload).unwrap();
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let staged_file = File::open(&staged_path).unwrap();
+        let smeta = staged_file.metadata().unwrap();
+        let verified = VerifiedStaged {
+            signed,
+            staged_name,
+            staged_file,
+            image: ImageIdentity {
+                sha256: hex::encode(digest),
+                size: smeta.len(),
+                dev: smeta.dev(),
+                ino: smeta.ino(),
+                nlink: smeta.nlink(),
+            },
+        };
+
+        // Start Phase 2 preparation: self-test pauses at `started_flag`, BEFORE
+        // `prepare_backup_tmp` creates any temporary backup file!
+        u.start_background_prepare(verified);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started_flag.exists() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_flag.exists(), "self-test script did not start");
+
+        // Fresh read of `update-state.json` MUST ALREADY contain `backup_tmp`
+        // BEFORE the temp file exists on disk!
+        let fresh_cfg = open_dir_nofollow_checked(&cfg_path, false, true).unwrap();
+        let StateLoad::Loaded(mid_st) = load_state(&fresh_cfg, &exe.to_string_lossy()) else {
+            panic!("journal must already be persisted before temp file creation");
+        };
+        let bt = mid_st
+            .backup_tmp
+            .as_ref()
+            .expect("backup_tmp MUST be persisted BEFORE prepare_backup_tmp creates the file!");
+        assert!(bt.dev.is_none() && bt.ino.is_none());
+        let expected_tmp_path = bin_dir.join(&bt.name);
+        assert!(
+            !expected_tmp_path.exists(),
+            "temp backup file must NOT exist yet while self-test is paused"
+        );
+
+        // Release self-test -> worker creates the exact recorded temp file and
+        // `poll_worker` records its `(dev, ino)` in `update-state.json`!
+        fs::write(&release_flag, b"go").unwrap();
+        let poll_deadline = Instant::now() + Duration::from_secs(5);
+        while !matches!(u.worker, Some(WorkerJob::Ready(_))) && Instant::now() < poll_deadline {
+            u.poll_worker();
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            matches!(u.worker, Some(WorkerJob::Ready(_))),
+            "worker should finish preparing candidate"
+        );
+        assert!(
+            expected_tmp_path.exists(),
+            "worker must create the exact pre-recorded backup_tmp path"
+        );
+        let tmeta = fs::metadata(&expected_tmp_path).unwrap();
+        let StateLoad::Loaded(done_st) = load_state(&fresh_cfg, &exe.to_string_lossy()) else {
+            panic!("journal unreadable after prepare");
+        };
+        let done_bt = done_st.backup_tmp.as_ref().unwrap();
+        assert_eq!(done_bt.name, bt.name);
+        assert_eq!(done_bt.dev, Some(tmeta.dev()));
+        assert_eq!(done_bt.ino, Some(tmeta.ino()));
+    }
+
+    #[test]
     fn check_error_until_suppresses_status_transition_checks_during_backoff() {
         // Fable R3 note 5: removing `check_error_until` MUST fail this test!
         let (_tmp, home, exe) = setup_home();

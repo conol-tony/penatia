@@ -469,8 +469,35 @@ pub fn read_private_file(dir: &File, name: &str, max_bytes: u64) -> io::Result<O
     Ok(Some(bytes))
 }
 
-pub fn write_atomic_private(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomicWriteFault {
+    CreateTmp,
+    PartialWrite,
+    SyncTmp,
+    Rename,
+    SyncParentAfterRename,
+}
+
+fn write_atomic_private_impl(
+    dir: &File,
+    name: &str,
+    bytes: &[u8],
+    #[cfg(test)] fault: Option<(AtomicWriteFault, bool, &mut usize)>,
+) -> io::Result<()> {
     let tmp = format!(".{name}-{:016x}.tmp", rand::random::<u64>());
+    #[cfg(test)]
+    let (fault_kind, preserve_tmp, hits) = match fault {
+        Some((k, p, h)) => (Some(k), p, Some(h)),
+        None => (None, false, None),
+    };
+    #[cfg(test)]
+    if fault_kind == Some(AtomicWriteFault::CreateTmp) {
+        if let Some(h) = hits {
+            *h += 1;
+        }
+        return Err(io::Error::other("injected CreateTmp fault"));
+    }
     let mut file = File::from(rfs::openat(
         dir,
         &tmp,
@@ -478,16 +505,60 @@ pub fn write_atomic_private(dir: &File, name: &str, bytes: &[u8]) -> io::Result<
         RMode::RUSR | RMode::WUSR,
     )?);
     let res = (|| -> io::Result<()> {
+        #[cfg(test)]
+        if fault_kind == Some(AtomicWriteFault::PartialWrite) {
+            let cut = (bytes.len() / 2).max(1).min(bytes.len());
+            file.write_all(&bytes[..cut])?;
+            if let Some(h) = hits {
+                *h += 1;
+            }
+            return Err(io::Error::other("injected PartialWrite fault"));
+        }
         file.write_all(bytes)?;
+        #[cfg(test)]
+        if fault_kind == Some(AtomicWriteFault::SyncTmp) {
+            if let Some(h) = hits {
+                *h += 1;
+            }
+            return Err(io::Error::other("injected SyncTmp fault"));
+        }
         file.sync_all()?;
+        #[cfg(test)]
+        if fault_kind == Some(AtomicWriteFault::Rename) {
+            if let Some(h) = hits {
+                *h += 1;
+            }
+            return Err(io::Error::other("injected Rename fault"));
+        }
         rfs::renameat(dir, &tmp, dir, name)?;
+        #[cfg(test)]
+        if fault_kind == Some(AtomicWriteFault::SyncParentAfterRename) {
+            if let Some(h) = hits {
+                *h += 1;
+            }
+            return Err(io::Error::other("injected SyncParentAfterRename fault"));
+        }
         dir.sync_all()?;
         Ok(())
     })();
-    if res.is_err() {
+    #[cfg(test)]
+    let should_unlink = res.is_err() && !preserve_tmp;
+    #[cfg(not(test))]
+    let should_unlink = res.is_err();
+    if should_unlink {
         let _ = rfs::unlinkat(dir, &tmp, AtFlags::empty());
     }
     res
+}
+
+pub fn write_atomic_private(dir: &File, name: &str, bytes: &[u8]) -> io::Result<()> {
+    write_atomic_private_impl(
+        dir,
+        name,
+        bytes,
+        #[cfg(test)]
+        None,
+    )
 }
 
 pub fn load_config(
@@ -553,6 +624,33 @@ pub fn save_state(config_dir: &File, state: &UpdateStateFile) -> io::Result<()> 
         ));
     }
     write_atomic_private(config_dir, STATE_FILE_NAME, &bytes)
+}
+
+#[cfg(test)]
+pub fn save_state_with_fault(
+    config_dir: &File,
+    state: &UpdateStateFile,
+    fault: AtomicWriteFault,
+    preserve_tmp_on_fault: bool,
+    hits: &mut usize,
+) -> io::Result<()> {
+    state
+        .validate()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid update state"))?;
+    let bytes =
+        serde_json::to_vec(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    if bytes.len() as u64 > MAX_STATE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "state too large",
+        ));
+    }
+    write_atomic_private_impl(
+        config_dir,
+        STATE_FILE_NAME,
+        &bytes,
+        Some((fault, preserve_tmp_on_fault, hits)),
+    )
 }
 
 #[cfg(test)]

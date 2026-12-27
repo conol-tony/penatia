@@ -1494,8 +1494,9 @@ pub fn remaining_probation(
 mod tests {
     use super::*;
     use crate::update::state::{
-        BackupTempRecord, BootOutcome, MAX_PROBATION_STARTS, PendingMeta, PendingPhase, StateLoad,
-        load_state, run_boot_recovery, run_confirm_probation,
+        AtomicWriteFault, BackupTempRecord, BootOutcome, MAX_PROBATION_STARTS, PendingMeta,
+        PendingPhase, STATE_FILE_NAME, StateLoad, load_state, run_boot_recovery,
+        run_confirm_probation, save_state_with_fault,
     };
     use penatia_wire::release::UpdateState;
     use std::os::unix::fs::symlink;
@@ -1514,6 +1515,8 @@ mod tests {
         now: i64,
         op_count: usize,
         fail_at_op: Option<usize>,
+        journal_save_count: usize,
+        journal_fault: Option<(usize, AtomicWriteFault, bool)>,
         fault_hits: usize,
     }
 
@@ -1524,6 +1527,25 @@ mod tests {
                 now,
                 op_count: 0,
                 fail_at_op,
+                journal_save_count: 0,
+                journal_fault: None,
+                fault_hits: 0,
+            }
+        }
+        fn wrap_with_journal_fault(
+            inner: RealOps<'a>,
+            now: i64,
+            save_index: usize,
+            fault: AtomicWriteFault,
+            preserve_tmp: bool,
+        ) -> Self {
+            Self {
+                inner,
+                now,
+                op_count: 0,
+                fail_at_op: None,
+                journal_save_count: 0,
+                journal_fault: Some((save_index, fault, preserve_tmp)),
                 fault_hits: 0,
             }
         }
@@ -1570,6 +1592,19 @@ mod tests {
             self.inner.check_backup_tmp_matches(t, d, i, m)
         }
         fn save_journal(&mut self, state: &UpdateStateFile) -> Result<(), ReasonCode> {
+            self.journal_save_count += 1;
+            if let Some((target_idx, fault, preserve_tmp)) = self.journal_fault
+                && self.journal_save_count == target_idx
+            {
+                return save_state_with_fault(
+                    self.inner.config_dir_fd,
+                    state,
+                    fault,
+                    preserve_tmp,
+                    &mut self.fault_hits,
+                )
+                .map_err(|_| ReasonCode::Io);
+            }
             self.step()?;
             self.inner.save_journal(state)
         }
@@ -2389,16 +2424,32 @@ mod tests {
                     backup,
                     mut st,
                 ) = setup_dir(force_copy);
-                // 0. Real-directory journal temp-write crash boundary (§8.1):
-                //    a stray `.update-state.json.tmp-*` left before atomic rename
-                //    MUST NOT corrupt the previous durable `update-state.json`!
-                let stray_journal_tmp = cfg_dir.join(".update-state.json.tmp-0123456789abcdef");
-                std::fs::write(&stray_journal_tmp, b"{truncated-mid-write").unwrap();
+                // 0. Real-directory journal partial-write crash boundary using
+                //    the ACTUAL `save_state_with_fault` atomic writer (§8.1, R5-2)!
+                let mut partial_hits = 0usize;
+                assert!(
+                    save_state_with_fault(
+                        &cfg_dir_fd,
+                        &st,
+                        AtomicWriteFault::PartialWrite,
+                        true,
+                        &mut partial_hits,
+                    )
+                    .is_err()
+                );
+                assert_eq!(partial_hits, 1);
+                assert!(
+                    std::fs::read_dir(&cfg_dir).unwrap().flatten().any(|e| {
+                        let n = e.file_name().to_string_lossy().into_owned();
+                        n.starts_with(".update-state.json-") && n.ends_with(".tmp")
+                    }),
+                    "real atomic writer must have left a truncated .update-state.json-<hex>.tmp"
+                );
+                let fresh_cfg = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
                 assert!(matches!(
-                    load_state(&cfg_dir_fd, &live_path.to_string_lossy()),
+                    load_state(&fresh_cfg, &live_path.to_string_lossy()),
                     StateLoad::Loaded(_)
                 ));
-                let _ = std::fs::remove_file(&stray_journal_tmp);
 
                 let mut ops = FaultRealOps::wrap(
                     RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, true).unwrap(),
@@ -2487,6 +2538,403 @@ mod tests {
                 assert_eq!(std::fs::read(&unrelated_marker).unwrap(), b"unrelated-keep");
                 assert_eq!(std::fs::read(&gw_path).unwrap(), b"{\"id\":\"keep\"}");
                 assert_eq!(std::fs::read(&conol_path).unwrap(), b"{\"keep\":true}");
+            }
+        }
+    }
+
+    #[test]
+    fn real_journal_atomic_write_boundaries_and_recovery_replay() {
+        // R5-2: Exercise EVERY atomic-write boundary of the real shared journal
+        // writer (`CreateTmp`, `PartialWrite`, `SyncTmp`, `Rename`, and
+        // `SyncParentAfterRename` — covering BOTH permitted pre-dir-sync
+        // outcomes: visible rename persisted vs rename lost before parent sync!)
+        // for BOTH hard-link (`force_copy = false`) and distinct-inode copy
+        // (`force_copy = true`), on BOTH install-intent AND restore-intent saves,
+        // reloading from fresh directory handles and replaying a second
+        // interruption during recovery!
+        let old_bytes = b"#!/bin/sh\necho penatia-agent 0.2.0\n".to_vec();
+        let new_bytes = b"#!/bin/sh\necho penatia-agent 0.2.1\n".to_vec();
+        let staged_name =
+            "stage-0000000000000000000000000000000000000000000000000000000000000001.part";
+        let faults = [
+            (AtomicWriteFault::CreateTmp, false),
+            (AtomicWriteFault::PartialWrite, false),
+            (AtomicWriteFault::PartialWrite, true),
+            (AtomicWriteFault::SyncTmp, false),
+            (AtomicWriteFault::SyncTmp, true),
+            (AtomicWriteFault::Rename, false),
+            (AtomicWriteFault::SyncParentAfterRename, false),
+        ];
+
+        for force_copy in [false, true] {
+            for &(fault, preserve_tmp) in &faults {
+                // Part A: Install-intent save boundary (NO error compensation:
+                // sudden crash inside `write_atomic_private` right after
+                // `rename_backup_tmp_to_prev` + `sync_install_dir`!).
+                // For `SyncParentAfterRename`, test BOTH permitted pre-sync
+                // outcomes (rename_survived = true AND rename_survived = false)!
+                let outcomes: &[bool] = if fault == AtomicWriteFault::SyncParentAfterRename {
+                    &[true, false]
+                } else {
+                    &[false]
+                };
+                for &rename_survived in outcomes {
+                    let (_tmp, root) = canonical_temp();
+                    let bin_dir = root.join("bin");
+                    let cfg_dir = root.join("cfg");
+                    std::fs::create_dir_all(&bin_dir).unwrap();
+                    std::fs::create_dir_all(&cfg_dir).unwrap();
+                    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+
+                    let live_path = bin_dir.join("penatia-agent");
+                    std::fs::write(&live_path, &old_bytes).unwrap();
+                    std::fs::set_permissions(&live_path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    let marker = bin_dir.join("penatia-agent.prev.tmp-0123456789abcdef");
+                    std::fs::write(&marker, b"keep-journal-marker").unwrap();
+
+                    let ident = inspect_install_readonly(&live_path, Some(&live_path)).unwrap();
+                    let staging = StagingDir::open_in(&bin_dir).unwrap();
+                    let staged_path = staging.path().join(staged_name);
+                    std::fs::write(&staged_path, &new_bytes).unwrap();
+                    std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    let new_sha = super::super::state::sha256_file(&staged_path).unwrap().0;
+
+                    let idir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
+                    let cdir_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let tmp_name = generate_backup_tmp_name();
+                    let mut st = UpdateStateFile::empty(
+                        live_path.to_string_lossy().into_owned(),
+                        Some(ident.image.sha256.clone()),
+                    );
+                    st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+                        .unwrap();
+                    st.backup_tmp = Some(BackupTempRecord {
+                        name: tmp_name.clone(),
+                        version: "0.2.0".into(),
+                        sha256: ident.image.sha256.clone(),
+                        size: old_bytes.len() as u32,
+                        dev: None,
+                        ino: None,
+                    });
+                    save_state(&cdir_fd, &st).unwrap();
+                    let backup = prepare_backup_tmp(
+                        &idir_fd,
+                        "penatia-agent",
+                        &tmp_name,
+                        &ident.image,
+                        Version(0, 2, 0),
+                        force_copy,
+                    )
+                    .unwrap();
+                    if force_copy {
+                        assert_ne!(backup.ino, ident.image.ino);
+                    } else {
+                        assert_eq!(backup.ino, ident.image.ino);
+                    }
+                    if let Some(ref mut bt) = st.backup_tmp {
+                        bt.dev = Some(backup.dev);
+                        bt.ino = Some(backup.ino);
+                    }
+                    save_state(&cdir_fd, &st).unwrap();
+                    let pre_intent_bytes = std::fs::read(cfg_dir.join(STATE_FILE_NAME)).unwrap();
+
+                    // Promote backup_tmp -> .prev and sync install dir, then fault
+                    // the real atomic writer on install-intent `save_state`!
+                    let mut ops = RealOps::open(&bin_dir, "penatia-agent", &cdir_fd, true).unwrap();
+                    ops.rename_backup_tmp_to_prev(&backup.tmp_name).unwrap();
+                    ops.sync_install_dir().unwrap();
+                    let mut intent_st = st.clone();
+                    intent_st.backup_tmp = None;
+                    intent_st.backup = Some(backup.meta.clone());
+                    intent_st.pending = Some(PendingMeta {
+                        phase: PendingPhase::Install,
+                        from: "0.2.0".into(),
+                        to: "0.2.1".into(),
+                        sha256: new_sha,
+                        abandoned_sha256: None,
+                        started_at: 1000,
+                        deadline: 1600,
+                        starts: 0,
+                        reason: None,
+                    });
+                    let mut hits = 0usize;
+                    assert!(
+                        save_state_with_fault(
+                            &cdir_fd,
+                            &intent_st,
+                            fault,
+                            preserve_tmp,
+                            &mut hits,
+                        )
+                        .is_err()
+                    );
+                    assert_eq!(hits, 1, "fault {fault:?} MUST fire exactly once");
+                    drop(cdir_fd);
+
+                    // For `SyncParentAfterRename`, verify the new journal IS visible on
+                    // disk immediately, then simulate Outcome B (unsynced rename lost)
+                    // when `rename_survived == false`!
+                    if fault == AtomicWriteFault::SyncParentAfterRename {
+                        let check_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                        let StateLoad::Loaded(vis) =
+                            load_state(&check_fd, &live_path.to_string_lossy())
+                        else {
+                            panic!("visible renamed journal must be valid");
+                        };
+                        assert!(
+                            vis.pending.is_some(),
+                            "SyncParentAfterRename must leave visible new journal on disk"
+                        );
+                        if !rename_survived {
+                            std::fs::write(cfg_dir.join(STATE_FILE_NAME), &pre_intent_bytes)
+                                .unwrap();
+                        }
+                    }
+
+                    // Reload from a FRESH directory handle and replay recovery
+                    // INCLUDING a second interruption during recovery save!
+                    let fresh_cfg = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let StateLoad::Loaded(mut loaded) =
+                        load_state(&fresh_cfg, &live_path.to_string_lossy())
+                    else {
+                        panic!("fresh handle load_state failed after {fault:?}");
+                    };
+                    if rename_survived {
+                        assert!(loaded.pending.is_some());
+                        // Second interruption: fail journal save inside recovery AFTER unlink_prev!
+                        let mut crash2 = FaultRealOps::wrap_with_journal_fault(
+                            RealOps::open(&bin_dir, "penatia-agent", &fresh_cfg, false).unwrap(),
+                            1100,
+                            1,
+                            AtomicWriteFault::Rename,
+                            false,
+                        );
+                        assert!(matches!(
+                            run_boot_recovery(&mut crash2, Version(0, 2, 0), &mut loaded),
+                            BootOutcome::ManualRequired {
+                                code: ReasonCode::Io,
+                                ..
+                            }
+                        ));
+                        assert_eq!(crash2.fault_hits, 1);
+                        assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                    } else {
+                        assert!(loaded.pending.is_none());
+                        reconcile_interrupted_backup_before_eligibility(
+                            &bin_dir,
+                            "penatia-agent",
+                            &fresh_cfg,
+                            &mut loaded,
+                            Version(0, 2, 0),
+                        )
+                        .unwrap();
+                    }
+
+                    // Final clean boot from another fresh handle finishes cleanly!
+                    let fresh_cfg2 = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let StateLoad::Loaded(mut final_st) =
+                        load_state(&fresh_cfg2, &live_path.to_string_lossy())
+                    else {
+                        panic!("journal unreadable on final boot after {fault:?}");
+                    };
+                    let mut final_ops = FaultRealOps::wrap(
+                        RealOps::open(&bin_dir, "penatia-agent", &fresh_cfg2, false).unwrap(),
+                        1150,
+                        None,
+                    );
+                    let final_out =
+                        run_boot_recovery(&mut final_ops, Version(0, 2, 0), &mut final_st);
+                    assert!(matches!(final_out, BootOutcome::Ready { .. }));
+                    assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
+                    assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                    assert!(final_st.backup.is_none());
+                    assert!(final_st.backup_tmp.is_none());
+                    assert!(final_st.pending.is_none());
+                    assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
+                    assert_eq!(std::fs::read(&marker).unwrap(), b"keep-journal-marker");
+                }
+
+                // Part B: Restore-intent `save_journal` boundary inside
+                // `run_restore_backup` via `FaultRealOps::wrap_with_journal_fault`!
+                for &rename_survived in if fault == AtomicWriteFault::SyncParentAfterRename {
+                    &[true, false][..]
+                } else {
+                    &[false][..]
+                } {
+                    let (_tmp, root) = canonical_temp();
+                    let bin_dir = root.join("bin");
+                    let cfg_dir = root.join("cfg");
+                    std::fs::create_dir_all(&bin_dir).unwrap();
+                    std::fs::create_dir_all(&cfg_dir).unwrap();
+                    std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    std::fs::set_permissions(&cfg_dir, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+
+                    let live_path = bin_dir.join("penatia-agent");
+                    std::fs::write(&live_path, &old_bytes).unwrap();
+                    std::fs::set_permissions(&live_path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    let ident = inspect_install_readonly(&live_path, Some(&live_path)).unwrap();
+                    let staging = StagingDir::open_in(&bin_dir).unwrap();
+                    let staged_path = staging.path().join(staged_name);
+                    std::fs::write(&staged_path, &new_bytes).unwrap();
+                    std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o700))
+                        .unwrap();
+                    let staged_meta = std::fs::metadata(&staged_path).unwrap();
+                    let new_sha = super::super::state::sha256_file(&staged_path).unwrap().0;
+
+                    let idir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
+                    let cdir_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let tmp_name = generate_backup_tmp_name();
+                    let mut st = UpdateStateFile::empty(
+                        live_path.to_string_lossy().into_owned(),
+                        Some(ident.image.sha256.clone()),
+                    );
+                    st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+                        .unwrap();
+                    let backup = prepare_backup_tmp(
+                        &idir_fd,
+                        "penatia-agent",
+                        &tmp_name,
+                        &ident.image,
+                        Version(0, 2, 0),
+                        force_copy,
+                    )
+                    .unwrap();
+                    let mut commit_ops = FaultRealOps::wrap(
+                        RealOps::open(&bin_dir, "penatia-agent", &cdir_fd, true).unwrap(),
+                        1000,
+                        None,
+                    );
+                    assert_eq!(
+                        run_commit_swap(
+                            &mut commit_ops,
+                            &mut st,
+                            &ident.image,
+                            staged_name,
+                            staged_meta.dev(),
+                            staged_meta.ino(),
+                            new_bytes.len() as u32,
+                            &new_sha,
+                            &backup.tmp_name,
+                            backup.dev,
+                            backup.ino,
+                            &backup.meta,
+                            Version(0, 2, 0),
+                            Version(0, 2, 1),
+                            600,
+                        ),
+                        CommitOutcome::SwappedExec
+                    );
+                    let mut boot_ops = FaultRealOps::wrap(
+                        RealOps::open(&bin_dir, "penatia-agent", &cdir_fd, false).unwrap(),
+                        1100,
+                        None,
+                    );
+                    for s in 1..=MAX_PROBATION_STARTS {
+                        let out = run_boot_recovery(&mut boot_ops, Version(0, 2, 1), &mut st);
+                        assert!(
+                            matches!(out, BootOutcome::Probation { starts, .. } if starts == s)
+                        );
+                    }
+                    let pre_restore_bytes = std::fs::read(cfg_dir.join(STATE_FILE_NAME)).unwrap();
+
+                    // 4th boot triggers `run_restore_backup` and faults inside
+                    // `write_atomic_private` on the Restore-intent save!
+                    let mut fault_restore = FaultRealOps::wrap_with_journal_fault(
+                        RealOps::open(&bin_dir, "penatia-agent", &cdir_fd, false).unwrap(),
+                        1100,
+                        1,
+                        fault,
+                        preserve_tmp,
+                    );
+                    assert!(matches!(
+                        run_boot_recovery(&mut fault_restore, Version(0, 2, 1), &mut st),
+                        BootOutcome::ManualRequired {
+                            code: ReasonCode::Io,
+                            ..
+                        }
+                    ));
+                    assert_eq!(
+                        fault_restore.fault_hits, 1,
+                        "restore journal fault {fault:?} MUST fire exactly once"
+                    );
+                    drop(cdir_fd);
+
+                    if fault == AtomicWriteFault::SyncParentAfterRename {
+                        let check_fd = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                        let StateLoad::Loaded(vis) =
+                            load_state(&check_fd, &live_path.to_string_lossy())
+                        else {
+                            panic!("visible restore-intent journal must load");
+                        };
+                        assert_eq!(
+                            vis.pending.as_ref().map(|p| p.phase),
+                            Some(PendingPhase::Restore)
+                        );
+                        if !rename_survived {
+                            std::fs::write(cfg_dir.join(STATE_FILE_NAME), &pre_restore_bytes)
+                                .unwrap();
+                        }
+                    }
+
+                    // Fresh handle reload -> inject a second interruption on the
+                    // finalization save AFTER `.prev -> live` rename, then confirm
+                    // final boot finishes `RolledBack` cleanly!
+                    let fresh1 = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let StateLoad::Loaded(mut st_r1) =
+                        load_state(&fresh1, &live_path.to_string_lossy())
+                    else {
+                        panic!("fresh handle load_state failed after restore {fault:?}");
+                    };
+                    // In `run_restore_backup`, save #1 is Restore intent and save #2 is finalize!
+                    let mut crash_fin = FaultRealOps::wrap_with_journal_fault(
+                        RealOps::open(&bin_dir, "penatia-agent", &fresh1, false).unwrap(),
+                        1150,
+                        2,
+                        AtomicWriteFault::SyncTmp,
+                        true,
+                    );
+                    assert!(matches!(
+                        run_boot_recovery(&mut crash_fin, Version(0, 2, 1), &mut st_r1),
+                        BootOutcome::ManualRequired {
+                            code: ReasonCode::Io,
+                            ..
+                        }
+                    ));
+                    assert_eq!(crash_fin.fault_hits, 1);
+                    assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
+
+                    let fresh2 = open_dir_nofollow_checked(&cfg_dir, false, true).unwrap();
+                    let StateLoad::Loaded(mut st_r2) =
+                        load_state(&fresh2, &live_path.to_string_lossy())
+                    else {
+                        panic!("journal unreadable after finalize fault");
+                    };
+                    let mut clean_ops = FaultRealOps::wrap(
+                        RealOps::open(&bin_dir, "penatia-agent", &fresh2, false).unwrap(),
+                        1200,
+                        None,
+                    );
+                    assert_eq!(
+                        run_boot_recovery(&mut clean_ops, Version(0, 2, 0), &mut st_r2),
+                        BootOutcome::Ready {
+                            state: UpdateState::RolledBack,
+                            subject: Some(Version(0, 2, 1)),
+                            code: Some(ReasonCode::Probation),
+                        }
+                    );
+                    assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
+                    assert!(!bin_dir.join(PREV_FILE_NAME).exists());
+                    assert!(st_r2.pending.is_none());
+                    assert!(st_r2.backup.is_none());
+                }
             }
         }
     }
