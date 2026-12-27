@@ -3,8 +3,10 @@
 //! Built both natively (for the agent and unit/property tests) and for
 //! `wasm32-unknown-unknown` (for the host plugin guest).
 
+use serde::de::{self, Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fmt;
 
 /// Maximum unsigned payload bytes on a P1 session (`penatia_wire::MAX_LINE - 66`).
 pub const MAX_PAYLOAD: usize = 958;
@@ -94,28 +96,27 @@ pub enum ScanState {
     Disabled,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Metrics {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pass: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub temp: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wear: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub realloc: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub pending: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub uncorr: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub media: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub crit: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub hours: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub written: Option<f64>,
 }
 
@@ -158,39 +159,38 @@ impl Metrics {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct DriveRecord {
     pub v: u8,
     pub g: u32,
     pub id: String,
     pub node: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub sn: Option<String>,
     pub bus: Bus,
     pub kind: Kind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub cap: Option<u64>,
     pub state: DriveState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
     pub src: Source,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub os: Option<OsVerdict>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub flags: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub weak: Option<bool>,
     pub age: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub root: Option<bool>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mounts: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub more: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub m: Option<Metrics>,
 }
 
@@ -269,16 +269,15 @@ impl DriveRecord {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct DrivesSummary {
     pub v: u8,
     pub g: u32,
     pub n: u8,
     pub state: ScanState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<Reason>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub more: Option<bool>,
 }
 
@@ -301,11 +300,200 @@ pub enum Frame {
     Summary(DrivesSummary),
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WireEnvelope {
-    drive: Option<DriveRecord>,
-    drives: Option<DrivesSummary>,
+// --- Strict map-only deserializers (no arrays, no explicit nulls, no duplicate/unknown keys) ---
+
+fn set_once<T, E: de::Error>(slot: &mut Option<T>, val: T, name: &'static str) -> Result<(), E> {
+    if slot.is_some() {
+        return Err(E::duplicate_field(name));
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for Metrics {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MetricsVisitor;
+        impl<'de> Visitor<'de> for MetricsVisitor {
+            type Value = Metrics;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a drive metrics JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Metrics, A::Error> {
+                let mut m = Metrics::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "pass" => set_once(&mut m.pass, map.next_value()?, "pass")?,
+                        "temp" => set_once(&mut m.temp, map.next_value()?, "temp")?,
+                        "wear" => set_once(&mut m.wear, map.next_value()?, "wear")?,
+                        "realloc" => set_once(&mut m.realloc, map.next_value()?, "realloc")?,
+                        "pending" => set_once(&mut m.pending, map.next_value()?, "pending")?,
+                        "uncorr" => set_once(&mut m.uncorr, map.next_value()?, "uncorr")?,
+                        "media" => set_once(&mut m.media, map.next_value()?, "media")?,
+                        "crit" => set_once(&mut m.crit, map.next_value()?, "crit")?,
+                        "hours" => set_once(&mut m.hours, map.next_value()?, "hours")?,
+                        "written" => set_once(&mut m.written, map.next_value()?, "written")?,
+                        other => return Err(de::Error::unknown_field(other, &[])),
+                    }
+                }
+                Ok(m)
+            }
+        }
+        deserializer.deserialize_map(MetricsVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for DriveRecord {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct DriveVisitor;
+        impl<'de> Visitor<'de> for DriveVisitor {
+            type Value = DriveRecord;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a drive record JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<DriveRecord, A::Error> {
+                let mut v = None;
+                let mut g = None;
+                let mut id = None;
+                let mut node = None;
+                let mut model = None;
+                let mut sn = None;
+                let mut bus = None;
+                let mut kind = None;
+                let mut cap = None;
+                let mut state = None;
+                let mut reason = None;
+                let mut src = None;
+                let mut os = None;
+                let mut flags = None;
+                let mut weak = None;
+                let mut age = None;
+                let mut root = None;
+                let mut mounts: Option<Vec<String>> = None;
+                let mut more = None;
+                let mut m = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "v" => set_once(&mut v, map.next_value()?, "v")?,
+                        "g" => set_once(&mut g, map.next_value()?, "g")?,
+                        "id" => set_once(&mut id, map.next_value()?, "id")?,
+                        "node" => set_once(&mut node, map.next_value()?, "node")?,
+                        "model" => set_once(&mut model, map.next_value()?, "model")?,
+                        "sn" => set_once(&mut sn, map.next_value()?, "sn")?,
+                        "bus" => set_once(&mut bus, map.next_value()?, "bus")?,
+                        "kind" => set_once(&mut kind, map.next_value()?, "kind")?,
+                        "cap" => set_once(&mut cap, map.next_value()?, "cap")?,
+                        "state" => set_once(&mut state, map.next_value()?, "state")?,
+                        "reason" => set_once(&mut reason, map.next_value()?, "reason")?,
+                        "src" => set_once(&mut src, map.next_value()?, "src")?,
+                        "os" => set_once(&mut os, map.next_value()?, "os")?,
+                        "flags" => set_once(&mut flags, map.next_value()?, "flags")?,
+                        "weak" => set_once(&mut weak, map.next_value()?, "weak")?,
+                        "age" => set_once(&mut age, map.next_value()?, "age")?,
+                        "root" => set_once(&mut root, map.next_value()?, "root")?,
+                        "mounts" => set_once(&mut mounts, map.next_value()?, "mounts")?,
+                        "more" => set_once(&mut more, map.next_value()?, "more")?,
+                        "m" => set_once(&mut m, map.next_value()?, "m")?,
+                        other => return Err(de::Error::unknown_field(other, &[])),
+                    }
+                }
+
+                Ok(DriveRecord {
+                    v: v.ok_or_else(|| de::Error::missing_field("v"))?,
+                    g: g.ok_or_else(|| de::Error::missing_field("g"))?,
+                    id: id.ok_or_else(|| de::Error::missing_field("id"))?,
+                    node: node.ok_or_else(|| de::Error::missing_field("node"))?,
+                    model,
+                    sn,
+                    bus: bus.ok_or_else(|| de::Error::missing_field("bus"))?,
+                    kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+                    cap,
+                    state: state.ok_or_else(|| de::Error::missing_field("state"))?,
+                    reason,
+                    src: src.ok_or_else(|| de::Error::missing_field("src"))?,
+                    os,
+                    flags,
+                    weak,
+                    age: age.ok_or_else(|| de::Error::missing_field("age"))?,
+                    root,
+                    mounts: mounts.unwrap_or_default(),
+                    more,
+                    m,
+                })
+            }
+        }
+        deserializer.deserialize_map(DriveVisitor)
+    }
+}
+
+impl<'de> Deserialize<'de> for DrivesSummary {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct SummaryVisitor;
+        impl<'de> Visitor<'de> for SummaryVisitor {
+            type Value = DrivesSummary;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a drives summary JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<DrivesSummary, A::Error> {
+                let mut v = None;
+                let mut g = None;
+                let mut n = None;
+                let mut state = None;
+                let mut reason = None;
+                let mut more = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "v" => set_once(&mut v, map.next_value()?, "v")?,
+                        "g" => set_once(&mut g, map.next_value()?, "g")?,
+                        "n" => set_once(&mut n, map.next_value()?, "n")?,
+                        "state" => set_once(&mut state, map.next_value()?, "state")?,
+                        "reason" => set_once(&mut reason, map.next_value()?, "reason")?,
+                        "more" => set_once(&mut more, map.next_value()?, "more")?,
+                        other => return Err(de::Error::unknown_field(other, &[])),
+                    }
+                }
+                Ok(DrivesSummary {
+                    v: v.ok_or_else(|| de::Error::missing_field("v"))?,
+                    g: g.ok_or_else(|| de::Error::missing_field("g"))?,
+                    n: n.ok_or_else(|| de::Error::missing_field("n"))?,
+                    state: state.ok_or_else(|| de::Error::missing_field("state"))?,
+                    reason,
+                    more,
+                })
+            }
+        }
+        deserializer.deserialize_map(SummaryVisitor)
+    }
+}
+
+struct StrictFrame(Frame);
+
+impl<'de> Deserialize<'de> for StrictFrame {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FrameVisitor;
+        impl<'de> Visitor<'de> for FrameVisitor {
+            type Value = StrictFrame;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a single-key JSON object with 'drive' or 'drives'")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StrictFrame, A::Error> {
+                let Some(key) = map.next_key::<String>()? else {
+                    return Err(de::Error::custom("empty envelope"));
+                };
+                let frame = match key.as_str() {
+                    "drive" => Frame::Drive(Box::new(map.next_value::<DriveRecord>()?)),
+                    "drives" => Frame::Summary(map.next_value::<DrivesSummary>()?),
+                    other => return Err(de::Error::unknown_field(other, &["drive", "drives"])),
+                };
+                // Enforce exactly ONE top-level key (rejects `{"drive":null,"drives":...}` and any extras).
+                if map.next_key::<IgnoredAny>()?.is_some() {
+                    return Err(de::Error::custom("envelope must have exactly one key"));
+                }
+                Ok(StrictFrame(frame))
+            }
+        }
+        deserializer.deserialize_map(FrameVisitor)
+    }
 }
 
 #[derive(Serialize)]
@@ -318,27 +506,91 @@ struct SummaryEnvelope<'a> {
     drives: &'a DrivesSummary,
 }
 
+fn strip_transport_lf(bytes: &[u8]) -> Option<&[u8]> {
+    let payload = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    if payload.is_empty() || payload.contains(&b'\n') || payload.contains(&b'\r') {
+        return None;
+    }
+    Some(payload)
+}
+
 impl Frame {
     /// Strictly decode and validate a `{"drive":...}` or `{"drives":...}` line.
+    /// Accepts an optional single trailing LF from the P1 serial transport,
+    /// enforces `payload.len() <= MAX_PAYLOAD` (958), rejects arrays, explicit
+    /// nulls, duplicate keys, and unknown or extra top-level keys.
     pub fn parse(bytes: &[u8]) -> Option<Self> {
-        let env: WireEnvelope = serde_json::from_slice(bytes).ok()?;
-        match (env.drive, env.drives) {
-            (Some(rec), None) if rec.is_valid() => Some(Self::Drive(Box::new(rec))),
-            (None, Some(sum)) if sum.is_valid() => Some(Self::Summary(sum)),
+        let payload = strip_transport_lf(bytes)?;
+        if payload.len() > MAX_PAYLOAD {
+            return None;
+        }
+        let StrictFrame(frame) = serde_json::from_slice::<StrictFrame>(payload).ok()?;
+        match &frame {
+            Frame::Drive(rec) if rec.is_valid() => Some(frame),
+            Frame::Summary(sum) if sum.is_valid() => Some(frame),
             _ => None,
         }
     }
 }
 
+struct EnvelopeProbe(bool);
+
+impl<'de> Deserialize<'de> for EnvelopeProbe {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ProbeVisitor;
+        impl<'de> Visitor<'de> for ProbeVisitor {
+            type Value = EnvelopeProbe;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<EnvelopeProbe, A::Error> {
+                let mut found = false;
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "drive" || key == "drives" {
+                        found = true;
+                    }
+                    // Skip arbitrary values without overflowing f64 (e.g. 1e400).
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+                Ok(EnvelopeProbe(found))
+            }
+            fn visit_seq<A: de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<EnvelopeProbe, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_bool<E: de::Error>(self, _: bool) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_i64<E: de::Error>(self, _: i64) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_u64<E: de::Error>(self, _: u64) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_f64<E: de::Error>(self, _: f64) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_str<E: de::Error>(self, _: &str) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+            fn visit_unit<E: de::Error>(self) -> Result<EnvelopeProbe, E> {
+                Ok(EnvelopeProbe(false))
+            }
+        }
+        deserializer.deserialize_any(ProbeVisitor)
+    }
+}
+
 /// True when the top-level JSON object carries a `drive` or `drives` key.
-/// Such lines are routed exclusively to the drive handler (never to `Report`).
+/// Uses `IgnoredAny` for values so malformed nested values (like `1e400`) are
+/// still intercepted and never fall through to `Report::parse`.
 pub fn is_envelope(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|v| {
-            v.as_object()
-                .map(|o| o.contains_key("drive") || o.contains_key("drives"))
-        })
+    let payload = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    serde_json::from_slice::<EnvelopeProbe>(payload)
+        .map(|p| p.0)
         .unwrap_or(false)
 }
 
@@ -398,7 +650,7 @@ pub fn is_valid_mount(s: &str) -> bool {
     if s.is_empty() || s.len() > MAX_MOUNT_LEN {
         return false;
     }
-    if s.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if s.chars().any(char::is_control) {
         return false;
     }
     if s.starts_with('/') {
@@ -429,17 +681,19 @@ pub fn sanitize_model(raw: &str) -> Option<String> {
     (!final_str.is_empty()).then(|| final_str.to_owned())
 }
 
-/// Extract the last up to 4 ASCII alphanumeric characters of a serial number.
+/// Extract the last 4 ASCII alphanumeric characters of a serial number,
+/// omitting short serials (≤ 4 alphanumeric characters) so the full serial is
+/// never disclosed on the plaintext link.
 pub fn sanitize_sn(raw: &str) -> Option<String> {
     let alnum: Vec<char> = raw
         .trim()
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    if alnum.is_empty() {
+    if alnum.len() <= MAX_SN_LEN {
         return None;
     }
-    let start = alnum.len().saturating_sub(MAX_SN_LEN);
+    let start = alnum.len() - MAX_SN_LEN;
     Some(alnum[start..].iter().collect())
 }
 
@@ -894,6 +1148,7 @@ impl Tracker {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::{BTreeMap, BTreeSet};
 
     fn sample_drive(id: &str, g: u32) -> DriveRecord {
         DriveRecord {
@@ -937,7 +1192,12 @@ mod tests {
         let wire = encode(&rec, 2);
         assert!(wire.len() <= MAX_PAYLOAD);
         let parsed = Frame::parse(wire.as_bytes()).unwrap();
-        assert_eq!(parsed, Frame::Drive(Box::new(rec)));
+        assert_eq!(parsed, Frame::Drive(Box::new(rec.clone())));
+        // Optional single transport LF is accepted.
+        assert_eq!(
+            Frame::parse(format!("{wire}\n").as_bytes()),
+            Some(Frame::Drive(Box::new(rec)))
+        );
 
         let sum = DrivesSummary {
             v: 1,
@@ -953,8 +1213,23 @@ mod tests {
     }
 
     #[test]
+    fn short_serials_are_never_disclosed_in_full() {
+        for short in ["", "A", "AB", "XYZ", "ABCD", " A-B-1-2 ", "12-34"] {
+            assert_eq!(sanitize_sn(short), None, "must omit short serial {short:?}");
+        }
+        assert_eq!(sanitize_sn("ABCDE").as_deref(), Some("BCDE"));
+        assert_eq!(sanitize_sn(" A-B-1-2-3 ").as_deref(), Some("B123"));
+        assert_eq!(sanitize_sn("EXNVME00004B81").as_deref(), Some("4B81"));
+
+        let mut rec = sample_drive("76d4f8102b90", 1);
+        rec.sn = sanitize_sn("XYZ");
+        let wire = encode(&rec, 1);
+        let info = build_info_json(&rec);
+        assert!(!wire.contains("XYZ") && !info.contains("XYZ"));
+    }
+
+    #[test]
     fn worst_case_line_fits_958_bytes() {
-        // Every field at its maximum bound, with worst-case JSON escaping (`"` -> `\"`).
         let rec = DriveRecord {
             v: 1,
             g: u32::MAX,
@@ -1014,9 +1289,7 @@ mod tests {
         };
         assert!(decoded.mounts.len() < MAX_MOUNTS);
         assert_eq!(decoded.more, Some(true));
-        // Prefix of original mounts preserved in order.
         assert_eq!(decoded.mounts, rec.mounts[..decoded.mounts.len()]);
-        // Info JSON also bounded to <= 700 bytes.
         assert!(build_info_json(&decoded).len() <= MAX_INFO_BYTES);
     }
 
@@ -1026,37 +1299,57 @@ mod tests {
         let valid_json = encode(&valid, 2);
         assert!(Frame::parse(valid_json.as_bytes()).is_some());
 
-        // Unknown top-level key and dual keys.
-        assert!(Frame::parse(br#"{"drive":null}"#).is_none());
-        assert!(Frame::parse(br#"{"other":{}}"#).is_none());
-        assert!(
-            Frame::parse(
-                format!(
-                    r#"{{"drive":{},"extra":1}}"#,
-                    &valid_json[9..valid_json.len() - 1]
-                )
-                .as_bytes()
-            )
-            .is_none()
-        );
-        assert!(
-            Frame::parse(r#"{"drives":{"v":1,"g":1,"n":0,"state":"ok","extra":true}}"#.as_bytes())
-                .is_none()
-        );
+        // Regression tests for Astra #2: dual keys with null, positional arrays,
+        // explicit nulls, duplicate keys, >958 padding, and 1e400 envelope probe.
+        for bad in [
+            r#"{"drive":null}"#.to_owned(),
+            r#"{"other":{}}"#.to_owned(),
+            r#"{"drive":null,"drives":{"v":1,"g":2,"n":0,"state":"ok"}}"#.to_owned(),
+            r#"{"drives":{"v":1,"g":2,"n":0,"state":"ok"},"drive":null}"#.to_owned(),
+            r#"{"drives":[1,2,0,"ok",null,null]}"#.to_owned(),
+            r#"{"drives":{"v":1,"v":1,"g":2,"n":0,"state":"ok"}}"#.to_owned(),
+            r#"{"drives":{"v":1,"g":2,"n":0,"state":"ok","reason":null}}"#.to_owned(),
+            r#"{"drives":{"v":1,"g":1,"n":0,"state":"ok","extra":true}}"#.to_owned(),
+            format!(
+                r#"{{"drive":{},"extra":1}}"#,
+                &valid_json[9..valid_json.len() - 1]
+            ),
+            valid_json.replace(r#""model":"Example SSD 1TB""#, r#""model":null"#),
+            valid_json.replace(r#""pass":true"#, r#""pass":null"#),
+            r#"{"drive":{"v":1,"g":1,"id":"76d4f8102b90","node":"sda","bus":"sata","kind":"hdd","state":"ok","src":"smartctl","age":1,"m":[true,42,null,null,null,null,null,null,null,null]}}"#.to_owned(),
+            format!("{valid_json}\n\n"),
+            format!("{valid_json}\r\n"),
+        ] {
+            assert!(Frame::parse(bad.as_bytes()).is_none(), "should reject: {bad}");
+        }
+
+        // Exact 958-byte summary + LF passes; 959-byte summary is rejected.
+        let base_sum = r#"{"drives":{"v":1,"g":1,"n":0,"state":"ok"}}"#;
+        let pad_958 = format!("{}{}", " ".repeat(MAX_PAYLOAD - base_sum.len()), base_sum);
+        assert_eq!(pad_958.len(), MAX_PAYLOAD);
+        assert!(Frame::parse(pad_958.as_bytes()).is_some());
+        assert!(Frame::parse(format!("{pad_958}\n").as_bytes()).is_some());
+        let pad_959 = format!(" {pad_958}");
+        assert_eq!(pad_959.len(), MAX_PAYLOAD + 1);
+        assert!(Frame::parse(pad_959.as_bytes()).is_none());
+        assert!(Frame::parse(format!("{pad_959}\n").as_bytes()).is_none());
+
+        // `is_envelope` intercepts malformed nested values like `1e400`.
+        let hostile = r#"{"drive":{"x":1e400},"cpu":9,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[1,2],"disk":null,"load":[1,2,3],"agents":[0,0,0,0,0,0,0,0]}"#;
+        assert!(is_envelope(hostile.as_bytes()));
+        assert!(Frame::parse(hostile.as_bytes()).is_none());
 
         // Bad version.
         let mut bad = valid.clone();
         bad.v = 2;
         assert!(Frame::parse(encode(&bad, 2).as_bytes()).is_none());
 
-        // Bad id (uppercase, short).
+        // Bad id, node, model, sn, cap, flags, temp, written.
         for bad_id in ["76D4F8102B90", "76d4f8102b9", "76d4f8102b9g", ""] {
             let mut b = valid.clone();
             b.id = bad_id.into();
             assert!(Frame::parse(encode(&b, 2).as_bytes()).is_none(), "{bad_id}");
         }
-
-        // Bad node.
         for bad_node in ["", "a/b", "a b", "0123456789abcdefg"] {
             let mut b = valid.clone();
             b.node = bad_node.into();
@@ -1065,8 +1358,6 @@ mod tests {
                 "{bad_node}"
             );
         }
-
-        // Bad model & sn.
         let mut b = valid.clone();
         b.model = Some("a".repeat(MAX_MODEL_LEN + 1));
         assert!(Frame::parse(encode(&b, 2).as_bytes()).is_none());
@@ -1079,8 +1370,6 @@ mod tests {
         let mut b = valid.clone();
         b.sn = Some("12-4".into());
         assert!(Frame::parse(encode(&b, 2).as_bytes()).is_none());
-
-        // Bad cap, flags, age, temp, written, mounts.
         let mut b = valid.clone();
         b.cap = Some(0);
         assert!(Frame::parse(encode(&b, 2).as_bytes()).is_none());
@@ -1100,11 +1389,12 @@ mod tests {
         b.m.as_mut().unwrap().written = Some(-1.0);
         assert!(Frame::parse(encode(&b, 2).as_bytes()).is_none());
 
-        // Bad mounts: "/", duplicate, control char, relative.
+        // Bad mounts: "/", duplicate, C0 and C1 control chars, relative, bad Windows path.
         for bad_mounts in [
             vec!["/".into()],
             vec!["/boot".into(), "/boot".into()],
             vec!["/mnt/\x07bad".into()],
+            vec!["/mnt/\u{0085}c1".into()],
             vec!["relative".into()],
             vec!["C:/".into()],
         ] {
@@ -1115,16 +1405,13 @@ mod tests {
                 "{bad_mounts:?}"
             );
         }
-        // Windows mount form is accepted.
         let mut win = valid.clone();
         win.mounts = vec!["D:\\".into()];
         assert!(Frame::parse(encode(&win, 2).as_bytes()).is_some());
 
-        // Age > 1800 directly on wire.
         let over_age = valid_json.replace(r#""age":2"#, r#""age":1801"#);
         assert!(Frame::parse(over_age.as_bytes()).is_none());
 
-        // Summary bounds.
         assert!(
             Frame::parse(r#"{"drives":{"v":1,"g":1,"n":17,"state":"ok"}}"#.as_bytes()).is_none()
         );
@@ -1193,10 +1480,9 @@ mod tests {
             reason: None,
             more: None,
         }));
-        assert_eq!(s1.observations.len(), 1); // only drive-scan
+        assert_eq!(s1.observations.len(), 1);
         assert_eq!(s1.timer, Some(TimerAction::Set(WATCHDOG_BASE_MS - 2_000)));
 
-        // Sweep 2 arrives with only drive A, but summary claims n=2 -> no retirement.
         let mut a2 = a.clone();
         a2.g = 2;
         a2.age = 10;
@@ -1211,7 +1497,6 @@ mod tests {
         }));
         assert_eq!(mismatch.observations.len(), 1);
 
-        // Matching summary n=1 retires drive B (11 nulls) + drive-scan.
         let matched = t.on_frame(&Frame::Summary(DrivesSummary {
             v: 1,
             g: 2,
@@ -1221,15 +1506,17 @@ mod tests {
             more: None,
         }));
         assert_eq!(matched.observations.len(), 12);
-        assert_eq!(
-            matched
-                .observations
-                .iter()
-                .filter(|o| o.capability.starts_with("x.host.drive-bbbbbbbbbbbb-")
-                    && o.value == CapValue::Null)
-                .count(),
-            11
-        );
+        let nulled_caps: BTreeSet<&str> = matched
+            .observations
+            .iter()
+            .filter(|o| o.value == CapValue::Null)
+            .map(|o| o.capability.as_str())
+            .collect();
+        let expected_b: BTreeSet<String> = SUFFIXES
+            .iter()
+            .map(|s| capability_id("bbbbbbbbbbbb", s.suffix))
+            .collect();
+        assert_eq!(nulled_caps, expected_b.iter().map(String::as_str).collect());
         assert_eq!(
             matched.timer,
             Some(TimerAction::Set(WATCHDOG_BASE_MS - 10_000))
@@ -1275,7 +1562,6 @@ mod tests {
     #[test]
     fn offline_and_watchdog_clear_everything() {
         let mut t = Tracker::new();
-        // Nothing live -> offline emits nothing.
         assert!(t.on_offline().observations.is_empty());
 
         t.on_host_report();
@@ -1283,7 +1569,7 @@ mod tests {
         let wd = t.on_watchdog();
         assert_eq!(wd.observations.len(), 12);
         assert!(wd.observations.iter().all(|o| o.value == CapValue::Null));
-        // Watchdog does not clear host_live; another drive still works.
+
         let again = t.on_frame(&Frame::Drive(Box::new(sample_drive("aaaaaaaaaaaa", 2))));
         assert!(again.extend_ids.is_empty());
         assert_eq!(again.observations.len(), 11);
@@ -1291,7 +1577,6 @@ mod tests {
         let off = t.on_offline();
         assert_eq!(off.observations.len(), 12);
         assert_eq!(off.timer, Some(TimerAction::Cancel));
-        // Second offline is a no-op.
         assert!(t.on_offline().observations.is_empty());
     }
 
@@ -1320,9 +1605,15 @@ mod tests {
             let out = t.on_frame(&Frame::Drive(Box::new(sample_drive(&id, 1))));
             assert_eq!(out.extend_ids, vec![id]);
         }
+        // 33rd ID dropped and marks next summary more=true.
         let overflow = t.on_frame(&Frame::Drive(Box::new(sample_drive("ffffffffffff", 1))));
         assert!(overflow.extend_ids.is_empty());
         assert!(overflow.observations.is_empty());
+
+        // Known ID reappearing after overflow still updates cleanly without re-extending.
+        let existing = t.on_frame(&Frame::Drive(Box::new(sample_drive("000000000000", 2))));
+        assert!(existing.extend_ids.is_empty());
+        assert_eq!(existing.observations.len(), 11);
 
         let sum = t.on_frame(&Frame::Summary(DrivesSummary {
             v: 1,
@@ -1336,9 +1627,14 @@ mod tests {
             panic!("expected scan text");
         };
         assert!(scan.contains(r#""more":true"#), "{scan}");
+
+        // Full 32-drive clear emits all 32 * 11 + 1 = 353 nulls.
+        let off = t.on_offline();
+        assert_eq!(off.observations.len(), MAX_TRACKED_DRIVES * 11 + 1);
+        assert!(off.observations.iter().all(|o| o.value == CapValue::Null));
     }
 
-    // --- Property tests (section 8.2) ---
+    // --- Property tests (section 8.2 + formal verification hardening) ---
 
     fn arb_bus() -> impl Strategy<Value = Bus> {
         prop_oneof![
@@ -1393,7 +1689,7 @@ mod tests {
     fn arb_metrics() -> impl Strategy<Value = Metrics> {
         (
             prop::option::of(any::<bool>()),
-            prop::option::of((-400i32..=1500i32).prop_map(|t| f64::from(t) / 10.0)),
+            prop::option::of((-4000i32..=15000i32).prop_map(|t| f64::from(t) / 100.0)),
             prop::option::of(any::<u8>()),
             prop::option::of(any::<u32>()),
             prop::option::of(any::<u32>()),
@@ -1401,7 +1697,7 @@ mod tests {
             prop::option::of(0u64..=MAX_SAFE_INT),
             prop::option::of(any::<u8>()),
             prop::option::of(0u64..=MAX_SAFE_INT),
-            prop::option::of((0u64..=10_000_000_000u64).prop_map(|v| (v as f64) * 512_000.0)),
+            prop::option::of((0u64..=100_000_000_000u64).prop_map(|v| (v as f64) * 512_000.0)),
         )
             .prop_map(
                 |(pass, temp, wear, realloc, pending, uncorr, media, crit, hours, written)| {
@@ -1424,6 +1720,8 @@ mod tests {
     fn arb_mount() -> impl Strategy<Value = String> {
         prop_oneof![
             "[a-zA-Z0-9_.\"-\\\\]{1,120}".prop_map(|s| format!("/{s}")),
+            // Multibyte UTF-8 mount paths within MAX_MOUNT_LEN bytes.
+            "[a-z]{1,12}".prop_map(|s| format!("/mnt/数据-{s}-备份")),
             "[A-Z]".prop_map(|c| format!("{c}:\\")),
         ]
     }
@@ -1516,24 +1814,75 @@ mod tests {
         }
 
         #[test]
-        fn prop_decode_encode_round_trip(rec in arb_drive_record()) {
-            let wire1 = encode(&rec, rec.age);
-            let Frame::Drive(decoded1) = Frame::parse(wire1.as_bytes()).expect("valid wire1") else {
+        fn prop_decode_encode_round_trip(rec in arb_drive_record(), age in 0u32..=2400u32) {
+            let wire = encode(&rec, age);
+            let Frame::Drive(decoded) = Frame::parse(wire.as_bytes()).expect("valid wire") else {
                 prop_assert!(false, "expected Drive frame");
                 unreachable!();
             };
-            let wire2 = encode(&decoded1, decoded1.age);
-            let Frame::Drive(decoded2) = Frame::parse(wire2.as_bytes()).expect("valid wire2") else {
-                prop_assert!(false, "expected Drive frame");
-                unreachable!();
-            };
-            prop_assert_eq!(decoded1, decoded2);
+            let clamped_age = age.min(MAX_AGE_SECS);
+            let mut expected = rec.clone();
+            expected.age = clamped_age;
+            // Prefix of mounts preserved; if trimmed, `more` must be Some(true).
+            prop_assert!(decoded.mounts.len() <= expected.mounts.len());
+            prop_assert_eq!(&decoded.mounts[..], &expected.mounts[..decoded.mounts.len()]);
+            if decoded.mounts.len() < expected.mounts.len() {
+                prop_assert_eq!(decoded.more, Some(true));
+                // Adding one more mount back would have exceeded MAX_PAYLOAD.
+                let mut plus_one = (*decoded).clone();
+                plus_one.mounts.push(expected.mounts[decoded.mounts.len()].clone());
+                let check = serde_json::to_string(&DriveEnvelope { drive: &plus_one }).unwrap();
+                prop_assert!(check.len() > MAX_PAYLOAD);
+            } else {
+                prop_assert_eq!(decoded.more, expected.more);
+            }
+            // All non-mount, non-more fields must match the original record exactly!
+            expected.mounts = decoded.mounts.clone();
+            expected.more = decoded.more;
+            prop_assert_eq!(*decoded, expected);
         }
 
         #[test]
         fn prop_parse_never_panics_on_arbitrary_bytes(bytes in prop::collection::vec(any::<u8>(), 0..=1024)) {
             let _ = is_envelope(&bytes);
             let _ = Frame::parse(&bytes);
+        }
+
+        #[test]
+        fn prop_structured_mutations_reach_validators_without_panic(
+            rec in arb_drive_record(),
+            mut_kind in 0u8..12u8,
+            extra_val in prop_oneof![
+                Just(serde_json::Value::Null),
+                Just(serde_json::json!(99999999999999999u64)),
+                Just(serde_json::json!(-9999)),
+                Just(serde_json::json!([1, 2, 3])),
+                Just(serde_json::json!("bad\u{0085}value")),
+                Just(serde_json::json!({"nested": true})),
+            ],
+        ) {
+            let wire = encode(&rec, rec.age);
+            let mut val: serde_json::Value = serde_json::from_str(&wire).unwrap();
+            let key = match mut_kind {
+                0 => "v",
+                1 => "id",
+                2 => "node",
+                3 => "model",
+                4 => "sn",
+                5 => "cap",
+                6 => "state",
+                7 => "reason",
+                8 => "flags",
+                9 => "age",
+                10 => "mounts",
+                _ => "unknown_extra_field",
+            };
+            val["drive"][key] = extra_val;
+            let mutated = serde_json::to_vec(&val).unwrap();
+            let _ = is_envelope(&mutated);
+            if let Some(Frame::Drive(parsed)) = Frame::parse(&mutated) {
+                prop_assert!(parsed.is_valid());
+            }
         }
     }
 
@@ -1545,8 +1894,9 @@ mod tests {
         Drive {
             idx: usize,
             g: u32,
-            asleep: bool,
+            state_kind: u8, // 0=Ok, 1=Partial, 2=Asleep, 3=Unavailable
             age: u32,
+            temp: Option<f64>,
         },
         SummaryOk {
             g: u32,
@@ -1563,15 +1913,21 @@ mod tests {
             Just(Step::HostReport),
             Just(Step::Offline),
             Just(Step::Watchdog),
-            (0usize..2, 1u32..=4, any::<bool>(), 0u32..=1800).prop_map(|(idx, g, asleep, age)| {
-                Step::Drive {
+            (
+                0usize..4,
+                1u32..=4,
+                0u8..4,
+                prop_oneof![Just(0u32), Just(1800u32), 1u32..1800u32],
+                prop::option::of((200i32..800i32).prop_map(|t| f64::from(t) / 10.0)),
+            )
+                .prop_map(|(idx, g, state_kind, age, temp)| Step::Drive {
                     idx,
                     g,
-                    asleep,
+                    state_kind,
                     age,
-                }
-            }),
-            (1u32..=4, 0u8..=2).prop_map(|(g, n)| Step::SummaryOk { g, n }),
+                    temp,
+                }),
+            (1u32..=4, 0u8..=4).prop_map(|(g, n)| Step::SummaryOk { g, n }),
             (1u32..=4).prop_map(|g| Step::SummaryError { g }),
             Just(Step::SummaryDisabled),
         ]
@@ -1580,15 +1936,42 @@ mod tests {
     proptest! {
         #[test]
         fn prop_tracker_matches_reference_model(steps in prop::collection::vec(arb_step(), 1..=80)) {
-            let ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb"];
+            let ids = [
+                "aaaaaaaaaaaa",
+                "bbbbbbbbbbbb",
+                "cccccccccccc",
+                "dddddddddddd",
+            ];
             let mut tracker = Tracker::new();
 
-            // Independent reference model over two IDs.
+            // Value-map reference oracle: tracks actual published value of every capability!
             let mut host_live = false;
-            let mut declared = [false; 2];
-            let mut live = [false; 2];
-            let mut gen_of = [0u32; 2];
+            let mut declared: BTreeSet<String> = BTreeSet::new();
+            let mut published: BTreeMap<String, CapValue> = BTreeMap::new();
+            let mut live = [false; 4];
+            let mut gen_of = [0u32; 4];
+            let mut age_of = [0u32; 4];
             let mut scan_set = false;
+
+            let fold = |out: &TrackerOutput,
+                        declared: &mut BTreeSet<String>,
+                        published: &mut BTreeMap<String, CapValue>| -> Result<(), TestCaseError> {
+                for id in &out.extend_ids {
+                    prop_assert!(declared.insert(id.clone()), "duplicate extend for {id}");
+                }
+                for obs in &out.observations {
+                    if obs.capability != DRIVE_SCAN_CAP {
+                        let id_part = obs
+                            .capability
+                            .strip_prefix("x.host.drive-")
+                            .and_then(|s| s.get(..12))
+                            .unwrap_or("");
+                        prop_assert!(declared.contains(id_part), "published undeclared cap {}", obs.capability);
+                    }
+                    published.insert(obs.capability.clone(), obs.value.clone());
+                }
+                Ok(())
+            };
 
             for step in steps {
                 match step {
@@ -1599,52 +1982,101 @@ mod tests {
                     Step::Offline => {
                         host_live = false;
                         let out = tracker.on_offline();
-                        let had_anything = live[0] || live[1] || scan_set;
+                        let had_anything = live.iter().any(|&v| v) || scan_set;
                         if !had_anything {
-                            prop_assert!(out.observations.is_empty());
+                            prop_assert!(out.observations.is_empty() && out.timer.is_none());
                         } else {
-                            let expected_obs = (usize::from(live[0]) + usize::from(live[1])) * 11 + 1;
-                            prop_assert_eq!(out.observations.len(), expected_obs);
-                            prop_assert!(out.observations.iter().all(|o| o.value == CapValue::Null));
                             prop_assert_eq!(out.timer, Some(TimerAction::Cancel));
+                            fold(&out, &mut declared, &mut published)?;
+                            // Every capability in published map must now be Null.
+                            for (cap, val) in &published {
+                                prop_assert_eq!(val, &CapValue::Null, "offline left {} non-null", cap);
+                            }
                         }
-                        live = [false; 2];
+                        live = [false; 4];
                         scan_set = false;
                     }
                     Step::Watchdog => {
                         let out = tracker.on_watchdog();
-                        let had_anything = live[0] || live[1] || scan_set;
+                        let had_anything = live.iter().any(|&v| v) || scan_set;
                         if !had_anything {
                             prop_assert!(out.observations.is_empty());
                         } else {
-                            let expected_obs = (usize::from(live[0]) + usize::from(live[1])) * 11 + 1;
-                            prop_assert_eq!(out.observations.len(), expected_obs);
-                            prop_assert!(out.observations.iter().all(|o| o.value == CapValue::Null));
+                            fold(&out, &mut declared, &mut published)?;
+                            for (cap, val) in &published {
+                                prop_assert_eq!(val, &CapValue::Null, "watchdog left {} non-null", cap);
+                            }
                         }
-                        live = [false; 2];
+                        live = [false; 4];
                         scan_set = false;
                     }
-                    Step::Drive { idx, g, asleep, age } => {
-                        let mut rec = sample_drive(ids[idx], g);
+                    Step::Drive { idx, g, state_kind, age, temp } => {
+                        let id = ids[idx];
+                        let mut rec = sample_drive(id, g);
                         rec.age = age;
-                        if asleep {
-                            rec.state = DriveState::Asleep;
-                            rec.m = None;
-                        }
-                        let out = tracker.on_frame(&Frame::Drive(Box::new(rec)));
-                        if !host_live {
-                            prop_assert!(out.extend_ids.is_empty() && out.observations.is_empty());
-                        } else {
-                            if !declared[idx] {
-                                prop_assert_eq!(out.extend_ids, vec![ids[idx].to_owned()]);
-                                declared[idx] = true;
-                            } else {
-                                prop_assert!(out.extend_ids.is_empty());
+                        match state_kind {
+                            0 => {
+                                rec.state = DriveState::Ok;
+                                rec.reason = None;
+                                rec.m = Some(Metrics { pass: Some(true), temp, ..Metrics::default() });
                             }
+                            1 => {
+                                rec.state = DriveState::Partial;
+                                rec.reason = Some(Reason::Permission);
+                                rec.m = temp.map(|t| Metrics { temp: Some(t), ..Metrics::default() });
+                            }
+                            2 => {
+                                rec.state = DriveState::Asleep;
+                                rec.reason = None;
+                                rec.m = None;
+                            }
+                            _ => {
+                                rec.state = DriveState::Unavailable;
+                                rec.reason = Some(Reason::Timeout);
+                                rec.m = None;
+                            }
+                        }
+                        let before_metrics: Vec<Option<CapValue>> = SUFFIXES[1..]
+                            .iter()
+                            .map(|s| published.get(&capability_id(id, s.suffix)).cloned())
+                            .collect();
+                        let out = tracker.on_frame(&Frame::Drive(Box::new(rec.clone())));
+                        if !host_live {
+                            prop_assert!(out.extend_ids.is_empty() && out.observations.is_empty() && out.timer.is_none());
+                        } else {
+                            let expected_ext = !declared.contains(id);
+                            prop_assert_eq!(!out.extend_ids.is_empty(), expected_ext);
+                            fold(&out, &mut declared, &mut published)?;
                             live[idx] = true;
                             gen_of[idx] = g;
-                            let expected_obs = if asleep { 1 } else { 11 };
-                            prop_assert_eq!(out.observations.len(), expected_obs);
+                            age_of[idx] = age;
+                            prop_assert_eq!(
+                                published.get(&capability_id(id, "info")),
+                                Some(&CapValue::Text(build_info_json(&rec)))
+                            );
+                            if state_kind == 2 {
+                                // Asleep leaves all 10 metrics untouched.
+                                let after_metrics: Vec<Option<CapValue>> = SUFFIXES[1..]
+                                    .iter()
+                                    .map(|s| published.get(&capability_id(id, s.suffix)).cloned())
+                                    .collect();
+                                prop_assert_eq!(after_metrics, before_metrics);
+                            } else if state_kind == 3 {
+                                // Unavailable nulls all 10 metrics.
+                                for s in &SUFFIXES[1..] {
+                                    prop_assert_eq!(
+                                        published.get(&capability_id(id, s.suffix)),
+                                        Some(&CapValue::Null)
+                                    );
+                                }
+                            } else {
+                                // Ok/Partial sets temperature to Float or Null.
+                                let expected_temp = temp.map_or(CapValue::Null, CapValue::Float);
+                                prop_assert_eq!(
+                                    published.get(&capability_id(id, "temperature")),
+                                    Some(&expected_temp)
+                                );
+                            }
                         }
                     }
                     Step::SummaryOk { g, n } => {
@@ -1659,19 +2091,47 @@ mod tests {
                         if !host_live {
                             prop_assert!(out.observations.is_empty() && out.timer.is_none());
                         } else {
-                            let matching = (0..2).filter(|&i| live[i] && gen_of[i] == g).count();
-                            let mut retired = 0usize;
+                            let matching = (0..4).filter(|&i| live[i] && gen_of[i] == g).count();
+                            let mut retired_ids = Vec::new();
                             if matching == usize::from(n) {
-                                for i in 0..2 {
+                                for i in 0..4 {
                                     if live[i] && gen_of[i] != g {
                                         live[i] = false;
-                                        retired += 1;
+                                        retired_ids.push(ids[i]);
                                     }
                                 }
                             }
+                            let max_age = (0..4)
+                                .filter(|&i| live[i] && gen_of[i] == g)
+                                .map(|i| age_of[i])
+                                .max()
+                                .unwrap_or(0);
+                            prop_assert_eq!(
+                                out.timer,
+                                Some(TimerAction::Set(WATCHDOG_BASE_MS.saturating_sub(max_age * 1_000)))
+                            );
+                            fold(&out, &mut declared, &mut published)?;
                             scan_set = true;
-                            prop_assert_eq!(out.observations.len(), retired * 11 + 1);
-                            prop_assert!(matches!(out.timer, Some(TimerAction::Set(_))));
+                            for rid in retired_ids {
+                                for s in SUFFIXES {
+                                    prop_assert_eq!(
+                                        published.get(&capability_id(rid, s.suffix)),
+                                        Some(&CapValue::Null),
+                                        "retired {} suffix {} must be null",
+                                        rid,
+                                        s.suffix
+                                    );
+                                }
+                            }
+                            for i in 0..4 {
+                                if live[i] {
+                                    prop_assert!(
+                                        matches!(published.get(&capability_id(ids[i], "info")), Some(CapValue::Text(_))),
+                                        "live {} info must remain Text",
+                                        ids[i]
+                                    );
+                                }
+                            }
                         }
                     }
                     Step::SummaryError { g } => {
@@ -1686,9 +2146,11 @@ mod tests {
                         if !host_live {
                             prop_assert!(out.observations.is_empty());
                         } else {
-                            scan_set = true;
                             prop_assert_eq!(out.observations.len(), 1);
+                            prop_assert_eq!(&out.observations[0].capability, DRIVE_SCAN_CAP);
                             prop_assert!(out.timer.is_none());
+                            fold(&out, &mut declared, &mut published)?;
+                            scan_set = true;
                         }
                     }
                     Step::SummaryDisabled => {
@@ -1703,11 +2165,17 @@ mod tests {
                         if !host_live {
                             prop_assert!(out.observations.is_empty());
                         } else {
-                            let cleared_count = usize::from(live[0]) + usize::from(live[1]);
-                            live = [false; 2];
-                            scan_set = true;
-                            prop_assert_eq!(out.observations.len(), cleared_count * 11 + 1);
                             prop_assert_eq!(out.timer, Some(TimerAction::Cancel));
+                            fold(&out, &mut declared, &mut published)?;
+                            for (cap, val) in &published {
+                                if cap == DRIVE_SCAN_CAP {
+                                    prop_assert!(matches!(val, CapValue::Text(s) if s.contains("\"disabled\"")));
+                                } else {
+                                    prop_assert_eq!(val, &CapValue::Null, "disabled left {} non-null", cap);
+                                }
+                            }
+                            live = [false; 4];
+                            scan_set = true;
                         }
                     }
                 }
