@@ -81,7 +81,7 @@ jobs:
       - run: npm ci --no-audit --no-fund
       # Type-checks, then bundles.
       - run: npm run build
-      - run: node --test test/locations.test.mjs test/volumes.test.mjs
+      - run: node --test test/locations.test.mjs test/volumes.test.mjs test/host-health.test.mjs
 
   licenses:
     name: dependency licences
