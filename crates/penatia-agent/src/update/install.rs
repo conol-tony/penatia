@@ -16,6 +16,7 @@ use penatia_wire::release::{
     ReasonCode, ReleaseKeys, SignedRelease, Target, Version, verify_manifest,
 };
 use rustix::fs::{self as rfs, AtFlags, Mode as RMode, OFlags};
+use sha2::{Digest, Sha256};
 
 use super::download::{DownloadJob, StagingDir};
 use super::state::{
@@ -49,9 +50,57 @@ pub fn generate_backup_tmp_name() -> String {
     format!("{PREV_FILE_NAME}.tmp-{:016x}", rand::random::<u64>())
 }
 
+#[cfg(test)]
+static ONE_SHOT_TMP_READ_FAULTS: std::sync::LazyLock<Mutex<std::collections::HashSet<(u64, u64)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(test)]
+pub fn inject_one_shot_tmp_read_fault(dev: u64, ino: u64) {
+    ONE_SHOT_TMP_READ_FAULTS.lock().unwrap().insert((dev, ino));
+}
+
+#[cfg(test)]
+fn take_one_shot_tmp_read_fault(meta: &std::fs::Metadata) -> io::Result<()> {
+    if ONE_SHOT_TMP_READ_FAULTS
+        .lock()
+        .unwrap()
+        .remove(&(meta.dev(), meta.ino()))
+    {
+        return Err(io::Error::from_raw_os_error(
+            rustix::io::Errno::IO.raw_os_error(),
+        ));
+    }
+    Ok(())
+}
+
+/// Hash an opened file in 16 KiB chunks, checking `cancel` on every chunk so
+/// cancellation during reconciliation stops immediately instead of reading the
+/// whole ~6 MB binary (Fable R7 note 3).
+fn sha256_opened_cancellable(file: &File, cancel: &AtomicBool) -> io::Result<(String, u64)> {
+    use std::io::Seek;
+    let mut dup = file.try_clone()?;
+    dup.seek(io::SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 16 * 1024];
+    let mut total = 0u64;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
+        let n = dup.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
 /// Returns true iff every byte of `candidate` matches the corresponding prefix
-/// of `reference` (and `candidate` is no longer than `reference`).
-fn file_is_prefix_of(candidate: &File, reference: &File) -> io::Result<bool> {
+/// of `reference` (and `candidate` is no longer than `reference`), checking
+/// `cancel` on every 8 KiB chunk and propagating all I/O errors (R7-1, Fable R7 note 3).
+fn file_is_prefix_of(candidate: &File, reference: &File, cancel: &AtomicBool) -> io::Result<bool> {
     use std::io::Seek;
     let mut c = candidate.try_clone()?;
     let mut r = reference.try_clone()?;
@@ -60,6 +109,9 @@ fn file_is_prefix_of(candidate: &File, reference: &File) -> io::Result<bool> {
     let mut cbuf = [0u8; 8192];
     let mut rbuf = [0u8; 8192];
     loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+        }
         let n = c.read(&mut cbuf)?;
         if n == 0 {
             return Ok(true);
@@ -76,6 +128,27 @@ fn file_is_prefix_of(candidate: &File, reference: &File) -> io::Result<bool> {
             return Ok(false);
         }
     }
+}
+
+fn sha256_tmp_for_compare(
+    tf: &File,
+    #[cfg_attr(not(test), allow(unused_variables))] tmeta: &std::fs::Metadata,
+    cancel: &AtomicBool,
+) -> io::Result<(String, u64)> {
+    #[cfg(test)]
+    take_one_shot_tmp_read_fault(tmeta)?;
+    sha256_opened_cancellable(tf, cancel)
+}
+
+fn file_is_prefix_of_for_compare(
+    tf: &File,
+    #[cfg_attr(not(test), allow(unused_variables))] tmeta: &std::fs::Metadata,
+    live_file: &File,
+    cancel: &AtomicBool,
+) -> io::Result<bool> {
+    #[cfg(test)]
+    take_one_shot_tmp_read_fault(tmeta)?;
+    file_is_prefix_of(tf, live_file, cancel)
 }
 
 /// Classification returned by off-thread or boot-time inspection of a recorded
@@ -133,7 +206,7 @@ pub fn inspect_recorded_backup_tmp(
     if !live_meta.is_file() || live_meta.uid() != euid {
         return ReconcileTmpOutcome::IoError(ReasonCode::History);
     }
-    let Ok((live_sha, live_sz)) = sha256_opened(&live_file) else {
+    let Ok((live_sha, live_sz)) = sha256_opened_cancellable(&live_file, cancel) else {
         return ReconcileTmpOutcome::IoError(ReasonCode::Io);
     };
     if cancel.load(Ordering::Acquire) {
@@ -160,57 +233,66 @@ pub fn inspect_recorded_backup_tmp(
             if !tmeta.is_file() || tmeta.uid() != euid {
                 return ReconcileTmpOutcome::Foreign;
             }
-            let verified = if matches_current {
-                match (rec.dev, rec.ino) {
-                    (Some(d), Some(i)) if d == live_meta.dev() => {
-                        // Same device (no reboot mount change): require exact recorded (dev, ino, size).
-                        tmeta.dev() == d && tmeta.ino() == i && tmeta.len() == u64::from(rec.size)
+            // R7-1: Propagate ALL comparison read/cancel I/O errors as `Err`
+            // (-> `IoError`) instead of collapsing them into `Foreign`!
+            let verified: io::Result<bool> = (|| {
+                if matches_current {
+                    match (rec.dev, rec.ino) {
+                        (Some(d), Some(i)) if d == live_meta.dev() => {
+                            // Same device (no reboot mount change): require exact recorded (dev, ino, size).
+                            Ok(tmeta.dev() == d
+                                && tmeta.ino() == i
+                                && tmeta.len() == u64::from(rec.size))
+                        }
+                        (Some(_old_dev), Some(_old_ino)) => {
+                            // Device number changed across reboot/remount (e.g. btrfs):
+                            // skip hashing if current live inode already proves a hard link!
+                            let same_mount = tmeta.dev() == live_meta.dev();
+                            if same_mount && tmeta.ino() == live_meta.ino() {
+                                Ok(true)
+                            } else if same_mount && tmeta.len() == u64::from(rec.size) {
+                                let (sha, sz) = sha256_tmp_for_compare(&tf, &tmeta, cancel)?;
+                                Ok(sha == rec.sha256 && sz == u64::from(rec.size))
+                            } else {
+                                Ok(false)
+                            }
+                        }
+                        _ => {
+                            if tmeta.dev() == live_meta.dev() && tmeta.ino() == live_meta.ino() {
+                                Ok(true)
+                            } else if tmeta.len() <= live_sz {
+                                file_is_prefix_of_for_compare(&tf, &tmeta, &live_file, cancel)
+                            } else {
+                                Ok(false)
+                            }
+                        }
                     }
-                    (Some(_old_dev), Some(_old_ino)) => {
-                        // Device number changed across reboot/remount (e.g. btrfs):
-                        // accept iff file is on live's mount AND either shares live's
-                        // inode (hard link!) OR matches the exact recorded SHA-256 & size!
-                        let same_mount = tmeta.dev() == live_meta.dev();
-                        let same_inode_as_live = same_mount && tmeta.ino() == live_meta.ino();
-                        let exact_content = same_mount
-                            && tmeta.len() == u64::from(rec.size)
-                            && sha256_opened(&tf).is_ok_and(|(sha, sz)| {
-                                sha == rec.sha256 && sz == u64::from(rec.size)
-                            });
-                        same_inode_as_live || exact_content
-                    }
-                    _ => {
-                        let same_inode =
-                            tmeta.dev() == live_meta.dev() && tmeta.ino() == live_meta.ino();
-                        let matching_copy = !same_inode
-                            && tmeta.len() <= live_sz
-                            && file_is_prefix_of(&tf, &live_file).unwrap_or(false);
-                        same_inode || matching_copy
+                } else {
+                    // Older-version backup_tmp (e.g. crash during prep followed by --rollback):
+                    // complete copies matching exact recorded sha256 & size are ours;
+                    // partial copies from another version or unrelated bytes can never be
+                    // verified and are classified Foreign (preserved on disk, record dropped).
+                    let dev_ino_ok = match (rec.dev, rec.ino) {
+                        (Some(d), Some(i)) if d == live_meta.dev() => {
+                            tmeta.dev() == d && tmeta.ino() == i
+                        }
+                        _ => tmeta.dev() == live_meta.dev(),
+                    };
+                    if dev_ino_ok && tmeta.len() == u64::from(rec.size) {
+                        let (sha, sz) = sha256_tmp_for_compare(&tf, &tmeta, cancel)?;
+                        Ok(sha == rec.sha256 && sz == u64::from(rec.size))
+                    } else {
+                        Ok(false)
                     }
                 }
-            } else {
-                // Older-version backup_tmp (e.g. crash during prep followed by --rollback):
-                // complete copies matching exact recorded sha256 & size are ours;
-                // partial copies from another version or unrelated bytes can never be
-                // verified and are classified Foreign (preserved on disk, record dropped).
-                let dev_ino_ok = match (rec.dev, rec.ino) {
-                    (Some(d), Some(i)) if d == live_meta.dev() => {
-                        tmeta.dev() == d && tmeta.ino() == i
-                    }
-                    _ => tmeta.dev() == live_meta.dev(),
-                };
-                dev_ino_ok
-                    && tmeta.len() == u64::from(rec.size)
-                    && sha256_opened(&tf)
-                        .is_ok_and(|(sha, sz)| sha == rec.sha256 && sz == u64::from(rec.size))
-            };
-            if verified {
-                ReconcileTmpOutcome::Owned {
+            })();
+            match verified {
+                Ok(true) => ReconcileTmpOutcome::Owned {
                     dev: tmeta.dev(),
                     ino: tmeta.ino(),
-                }
-            } else {
-                ReconcileTmpOutcome::Foreign
+                },
+                Ok(false) => ReconcileTmpOutcome::Foreign,
+                Err(_) => ReconcileTmpOutcome::IoError(ReasonCode::Io),
             }
         }
         Err(rustix::io::Errno::NOENT) => ReconcileTmpOutcome::AlreadyAbsent,

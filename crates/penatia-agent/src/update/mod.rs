@@ -2372,21 +2372,60 @@ mod tests {
 
     use crate::protocol::Gateway;
 
-    type ReconcileHook = (
-        Arc<std::sync::Barrier>,
-        Arc<std::sync::Barrier>,
-        Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
-    );
+    struct ReconcilePauseGate {
+        entered: (std::sync::Mutex<bool>, std::sync::Condvar),
+        released: (std::sync::Mutex<bool>, std::sync::Condvar),
+        tid: std::sync::Mutex<Option<std::thread::ThreadId>>,
+    }
+
+    impl ReconcilePauseGate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                entered: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+                released: (std::sync::Mutex::new(false), std::sync::Condvar::new()),
+                tid: std::sync::Mutex::new(None),
+            })
+        }
+        fn wait_entered(&self, timeout: Duration) -> bool {
+            let (lock, cvar) = &self.entered;
+            let guard = lock.lock().unwrap();
+            let (g, _) = cvar.wait_timeout_while(guard, timeout, |v| !*v).unwrap();
+            *g
+        }
+        fn release(&self) {
+            let (lock, cvar) = &self.released;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+    }
+
+    /// RAII guard so a test panic or early failure always releases a paused
+    /// reconciliation worker instead of hanging until job timeout (Astra R7 note).
+    struct ReconcileGateGuard(Arc<ReconcilePauseGate>);
+    impl Drop for ReconcileGateGuard {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+
     static RECONCILE_PAUSE_HOOKS: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashMap<String, ReconcileHook>>,
+        std::sync::Mutex<std::collections::HashMap<String, Arc<ReconcilePauseGate>>>,
     > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     pub(super) fn maybe_pause_reconcile_worker(rec_name: &str) {
-        let hook = RECONCILE_PAUSE_HOOKS.lock().unwrap().remove(rec_name);
-        if let Some((enter, release, tid_slot)) = hook {
-            *tid_slot.lock().unwrap() = Some(std::thread::current().id());
-            enter.wait();
-            release.wait();
+        let gate = RECONCILE_PAUSE_HOOKS.lock().unwrap().remove(rec_name);
+        if let Some(g) = gate {
+            *g.tid.lock().unwrap() = Some(std::thread::current().id());
+            {
+                let (lock, cvar) = &g.entered;
+                *lock.lock().unwrap() = true;
+                cvar.notify_all();
+            }
+            let (lock, cvar) = &g.released;
+            let guard = lock.lock().unwrap();
+            let _ = cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |v| !*v)
+                .unwrap();
         }
     }
 
@@ -4780,18 +4819,13 @@ mod tests {
         assert!(u.durable.as_ref().unwrap().backup_tmp.is_some());
         fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-        // Install pause barrier keyed to `tmp_name` on the background reconciliation worker!
-        let enter_b = Arc::new(std::sync::Barrier::new(2));
-        let release_b = Arc::new(std::sync::Barrier::new(2));
-        let worker_tid = Arc::new(std::sync::Mutex::new(None));
-        RECONCILE_PAUSE_HOOKS.lock().unwrap().insert(
-            tmp_name.clone(),
-            (
-                Arc::clone(&enter_b),
-                Arc::clone(&release_b),
-                Arc::clone(&worker_tid),
-            ),
-        );
+        // Install bounded pause gate keyed to `tmp_name` on the background reconciliation worker!
+        let gate = ReconcilePauseGate::new();
+        let _gate_guard = ReconcileGateGuard(Arc::clone(&gate));
+        RECONCILE_PAUSE_HOOKS
+            .lock()
+            .unwrap()
+            .insert(tmp_name.clone(), Arc::clone(&gate));
 
         let p920 = payload_920.clone();
         let (gw, server) = scripted_session(move |r, k, nonces| {
@@ -4845,13 +4879,16 @@ mod tests {
         // Tick #1 receives Offer 9.2.0 and spawns `WorkerJob::ReconcilingBackupTmp`
         // WITHOUT hashing or downloading on the report thread!
         u.tick(&mut s, Instant::now()).unwrap();
-        enter_b.wait();
+        assert!(
+            gate.wait_entered(Duration::from_secs(5)),
+            "reconciliation worker did not start within 5 s"
+        );
         assert!(matches!(
             u.worker,
             Some(WorkerJob::ReconcilingBackupTmp { .. })
         ));
         assert!(u.download.is_none());
-        let recorded_tid = worker_tid.lock().unwrap().unwrap();
+        let recorded_tid = gate.tid.lock().unwrap().unwrap();
         assert_ne!(
             recorded_tid,
             std::thread::current().id(),
@@ -4874,7 +4911,7 @@ mod tests {
 
         // Release worker, let it complete off-thread, then tick() finishes O(1)
         // unlink + sync + clears record and proceeds cleanly into download!
-        release_b.wait();
+        gate.release();
         let wait_deadline = Instant::now() + Duration::from_secs(5);
         while u.durable.as_ref().unwrap().backup_tmp.is_some() && Instant::now() < wait_deadline {
             u.tick(&mut s, Instant::now()).unwrap();
@@ -5295,8 +5332,10 @@ mod tests {
             let rec_path = bin_dir.join(rec_name);
             fs::hard_link(&exe, &rec_path).unwrap();
             let st = u.durable.as_mut().unwrap();
-            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+            let earlier = unix_now_secs() - 3600;
+            st.charge_attempt(Version(9, 1, 0), agent_version(), earlier)
                 .unwrap();
+            let before_until = st.bad.iter().find(|b| b.version == "9.1.0").unwrap().until;
             st.backup_tmp = Some(BackupTempRecord {
                 name: rec_name.into(),
                 version: agent_version().to_string(),
@@ -5331,7 +5370,206 @@ mod tests {
                 Some(rec_name),
                 "failed preparation with un-deletable temp file MUST retain backup_tmp"
             );
-            assert!(after.is_suppressed(Version(9, 1, 0), unix_now_secs()));
+            let bad_entry = after
+                .bad
+                .iter()
+                .find(|b| b.version == "9.1.0")
+                .expect("bad entry for 9.1.0 must exist");
+            assert_eq!(
+                bad_entry.attempts, 1,
+                "attempt count must remain fixed at 1"
+            );
+            assert!(
+                bad_entry.until > before_until,
+                "failure cooldown deadline must advance on failed preparation ({} <= {})",
+                bad_entry.until,
+                before_until
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_comparison_read_fault_retains_record_defers_download_and_recovers() {
+        // R7-1 + Fable R7 notes 1–3: Inject a real one-shot `EIO` read fault
+        // during comparison in ALL THREE content-comparison branches of
+        // `inspect_recorded_backup_tmp` through the production
+        // `handle_offer` -> `WorkerJob::ReconcilingBackupTmp` -> `poll_worker`
+        // pipeline:
+        //   1. Current-version prefix copy without `(dev, ino)` metadata
+        //   2. Changed-device exact copy (`dev != live.dev`)
+        //   3. Complete older-version copy (`version = "9.1.0"`)
+        // In each case:
+        //   - On the faulted attempt: `ReconcileTmpOutcome::IoError` retains the
+        //     EXACT `backup_tmp` record, leaves `bad` history unchanged, creates
+        //     NO download job, sets `Failed(Io)`, and preserves the file!
+        //   - On retry once the one-shot fault clears: the verified file is
+        //     removed, `backup_tmp` is cleared, and download proceeds cleanly!
+        // Also verifies chunked cancellation aborts `inspect_recorded_backup_tmp`
+        // with `IoError` and preserves `backup_tmp`!
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[47u8; 32]);
+        let payload = make_valid_elf(CHUNK_SIZE + 32);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let signed = SignedRelease::sign(
+            &signing,
+            Manifest::new(Version(9, 2, 0), target, payload.len() as u32, digest).unwrap(),
+        );
+
+        #[derive(Clone, Copy)]
+        enum Case {
+            CurrentPrefixNoIno,
+            ChangedDevExactCopy,
+            OlderVersionCompleteCopy,
+        }
+
+        for case in [
+            Case::CurrentPrefixNoIno,
+            Case::ChangedDevExactCopy,
+            Case::OlderVersionCompleteCopy,
+        ] {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let live_meta = fs::metadata(&exe).unwrap();
+
+            let (rec_name, rec, file_bytes) = match case {
+                Case::CurrentPrefixNoIno => {
+                    let prefix = live_bytes[..live_bytes.len() / 2].to_vec();
+                    let name = "penatia-agent.prev.tmp-1010101010101010".to_owned();
+                    let r = BackupTempRecord {
+                        name: name.clone(),
+                        version: agent_version().to_string(),
+                        sha256: live_sha.clone(),
+                        size: live_bytes.len() as u32,
+                        dev: None,
+                        ino: None,
+                    };
+                    (name, r, prefix)
+                }
+                Case::ChangedDevExactCopy => {
+                    let name = "penatia-agent.prev.tmp-2020202020202020".to_owned();
+                    let r = BackupTempRecord {
+                        name: name.clone(),
+                        version: agent_version().to_string(),
+                        sha256: live_sha.clone(),
+                        size: live_bytes.len() as u32,
+                        dev: Some(live_meta.dev().wrapping_add(77)),
+                        ino: Some(0), // filled after file creation
+                    };
+                    (name, r, live_bytes.clone())
+                }
+                Case::OlderVersionCompleteCopy => {
+                    let older = make_valid_elf(192);
+                    let older_sha = hex::encode(Sha256::digest(&older));
+                    let name = "penatia-agent.prev.tmp-3030303030303030".to_owned();
+                    let r = BackupTempRecord {
+                        name: name.clone(),
+                        version: "9.1.0".into(),
+                        sha256: older_sha,
+                        size: older.len() as u32,
+                        dev: Some(live_meta.dev()),
+                        ino: Some(0), // filled after file creation
+                    };
+                    (name, r, older)
+                }
+            };
+            let rec_path = bin_dir.join(&rec_name);
+            fs::write(&rec_path, &file_bytes).unwrap();
+            let tmeta = fs::metadata(&rec_path).unwrap();
+            let mut rec = rec;
+            if rec.ino == Some(0) {
+                rec.ino = Some(tmeta.ino());
+            }
+
+            let st = u.durable.as_mut().unwrap();
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            let bad_before = st.bad.clone();
+            st.backup_tmp = Some(rec.clone());
+            save_state(&cfg_dir, st).unwrap();
+
+            // Inject one-shot EIO on the comparison read of `rec_path`!
+            install::inject_one_shot_tmp_read_fault(tmeta.dev(), tmeta.ino());
+            u.handle_offer(signed.clone());
+            assert!(matches!(
+                u.worker,
+                Some(WorkerJob::ReconcilingBackupTmp { .. })
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while u.worker.is_some() && Instant::now() < deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(10));
+            }
+
+            // Faulted attempt MUST retain the exact record, keep history unchanged,
+            // leave the file intact, report Failed(Io), and start NO download!
+            assert!(
+                u.download.is_none(),
+                "comparison read fault MUST NOT start a download"
+            );
+            assert_eq!(u.state, UpdateState::Failed);
+            assert_eq!(u.code, Some(ReasonCode::Io));
+            assert!(rec_path.exists());
+            let StateLoad::Loaded(after_fault) = load_state(&cfg_dir, &exe.to_string_lossy())
+            else {
+                panic!("journal unreadable after comparison fault");
+            };
+            assert_eq!(
+                after_fault.backup_tmp.as_ref(),
+                Some(&rec),
+                "comparison read fault MUST retain exact backup_tmp record!"
+            );
+            assert_eq!(after_fault.bad, bad_before);
+
+            // Verify chunked cancellation also returns IoError without dropping record!
+            let cancelled = AtomicBool::new(true);
+            assert_eq!(
+                inspect_recorded_backup_tmp(
+                    bin_dir,
+                    "penatia-agent",
+                    Some(&live_sha),
+                    &rec,
+                    agent_version(),
+                    &cancelled,
+                ),
+                ReconcileTmpOutcome::IoError(ReasonCode::Io)
+            );
+
+            // Retry once the one-shot fault has cleared -> verified file removed,
+            // record cleared, and download starts cleanly!
+            u.handle_offer(signed.clone());
+            let retry_deadline = Instant::now() + Duration::from_secs(5);
+            while u.download.is_none() && Instant::now() < retry_deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                u.download.is_some(),
+                "retry after transient comparison fault must clear record and start download"
+            );
+            assert!(!rec_path.exists());
+            let StateLoad::Loaded(after_retry) = load_state(&cfg_dir, &exe.to_string_lossy())
+            else {
+                panic!("journal unreadable after retry");
+            };
+            assert!(after_retry.backup_tmp.is_none());
+            assert_eq!(after_retry.bad, bad_before);
         }
     }
 
