@@ -287,18 +287,102 @@ async fn the_store_round_trips_everything_it_persists() {
     );
 }
 
+mod gpu_isolated {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::sync::Mutex as AsyncMutex;
+
+    const APP_PASSWORD: &str = "app' password";
+    const TELEMETRY_PASSWORD: &str = "telemetry-password";
+    static DB_SEQ: AtomicU64 = AtomicU64::new(1);
+    static CONNECT_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
+
+    pub(super) struct IsolatedDb {
+        admin_url: String,
+        db_name: String,
+        owner_url: String,
+    }
+
+    fn replace_db_name(url: &str, new_db: &str) -> String {
+        let (without_query, query) = match url.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (url, None),
+        };
+        let slash = without_query.rfind('/').expect("postgres URL has /dbname");
+        let base = &without_query[..=slash];
+        match query {
+            Some(q) => format!("{base}{new_db}?{q}"),
+            None => format!("{base}{new_db}"),
+        }
+    }
+
+    impl IsolatedDb {
+        pub(super) async fn create(tag: &str) -> Option<Self> {
+            let base_url = std::env::var("PENATIA_TEST_DATABASE_URL").ok()?;
+            let seq = DB_SEQ.fetch_add(1, Ordering::Relaxed);
+            let db_name = format!("penatia_gpu_{tag}_{}_{seq}", std::process::id());
+            let (client, conn) = tokio_postgres::connect(&base_url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+                .batch_execute(&format!("CREATE DATABASE \"{db_name}\""))
+                .await
+                .unwrap();
+            let owner_url = replace_db_name(&base_url, &db_name);
+            Some(Self {
+                admin_url: base_url,
+                db_name,
+                owner_url,
+            })
+        }
+
+        pub(super) async fn connect_store(&self) -> (Store, Vec<&'static str>) {
+            let _guard = CONNECT_LOCK.lock().await;
+            let config = DbConfig {
+                owner_url: self.owner_url.clone(),
+                app_password: APP_PASSWORD.to_owned(),
+                telemetry_password: TELEMETRY_PASSWORD.to_owned(),
+            };
+            for attempt in 0..8 {
+                match Store::connect(&config).await {
+                    Ok(ok) => return ok,
+                    Err(err)
+                        if attempt < 7
+                            && format!("{err:?}").contains("tuple concurrently updated") =>
+                    {
+                        tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1)))
+                            .await;
+                    }
+                    Err(err) => panic!("Store::connect failed: {err:?}"),
+                }
+            }
+            unreachable!()
+        }
+
+        pub(super) async fn drop_db(self) {
+            let (client, conn) = tokio_postgres::connect(&self.admin_url, NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let _ = client
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+                    &[&self.db_name],
+                )
+                .await;
+            let _ = client
+                .batch_execute(&format!("DROP DATABASE IF EXISTS \"{}\"", self.db_name))
+                .await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn dynamic_gpu_series_survive_reload_with_the_same_ids() {
-    let Ok(owner_url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+    let Some(db) = gpu_isolated::IsolatedDb::create("reload").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let config = DbConfig {
-        owner_url,
-        app_password: "app' password".to_owned(),
-        telemetry_password: "telemetry-password".to_owned(),
-    };
-    let (store, _) = Store::connect(&config).await.unwrap();
+    let (store, _) = db.connect_store().await;
     store
         .upsert_plugin(
             "dev.conol.host@gpu",
@@ -390,6 +474,8 @@ async fn dynamic_gpu_series_survive_reload_with_the_same_ids() {
         .find(|d| d.id == DeviceId(77))
         .expect("saved GPU device");
     assert_eq!(loaded, dev);
+    drop(store);
+    db.drop_db().await;
 }
 
 #[tokio::test]
@@ -398,16 +484,11 @@ async fn gpu_history_has_rows_for_numbers_and_none_for_text_or_null() {
     use penatia_core::model::Value;
     use penatia_core::registry::{DeviceSpec, EndpointSpec};
 
-    let Ok(owner_url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+    let Some(db) = gpu_isolated::IsolatedDb::create("history").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let config = DbConfig {
-        owner_url,
-        app_password: "app' password".to_owned(),
-        telemetry_password: "telemetry-password".to_owned(),
-    };
-    let (store, _) = Store::connect(&config).await.unwrap();
+    let (store, _) = db.connect_store().await;
     store.ensure_partitions().await.unwrap();
 
     let nullable_read = Access::READ.nullable();
@@ -546,4 +627,6 @@ async fn gpu_history_has_rows_for_numbers_and_none_for_text_or_null() {
         .unwrap();
     assert_eq!(read.len(), 1);
     assert_eq!(read[0].0, util_series);
+    drop(store);
+    db.drop_db().await;
 }
