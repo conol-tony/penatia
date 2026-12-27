@@ -1,25 +1,29 @@
 #![allow(unsafe_code)] // generated WIT bindings
 
 use super::conol::{self, ConolReportV1, Counts, HARNESSES, SLOTS};
+use super::gpu::{self, ObsValue, SpecType, TimerAction, Tracker, TrackerOutput};
 use super::{KINDS, Report};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 wit_bindgen::generate!({ world: "device-plugin", path: "../../wit" });
 use exports::penatia::plugin::plugin::Guest;
 use penatia::plugin::types::*;
-use penatia::plugin::{serial, timer};
+use penatia::plugin::{emit, serial, timer};
 
 const DEVICE: &str = "host";
 const WATCHDOG: u32 = 1;
 const CONOL_WATCHDOG: u32 = 2;
+const GPU_WATCHDOG: u32 = 4;
 /// Each record type is stale after this long without a valid one.
 const EXPIRY_MS: u32 = 25_000;
+const PROCESSOR_ENDPOINT: u16 = 1;
 const AGENTS_ENDPOINT: u16 = 5;
 
 thread_local! {
     static PORT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Conol values were reported since they were last cleared.
     static CONOL_SET: Cell<bool> = const { Cell::new(false) };
+    static GPU: RefCell<Tracker> = const { RefCell::new(Tracker::new()) };
 }
 
 struct Metric {
@@ -237,12 +241,58 @@ fn observe_conol(report: Option<&ConolReportV1>) -> Vec<Effect> {
         .collect()
 }
 
+fn apply_gpu(out: TrackerOutput) -> Vec<Effect> {
+    if !out.extend.is_empty() {
+        let access = Access::READABLE | Access::REPORTABLE | Access::NULLABLE;
+        let decls: Vec<CapabilityDecl> = out
+            .extend
+            .into_iter()
+            .map(|c| CapabilityDecl {
+                id: CapabilityId::Extension(c.id),
+                value_type: match c.value_type {
+                    SpecType::Text => ValueType::Text,
+                    SpecType::Number => ValueType::Number,
+                },
+                access,
+                unit: c.unit.map(str::to_owned),
+                min: c.min,
+                max: c.max,
+                fidelity: Fidelity::Reported,
+            })
+            .collect();
+        emit::extend(DEVICE, PROCESSOR_ENDPOINT, &decls);
+    }
+    match out.timer {
+        TimerAction::Arm => timer::set(GPU_WATCHDOG, EXPIRY_MS, false),
+        TimerAction::Cancel => timer::cancel(GPU_WATCHDOG),
+        TimerAction::None => {}
+    }
+    out.observations
+        .into_iter()
+        .map(|(id, value)| {
+            Effect::Observe(Observation {
+                device: DEVICE.into(),
+                endpoint: PROCESSOR_ENDPOINT,
+                capability: CapabilityId::Extension(id),
+                value: match value {
+                    ObsValue::Null => Value::Null,
+                    ObsValue::Number(n) => Value::Number(n),
+                    ObsValue::Text(s) => Value::Text(s),
+                },
+                at_unix_ms: None,
+            })
+        })
+        .collect()
+}
+
 /// The computer is gone, and the session counts with it.
 fn offline() -> Vec<Effect> {
     let mut effects = vec![availability(false)];
     if CONOL_SET.get() {
         effects.extend(observe_conol(None));
     }
+    let gpu_out = GPU.with(|t| t.borrow_mut().on_offline());
+    effects.extend(apply_gpu(gpu_out));
     effects
 }
 
@@ -256,8 +306,11 @@ fn availability(available: bool) -> Effect {
 fn open() -> Result<(), Error> {
     PORT.set(Some(serial::open("session://device", 0)?));
     // Values left by an instance that failed are cleared even if this agent
-    // never sends a Conol record.
+    // never sends a Conol or GPU record.
     timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
+    if matches!(GPU.with(|t| t.borrow_mut().on_open()), TimerAction::Arm) {
+        timer::set(GPU_WATCHDOG, EXPIRY_MS, false);
+    }
     Ok(())
 }
 
@@ -268,6 +321,9 @@ impl Guest for Host {
         let endpoints = groups(&Report::default())
             .into_iter()
             .map(|(number, label, mut metrics)| {
+                if number == PROCESSOR_ENDPOINT {
+                    metrics.push(text("gpu-scan", None));
+                }
                 if number == AGENTS_ENDPOINT {
                     metrics.extend(conol_metrics(None));
                 }
@@ -294,6 +350,13 @@ impl Guest for Host {
         // The P1 backend delivers one authenticated, length-bounded line per event.
         match event {
             Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => {
+                if gpu::envelope(&rx.data) {
+                    let Some(record) = gpu::Record::parse(&rx.data) else {
+                        return Ok(vec![]);
+                    };
+                    let out = GPU.with(|t| t.borrow_mut().on_record(&record));
+                    return Ok(apply_gpu(out));
+                }
                 if let Some(record) = conol::envelope(&rx.data) {
                     let report = ConolReportV1::decode(&record);
                     if report.is_some() {
@@ -307,6 +370,7 @@ impl Guest for Host {
                     return Ok(vec![]);
                 };
                 timer::set(WATCHDOG, EXPIRY_MS, false);
+                GPU.with(|t| t.borrow_mut().on_host_report());
                 let mut effects = vec![availability(true)];
                 for (endpoint, _, metrics) in groups(&report) {
                     effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
@@ -320,6 +384,10 @@ impl Guest for Host {
             }
             Event::Timer(WATCHDOG) => Ok(offline()),
             Event::Timer(CONOL_WATCHDOG) => Ok(observe_conol(None)),
+            Event::Timer(GPU_WATCHDOG) => {
+                let out = GPU.with(|t| t.borrow_mut().on_watchdog());
+                Ok(apply_gpu(out))
+            }
             _ => Ok(vec![]),
         }
     }
@@ -331,6 +399,7 @@ impl Guest for Host {
     fn teardown() -> Result<(), Error> {
         timer::cancel(WATCHDOG);
         timer::cancel(CONOL_WATCHDOG);
+        timer::cancel(GPU_WATCHDOG);
         if let Some(handle) = PORT.take() {
             serial::close(handle);
         }

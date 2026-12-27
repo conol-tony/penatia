@@ -286,3 +286,264 @@ async fn the_store_round_trips_everything_it_persists() {
         Lifecycle::Removed
     );
 }
+
+#[tokio::test]
+async fn dynamic_gpu_series_survive_reload_with_the_same_ids() {
+    let Ok(owner_url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let config = DbConfig {
+        owner_url,
+        app_password: "app' password".to_owned(),
+        telemetry_password: "telemetry-password".to_owned(),
+    };
+    let (store, _) = Store::connect(&config).await.unwrap();
+    store
+        .upsert_plugin(
+            "dev.conol.host@gpu",
+            "0.1.0",
+            &"cd".repeat(32),
+            r#"{"plugin":{}}"#,
+        )
+        .await
+        .unwrap();
+
+    let nullable_read = Access {
+        readable: true,
+        writable: false,
+        reportable: true,
+        nullable: true,
+    };
+    let mut dev = Device {
+        id: DeviceId(77),
+        plugin: "dev.conol.host@gpu".to_owned(),
+        key: "host".to_owned(),
+        name: "GPU Box".to_owned(),
+        vendor: None,
+        model: Some("Penatia Agent".to_owned()),
+        lifecycle: Lifecycle::Ready,
+        endpoints: vec![Endpoint {
+            number: 1,
+            device_type: None,
+            label: "Processor".to_owned(),
+            capabilities: vec![
+                Capability {
+                    series: SeriesId(701),
+                    schema: CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-scan").unwrap(),
+                        value_type: ValueType::Text,
+                        access: nullable_read,
+                        unit: None,
+                        min: None,
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    },
+                },
+                Capability {
+                    series: SeriesId(702),
+                    schema: CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-info").unwrap(),
+                        value_type: ValueType::Text,
+                        access: nullable_read,
+                        unit: None,
+                        min: None,
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    },
+                },
+                Capability {
+                    series: SeriesId(703),
+                    schema: CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-utilization").unwrap(),
+                        value_type: ValueType::Float,
+                        access: nullable_read,
+                        unit: Some("%".to_owned()),
+                        min: Some(0.0),
+                        max: Some(100.0),
+                        fidelity: Fidelity::Reported,
+                    },
+                },
+            ],
+        }],
+    };
+    store.save_device(&dev).await.unwrap();
+    // Simulate a second dynamic capability added later on endpoint 1.
+    dev.endpoints[0].capabilities.push(Capability {
+        series: SeriesId(704),
+        schema: CapabilitySchema {
+            id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-temperature").unwrap(),
+            value_type: ValueType::Float,
+            access: nullable_read,
+            unit: Some("°C".to_owned()),
+            min: Some(-50.0),
+            max: Some(200.0),
+            fidelity: Fidelity::Reported,
+        },
+    });
+    store.save_device(&dev).await.unwrap();
+    let loaded = store
+        .load_devices()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == DeviceId(77))
+        .expect("saved GPU device");
+    assert_eq!(loaded, dev);
+}
+
+#[tokio::test]
+async fn gpu_history_has_rows_for_numbers_and_none_for_text_or_null() {
+    use penatia_core::Core;
+    use penatia_core::model::Value;
+    use penatia_core::registry::{DeviceSpec, EndpointSpec};
+
+    let Ok(owner_url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let config = DbConfig {
+        owner_url,
+        app_password: "app' password".to_owned(),
+        telemetry_password: "telemetry-password".to_owned(),
+    };
+    let (store, _) = Store::connect(&config).await.unwrap();
+    store.ensure_partitions().await.unwrap();
+
+    let nullable_read = Access::READ.nullable();
+    let mut core = Core::in_memory();
+    let dev_id = core
+        .declare(DeviceSpec {
+            plugin: "dev.conol.host@gpu2".into(),
+            key: "host".into(),
+            name: "GPU Box 2".into(),
+            vendor: None,
+            model: None,
+            endpoints: vec![EndpointSpec {
+                number: 1,
+                device_type: None,
+                label: "Processor".into(),
+                capabilities: vec![
+                    CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-scan").unwrap(),
+                        value_type: ValueType::Text,
+                        access: nullable_read,
+                        unit: None,
+                        min: None,
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    },
+                    CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-info").unwrap(),
+                        value_type: ValueType::Text,
+                        access: nullable_read,
+                        unit: None,
+                        min: None,
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    },
+                    CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-utilization").unwrap(),
+                        value_type: ValueType::Float,
+                        access: nullable_read,
+                        unit: Some("%".into()),
+                        min: Some(0.0),
+                        max: Some(100.0),
+                        fidelity: Fidelity::Reported,
+                    },
+                    CapabilitySchema {
+                        id: CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-power").unwrap(),
+                        value_type: ValueType::Float,
+                        access: nullable_read,
+                        unit: Some("W".into()),
+                        min: Some(0.0),
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    },
+                ],
+            }],
+        })
+        .unwrap();
+    core.adopt(dev_id).unwrap();
+
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let scan = CapabilityId::extension("x.host.gpu-scan").unwrap();
+    let info = CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-info").unwrap();
+    let util = CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-utilization").unwrap();
+    let power = CapabilityId::extension("x.host.gpu-3f9c0a17b2e4-power").unwrap();
+
+    core.ingest(
+        "dev.conol.host@gpu2",
+        "host",
+        1,
+        &scan,
+        Value::Text(r#"{"v":1,"n":1,"more":0}"#.into()),
+        now,
+    )
+    .unwrap();
+    core.ingest(
+        "dev.conol.host@gpu2",
+        "host",
+        1,
+        &info,
+        Value::Text(r#"{"v":1,"model":"Mali-G52"}"#.into()),
+        now,
+    )
+    .unwrap();
+    core.ingest(
+        "dev.conol.host@gpu2",
+        "host",
+        1,
+        &util,
+        Value::Float(42.0),
+        now,
+    )
+    .unwrap();
+    core.ingest("dev.conol.host@gpu2", "host", 1, &power, Value::Null, now)
+        .unwrap();
+
+    let rows = core.telemetry_mut().drain(100);
+    assert_eq!(
+        rows.len(),
+        1,
+        "only numeric non-null reading produces a row"
+    );
+    assert_eq!(store.write_samples(&rows).await.unwrap(), 1);
+
+    let util_series = core
+        .registry()
+        .capability(&CapabilityRef {
+            device: dev_id,
+            endpoint: 1,
+            capability: util,
+        })
+        .unwrap()
+        .series;
+    let power_series = core
+        .registry()
+        .capability(&CapabilityRef {
+            device: dev_id,
+            endpoint: 1,
+            capability: power,
+        })
+        .unwrap()
+        .series;
+    let read = store
+        .read_series(
+            dev_id,
+            &[util_series, power_series],
+            now - 10_000,
+            now + 10_000,
+            2,
+        )
+        .await
+        .unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].0, util_series);
+}
