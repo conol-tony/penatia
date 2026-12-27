@@ -551,6 +551,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_real_windows_11_minipc_sample() {
+        let sample = br#"{"disks":[{"DeviceId":"0","FriendlyName":"UNIC","SerialNumber":"...","UniqueId":"...","Size":1024209543168,"MediaType":"SSD","BusType":"NVMe","HealthStatus":"Healthy","Temperature":null,"Wear":null,"PowerOnHours":null}],"parts":[{"DriveLetter":"C","DiskNumber":0,"SerialNumber":"...","DiskBusType":"NVMe"}],"system":"C"}"#;
+
+        let (recs, more) = parse_storage_json(sample, 1).unwrap();
+        assert!(!more);
+        assert_eq!(recs.len(), 1);
+
+        let d0 = &recs[0];
+        assert!(d0.is_valid());
+        assert_eq!(d0.node, "pd0");
+        assert_eq!(d0.model.as_deref(), Some("UNIC"));
+        assert_eq!(d0.cap, Some(1_024_209_543_168));
+        assert_eq!(d0.kind, Kind::Ssd);
+        assert_eq!(d0.bus, Bus::Nvme);
+        assert_eq!(d0.os, Some(OsVerdict::Healthy));
+        assert_eq!(d0.state, DriveState::Partial);
+        assert_eq!(d0.reason, Some(Reason::Permission));
+        assert_eq!(d0.src, Source::Windows);
+        assert_eq!(d0.root, Some(true));
+        assert!(d0.mounts.is_empty());
+        assert_eq!(d0.m, None);
+    }
+
+    #[test]
     fn parses_windows_powershell_5_1_string_enums() {
         // Real Windows PowerShell 5.1 output where Get-PhysicalDisk and Get-Disk
         // emit string enum names ("SSD", "NVMe", "Healthy", "Spaces", etc.).

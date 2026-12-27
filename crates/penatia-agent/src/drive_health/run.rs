@@ -58,6 +58,35 @@ pub fn run(
     run_with_stdin(program, args, None, timeout, max_stdout)
 }
 
+#[cfg(any(windows, test))]
+const WINDOWS_PASSTHROUGH_ENV: &[&str] = &["SystemRoot", "SystemDrive", "windir"];
+
+/// Populate the minimal Windows environment on a `env_clear()`ed child command.
+/// `windir` is required by Windows PowerShell 5.1 to autoload the `Storage` module
+/// (`Get-PhysicalDisk` / `Get-Disk` / `Get-Partition`), falling back to `SystemRoot`
+/// if `windir` is absent from a stripped service environment.
+#[cfg(any(windows, test))]
+fn apply_windows_env<F>(cmd: &mut Command, mut get_var: F)
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let mut system_root = None;
+    let mut has_windir = false;
+    for &var in WINDOWS_PASSTHROUGH_ENV {
+        if let Some(val) = get_var(var).filter(|v| !v.is_empty()) {
+            if var == "SystemRoot" {
+                system_root = Some(val.clone());
+            } else if var == "windir" {
+                has_windir = true;
+            }
+            cmd.env(var, val);
+        }
+    }
+    if !has_windir && let Some(root) = system_root {
+        cmd.env("windir", root);
+    }
+}
+
 /// Same as [`run`], optionally piping `stdin_data` to the child's stdin.
 pub fn run_with_stdin(
     program: &Path,
@@ -93,11 +122,7 @@ pub fn run_with_stdin(
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
-        for var in ["SystemRoot", "SystemDrive"] {
-            if let Ok(val) = std::env::var(var) {
-                cmd.env(var, val);
-            }
-        }
+        apply_windows_env(&mut cmd, |var| std::env::var(var).ok());
     }
 
     let deadline = Instant::now() + timeout;
@@ -184,6 +209,79 @@ fn read_capped<R: Read>(mut reader: R, cap: usize) -> (Vec<u8>, bool) {
         }
     }
     (buf, truncated)
+}
+
+#[cfg(test)]
+mod windows_env_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::ffi::OsStr;
+
+    fn collect_envs(cmd: &Command) -> BTreeMap<String, Option<String>> {
+        cmd.get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn windows_child_env_passes_windir_systemroot_and_systemdrive_only() {
+        let parent = BTreeMap::from([
+            ("SystemRoot", r"C:\Windows"),
+            ("SystemDrive", "C:"),
+            ("windir", r"C:\Windows"),
+            ("PATH", r"C:\evil;C:\Windows\System32"),
+            ("PSModulePath", r"C:\evil\Modules"),
+        ]);
+
+        let mut cmd = Command::new(OsStr::new("powershell.exe"));
+        cmd.env_clear();
+        apply_windows_env(&mut cmd, |k| parent.get(k).map(|v| (*v).to_owned()));
+
+        let envs = collect_envs(&cmd);
+        assert_eq!(envs.len(), 3);
+        assert_eq!(
+            envs.get("SystemRoot").and_then(Option::as_deref),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            envs.get("SystemDrive").and_then(Option::as_deref),
+            Some("C:")
+        );
+        assert_eq!(
+            envs.get("windir").and_then(Option::as_deref),
+            Some(r"C:\Windows")
+        );
+        assert!(!envs.contains_key("PATH"));
+        assert!(!envs.contains_key("PSModulePath"));
+    }
+
+    #[test]
+    fn windows_child_env_falls_back_windir_from_systemroot_when_missing() {
+        let parent = BTreeMap::from([("SystemRoot", r"C:\Windows"), ("SystemDrive", "C:")]);
+
+        let mut cmd = Command::new(OsStr::new("powershell.exe"));
+        cmd.env_clear();
+        apply_windows_env(&mut cmd, |k| parent.get(k).map(|v| (*v).to_owned()));
+
+        let envs = collect_envs(&cmd);
+        assert_eq!(
+            envs.get("windir").and_then(Option::as_deref),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            envs.get("SystemRoot").and_then(Option::as_deref),
+            Some(r"C:\Windows")
+        );
+        assert_eq!(
+            envs.get("SystemDrive").and_then(Option::as_deref),
+            Some("C:")
+        );
+    }
 }
 
 #[cfg(all(test, unix))]
