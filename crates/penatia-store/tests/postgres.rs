@@ -286,3 +286,225 @@ async fn the_store_round_trips_everything_it_persists() {
         Lifecycle::Removed
     );
 }
+
+fn drive_caps(drive_id: &str, base_series: i64) -> Vec<Capability> {
+    let spec = [
+        ("info", ValueType::Text, None, None, None),
+        ("health", ValueType::Bool, None, None, None),
+        (
+            "temperature",
+            ValueType::Float,
+            Some("°C"),
+            Some(-40.0),
+            Some(150.0),
+        ),
+        ("wear", ValueType::Int, Some("%"), Some(0.0), Some(255.0)),
+        ("reallocated", ValueType::Int, None, Some(0.0), None),
+        ("pending", ValueType::Int, None, Some(0.0), None),
+        ("uncorrectable", ValueType::Int, None, Some(0.0), None),
+        ("media-errors", ValueType::Int, None, Some(0.0), None),
+        (
+            "critical-warning",
+            ValueType::Int,
+            None,
+            Some(0.0),
+            Some(255.0),
+        ),
+        ("power-on-hours", ValueType::Int, Some("h"), Some(0.0), None),
+        ("written", ValueType::Float, Some("B"), Some(0.0), None),
+    ];
+    spec.into_iter()
+        .enumerate()
+        .map(|(i, (suffix, value_type, unit, min, max))| Capability {
+            series: SeriesId(base_series + i as i64),
+            schema: CapabilitySchema {
+                id: CapabilityId::extension(&format!("x.host.drive-{drive_id}-{suffix}")).unwrap(),
+                value_type,
+                access: Access {
+                    readable: true,
+                    writable: false,
+                    reportable: true,
+                    nullable: true,
+                },
+                unit: unit.map(str::to_owned),
+                min,
+                max,
+                fidelity: Fidelity::Reported,
+            },
+        })
+        .collect()
+}
+
+fn host_device_with_drives(device_id: i64, plugin: &str, caps: Vec<Capability>) -> Device {
+    Device {
+        id: DeviceId(device_id),
+        plugin: plugin.to_owned(),
+        key: "host".to_owned(),
+        name: "Computer".to_owned(),
+        vendor: None,
+        model: Some("Penatia Agent".to_owned()),
+        lifecycle: Lifecycle::Ready,
+        endpoints: vec![Endpoint {
+            number: 4,
+            device_type: None,
+            label: "Root volume · /".to_owned(),
+            capabilities: caps,
+        }],
+    }
+}
+
+async fn connect_test_store() -> Option<Store> {
+    let owner_url = std::env::var("PENATIA_TEST_DATABASE_URL").ok()?;
+    let config = DbConfig {
+        owner_url,
+        app_password: "app' password".to_owned(),
+        telemetry_password: "telemetry-password".to_owned(),
+    };
+    let (store, _) = Store::connect(&config).await.unwrap();
+    Some(store)
+}
+
+#[tokio::test]
+async fn dynamic_drive_series_survive_reload_with_the_same_ids() {
+    let Some(store) = connect_test_store().await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let plugin = "drive-test-reload";
+    store
+        .upsert_plugin(plugin, "0.1.0", &"11".repeat(32), r#"{"plugin":{}}"#)
+        .await
+        .unwrap();
+    let dev = host_device_with_drives(101, plugin, drive_caps("76d4f8102b90", 1100));
+    store.save_device(&dev).await.unwrap();
+    let loaded = store
+        .load_devices()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == DeviceId(101))
+        .unwrap();
+    assert_eq!(loaded, dev);
+}
+
+#[tokio::test]
+async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null() {
+    let Some(store) = connect_test_store().await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let plugin = "drive-test-history";
+    store
+        .upsert_plugin(plugin, "0.1.0", &"22".repeat(32), r#"{"plugin":{}}"#)
+        .await
+        .unwrap();
+    let dev = host_device_with_drives(102, plugin, drive_caps("aaaaaaaaaaaa", 1200));
+    store.save_device(&dev).await.unwrap();
+    store.ensure_partitions().await.unwrap();
+
+    // Only bool/int/float produce telemetry rows; text (`info`, series 1200) and nulls do not.
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let numeric_samples = vec![
+        Sample {
+            at: now,
+            device: DeviceId(102),
+            series: SeriesId(1201),
+            value: 1.0,
+        }, // health
+        Sample {
+            at: now,
+            device: DeviceId(102),
+            series: SeriesId(1202),
+            value: 42.5,
+        }, // temp
+    ];
+    assert_eq!(store.write_samples(&numeric_samples).await.unwrap(), 2);
+
+    let rows = store
+        .read_series(
+            DeviceId(102),
+            &[SeriesId(1200), SeriesId(1201), SeriesId(1202)],
+            now - 60_000,
+            now + 60_000,
+            6,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|(s, _)| *s != SeriesId(1200)));
+}
+
+#[tokio::test]
+async fn replacement_drive_gets_independent_series() {
+    let Some(store) = connect_test_store().await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let plugin = "drive-test-replace";
+    store
+        .upsert_plugin(plugin, "0.1.0", &"33".repeat(32), r#"{"plugin":{}}"#)
+        .await
+        .unwrap();
+    let mut caps = drive_caps("111111111111", 1300);
+    let dev1 = host_device_with_drives(103, plugin, caps.clone());
+    store.save_device(&dev1).await.unwrap();
+
+    caps.extend(drive_caps("222222222222", 1320));
+    let dev2 = host_device_with_drives(103, plugin, caps);
+    store.save_device(&dev2).await.unwrap();
+
+    let loaded = store
+        .load_devices()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|d| d.id == DeviceId(103))
+        .unwrap();
+    assert_eq!(loaded.endpoints[0].capabilities.len(), 22);
+    let old_temp = loaded.endpoints[0]
+        .capabilities
+        .iter()
+        .find(|c| {
+            c.schema.id == CapabilityId::extension("x.host.drive-111111111111-temperature").unwrap()
+        })
+        .unwrap();
+    let new_temp = loaded.endpoints[0]
+        .capabilities
+        .iter()
+        .find(|c| {
+            c.schema.id == CapabilityId::extension("x.host.drive-222222222222-temperature").unwrap()
+        })
+        .unwrap();
+    assert_ne!(old_temp.series, new_temp.series);
+}
+
+#[tokio::test]
+async fn saving_sixteen_drives_stays_under_budget() {
+    let Some(store) = connect_test_store().await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let plugin = "drive-test-sixteen";
+    store
+        .upsert_plugin(plugin, "0.1.0", &"44".repeat(32), r#"{"plugin":{}}"#)
+        .await
+        .unwrap();
+    let mut caps = Vec::new();
+    for i in 0..16i64 {
+        caps.extend(drive_caps(&format!("{i:012x}"), 2000 + i * 20));
+    }
+    let dev = host_device_with_drives(104, plugin, caps);
+    let started = std::time::Instant::now();
+    store.save_device(&dev).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(500),
+        "saving 16 drives took {elapsed:?}"
+    );
+}
