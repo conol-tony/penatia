@@ -23,7 +23,14 @@ sysinfo = { version = "0.39", default-features = false, features = ["system", "n
 uuid = { version = "1", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Performance"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Performance",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [dev-dependencies]
 proptest = { version = "1", default-features = false, features = ["std"] }
