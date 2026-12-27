@@ -17,6 +17,7 @@ done
 | `0003_telemetry.sql` | `telemetry`: raw table partitioned by day, default partition, partition helpers, rollup shells |
 | `0004_pairings.sql` | Enrollment credentials, delivery packets and revocation tombstones |
 | `0005_locations.sql` | `app`: sites, rooms, nullable device placement columns, singleton `location_revision`, and append-only `location_audit` |
+| `0006_agent_updates.sql` | `app`: immutable signed `agent_releases`, external-storage `agent_release_artifacts`, per-enrollment `agent_update_status`, and append-only `agent_update_audit` |
 
 `penatia serve --config …` applies these at start, as the database owner, and
 records each one in `public.penatia_migrations`; it then sets the passwords of

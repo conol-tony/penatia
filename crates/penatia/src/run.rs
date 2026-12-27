@@ -212,6 +212,7 @@ pub fn run(args: RunArgs) -> Result<()> {
             dispatch: None,
             history: None,
             locations: None,
+            updates: None,
             web: None,
         };
         let listener = tokio.block_on(tokio::net::TcpListener::bind(listen))?;

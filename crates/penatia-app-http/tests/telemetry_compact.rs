@@ -94,6 +94,8 @@ fn app_with_history(buckets_by_series: HashMap<SeriesId, Vec<HistoryBucket>>) ->
         catalog: Arc::default(),
         dispatch: None,
         history: Some(history),
+        locations: None,
+        updates: None,
         web: None,
     }
 }
