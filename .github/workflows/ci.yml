@@ -163,7 +163,7 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: cargo build --locked -p penatia
+      - run: cargo build --locked -p penatia -p penatia-agent
       - run: cargo xtask plugins
       - run: cargo xtask agent-fixtures
       - run: npm --prefix web ci --no-audit --no-fund
