@@ -71,7 +71,7 @@ impl Config {
 pub enum WorkerPayload {
     Nvidia(HashMap<String, nvidia::Reading>),
     #[cfg(target_os = "macos")]
-    Mac(Vec<macos::Reading>),
+    Mac(macos::Scan),
     #[cfg(target_os = "windows")]
     Windows {
         nvidia: HashMap<String, nvidia::Reading>,
@@ -585,62 +585,92 @@ impl PlatformWorkerState {
     }
 }
 
-/// Map macOS `ioreg` readings into wire `Gpu` structs, distinguishing
-/// "no successful scan yet" (`Err`) from a confirmed empty scan (`Ok(vec![])`).
+/// Known macOS GPU entry retained across transient partial/failed scans.
+#[cfg(any(target_os = "macos", test))]
+pub type KnownMacGpu = (usize, String, String, Option<String>);
+
+/// Map macOS `ioreg` scan results into wire `Gpu` structs, distinguishing:
+/// - no successful scan yet (`Err`),
+/// - confirmed empty scan (`Ok(vec![])`),
+/// - partial scan where a previously reporting service node is still visible in
+///   `ioreg` but temporarily lost `"PerformanceStatistics"` (retained as `Unavailable`
+///   without retiring its identity or adding unrelated non-stats services).
 #[cfg(any(target_os = "macos", test))]
 pub fn resolve_mac_readings(
-    known_mac: &mut Option<Vec<(String, String, Option<String>)>>,
-    fresh: Option<&[macos::Reading]>,
+    known_mac: &mut Option<Vec<KnownMacGpu>>,
+    fresh: Option<&macos::Scan>,
 ) -> Result<Vec<Gpu>, String> {
     use penatia_plugin_host_monitor::gpu::{GpuKind, MemKind, State, UtilSource, Vendor};
     match fresh {
-        Some(readings) => {
-            *known_mac = Some(
-                readings
-                    .iter()
-                    .map(|r| {
-                        (
-                            gpu_id("apple", &format!("{}\0{}", r.model, r.index)),
-                            r.model.clone(),
-                            r.driver.clone(),
-                        )
-                    })
-                    .collect(),
-            );
-            Ok(readings
-                .iter()
-                .map(|r| {
-                    let id = gpu_id("apple", &format!("{}\0{}", r.model, r.index));
-                    let mut g = Gpu {
+        Some(scan) => {
+            let prev = known_mac.take().unwrap_or_default();
+            let mut next_known: Vec<KnownMacGpu> = Vec::new();
+            let mut out: Vec<Gpu> = Vec::new();
+
+            for r in &scan.readings {
+                let id = gpu_id("apple", &format!("{}\0{}", r.model, r.index));
+                next_known.push((r.index, id.clone(), r.model.clone(), r.driver.clone()));
+                let mut g = Gpu {
+                    id,
+                    model: r.model.clone(),
+                    vendor: Vendor::Apple,
+                    drv: r.driver.clone(),
+                    kind: GpuKind::Integrated,
+                    mem: MemKind::Shared,
+                    st: State::Unavailable,
+                    src: if r.util.is_some() {
+                        UtilSource::AppleAgx
+                    } else {
+                        UtilSource::None
+                    },
+                    util: r.util,
+                    awake: None,
+                    vram: None,
+                    shared: r.shared_bytes,
+                    temp: None,
+                    power: None,
+                    clock: None,
+                };
+                g.st = g.compute_state(false);
+                out.push(g);
+            }
+
+            // Preserve any previously known service that is still visible in ioreg
+            // even if its PerformanceStatistics dictionary temporarily disappeared.
+            for (idx, id, model, drv) in prev {
+                if !next_known.iter().any(|(i, _, _, _)| *i == idx)
+                    && scan.visible_ordinals.contains(&idx)
+                {
+                    next_known.push((idx, id.clone(), model.clone(), drv.clone()));
+                    out.push(Gpu {
                         id,
-                        model: r.model.clone(),
+                        model,
                         vendor: Vendor::Apple,
-                        drv: r.driver.clone(),
+                        drv,
                         kind: GpuKind::Integrated,
                         mem: MemKind::Shared,
                         st: State::Unavailable,
-                        src: if r.util.is_some() {
-                            UtilSource::AppleAgx
-                        } else {
-                            UtilSource::None
-                        },
-                        util: r.util,
+                        src: UtilSource::None,
+                        util: None,
                         awake: None,
                         vram: None,
-                        shared: r.shared_bytes,
+                        shared: None,
                         temp: None,
                         power: None,
                         clock: None,
-                    };
-                    g.st = g.compute_state(false);
-                    g
-                })
-                .collect())
+                    });
+                }
+            }
+
+            next_known.sort_by_key(|(idx, _, _, _)| *idx);
+            out.sort_by(|a, b| a.id.cmp(&b.id));
+            *known_mac = Some(next_known);
+            Ok(out)
         }
         None => match known_mac {
             Some(known) => Ok(known
                 .iter()
-                .map(|(id, model, drv)| Gpu {
+                .map(|(_, id, model, drv)| Gpu {
                     id: id.clone(),
                     model: model.clone(),
                     vendor: Vendor::Apple,
@@ -670,7 +700,7 @@ pub struct Sampler {
     #[cfg(target_os = "linux")]
     linux: linux::LinuxCollector,
     #[cfg(target_os = "macos")]
-    known_mac: Option<Vec<(String, String, Option<String>)>>,
+    known_mac: Option<Vec<KnownMacGpu>>,
     #[cfg(target_os = "windows")]
     win_inventory: Option<(Instant, Vec<windows::DxgiAdapter>)>,
     #[cfg(target_os = "windows")]
@@ -859,7 +889,7 @@ impl Sampler {
         #[cfg(target_os = "macos")]
         {
             let fresh = match payload {
-                Some(WorkerPayload::Mac(readings)) => Some(readings.as_slice()),
+                Some(WorkerPayload::Mac(scan)) => Some(scan),
                 _ => None,
             };
             resolve_mac_readings(&mut self.known_mac, fresh)
@@ -1085,14 +1115,17 @@ mod tests {
         assert!(resolve_mac_readings(&mut known, None).is_err());
 
         // Successful scan populates known inventory and returns live reading.
-        let m5 = macos::Reading {
-            index: 0,
-            model: "Apple M5".into(),
-            driver: Some("AGXAcceleratorG17G".into()),
-            util: Some(47.0),
-            shared_bytes: Some(2_021_539_840),
+        let m5_scan = macos::Scan {
+            readings: vec![macos::Reading {
+                index: 0,
+                model: "Apple M5".into(),
+                driver: Some("AGXAcceleratorG17G".into()),
+                util: Some(47.0),
+                shared_bytes: Some(2_021_539_840),
+            }],
+            visible_ordinals: vec![0],
         };
-        let live = resolve_mac_readings(&mut known, Some(&[m5])).unwrap();
+        let live = resolve_mac_readings(&mut known, Some(&m5_scan)).unwrap();
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].st, State::Ok);
         assert_eq!(live[0].util, Some(47.0));
@@ -1104,10 +1137,14 @@ mod tests {
         assert_eq!(degraded[0].st, State::Unavailable);
         assert_eq!(degraded[0].util, None);
 
-        // Confirmed empty scan (Some(&[])) yields Ok(vec![]).
+        // Confirmed empty scan yields Ok(vec![]).
         let mut empty_known = None;
+        let empty_scan = macos::Scan {
+            readings: vec![],
+            visible_ordinals: vec![],
+        };
         assert_eq!(
-            resolve_mac_readings(&mut empty_known, Some(&[])).unwrap(),
+            resolve_mac_readings(&mut empty_known, Some(&empty_scan)).unwrap(),
             vec![]
         );
 
@@ -1116,16 +1153,14 @@ mod tests {
         let malformed_raw = "ioreg: unable to connect to IOKit\n";
         let missing_stats_raw = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {\n    \"model\" = \"Apple M5\"\n  }\n";
         let mut known_seq = None;
-        let step1 = resolve_mac_readings(
-            &mut known_seq,
-            macos::parse_checked(good_raw).ok().as_deref(),
-        )
-        .unwrap();
+        let step1 =
+            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_ref())
+                .unwrap();
         assert_eq!(step1.len(), 1);
         assert_eq!(step1[0].st, State::Ok);
         let step2 = resolve_mac_readings(
             &mut known_seq,
-            macos::parse_checked(malformed_raw).ok().as_deref(),
+            macos::parse_checked(malformed_raw).ok().as_ref(),
         )
         .unwrap();
         assert_eq!(step2.len(), 1);
@@ -1133,20 +1168,64 @@ mod tests {
         assert_eq!(step2[0].st, State::Unavailable);
         let step3 = resolve_mac_readings(
             &mut known_seq,
-            macos::parse_checked(missing_stats_raw).ok().as_deref(),
+            macos::parse_checked(missing_stats_raw).ok().as_ref(),
         )
         .unwrap();
         assert_eq!(step3.len(), 1);
         assert_eq!(step3[0].id, step1[0].id);
         assert_eq!(step3[0].st, State::Unavailable);
-        let step4 = resolve_mac_readings(
-            &mut known_seq,
-            macos::parse_checked(good_raw).ok().as_deref(),
-        )
-        .unwrap();
+        let step4 =
+            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_ref())
+                .unwrap();
         assert_eq!(step4.len(), 1);
         assert_eq!(step4[0].id, step1[0].id);
         assert_eq!(step4[0].st, State::Ok);
+
+        // Complete -> partial -> complete across two services (+ one unrelated non-stats service):
+        // losing PerformanceStatistics on ordinal 0 keeps ordinal 0 Unavailable (never retired),
+        // and never adds the unrelated ordinal 2 service.
+        let complete_two = format!(
+            "{good_raw}{good_raw}+-o DummyService <class DummyAccel, id 0x3, registered>\n  {{\n    \"model\" = \"Dummy\"\n  }}\n"
+        );
+        let partial_two = format!(
+            "{missing_stats_raw}{good_raw}+-o DummyService <class DummyAccel, id 0x3, registered>\n  {{\n    \"model\" = \"Dummy\"\n  }}\n"
+        );
+        let mut known_multi = None;
+        let m1 = resolve_mac_readings(
+            &mut known_multi,
+            macos::parse_checked(&complete_two).ok().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(m1.len(), 2, "unrelated non-stats service must not be added");
+        let id0 = gpu_id("apple", "Apple M5\x000");
+        let id1 = gpu_id("apple", "Apple M5\x001");
+        assert_eq!(m1.iter().find(|g| g.id == id0).unwrap().st, State::Ok);
+        assert_eq!(m1.iter().find(|g| g.id == id1).unwrap().st, State::Ok);
+
+        let m2 = resolve_mac_readings(
+            &mut known_multi,
+            macos::parse_checked(&partial_two).ok().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(
+            m2.len(),
+            2,
+            "visible service missing stats must stay unavailable, not retire"
+        );
+        assert_eq!(
+            m2.iter().find(|g| g.id == id0).unwrap().st,
+            State::Unavailable
+        );
+        assert_eq!(m2.iter().find(|g| g.id == id1).unwrap().st, State::Ok);
+
+        let m3 = resolve_mac_readings(
+            &mut known_multi,
+            macos::parse_checked(&complete_two).ok().as_ref(),
+        )
+        .unwrap();
+        assert_eq!(m3.len(), 2);
+        assert_eq!(m3.iter().find(|g| g.id == id0).unwrap().st, State::Ok);
+        assert_eq!(m3.iter().find(|g| g.id == id1).unwrap().st, State::Ok);
     }
 
     #[test]
@@ -1414,10 +1493,10 @@ mod tests {
             let mac_raw = format!(
                 "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {{\n    \"model\" = \"Apple M5\"\n    \"PerformanceStatistics\" = {{\"Device Utilization %\"={mac_util},\"In use system memory\"={mac_mem}}}\n  }}\n"
             );
-            let mac_rows = macos::parse_checked(&mac_raw).unwrap();
-            prop_assert_eq!(mac_rows.len(), 1);
+            let mac_scan = macos::parse_checked(&mac_raw).unwrap();
+            prop_assert_eq!(mac_scan.readings.len(), 1);
             let mut known = None;
-            let mac_gpus = resolve_mac_readings(&mut known, Some(&mac_rows)).unwrap();
+            let mac_gpus = resolve_mac_readings(&mut known, Some(&mac_scan)).unwrap();
             prop_assert_eq!(mac_gpus.len(), 1);
             gpus.extend(mac_gpus);
 

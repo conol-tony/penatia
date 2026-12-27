@@ -418,7 +418,13 @@ impl LinuxCollector {
                         continue;
                     }
                     let Some(pci_addr) = read_pci_addr(&device_dir, &uevent)? else {
-                        continue;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "missing or invalid PCI address for {driver} card {}",
+                                card_dir.display()
+                            ),
+                        ));
                     };
                     if !seen_pci.insert(pci_addr.clone()) {
                         continue;
@@ -440,7 +446,12 @@ impl LinuxCollector {
                                 .and_then(|(_, d)| parse_hex_id(d))
                         });
                     let (Some(vendor_hex), Some(device_hex)) = (vendor_hex, device_hex) else {
-                        continue;
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "missing or invalid PCI vendor/device ID for {driver} card {pci_addr}"
+                            ),
+                        ));
                     };
 
                     let id = gpu_id("pci", &format!("{pci_addr}\0{vendor_hex}:{device_hex}"));
@@ -1186,6 +1197,21 @@ mod tests {
                 .unwrap();
             let mut c5 = LinuxCollector::new(of_eloop.path().to_path_buf());
             assert!(c5.sample_at(1_000, None).is_err());
+
+            // Corrupt/unparseable vendor ID on a recognized DRM card (without PCI_ID fallback)
+            // must fail discovery rather than emitting a false empty scan.
+            let invalid_vendor = tempfile::tempdir().unwrap();
+            let idev = invalid_vendor.path().join("sys/class/drm/card0/device");
+            fs::create_dir_all(&idev).unwrap();
+            fs::write(
+                idev.join("uevent"),
+                "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n",
+            )
+            .unwrap();
+            fs::write(idev.join("vendor"), "invalid\n").unwrap();
+            fs::write(idev.join("device"), "0x2684\n").unwrap();
+            let mut c6 = LinuxCollector::new(invalid_vendor.path().to_path_buf());
+            assert!(c6.sample_at(1_000, None).is_err());
         }
     }
 

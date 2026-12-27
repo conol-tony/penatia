@@ -21,6 +21,18 @@ pub struct Reading {
     pub shared_bytes: Option<u64>,
 }
 
+/// Complete checked result of one `ioreg -r -c IOAccelerator` scan.
+///
+/// `readings` contains every service node that reported a `"PerformanceStatistics"`
+/// dictionary; `visible_ordinals` lists the ordinals of all `IOAccelerator` service
+/// nodes present in the output so a previously known GPU whose statistics temporarily
+/// vanish stays listed as `unavailable` rather than being falsely retired.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Scan {
+    pub readings: Vec<Reading>,
+    pub visible_ordinals: Vec<usize>,
+}
+
 fn extract_quoted_value(line: &str, key: &str) -> Option<String> {
     let rest = line.split_once(key)?.1.trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
@@ -43,19 +55,22 @@ fn extract_dict_f64(line: &str, key: &str) -> Option<f64> {
 }
 
 /// Parse `/usr/sbin/ioreg -r -c IOAccelerator -d 1 -l -w0` output, distinguishing
-/// confirmed absence (`""` -> `Ok(vec![])`) from malformed text or incomplete
+/// confirmed absence (`""` -> `Ok(empty Scan)`) from malformed text or incomplete
 /// output where visible `IOAccelerator` service nodes lost `"PerformanceStatistics"`.
-pub fn parse_checked(ioreg: &str) -> Result<Vec<Reading>, &'static str> {
+pub fn parse_checked(ioreg: &str) -> Result<Scan, &'static str> {
     if ioreg.trim().is_empty() {
-        return Ok(Vec::new());
+        return Ok(Scan {
+            readings: Vec::new(),
+            visible_ordinals: Vec::new(),
+        });
     }
     let mut out = Vec::new();
+    let mut visible_ordinals = Vec::new();
     let mut current_class: Option<String> = None;
     let mut current_model: Option<String> = None;
     let mut current_stats: Option<(Option<f64>, Option<u64>)> = None;
     let mut in_node = false;
     let mut service_index = 0usize;
-    let mut service_nodes = 0usize;
 
     let flush = |out: &mut Vec<Reading>,
                  index: usize,
@@ -89,7 +104,7 @@ pub fn parse_checked(ioreg: &str) -> Result<Vec<Reading>, &'static str> {
                 service_index += 1;
             }
             in_node = true;
-            service_nodes += 1;
+            visible_ordinals.push(service_index);
             current_class = rest
                 .split(',')
                 .next()
@@ -126,22 +141,25 @@ pub fn parse_checked(ioreg: &str) -> Result<Vec<Reading>, &'static str> {
         );
     }
 
-    if service_nodes == 0 {
+    if visible_ordinals.is_empty() {
         return Err("unrecognized ioreg output");
     }
     if out.is_empty() {
         return Err("IOAccelerator nodes missing PerformanceStatistics");
     }
-    Ok(out)
+    Ok(Scan {
+        readings: out,
+        visible_ordinals,
+    })
 }
 
 /// Lenient wrapper returning the parsed readings (or empty on unrecognized/incomplete output).
 pub fn parse(ioreg: &str) -> Vec<Reading> {
-    parse_checked(ioreg).unwrap_or_default()
+    parse_checked(ioreg).map(|s| s.readings).unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
-pub fn sample_ioreg() -> Result<Vec<Reading>, RunError> {
+pub fn sample_ioreg() -> Result<Scan, RunError> {
     let out = run::run(
         Path::new("/usr/sbin/ioreg"),
         &["-r", "-c", "IOAccelerator", "-d", "1", "-l", "-w0"],
@@ -224,12 +242,15 @@ mod tests {
       "model" = "Apple M5"
       "PerformanceStatistics" = {"Device Utilization %"=33}
     }"#;
-        let readings = parse(two_nodes);
-        assert_eq!(readings.len(), 1);
-        assert_eq!(readings[0].index, 1);
+        let scan = parse_checked(two_nodes).unwrap();
+        assert_eq!(scan.visible_ordinals, vec![0, 1]);
+        assert_eq!(scan.readings.len(), 1);
+        assert_eq!(scan.readings[0].index, 1);
 
         // parse_checked distinguishes confirmed empty from unrecognized text and missing stats.
-        assert_eq!(parse_checked("  \n").unwrap(), vec![]);
+        let empty = parse_checked("  \n").unwrap();
+        assert!(empty.readings.is_empty());
+        assert!(empty.visible_ordinals.is_empty());
         assert!(parse_checked("unexpected error message").is_err());
         assert!(parse_checked(no_stats_node).is_err());
     }
