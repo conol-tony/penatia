@@ -53,16 +53,25 @@ push channel, or HTTP client on the monitored host is required.
 * `au1 get <sha256> <offset>` pulls sequential 690-byte chunks (RFC 4648
   canonical base64, ≤ 938-byte body, framed line ≤ 1024 bytes).
 * Host and Conol 6-second reports stay prioritized: chunking stops at a 4 s
-  cutoff per report cycle, and hashing/copying/20 s `--self-test` run off the
-  report thread.
+  cutoff per report cycle, exchanges share a single absolute deadline clamped
+  to the report interval, and file sync, SHA-256 verification, `--self-test`
+  (20 s timeout), and temporary backup creation run on a dedicated background
+  worker off the report thread.
+* **Provisional attempt charging & suppression:** before running `--self-test`
+  or swapping, the agent charges 1 attempt (max 3 lifetime attempts per
+  version) with a 24-hour cooldown so a crash or hold/withdrawal during
+  self-test cannot loop. Once a version is confirmed `applied`, its cooldown
+  is cleared; failed/rolled-back versions remain suppressed for 24 h (or
+  permanently after 3 attempts), while a strictly higher version is eligible
+  immediately.
 * **Latency note:** a 3 MiB binary requires ~4,560 sequential round trips
   (~137 s of RTT alone on a 30 ms Tailscale link). Partial downloads survive
   disconnects and resume from disk after a fresh identical offer.
 * **Backward compatibility:** older gateways reply `.` to `au1` frames; the
-  agent logs once per session, stops control polling for that session, and
-  continues normal host/Conol monitoring. Older `0.1.0` agents never send `au1`
-  or `{"agent":...}` records and show "No check received · may need manual
-  bootstrap" in the UI.
+  agent logs once per session, disables control exchanges for the rest of that
+  session (re-probing on the next session), and continues normal host/Conol
+  monitoring. Older `0.1.0` agents never send `au1` or `{"agent":...}` records
+  and show "No check received · may need manual bootstrap" in the UI.
 * **Privacy:** P1 authenticates and prevents replay, but payloads are
   plaintext on the wire. Deploy on a trusted LAN or VPN (e.g. Tailscale).
 
@@ -73,9 +82,11 @@ Precedence: `PENATIA_UPDATE=auto|notify|off` > `~/.config/penatia-agent/update.j
 
 * `auto`: default for the standard user-owned `~/.local/bin/penatia-agent` on
   supported targets; custom user-owned paths named `penatia-agent` require an
-  explicit local `auto` setting. Cargo `target/`, system paths, symlinks, root
-  UID, group/world-writable paths, or low disk space fall back to `manual`
-  while keeping monitoring active.
+  explicit local `auto` setting. Cargo `target/`, system paths, symlinks
+  (including a symlinked `~/.config/penatia-agent` or symlinked launcher),
+  root UID, or group/world-writable paths fall back to `manual` while keeping
+  monitoring active. Low disk space fails the attempt with `space` and retries
+  with backoff.
 * `notify`: checks and advertises available updates without downloading.
 * `off`: reports status only; never downloads or installs (stays `off` even on
   unwritable paths).
@@ -101,9 +112,23 @@ penatia agent-release verify --key "$PUBHEX" \
   penatia-agent-0.2.1-linux-x86_64 penatia-agent-0.2.1-linux-x86_64.release
 ```
 
-Or use `deploy/release-agent.sh v0.2.1 [--upload]` to download, verify, sign,
-and optionally upload drafts via a `0600` curl config file (keeping bearer
-tokens out of argv and logs):
+Or use `deploy/release-agent.sh` to verify approved tag commit + independent
+build provenance BEFORE signing, then optionally upload drafts via a `0600`
+curl config file (keeping bearer tokens out of argv and logs). The script
+refuses to sign without `--commit <40-hex>` AND either `--digests <file>`
+(independently obtained SHA-256 digests from trusted CI build logs) or
+`--attestation` (`gh attestation verify` bound to repo, workflow, and commit):
+
+```sh
+PENATIA_RELEASE_KEY="$keydir/agent-v1.seed" \
+PENATIA_RELEASE_PUBKEY="$PUBHEX" \
+  deploy/release-agent.sh v0.2.1 --commit <40-hex-commit> --digests /path/to/trusted.sha256 [--upload]
+```
+
+Tag builds in `.github/workflows/release.yml` invoke
+`deploy/build-agent.sh --release-strict`, which fails closed at compile time
+and smoke-test time if `TRUSTED_KEYS` is empty, `test-fixtures` is enabled,
+any key override env var is set, or the embedded commit build id is `unknown`.
 
 ```sh
 file=penatia-agent-0.2.1-linux-x86_64
@@ -136,8 +161,8 @@ allows at least 32 MiB request bodies and ≥ 120 s upload timeouts on
 | Code | Meaning | Remedy |
 |---|---|---|
 | `sig` | Signature invalid or untrusted | Verify release was signed with a trusted key embedded in the agent |
-| `digest` | Downloaded bytes failed SHA-256 | Re-upload clean artifact or inspect storage/network integrity |
-| `size` | Length mismatch or out of bounds | Re-sign and re-upload intact binary |
+| `digest` | Downloaded bytes failed SHA-256 | Withdraw the release (version identity is permanently reserved), inspect storage/network integrity, and publish a strictly higher version |
+| `size` | Length mismatch or out of bounds | Withdraw the release (version identity is permanently reserved) and sign/upload an intact binary at a strictly higher version |
 | `target` | Offer target does not match host | Check platform matrix and upload matching target |
 | `downgrade` | Offered version ≤ running version | Publish a strictly higher semantic version |
 | `format` | Executable header invalid for target | Rebuild native static musl / Mach-O binary via `deploy/build-agent.sh` |
@@ -150,7 +175,7 @@ allows at least 32 MiB request bodies and ≥ 120 s upload timeouts on
 | `probation` | Failed 3 starts or 10 min deadline before first accepted report | Agent auto-rolled back to `.prev`; check gateway connectivity and release health |
 | `gone` | Release withdrawn, held, or budget exhausted mid-transfer | Re-check rollout policy/stage in Updates UI |
 | `timeout` | Self-test or exchange timed out | Check host load and network latency |
-| `config` | Malformed `update.json`, invalid `PENATIA_UPDATE`, or foreign journal | Fix or remove invalid config and restart |
+| `config` | Malformed `update.json`, invalid `PENATIA_UPDATE`, foreign journal, or manual `--rollback` | Fix or remove invalid config and restart (for manual `--rollback`, set host policy to `hold` before restarting) |
 | `history` | Corrupt `update-state.json`, missing/mismatched `.prev`, or full suppression list | Inspect `~/.config/penatia-agent/update-state.json` and follow offline rescue |
 | `unsupported` | Unsupported OS/arch or ineligible install path (e.g. `target/`, system dir, symlink) | Install to `~/.local/bin/penatia-agent` or set `PENATIA_UPDATE=auto` for custom user path |
 
@@ -164,6 +189,12 @@ assets offline on the publisher, transfer via authenticated SSH, and check
 
 ### Linux (`systemd --user`)
 
+Before replacing the binary, record the existing binary hash, service unit
+path, and gateway route (`sha256sum "$HOME/.local/bin/penatia-agent"`,
+`systemctl --user cat penatia-agent.service`). For first-time setup, install
+`deploy/penatia-agent.service` to `~/.config/systemd/user/penatia-agent.service`
+and run `systemctl --user daemon-reload`.
+
 ```sh
 set -eu
 case "$(uname -m)" in
@@ -174,7 +205,10 @@ esac
 src="$HOME/Downloads/penatia-agent-0.2.0-linux-$arch"
 bin="$HOME/.local/bin/penatia-agent"
 test "$(sha256sum "$src" | cut -d' ' -f1)" = "${EXPECTED_SHA256:?use verified publisher hash}"
-test -f "$bin" && test ! -L "$bin"
+if [ ! -f "$bin" ] || [ -L "$bin" ]; then
+  echo "Refusing bootstrap: $bin must be an existing regular non-symlink file" >&2
+  exit 1
+fi
 test ! -e "$bin.pre-0.2.0"
 install -m 0755 "$src" "$bin.bootstrap"
 "$bin.bootstrap" --version
@@ -185,6 +219,7 @@ cp -p "$bin" "$bin.pre-0.2.0"
 mv -f "$bin.bootstrap" "$bin"
 systemctl --user start penatia-agent.service
 systemctl --user is-active penatia-agent.service
+journalctl --user -u penatia-agent.service -n 20 --no-pager
 "$bin" --update-status
 ```
 
@@ -200,7 +235,10 @@ label=ai.conol.penatia.agent
 plist="$HOME/Library/LaunchAgents/$label.plist"
 test "$(shasum -a 256 "$src" | cut -d' ' -f1)" = "${EXPECTED_SHA256:?use verified publisher hash}"
 plutil -lint "$plist"
-test -f "$bin" && test ! -L "$bin"
+if [ ! -f "$bin" ] || [ -L "$bin" ]; then
+  echo "Refusing bootstrap: $bin must be an existing regular non-symlink file" >&2
+  exit 1
+fi
 test ! -e "$bin.pre-0.2.0"
 install -m 0755 "$src" "$bin.bootstrap"
 codesign --verify --strict "$bin.bootstrap"
@@ -211,14 +249,17 @@ launchctl bootout "$domain/$label"
 cp -p "$bin" "$bin.pre-0.2.0"
 mv -f "$bin.bootstrap" "$bin"
 launchctl bootstrap "$domain" "$plist"
+tail -n 20 "$HOME/Library/Logs/penatia-agent.log"
 "$bin" --update-status
 ```
 
 ### Manual rollback and offline rescue
 
-Set the host policy to **`hold`** in Updates first, stop the service, run
+Set the host policy to **`hold`** in Updates first (or set `PENATIA_UPDATE=off`
+locally if the gateway is unreachable), stop the service, run
 `"$HOME/.local/bin/penatia-agent" --rollback`, verify `--version`, and start
-the service again.
+the service again. If rolling back to `0.1.0` (`penatia-agent.pre-0.2.0`),
+validate with `--sample` since `0.1.0` predates `--version`/`--self-test`.
 
 If the installed binary cannot start at all (for example a broken loader,
 unsupervised exit, or corrupt install), restore the verified `.prev` (or
@@ -228,7 +269,10 @@ unsupervised exit, or corrupt install), restore the verified `.prev` (or
 set -eu
 bin="$HOME/.local/bin/penatia-agent"
 backup="$bin.prev"
-test -f "$backup" && test ! -L "$backup"
+if [ ! -f "$backup" ] || [ -L "$backup" ]; then
+  echo "Refusing manual restore: $backup missing or symlink" >&2
+  exit 1
+fi
 case "$(uname -s)" in
   Linux) sum=$(sha256sum "$backup" | cut -d' ' -f1) ;;
   Darwin) sum=$(shasum -a 256 "$backup" | cut -d' ' -f1) ;;
@@ -239,23 +283,23 @@ install -m 0755 "$backup" "$bin.restore"
 mv -f "$bin.restore" "$bin"
 ```
 
-Never delete `gateway.json` or `conol.json` as an update repair step.
-
-### Backups and retention
-
-* `app.agent_releases` and `app.agent_release_artifacts` store up to 32 MiB
-  uncompressed (`EXTERNAL`) per target release. Delete artifacts of superseded
-  `withdrawn` or `draft` releases from the Updates page to reclaim database
-  storage while preserving audit and version reservation.
-* `app.agent_update_audit` is append-only and preserved across normal
-  operations and host retirements.
+To inspect or repair `~/.config/penatia-agent/update-state.json` without
+resetting suppression history, read the file first, keep the `bad` array intact,
+and never delete `gateway.json` or `conol.json` as an update repair step.
 
 ### Windows follow-up
 
 Automatic updates are not yet enabled on Windows (`main` does not include the
-Windows agent branch). Updating a Windows agent remains a manual stop →
-hash-verify → backup → reinstall workflow until a launcher-owned swap/recovery
-mechanism and PE validation are implemented.
+Windows agent branch; this manual procedure applies only to the Windows-capable
+branch):
+
+1. Stop the Windows scheduled task or service (`Stop-ScheduledTask -TaskName PenatiaAgent`).
+2. Verify the new binary SHA-256 with `Get-FileHash -Algorithm SHA256 <new.exe>` against the trusted publisher digest.
+3. Back up the current executable (`Copy-Item $exe "$exe.bak"`), replace `$exe`, and smoke-test (`& $exe --sample`).
+4. Restart the task (`Start-ScheduledTask -TaskName PenatiaAgent`); on failure, stop the task, restore `$exe.bak`, and restart.
+
+Automatic Windows self-update requires a future launcher-owned swap/recovery
+wrapper and PE header validation.
 
 ### Live rollout evidence checklist
 

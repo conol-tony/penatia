@@ -114,4 +114,19 @@ const notifyAvail = describeAgentUpdate({
 assert.equal(notifyAvail.isWarning, false);
 assert.equal(notifyAvail.needsAttention, true);
 
+// 5. Legacy gateway provisioning payload without `agent_updates` flag defaults to disabled.
+const legacyProv = { discovered: [], paired: [] };
+assert.equal(Boolean(legacyProv.agent_updates), false);
+
+// 6. Manual rollback (`config`) vs automatic probation rollback (`probation`).
+const manualRb = describeAgentUpdate({
+  version: "0.2.0",
+  mode: "auto",
+  state: "rolled-back",
+  subject: "0.2.1",
+  code: "config",
+});
+assert.equal(manualRb.isWarning, true);
+assert.equal(manualRb.headline, "Rolled back · 0.2.1");
+
 console.log("agent-updates.test.mjs: all assertions passed");

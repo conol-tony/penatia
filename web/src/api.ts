@@ -256,16 +256,19 @@ export const api = {
     token: string,
     id: string,
     body: { expected_state: ReleaseStage; state?: ReleaseStage; notes?: string },
+    signal?: AbortSignal,
   ) =>
     request<{ release: AgentRelease }>(token, "/api/v1/agent-releases/" + encodeURIComponent(id), {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      signal,
     }),
 
-  deleteAgentRelease: (token: string, id: string) =>
+  deleteAgentRelease: (token: string, id: string, signal?: AbortSignal) =>
     request<{ deleted: string }>(token, "/api/v1/agent-releases/" + encodeURIComponent(id), {
       method: "DELETE",
+      signal,
     }),
 
   agentUpdates: (token: string, signal?: AbortSignal) =>
@@ -276,11 +279,13 @@ export const api = {
     enrollment: string,
     expected_policy: UpdatePolicy,
     policy: UpdatePolicy,
+    signal?: AbortSignal,
   ) =>
     request<{ computer: ComputerUpdate }>(token, "/api/v1/agent-updates/" + encodeURIComponent(enrollment), {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ expected_policy, policy }),
+      signal,
     }).then((r) => r.computer),
 
   agentUpdateAudit: (token: string, limit = 50, signal?: AbortSignal) =>

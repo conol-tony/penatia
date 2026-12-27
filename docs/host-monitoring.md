@@ -251,6 +251,14 @@ judged when the agent reports that count; the dashboard never guesses it.
 Endpoint 5 also declares the `x.conol.*` readings described under
 [Conol sessions](#conol-sessions).
 
+Agent identity and update status travel in a separate dot-acknowledged P1 JSON
+record (`{"agent":{"v":1,"ver":...,"plat":...,"build":...,"mode":...,"state":...,"to":...,"code":...}}`)
+sent at session start, on state change, and every 10 minutes. The host Wasm
+guest reserves the `{"agent":...}` envelope independently of host and Conol
+reports, emits the seven nullable text capabilities on endpoint 1 with zero
+numeric telemetry, never refreshes host/Conol watchdogs from it, and retains
+the last-known values across disconnects. See [agent updates](agent-updates.md).
+
 The first version tracks only / and aggregate CPU. On APFS, free space
 is shared across volumes. Used includes reserved space and space taken
 by sibling volumes. Network totals exclude loopback and include virtual

@@ -1,4 +1,4 @@
-import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
 import {
   type AgentRelease,
   ApiError,
@@ -85,6 +85,54 @@ export function UpdatesPage(props: {
   const [actionStatus, setActionStatus] = useState<string>("");
   const [actionError, setActionError] = useState<string>("");
 
+  const mountedRef = useRef(true);
+  const mutationAbortRef = useRef<AbortController | null>(null);
+  const dialogTriggerRef = useRef<HTMLElement | null>(null);
+  const dialogCancelRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      mutationAbortRef.current?.abort();
+    };
+  }, []);
+
+  // Move focus into the confirmation alertdialog when opened, close on Escape,
+  // and restore focus to the triggering button when closed.
+  useEffect(() => {
+    if (!pendingAction) return;
+    dialogCancelRef.current?.focus();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setPendingAction(null);
+        dialogTriggerRef.current?.focus();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [pendingAction]);
+
+  function openConfirm(action: PendingAction, trigger: HTMLElement) {
+    dialogTriggerRef.current = trigger;
+    setPendingAction(action);
+  }
+
+  function closeConfirm() {
+    setPendingAction(null);
+    dialogTriggerRef.current?.focus();
+  }
+
+  function handleAccessRevoked() {
+    setBinaryFile(null);
+    setSidecarPreview(null);
+    setPendingAction(null);
+    setEditingNotesId(null);
+    setDenied(true);
+    onUnavailable();
+  }
+
   if (denied) {
     return (
       <section className="empty panel">
@@ -119,84 +167,125 @@ export function UpdatesPage(props: {
   async function onUpload(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!binaryFile || !sidecarPreview) return;
+    // Capture the form element synchronously BEFORE awaiting (React clears event.currentTarget after yield).
+    const form = event.currentTarget;
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
     setUploading(true);
     setUploadError("");
     setUploadStatus("");
     try {
-      const res = await api.uploadAgentRelease(token, binaryFile, sidecarPreview.manifest, sidecarPreview.signature);
+      const res = await api.uploadAgentRelease(
+        token,
+        binaryFile,
+        sidecarPreview.manifest,
+        sidecarPreview.signature,
+        controller.signal,
+      );
+      if (!mountedRef.current) return;
       setUploadStatus(`Uploaded ${res.release.version} (${res.release.platform}) as draft.`);
       setBinaryFile(null);
       setSidecarPreview(null);
-      (event.currentTarget as HTMLFormElement).reset();
+      form.reset();
       polled.reload();
     } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
       if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
-        setDenied(true);
-        onUnavailable();
+        handleAccessRevoked();
         return;
       }
       setUploadError(err instanceof ApiError ? err.message : "Release upload failed.");
     } finally {
-      setUploading(false);
+      if (mountedRef.current) setUploading(false);
     }
   }
 
   async function runConfirmedAction() {
     if (!pendingAction) return;
     const act = pendingAction;
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
     setBusyKey(`rel:${act.release.id}`);
     setActionError("");
     setActionStatus("");
     try {
       if (act.kind === "delete") {
-        await api.deleteAgentRelease(token, act.release.id);
+        await api.deleteAgentRelease(token, act.release.id, controller.signal);
+        if (!mountedRef.current) return;
         setActionStatus(`Deleted artifact for ${act.release.version} (${act.release.platform}). Version remains reserved.`);
       } else {
         const nextState: ReleaseStage = act.kind === "withdraw" ? "withdrawn" : act.targetState;
-        const res = await api.patchAgentRelease(token, act.release.id, {
-          expected_state: act.release.state,
-          state: nextState,
-        });
+        const res = await api.patchAgentRelease(
+          token,
+          act.release.id,
+          {
+            expected_state: act.release.state,
+            state: nextState,
+          },
+          controller.signal,
+        );
+        if (!mountedRef.current) return;
         setActionStatus(`Updated ${res.release.version} (${res.release.platform}) to ${STAGE_LABELS[res.release.state]}.`);
       }
-      setPendingAction(null);
+      closeConfirm();
       polled.reload();
     } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        handleAccessRevoked();
+        return;
+      }
       if (err instanceof ApiError && err.status === 409) {
         setActionError(`${err.message} Refreshing latest state…`);
-        setPendingAction(null);
+        closeConfirm();
         polled.reload();
       } else {
         setActionError(err instanceof ApiError ? err.message : "Release update failed.");
       }
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) setBusyKey(null);
     }
   }
 
   async function saveNotes(release: AgentRelease) {
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
     setBusyKey(`notes:${release.id}`);
     setActionError("");
     setActionStatus("");
     try {
-      await api.patchAgentRelease(token, release.id, {
-        expected_state: release.state,
-        notes: notesDraft,
-      });
+      await api.patchAgentRelease(
+        token,
+        release.id,
+        {
+          expected_state: release.state,
+          notes: notesDraft,
+        },
+        controller.signal,
+      );
+      if (!mountedRef.current) return;
       setEditingNotesId(null);
       setActionStatus(`Saved notes for ${release.version} (${release.platform}).`);
       polled.reload();
     } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        handleAccessRevoked();
         return;
       }
       if (err instanceof ApiError && err.status === 409) {
@@ -206,22 +295,31 @@ export function UpdatesPage(props: {
         setActionError(err instanceof ApiError ? err.message : "Could not save notes.");
       }
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) setBusyKey(null);
     }
   }
 
   async function changePolicy(computer: ComputerUpdate, nextPolicy: UpdatePolicy) {
     if (nextPolicy === computer.policy) return;
+    mutationAbortRef.current?.abort();
+    const controller = new AbortController();
+    mutationAbortRef.current = controller;
     setBusyKey(`pol:${computer.enrollment}`);
     setActionError("");
     setActionStatus("");
     try {
-      await api.setAgentUpdatePolicy(token, computer.enrollment, computer.policy, nextPolicy);
+      await api.setAgentUpdatePolicy(token, computer.enrollment, computer.policy, nextPolicy, controller.signal);
+      if (!mountedRef.current) return;
       setActionStatus(`Set ${computer.name} rollout policy to ${POLICY_LABELS[nextPolicy]}.`);
       polled.reload();
     } catch (err) {
+      if (!mountedRef.current || controller.signal.aborted) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
+        return;
+      }
+      if (err instanceof ApiError && (err.status === 403 || err.status === 404)) {
+        handleAccessRevoked();
         return;
       }
       if (err instanceof ApiError && err.status === 409) {
@@ -231,7 +329,7 @@ export function UpdatesPage(props: {
         setActionError(err instanceof ApiError ? err.message : "Could not change policy.");
       }
     } finally {
-      setBusyKey(null);
+      if (mountedRef.current) setBusyKey(null);
     }
   }
 
@@ -461,8 +559,11 @@ export function UpdatesPage(props: {
                                       type="button"
                                       className="button"
                                       disabled={rowBusy || stale}
-                                      onClick={() =>
-                                        setPendingAction({ kind: "promote", release: rel, targetState: "canary" })
+                                      onClick={(e) =>
+                                        openConfirm(
+                                          { kind: "promote", release: rel, targetState: "canary" },
+                                          e.currentTarget,
+                                        )
                                       }
                                     >
                                       Promote to canary
@@ -473,8 +574,11 @@ export function UpdatesPage(props: {
                                       type="button"
                                       className="button button-primary"
                                       disabled={rowBusy || stale}
-                                      onClick={() =>
-                                        setPendingAction({ kind: "promote", release: rel, targetState: "active" })
+                                      onClick={(e) =>
+                                        openConfirm(
+                                          { kind: "promote", release: rel, targetState: "active" },
+                                          e.currentTarget,
+                                        )
                                       }
                                     >
                                       Promote to active
@@ -485,7 +589,7 @@ export function UpdatesPage(props: {
                                       type="button"
                                       className="button revoke"
                                       disabled={rowBusy || stale}
-                                      onClick={() => setPendingAction({ kind: "withdraw", release: rel })}
+                                      onClick={(e) => openConfirm({ kind: "withdraw", release: rel }, e.currentTarget)}
                                     >
                                       Withdraw
                                     </button>
@@ -495,7 +599,7 @@ export function UpdatesPage(props: {
                                       type="button"
                                       className="button revoke"
                                       disabled={rowBusy || stale}
-                                      onClick={() => setPendingAction({ kind: "delete", release: rel })}
+                                      onClick={(e) => openConfirm({ kind: "delete", release: rel }, e.currentTarget)}
                                     >
                                       Delete artifact
                                     </button>
@@ -533,10 +637,11 @@ export function UpdatesPage(props: {
                                     )}
                                     <div className="updates-actions">
                                       <button
+                                        ref={dialogCancelRef}
                                         type="button"
                                         className="button"
                                         disabled={rowBusy}
-                                        onClick={() => setPendingAction(null)}
+                                        onClick={() => closeConfirm()}
                                       >
                                         Cancel
                                       </button>
@@ -601,6 +706,18 @@ export function UpdatesPage(props: {
                             <div>{c.version ? <strong>{c.version}</strong> : <span className="quiet">Unknown</span>}</div>
                             <div className="quiet small">
                               {c.platform ? <code>{c.platform}</code> : "No check yet"}
+                            </div>
+                            <div className="quiet small" title="Trusted release key IDs advertised by this agent">
+                              Keys:{" "}
+                              {c.key_ids.length > 0 ? (
+                                c.key_ids.map((id) => (
+                                  <code key={id} style={{ marginRight: "0.25rem" }}>
+                                    {id}
+                                  </code>
+                                ))
+                              ) : (
+                                "—"
+                              )}
                             </div>
                           </td>
                           <td>{c.mode ? (MODE_LABELS[c.mode] ?? c.mode) : <span className="quiet">—</span>}</td>

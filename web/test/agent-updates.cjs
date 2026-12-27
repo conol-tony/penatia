@@ -216,8 +216,10 @@ async function stopSupervisor() {
 }
 
 async function uploadViaBrowser(page, ver) {
-  await page.locator('input[aria-label="Release binary"]').setInputFiles(fixtureBin(ver));
-  await page.locator('input[aria-label="Signed sidecar"]').setInputFiles(fixtureSidecar(ver));
+  const binInput = page.locator('input[aria-label="Release binary"]');
+  const sidecarInput = page.locator('input[aria-label="Signed sidecar"]');
+  await binInput.setInputFiles(fixtureBin(ver));
+  await sidecarInput.setInputFiles(fixtureSidecar(ver));
   await page.getByText(`sha256:`).waitFor();
   const resp = page.waitForResponse(
     (r) => r.url() === base + "agent-releases" && r.request().method() === "POST",
@@ -226,6 +228,32 @@ async function uploadViaBrowser(page, ver) {
   await page.getByRole("button", { name: "Upload as draft" }).click();
   assert.equal((await resp).status(), 201);
   await page.getByText(`Uploaded ${ver} (${targetTag}) as draft.`).waitFor();
+  // Assert NO simultaneous failure error appears (B2/B11 regression guard) and inputs were reset!
+  const uploadForm = page.locator(".updates-upload-form");
+  assert.equal(
+    await uploadForm.locator(".alert-text").count(),
+    0,
+    `unexpected upload error shown after successful 201 upload of ${ver}`,
+  );
+  const remainingFiles = await uploadForm.evaluate((el) =>
+    Array.from(el.querySelectorAll('input[type="file"]')).map((i) => i.files.length),
+  );
+  assert.deepEqual(remainingFiles, [0, 0], `file inputs were not cleared after uploading ${ver}`);
+}
+
+async function waitForNextCheck(enrollment, afterTs) {
+  return until(
+    `next au1 check after ${afterTs}`,
+    async () => {
+      const r = await api("agent-updates");
+      if (!r.ok) return null;
+      const c = r.json.computers.find((x) => x.enrollment === enrollment);
+      if (!c || !c.last_check_at) return null;
+      return c.last_check_at > afterTs ? c : null;
+    },
+    30_000,
+    250,
+  );
 }
 
 async function run() {
@@ -266,8 +294,21 @@ async function run() {
   }
   const page = await browser.newPage();
   page.setDefaultTimeout(15_000);
+  let gatewayRestarting = false;
   const consoleErrors = [];
-  page.on("pageerror", (e) => consoleErrors.push(e.message));
+  page.on("pageerror", (e) => consoleErrors.push(`pageerror: ${e.message}`));
+  page.on("console", (msg) => {
+    const text = msg.text();
+    if (text.includes(adminToken) || text.includes(viewerToken)) {
+      consoleErrors.push("secret token leaked to browser console");
+    }
+    if (msg.type() === "error") {
+      if (gatewayRestarting && text.includes("ERR_CONNECTION_REFUSED")) {
+        return;
+      }
+      consoleErrors.push(`console.error: ${text}`);
+    }
+  });
 
   await page.goto(origin);
   await page.locator("#token").fill(adminToken);
@@ -284,31 +325,85 @@ async function run() {
   assert.equal(narrowOverflow, false, "mobile layout overflowed horizontally");
   await page.setViewportSize({ width: 1280, height: 900 });
 
-  // 1. Upload 9.1.0 via browser as draft -> verify no offer on draft.
+  // Verify all 7 x.host.agent-* capabilities on endpoint 1 before updates.
+  const ep1Caps0 = device.endpoints.find((e) => e.number === 1).capabilities;
+  for (const capId of [
+    "x.host.agent-version",
+    "x.host.agent-platform",
+    "x.host.agent-build",
+    "x.host.agent-update-mode",
+    "x.host.agent-update",
+    "x.host.agent-update-version",
+    "x.host.agent-update-code",
+  ]) {
+    assert(ep1Caps0.some((c) => c.id === capId), `missing capability ${capId} on endpoint 1`);
+  }
+  const initialPid = agentChild.pid;
+
+  // 1. Upload 9.1.0 via browser as draft -> wait for a real subsequent check and verify no offer.
   await uploadViaBrowser(page, "9.1.0");
-  await sleep(3000);
-  let fleet = (await api("agent-updates")).json.computers;
-  let hostRow = fleet.find((c) => c.enrollment === enrollment);
+  const checkBeforeDraft = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
+    ?.last_check_at ?? 0;
+  let hostRow = await waitForNextCheck(enrollment, checkBeforeDraft);
   assert.equal(hostRow.version, "9.0.0");
   assert.equal(hostRow.offered_version, null);
+  assert.equal(agentChild.pid, initialPid, "agent PID must not change on draft release");
 
-  // Promote 9.1.0 to canary -> still no offer while host policy is auto.
+  // Exercise keyboard focus + Escape on confirmation alertdialog before promoting to canary.
   const row910 = page.locator("tr", { hasText: targetTag }).first();
   await row910.getByRole("button", { name: "Promote to canary" }).click();
+  const dialog = row910.locator('[role="alertdialog"]');
+  await dialog.waitFor();
+  assert.equal(
+    await dialog.evaluate((el) => el.contains(document.activeElement)),
+    true,
+    "focus must move inside alertdialog on open",
+  );
+  await page.keyboard.press("Escape");
+  assert.equal(await dialog.count(), 0, "Escape must dismiss alertdialog");
+
+  // Promote 9.1.0 to canary -> wait for a real subsequent check and verify auto host is NOT offered it.
+  await row910.getByRole("button", { name: "Promote to canary" }).click();
+  const promoteCanaryResp = page.waitForResponse(
+    (r) => r.url().includes("/api/v1/agent-releases/") && r.request().method() === "PATCH",
+  );
   await row910.getByRole("button", { name: "Confirm" }).click();
-  await sleep(3000);
-  hostRow = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment);
+  assert.equal((await promoteCanaryResp).status(), 200);
+  const checkBeforeCanary = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
+    ?.last_check_at ?? 0;
+  hostRow = await waitForNextCheck(enrollment, checkBeforeCanary);
   assert.equal(hostRow.offered_version, null);
+  assert.equal(agentChild.pid, initialPid);
 
-  // Switch host to canary -> observe upgrade to 9.1.0, preserved device ID, and .prev == 9.0.0!
-  await page
-    .locator(`tr[data-enrollment="${enrollment}"] select`)
-    .selectOption("canary");
+  // Switch host to canary -> wait for a REAL partial file on disk (0 < size < total),
+  // THEN restart gateway to prove genuine nonzero-offset reconnect/resume!
+  const policyResp = page.waitForResponse(
+    (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
+  );
+  await page.locator(`tr[data-enrollment="${enrollment}"] select`).selectOption("canary");
+  assert.equal((await policyResp).status(), 200);
 
-  // Interrupt once mid-upgrade with a gateway restart to exercise reconnect/resume!
-  await sleep(2500);
+  const partial910 = path.join(binDir, ".penatia-agent-update", `stage-${sha910}.part`);
+  const total910 = fs.statSync(fixtureBin("9.1.0")).size;
+  const partialBeforeRestart = await until(
+    "partial file on disk with 0 < size < total before gateway restart",
+    async () => {
+      if (!fs.existsSync(partial910)) return 0;
+      const sz = fs.statSync(partial910).size;
+      return sz > 0 && sz < total910 ? sz : 0;
+    },
+    30_000,
+    50,
+  );
+  assert(
+    partialBeforeRestart > 0 && partialBeforeRestart < total910,
+    `expected partial between 1 and ${total910 - 1}, got ${partialBeforeRestart}`,
+  );
+  console.log(`Caught live partial on disk (${partialBeforeRestart}/${total910} bytes); restarting gateway to verify resume`);
+  gatewayRestarting = true;
   await stopGateway();
   await startGateway();
+  gatewayRestarting = false;
 
   await until(
     "host upgrades to 9.1.0 and confirms applied",
@@ -329,25 +424,42 @@ async function run() {
   const caps910 = devAfter910.endpoints.flatMap((e) => e.capabilities);
   assert.equal(caps910.find((c) => c.id === "x.host.agent-version").value, "9.1.0");
   assert.equal(caps910.find((c) => c.id === "x.host.agent-update").value, "applied");
-  console.log("Upgraded 9.0.0 -> 9.1.0 across gateway restart with verified .prev and stable device ID");
+  // Verify audit trail recorded publish, state, policy, offered, and result events.
+  const audit910 = await api("agent-updates/audit?limit=100");
+  assert.equal(audit910.status, 200);
+  const ops = new Set(audit910.json.events.map((e) => e.op));
+  for (const expectedOp of ["publish", "state", "policy", "offered", "result"]) {
+    assert(ops.has(expectedOp), `missing audit op ${expectedOp}`);
+  }
+  console.log("Upgraded 9.0.0 -> 9.1.0 across gateway restart with verified nonzero resume, .prev, and stable device ID");
 
   // Promote 9.1.0 to active.
   await page.reload();
   await page.getByRole("heading", { name: "Agent updates" }).waitFor();
   const rels = (await api("agent-releases")).json.releases;
   const rel910 = rels.find((r) => r.version === "9.1.0");
-  await api(`agent-releases/${rel910.id}`, {
-    method: "PATCH",
-    body: { expected_state: "canary", state: "active" },
-  });
+  assert.equal(
+    (
+      await api(`agent-releases/${rel910.id}`, {
+        method: "PATCH",
+        body: { expected_state: "canary", state: "active" },
+      })
+    ).status,
+    200,
+  );
 
   // 2. Upload & activate crashing 9.2.0 -> supervisor restarts -> auto rollback to 9.1.0!
   await uploadViaBrowser(page, "9.2.0");
   const rel920 = (await api("agent-releases")).json.releases.find((r) => r.version === "9.2.0");
-  await api(`agent-releases/${rel920.id}`, {
-    method: "PATCH",
-    body: { expected_state: "draft", state: "active" },
-  });
+  assert.equal(
+    (
+      await api(`agent-releases/${rel920.id}`, {
+        method: "PATCH",
+        body: { expected_state: "draft", state: "active" },
+      })
+    ).status,
+    200,
+  );
 
   const restartsBefore = agentRestarts;
   await until(
@@ -363,24 +475,47 @@ async function run() {
   );
   assert(agentRestarts > restartsBefore, "expected supervisor to restart crashed 9.2.0");
   assert.equal(sha256File(installedBin), sha910, "live binary must be exact 9.1.0 after rollback");
-  // Withdraw 9.2.0.
-  await api(`agent-releases/${rel920.id}`, {
-    method: "PATCH",
-    body: { expected_state: "active", state: "withdrawn" },
-  });
-  console.log("Verified automatic probation rollback from crashing 9.2.0 -> 9.1.0");
+  // Verify failed-version suppression: while 9.2.0 is STILL active, wait for a
+  // subsequent check and confirm 9.2.0 is NOT re-downloaded or re-installed!
+  const rbCheckAt = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
+    ?.last_check_at ?? 0;
+  const suppressedRow = await waitForNextCheck(enrollment, rbCheckAt);
+  assert.equal(suppressedRow.version, "9.1.0");
+  assert.equal(suppressedRow.state, "rolled-back");
+  assert.equal(sha256File(installedBin), sha910);
+  // Now withdraw 9.2.0.
+  assert.equal(
+    (
+      await api(`agent-releases/${rel920.id}`, {
+        method: "PATCH",
+        body: { expected_state: "active", state: "withdrawn" },
+      })
+    ).status,
+    200,
+  );
+  console.log("Verified automatic probation rollback and failed-version suppression for crashing 9.2.0 -> 9.1.0");
 
   // 3. Hold policy + tampered DB artifact 9.3.0 -> digest failure, live binary unchanged!
-  await api(`agent-updates/${enrollment}`, {
-    method: "PUT",
-    body: { expected_policy: "canary", policy: "hold" },
-  });
+  assert.equal(
+    (
+      await api(`agent-updates/${enrollment}`, {
+        method: "PUT",
+        body: { expected_policy: "canary", policy: "hold" },
+      })
+    ).status,
+    200,
+  );
   await uploadViaBrowser(page, "9.3.0");
   const rel930 = (await api("agent-releases")).json.releases.find((r) => r.version === "9.3.0");
-  await api(`agent-releases/${rel930.id}`, {
-    method: "PATCH",
-    body: { expected_state: "draft", state: "active" },
-  });
+  assert.equal(
+    (
+      await api(`agent-releases/${rel930.id}`, {
+        method: "PATCH",
+        body: { expected_state: "draft", state: "active" },
+      })
+    ).status,
+    200,
+  );
   // Flip one byte inside the stored artifact in the disposable DB without changing its size.
   execFileSync(
     "psql",
@@ -394,10 +529,15 @@ async function run() {
     { stdio: "inherit" },
   );
   // Release hold -> auto; agent downloads 9.3.0 and rejects checksum mismatch!
-  await api(`agent-updates/${enrollment}`, {
-    method: "PUT",
-    body: { expected_policy: "hold", policy: "auto" },
-  });
+  assert.equal(
+    (
+      await api(`agent-updates/${enrollment}`, {
+        method: "PUT",
+        body: { expected_policy: "hold", policy: "auto" },
+      })
+    ).status,
+    200,
+  );
   await until(
     "tampered 9.3.0 rejected with digest failure",
     async () => {
@@ -410,19 +550,29 @@ async function run() {
     500,
   );
   assert.equal(sha256File(installedBin), sha910);
-  await api(`agent-releases/${rel930.id}`, {
-    method: "PATCH",
-    body: { expected_state: "active", state: "withdrawn" },
-  });
+  assert.equal(
+    (
+      await api(`agent-releases/${rel930.id}`, {
+        method: "PATCH",
+        body: { expected_state: "active", state: "withdrawn" },
+      })
+    ).status,
+    200,
+  );
   console.log("Verified DB-tampered 9.3.0 rejected with digest mismatch and unchanged live binary");
 
   // 4. Clean 9.4.0 upgrade, then stop supervisor and verify offline `--rollback` back to 9.1.0!
   await uploadViaBrowser(page, "9.4.0");
   const rel940 = (await api("agent-releases")).json.releases.find((r) => r.version === "9.4.0");
-  await api(`agent-releases/${rel940.id}`, {
-    method: "PATCH",
-    body: { expected_state: "draft", state: "active" },
-  });
+  assert.equal(
+    (
+      await api(`agent-releases/${rel940.id}`, {
+        method: "PATCH",
+        body: { expected_state: "draft", state: "active" },
+      })
+    ).status,
+    200,
+  );
   await until(
     "clean 9.4.0 applied",
     async () => {
@@ -437,12 +587,17 @@ async function run() {
   assert.equal(sha256File(installedBin), sha940);
 
   await stopSupervisor();
+  const statusOut = execFileSync(installedBin, ["--update-status"], {
+    env: { PATH: process.env.PATH, HOME: homeDir },
+    encoding: "utf8",
+  });
+  assert(!statusOut.includes("9.4.0(attempts="), `applied version must not appear as suppressed: ${statusOut}`);
   execFileSync(installedBin, ["--rollback"], {
     env: { PATH: process.env.PATH, HOME: homeDir },
     stdio: "inherit",
   });
   assert.equal(sha256File(installedBin), sha910, "offline --rollback must restore exact 9.1.0 bytes");
-  console.log("Verified clean 9.4.0 upgrade and offline --rollback to 9.1.0");
+  console.log("Verified clean 9.4.0 upgrade, --update-status, and offline --rollback to 9.1.0");
 
   // 5. Viewer sees device data, no Updates link, and direct #/updates visit is denied cleanly.
   const viewerCtx = await browser.newContext();
