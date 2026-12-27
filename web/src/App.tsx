@@ -10,6 +10,8 @@ import type { ClimatePointSet } from "./ClimateChart";
 import { Connect } from "./Connect";
 import { CONOL, CONOL_SERIES, summarize } from "./conol";
 import { Lead } from "./ConolPanel";
+import { DriveHealthSection } from "./DriveHealth";
+import { driveCoverageNote, readDrives } from "./driveHealth";
 import { ago, bytes, fixed, percent, time, timeWithSeconds } from "./format";
 import { useNow, usePoll } from "./hooks";
 import { CAP, capabilities, display, findCapability, label, numeric, presentation, warnings } from "./model";
@@ -359,9 +361,9 @@ function severityRank(device: Device, connected: boolean, health?: HostHealth): 
 }
 
 function latestReport(device: Device) {
-  // Clearing the Conol counts stamps them too, and that is not a report.
+  // Clearing the Conol counts or drive values stamps them too, and that is not a report.
   return capabilities(device)
-    .filter((c) => !c.id.startsWith("x.conol."))
+    .filter((c) => !c.id.startsWith("x.conol.") && !c.id.startsWith("x.host.drive-"))
     .reduce((last, c) => Math.max(last, c.reported_at ?? 0), 0);
 }
 
@@ -553,13 +555,19 @@ function HostTile({
   const swap = swapPercent(caps);
   const agents = caps.get(HOST.agents);
   const conol = live ? summarize(caps) : null;
+  const driveSummary = live ? readDrives(caps, now) : null;
+  const driveNote = driveSummary ? driveCoverageNote(driveSummary.scan, driveSummary.drives) : null;
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
     .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
   return (
     <TileFrame device={device} now={now} connected={connected} stale={!live} footer={<span>{identity(caps)}</span>}>
       {live ? (
-        <Verdict list={list} compact />
+        offenders(list).length > 0 ? (
+          <Verdict list={list} compact />
+        ) : (
+          driveNote && <p className="quiet tile-note">{driveNote}</p>
+        )
       ) : (
         <p className="quiet tile-note">
           {device.availability === "unavailable" ? "Offline. Last known values below." : "Values may be out of date."}
@@ -1077,20 +1085,23 @@ function DevicePage(props: {
       )}
       {!capabilities(device).length && <p className="notice">No visible capabilities.</p>}
       {host && health ? (
-        <HostView
-          device={device}
-          history={history}
-          tileHistory={hostTileHistory}
-          historyFailed={failed}
-          historyAt={telemetry.loadedAt}
-          historyDispatchAt={telemetry.dispatchAt}
-          historyResetCount={telemetry.resetCount}
-          membershipKey={membershipKey}
-          range={range}
-          onRange={pickRange}
-          live={live}
-          health={health}
-        />
+        <>
+          <HostView
+            device={device}
+            history={history}
+            tileHistory={hostTileHistory}
+            historyFailed={failed}
+            historyAt={telemetry.loadedAt}
+            historyDispatchAt={telemetry.dispatchAt}
+            historyResetCount={telemetry.resetCount}
+            membershipKey={membershipKey}
+            range={range}
+            onRange={pickRange}
+            live={live}
+            health={health}
+          />
+          <DriveHealthSection device={device} token={token} now={now} live={live} />
+        </>
       ) : (
         ids.length > 0 && (
           <Toolbar

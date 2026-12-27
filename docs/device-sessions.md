@@ -46,3 +46,20 @@ and never replay it on reconnect. The session driver waits up to seven
 seconds for the result to allow for the ESP-AT receive poll and IR send.
 A timeout can mean the reply was lost after transmission. Check the send
 counter before considering a new command.
+
+### Host drive health lines
+
+In addition to its 6-second host report (and optional `{"conol":…}` line),
+`penatia-agent` paces at most one drive health line per tick after the host
+report is acknowledged:
+
+* `{"drive":{…}}` — one self-contained drive snapshot (identity hash, metadata,
+  mount mapping, state, source, age, and optional SMART metrics), bounded to
+  the 958-byte unsigned P1 payload budget.
+* `{"drives":{"v":1,"g":…,"n":…,"state":"ok"|"error"|"disabled",…}}` — sweep
+  summary used by the guest to retire missing drives and arm the drive
+  watchdog.
+
+Older host guests ignore unknown envelopes while the session still acknowledges
+them with `.`. Older agents never send drive lines, so no per-drive
+capabilities are declared. See [hard drive health monitoring](disk-health.md).

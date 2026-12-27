@@ -81,6 +81,8 @@ jobs:
       - run: npm ci --no-audit --no-fund
       # Type-checks, then bundles.
       - run: npm run build
+      - name: unit tests
+        run: node --test test/driveHealth.test.mjs test/telemetry.test.mjs
 
   licenses:
     name: dependency licences

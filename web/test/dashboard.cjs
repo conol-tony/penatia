@@ -2149,16 +2149,194 @@ async function runMountedByteBudget(browser) {
   console.log("Mounted-UI 30-visible-minute byte gate: ALL 12 CASES PASS");
 }
 
+async function runDrives(browser) {
+  const now = Date.now();
+  const mkCap = (id, type, value, unit = null) => ({
+    id,
+    label: null,
+    type,
+    unit,
+    min: null,
+    max: null,
+    writable: false,
+    nullable: true,
+    can_set: false,
+    choices: [],
+    pending: false,
+    fidelity: "reported",
+    value,
+    reported: value,
+    reported_at: now,
+    desired: null,
+  });
+
+  const driveHost = structuredClone(computer);
+  driveHost.id = 99020;
+  driveHost.name = "NAS storage host";
+  const ep4 = driveHost.endpoints.find((e) => e.number === 4);
+  ep4.capabilities.push(
+    mkCap("x.host.drive-scan", "text", JSON.stringify({ v: 1, state: "ok", n: 3, more: false })),
+    // 1. Healthy NVMe
+    mkCap(
+      "x.host.drive-76d4f8102b90-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "nvme0n1",
+        model: "Example SSD 1TB",
+        sn: "4B81",
+        bus: "nvme",
+        kind: "ssd",
+        cap: 1_000_204_886_016,
+        state: "ok",
+        src: "smartctl",
+        age: 2,
+        root: true,
+        mounts: ["/boot"],
+      }),
+    ),
+    mkCap("x.host.drive-76d4f8102b90-health", "bool", true),
+    mkCap("x.host.drive-76d4f8102b90-temperature", "float", 42, "°C"),
+    mkCap("x.host.drive-76d4f8102b90-wear", "int", 7, "%"),
+    // 2. Failing HDD
+    mkCap(
+      "x.host.drive-0a1b2c3d4e5f-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "sdb",
+        model: "Example HDD 4TB",
+        sn: "7BAD",
+        bus: "sata",
+        kind: "hdd",
+        cap: 4_000_787_030_016,
+        state: "ok",
+        src: "smartctl",
+        flags: 24,
+        age: 2,
+        mounts: ["/mnt/legacy"],
+      }),
+    ),
+    mkCap("x.host.drive-0a1b2c3d4e5f-health", "bool", false),
+    mkCap("x.host.drive-0a1b2c3d4e5f-temperature", "float", 58, "°C"),
+    mkCap("x.host.drive-0a1b2c3d4e5f-reallocated", "int", 142),
+    // 3. Permission-denied drive
+    mkCap(
+      "x.host.drive-112233445566-info",
+      "text",
+      JSON.stringify({
+        v: 1,
+        node: "sdc",
+        model: "Archive HDD 8TB",
+        sn: "9XYZ",
+        bus: "sata",
+        kind: "hdd",
+        cap: 8_001_563_222_016,
+        state: "partial",
+        reason: "permission",
+        src: "sysfs",
+        age: 2,
+        mounts: [],
+      }),
+    ),
+  );
+
+  const oldAgentHost = structuredClone(computer);
+  oldAgentHost.id = 99021;
+  oldAgentHost.name = "Legacy host";
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.addInitScript(() => window.localStorage.setItem("penatia.token", "fixture"));
+  await page.route("**/api/**", async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === "/api/v1/devices") {
+      return route.fulfill({ status: 200, json: [driveHost, oldAgentHost] });
+    }
+    if (url.pathname === "/api/v1/provisioning") {
+      return route.fulfill({ status: 200, json: { devices: [] } });
+    }
+    if (url.pathname.endsWith("/telemetry")) {
+      const from = Number(url.searchParams.get("from"));
+      const to = Number(url.searchParams.get("to"));
+      const buckets = Number(url.searchParams.get("buckets")) || 60;
+      const bucket_ms = (to - from) / buckets;
+      const caps = (url.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+      const compact = url.searchParams.get("format") === "compact-v1";
+      const series = caps.map((c) => ({
+        endpoint: c.startsWith("x.host.drive-") ? 4 : 1,
+        capability: c,
+        unit: c.endsWith("-temperature") ? "°C" : null,
+        fidelity: "reported",
+        points: compact
+          ? [
+              [0, 41, 40, 42, 1],
+              [Math.max(1, buckets - 1), 42, 42, 42, 1],
+            ]
+          : [{ t: from + bucket_ms / 2, v: 42, min: 42, max: 42, n: 1 }],
+      }));
+      return route.fulfill({
+        status: 200,
+        json: {
+          ...(compact ? { format: "compact-v1" } : {}),
+          device: Number(url.pathname.split("/")[4]),
+          from,
+          to,
+          bucket_ms,
+          series,
+        },
+      });
+    }
+    return route.fulfill({ status: 200, json: [] });
+  });
+
+  // 1. Overview shows critical drive first.
+  await page.goto(`${baseUrl}#/`);
+  await page.locator(".attention").waitFor();
+  const attentionText = await page.locator(".attention").innerText();
+  assert.match(attentionText, /Drive …7BAD failed SMART/);
+
+  // 2. Device page renders Disk health with 3 rows (critical first), keyboard expand/collapse works, no generic drive panel.
+  await page.goto(`${baseUrl}#/devices/${driveHost.id}`);
+  await page.locator(".drive-health").waitFor();
+  const rows = page.locator(".drive-row");
+  assert.equal(await rows.count(), 3);
+  assert.equal(await rows.nth(0).getAttribute("data-drive-id"), "0a1b2c3d4e5f");
+  const firstToggle = rows.nth(0).locator(".drive-row-toggle");
+  await firstToggle.focus();
+  await page.keyboard.press("Enter");
+  assert.equal(await firstToggle.getAttribute("aria-expanded"), "true");
+  await page.locator(".drive-trend").waitFor();
+  await page.keyboard.press("Enter");
+  assert.equal(await firstToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await page.locator("section.endpoint").count(), 0);
+
+  // 3. Mobile width stacks cleanly.
+  await page.setViewportSize({ width: 390, height: 844 });
+  assert.equal(await rows.count(), 3);
+
+  // 4. Old-agent fixture shows no Disk health section.
+  await page.goto(`${baseUrl}#/devices/${oldAgentHost.id}`);
+  await page.locator("#chart-cpu").waitFor();
+  assert.equal(await page.locator(".drive-health").count(), 0);
+  assert.deepEqual(errors, []);
+  await ctx.close();
+  console.log("Drive health dashboard fixture suite: PASS");
+}
+
 (async () => {
   assertAnchoredFixtures();
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
     console.log("Chrome", browser.version());
-    // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, or =bytes runs one suite; unset runs all four.
+    // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, =bytes, or =drives runs one suite; unset runs all.
     const suite = process.env.PENATIA_FIXTURE_SUITE;
     if (!suite || suite === "tail") await runTail(browser);
     if (!suite || suite === "bytes") await runMountedByteBudget(browser);
     if (!suite || suite === "conol") await runConol(browser);
+    if (!suite || suite === "drives") await runDrives(browser);
     if (!suite || suite === "dashboard") await run(browser);
   } finally {
     await browser.close();

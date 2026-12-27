@@ -2,6 +2,7 @@
 // cluster/attribute pairs, or namespaced extensions.
 
 import type { Capability, Device, Endpoint, Scalar } from "./api";
+import { driveLabel } from "./driveHealth";
 import { bytes, withUnit } from "./format";
 import { type HostHealth, consumed, hostCapabilities, isHost, offenders, signals } from "./host";
 
@@ -41,7 +42,7 @@ export function asNumber(value: Scalar | undefined) {
 }
 
 export function label(c: Capability) {
-  return c.label || c.id;
+  return c.label || driveLabel(c.id) || c.id;
 }
 
 /** Memory and swap are counted in powers of two, as every OS tool shows them. */
