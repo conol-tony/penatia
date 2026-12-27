@@ -111,8 +111,20 @@ export function hostCapabilities(device: Device): Map<string, Capability> {
   return map;
 }
 
+// Reserve dynamic storage ids even when their readings have been cleared.
+// Otherwise the generic endpoint renderer also requests their history.
+export const VOLUME_METRIC = /^x\.host\.(disk-[a-z0-9_-]+)-(mount|free|used|total)$/;
+
+const STORAGE_METRIC = new Set<string>([HOST.diskFree, HOST.diskUsed, HOST.diskTotal]);
+
+export function isHostStorage(id: string): boolean {
+  return STORAGE_METRIC.has(id) || VOLUME_METRIC.test(id);
+}
+
 export function isHost(device: Device): boolean {
-  return device.endpoints.some((e) => e.capabilities.some((c) => c.id === HOST.cpu || c.id === HOST.memory));
+  return device.endpoints.some((e) =>
+    e.capabilities.some((c) => c.id === HOST.cpu || c.id === HOST.memory || isHostStorage(c.id)),
+  );
 }
 
 const num = (c: Capability | undefined) => (c && typeof c.value === "number" && Number.isFinite(c.value) ? c.value : null);
@@ -130,10 +142,6 @@ export function cores(caps: Map<string, Capability>): number | null {
   const n = num(coreCapability(caps));
   return n !== null && n >= 1 ? Math.round(n) : null;
 }
-
-// Reserve dynamic storage ids even when their readings have been cleared.
-// Otherwise the generic endpoint renderer also requests their history.
-export const VOLUME_METRIC = /^x\.host\.(disk-[a-z0-9_-]+)-(mount|free|used|total)$/;
 
 /** Ids the host view draws. Anything else stays in the generic panels. */
 export function consumed(caps: Map<string, Capability>): Set<string> {
@@ -363,7 +371,7 @@ export function evaluateHostHealth(
 ): { health: HostHealth; nextLevels: HysteresisMemory } {
   const readyCpuMean = cpu.status === "ready" ? cpu.mean : null;
   const list = signals(caps, readyCpuMean, previous);
-  const nextLevels: HysteresisMemory = { ...previous };
+  const nextLevels: HysteresisMemory = {};
   for (const s of list) nextLevels[s.key] = s.level;
   const hasCpuCap = caps.has(HOST.cpu);
   const canClaimHealthy = (!hasCpuCap || cpu.status === "ready") && offenders(list).length === 0;

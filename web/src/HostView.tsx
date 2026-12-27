@@ -212,6 +212,8 @@ interface PinnedSnapshot {
 interface Props {
   device: Device;
   history: Telemetry | undefined;
+  /** False when the visible host capabilities have no history series to poll. */
+  hasHistory?: boolean;
   /** Dedicated 1-hour telemetry for summary sparklines, independent of the selected chart range. */
   tileHistory: Telemetry | undefined;
   historyFailed: boolean;
@@ -233,6 +235,7 @@ interface Props {
 export function HostView({
   device,
   history,
+  hasHistory,
   tileHistory,
   historyFailed,
   historyAt,
@@ -360,6 +363,28 @@ export function HostView({
 
   const lockedOf = (id: string): Point | null | undefined => (cursor?.pinned && locked ? locked.points[id] : undefined);
   const lockedPartialThrough = cursor?.pinned && locked ? locked.partialThrough : undefined;
+  const hasCpuChart = caps.has(HOST.cpu);
+  const hasLoadChart = caps.has(HOST.load1) || caps.has(HOST.load5) || caps.has(HOST.load15);
+  const hasHistorySeries =
+    hasHistory ??
+    (hasCpuChart ||
+      hasLoadChart ||
+      caps.has(HOST.memoryUsed) ||
+      caps.has(HOST.swapUsed) ||
+      caps.has(HOST.rx) ||
+      caps.has(HOST.tx) ||
+      diskRates ||
+      caps.has(HOST.diskFree) ||
+      Boolean(agents) ||
+      kinds.length > 0 ||
+      CONOL_SERIES.some((id) => caps.has(id)));
+  const primarySeries = hasCpuChart
+    ? { points: p(HOST.cpu), label: "CPU" as string | undefined }
+    : caps.has(HOST.memoryUsed)
+      ? { points: p(HOST.memoryUsed), label: "RAM" as string | undefined }
+      : caps.has(HOST.diskFree)
+        ? { points: p(HOST.diskFree), label: "Disk" as string | undefined }
+        : { points: history?.series[0]?.points ?? [], label: undefined };
 
   const charts: ReactNode[] = [];
   if (history && hour) {
@@ -372,86 +397,98 @@ export function HostView({
       fetchedAt: partialCutoff,
       lockedPartialThrough,
     };
-    charts.push(
-      <section className="panel chart-panel" id="chart-cpu" key="cpu">
-        <header className="panel-head">
-          <div>
-            <h2>CPU and load</h2>
-            <p className="quiet">
-              CPU busy across all cores. Load counts runnable work and has no unit
-              {n ? `; the dashed line marks ${n} logical CPUs.` : "; this agent does not report its CPU count yet."}
-            </p>
-          </div>
-        </header>
-        <TimeChart
-          {...common}
-          id="cpu"
-          name={`CPU busy, ${range.name}`}
-          series={[
-            {
-              key: "cpu",
-              label: "CPU busy",
-              points: p(HOST.cpu),
-              tone: "s1",
-              form: "area",
-              band: true,
-              format: pct1,
-              now: cpu === null ? "–" : pct1(cpu),
-              lockedPoint: lockedOf(HOST.cpu),
-            },
-          ]}
-          axis={PERCENT_AXIS}
-          height={150}
-          summary={<Summary list={p(HOST.cpu)} format={pct} />}
-        />
-        <TimeChart
-          {...common}
-          id="load"
-          name={`Load average, ${range.name}`}
-          series={[
-            {
-              key: "l1",
-              label: "1 min",
-              points: p(HOST.load1),
-              tone: "s2",
-              weight: 2,
-              pattern: "long-dash",
-              format: load,
-              now: l1 === null ? "–" : load(l1),
-              lockedPoint: lockedOf(HOST.load1),
-            },
-            {
-              key: "l5",
-              label: "5 min",
-              points: p(HOST.load5),
-              tone: "s2",
-              weight: 1,
-              pattern: "solid",
-              format: load,
-              now: l5 === null ? "–" : load(l5),
-              lockedPoint: lockedOf(HOST.load5),
-            },
-            {
-              key: "l15",
-              label: "15 min",
-              points: p(HOST.load15),
-              tone: "s2",
-              weight: 2,
-              pattern: "dot",
-              format: load,
-              now: l15 === null ? "–" : load(l15),
-              lockedPoint: lockedOf(HOST.load15),
-            },
-          ]}
-          axis={(() => {
-            const a = zeroAxis(Math.max(peak(p(HOST.load1), p(HOST.load5), p(HOST.load15)), n ? n * 1.5 : 1));
-            return { max: a.hi, ticks: a.ticks, labels: a.ticks.map(String) };
-          })()}
-          rules={n ? [{ value: n, label: `${n} cores` }] : undefined}
-          height={130}
-        />
-      </section>,
-    );
+    if (hasCpuChart || hasLoadChart) {
+      charts.push(
+        <section className="panel chart-panel" id="chart-cpu" key="cpu">
+          <header className="panel-head">
+            <div>
+              <h2>{hasCpuChart && hasLoadChart ? "CPU and load" : hasCpuChart ? "CPU" : "Load"}</h2>
+              <p className="quiet">
+                {hasCpuChart && "CPU busy across all cores."}
+                {hasCpuChart && hasLoadChart && " "}
+                {hasLoadChart && (
+                  <>
+                    Load counts runnable work and has no unit
+                    {n ? `; the dashed line marks ${n} logical CPUs.` : "; this agent does not report its CPU count yet."}
+                  </>
+                )}
+              </p>
+            </div>
+          </header>
+          {hasCpuChart && (
+            <TimeChart
+              {...common}
+              id="cpu"
+              name={`CPU busy, ${range.name}`}
+              series={[
+                {
+                  key: "cpu",
+                  label: "CPU busy",
+                  points: p(HOST.cpu),
+                  tone: "s1",
+                  form: "area",
+                  band: true,
+                  format: pct1,
+                  now: cpu === null ? "–" : pct1(cpu),
+                  lockedPoint: lockedOf(HOST.cpu),
+                },
+              ]}
+              axis={PERCENT_AXIS}
+              height={150}
+              summary={<Summary list={p(HOST.cpu)} format={pct} />}
+            />
+          )}
+          {hasLoadChart && (
+            <TimeChart
+              {...common}
+              id="load"
+              name={`Load average, ${range.name}`}
+              series={[
+                {
+                  key: "l1",
+                  label: "1 min",
+                  points: p(HOST.load1),
+                  tone: "s2",
+                  weight: 2,
+                  pattern: "long-dash",
+                  format: load,
+                  now: l1 === null ? "–" : load(l1),
+                  lockedPoint: lockedOf(HOST.load1),
+                },
+                {
+                  key: "l5",
+                  label: "5 min",
+                  points: p(HOST.load5),
+                  tone: "s2",
+                  weight: 1,
+                  pattern: "solid",
+                  format: load,
+                  now: l5 === null ? "–" : load(l5),
+                  lockedPoint: lockedOf(HOST.load5),
+                },
+                {
+                  key: "l15",
+                  label: "15 min",
+                  points: p(HOST.load15),
+                  tone: "s2",
+                  weight: 2,
+                  pattern: "dot",
+                  format: load,
+                  now: l15 === null ? "–" : load(l15),
+                  lockedPoint: lockedOf(HOST.load15),
+                },
+              ]}
+              axis={(() => {
+                const a = zeroAxis(Math.max(peak(p(HOST.load1), p(HOST.load5), p(HOST.load15)), n ? n * 1.5 : 1));
+                return { max: a.hi, ticks: a.ticks, labels: a.ticks.map(String) };
+              })()}
+              rules={n ? [{ value: n, label: `${n} cores` }] : undefined}
+              height={130}
+            />
+          )}
+        </section>,
+      );
+    }
     if (caps.has(HOST.memoryUsed) || caps.has(HOST.swapUsed)) {
       charts.push(
         <section className="panel chart-panel" id="chart-memory" key="memory">
@@ -693,66 +730,77 @@ export function HostView({
         </section>,
       );
     }
-    if (caps.has(HOST.diskFree) || volumes.length) {
-      const freePoints = p(HOST.diskFree);
-      const diskAxis = byteAxis(peak(freePoints) * 1.25, "B");
-      const diskSummary = stats(freePoints) ? (
-        <>
-          {total ? `Zoomed 0–${bytes(diskAxis.max)} of ${bytes(total)} · ` : ""}
-          <Summary list={freePoints} format={(v) => bytes(v)} />
-        </>
-      ) : undefined;
-      charts.push(
-        <section className="panel chart-panel chart-panel-wide" id="chart-disk" key="disk">
-          <header className="panel-head">
-            <div>
-              <h2>Disk space</h2>
-              <p className="quiet">
-                {isMacOs(caps)
-                  ? "On APFS, free space is shared across volumes, and used includes reserved space."
-                  : "Space available to unprivileged users. Filesystem reserved blocks are excluded from available space."}
-              </p>
+  }
+  const hasDiskHistory = Boolean(history && hour && caps.has(HOST.diskFree));
+  if (hasDiskHistory || volumes.length > 0) {
+    const freePoints = hasDiskHistory ? p(HOST.diskFree) : [];
+    const diskAxis = byteAxis(peak(freePoints) * 1.25, "B");
+    const diskSummary = stats(freePoints) ? (
+      <>
+        {total ? `Zoomed 0–${bytes(diskAxis.max)} of ${bytes(total)} · ` : ""}
+        <Summary list={freePoints} format={(v) => bytes(v)} />
+      </>
+    ) : undefined;
+    charts.push(
+      <section className="panel chart-panel chart-panel-wide" id="chart-disk" key="disk">
+        <header className="panel-head">
+          <div>
+            <h2>Disk space</h2>
+            <p className="quiet">
+              {isMacOs(caps)
+                ? "On APFS, free space is shared across volumes, and used includes reserved space."
+                : "Space available to unprivileged users. Filesystem reserved blocks are excluded from available space."}
+            </p>
+          </div>
+        </header>
+        {volumes.map(({ key, label, used, total, free, percentUsed }) => (
+          <section key={key} className={`capacity level-${status(key) ?? "ok"}`} aria-label={label}>
+            <div className="volume-heading">
+              <h3>{label}</h3>
+              <span className="figures">{percent(percentUsed, 1)} used <Mark level={status(key)} /></span>
             </div>
-          </header>
-          {volumes.map(({ key, label, used, total, free, percentUsed }) => (
-            <section key={key} className={`capacity level-${status(key) ?? "ok"}`} aria-label={label}>
-              <div className="volume-heading">
-                <h3>{label}</h3>
-                <span className="figures">{percent(percentUsed, 1)} used <Mark level={status(key)} /></span>
-              </div>
-              <div className="capacity-bar" role="img" aria-label={`${percent(percentUsed, 1)} used`}>
-                <span style={{ width: `${percentUsed}%` }} />
-              </div>
-              <div className="capacity-legend figures">
-                <span><b>{bytes(used)}</b> used of {bytes(total)}</span>
-                <span>{bytes(free)} available</span>
-              </div>
-            </section>
-          ))}
-          {volumes.length > 1 && <h3>Available space · {volumes.find(v => v.key === "disk")?.label ?? "/"}</h3>}
-          <TimeChart
-            {...common}
-            id="disk"
-            name={`Disk space available on /, ${range.name}`}
-            series={[
-              {
-                key: "free",
-                label: "Available",
-                points: freePoints,
-                tone: "s3",
-                form: "area",
-                format: (v) => bytes(v),
-                now: free === null ? "–" : bytes(free),
-                lockedPoint: lockedOf(HOST.diskFree),
-              },
-            ]}
-            axis={diskAxis}
-            height={120}
-            summary={diskSummary}
-          />
-        </section>,
-      );
-    }
+            <div className="capacity-bar" role="img" aria-label={`${percent(percentUsed, 1)} used`}>
+              <span style={{ width: `${percentUsed}%` }} />
+            </div>
+            <div className="capacity-legend figures">
+              <span><b>{bytes(used)}</b> used of {bytes(total)}</span>
+              <span>{bytes(free)} available</span>
+            </div>
+          </section>
+        ))}
+        {hasDiskHistory && hour && (
+          <>
+            {volumes.length > 1 && <h3>Available space · {volumes.find((v) => v.key === "disk")?.label ?? "/"}</h3>}
+            <TimeChart
+              window={hour}
+              cursor={cursor}
+              onCursor={handleCursor}
+              historyStart={start}
+              live={live}
+              fetchedAt={partialCutoff}
+              lockedPartialThrough={lockedPartialThrough}
+              id="disk"
+              name={`Disk space available on /, ${range.name}`}
+              series={[
+                {
+                  key: "free",
+                  label: "Available",
+                  points: freePoints,
+                  tone: "s3",
+                  form: "area",
+                  format: (v) => bytes(v),
+                  now: free === null ? "–" : bytes(free),
+                  lockedPoint: lockedOf(HOST.diskFree),
+                },
+              ]}
+              axis={diskAxis}
+              height={120}
+              summary={diskSummary}
+            />
+          </>
+        )}
+      </section>,
+    );
   }
 
   // Build selected-metric-first desktop readout, expandable correlated tray, and phone bottom dock from one snapshot.
@@ -940,40 +988,48 @@ export function HostView({
   const inspectMore =
     inspectData && !inspectData.empty ? (
       <dl className="inspect-cells figures">
-        <div>
-          <dt>CPU</dt>
-          <dd>
-            {inspectData.cpuPt ? pct1(inspectData.cpuPt.v) : "–"}
-            {inspectData.spreadStr(inspectData.cpuPt, pct) && (
-              <span className="quiet small"> ({inspectData.spreadStr(inspectData.cpuPt, pct)})</span>
-            )}
-          </dd>
-        </div>
-        <div>
-          <dt>Load 1m / 5m / 15m</dt>
-          <dd>
-            {inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"} / {inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"} /{" "}
-            {inspectData.l15Pt ? load(inspectData.l15Pt.v) : "–"}
-          </dd>
-        </div>
-        <div>
-          <dt>RAM / Swap</dt>
-          <dd>
-            {inspectData.memPt ? gib(inspectData.memPt.v) : "–"} · {inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}
-          </dd>
-        </div>
-        <div>
-          <dt>Network ↓ / ↑</dt>
-          <dd>
-            {inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"} / {inspectData.txPt ? rate(inspectData.txPt.v) : "–"}
-            {(inspectData.spreadStr(inspectData.rxPt, rate) || inspectData.spreadStr(inspectData.txPt, rate)) && (
-              <span className="quiet small">
-                {" "}
-                ({inspectData.spreadStr(inspectData.rxPt, rate) ?? "–"} · {inspectData.spreadStr(inspectData.txPt, rate) ?? "–"})
-              </span>
-            )}
-          </dd>
-        </div>
+        {hasCpuChart && (
+          <div>
+            <dt>CPU</dt>
+            <dd>
+              {inspectData.cpuPt ? pct1(inspectData.cpuPt.v) : "–"}
+              {inspectData.spreadStr(inspectData.cpuPt, pct) && (
+                <span className="quiet small"> ({inspectData.spreadStr(inspectData.cpuPt, pct)})</span>
+              )}
+            </dd>
+          </div>
+        )}
+        {hasLoadChart && (
+          <div>
+            <dt>Load 1m / 5m / 15m</dt>
+            <dd>
+              {inspectData.l1Pt ? load(inspectData.l1Pt.v) : "–"} / {inspectData.l5Pt ? load(inspectData.l5Pt.v) : "–"} /{" "}
+              {inspectData.l15Pt ? load(inspectData.l15Pt.v) : "–"}
+            </dd>
+          </div>
+        )}
+        {(caps.has(HOST.memoryUsed) || caps.has(HOST.swapUsed)) && (
+          <div>
+            <dt>RAM / Swap</dt>
+            <dd>
+              {inspectData.memPt ? gib(inspectData.memPt.v) : "–"} · {inspectData.swapPt ? gib(inspectData.swapPt.v) : "–"}
+            </dd>
+          </div>
+        )}
+        {(caps.has(HOST.rx) || caps.has(HOST.tx)) && (
+          <div>
+            <dt>Network ↓ / ↑</dt>
+            <dd>
+              {inspectData.rxPt ? rate(inspectData.rxPt.v) : "–"} / {inspectData.txPt ? rate(inspectData.txPt.v) : "–"}
+              {(inspectData.spreadStr(inspectData.rxPt, rate) || inspectData.spreadStr(inspectData.txPt, rate)) && (
+                <span className="quiet small">
+                  {" "}
+                  ({inspectData.spreadStr(inspectData.rxPt, rate) ?? "–"} · {inspectData.spreadStr(inspectData.txPt, rate) ?? "–"})
+                </span>
+              )}
+            </dd>
+          </div>
+        )}
         {diskRates && (
           <div>
             <dt>Disk R / W</dt>
@@ -1048,22 +1104,24 @@ export function HostView({
     <div
       className={`host${live ? "" : " stale"}${historyFailed && history ? " paused-history" : ""}${inspectPanel ? " has-inspect-dock" : ""}`}
     >
-      <Toolbar
-        range={range}
-        onRange={onRange}
-        history={history}
-        primary={p(HOST.cpu)}
-        primaryLabel="CPU"
-        failed={historyFailed}
-        loadedAt={historyAt}
-        inspect={inspect}
-        inspectMore={inspectMore}
-        inspectPanel={inspectPanel}
-        pinned={!!cursor?.pinned}
-        pinnedAt={cursor?.pinnedAt}
-        inspectSource={cursor?.source}
-        onLive={() => handleCursor(null)}
-      />
+      {hasHistorySeries && (
+        <Toolbar
+          range={range}
+          onRange={onRange}
+          history={history}
+          primary={primarySeries.points}
+          primaryLabel={primarySeries.label}
+          failed={historyFailed}
+          loadedAt={historyAt}
+          inspect={inspect}
+          inspectMore={inspectMore}
+          inspectPanel={inspectPanel}
+          pinned={!!cursor?.pinned}
+          pinnedAt={cursor?.pinnedAt}
+          inspectSource={cursor?.source}
+          onLive={() => handleCursor(null)}
+        />
+      )}
       {live && <Verdict list={list} />}
       <div className="summary-row">
         {caps.has(HOST.cpu) && (
@@ -1206,9 +1264,8 @@ export function HostView({
           />
         )}
       </div>
-      {history ? (
-        <div className="chart-grid">{charts}</div>
-      ) : (
+      {charts.length > 0 && <div className="chart-grid">{charts}</div>}
+      {!history && hasHistorySeries && (
         <p className="quiet">{historyFailed ? "The history could not be loaded. Trying again." : "Loading history…"}</p>
       )}
       <p className="quiet small thresholds">

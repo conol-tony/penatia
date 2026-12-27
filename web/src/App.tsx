@@ -555,6 +555,7 @@ function HostTile({
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
     .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
+  const hasCells = cpu !== null || memory !== null || volumes.length > 0 || Boolean(conol) || Boolean(agents);
   return (
     <TileFrame device={device} now={now} connected={connected} stale={!live} footer={<span>{identity(caps)}</span>}>
       {live ? (
@@ -564,7 +565,8 @@ function HostTile({
           {device.availability === "unavailable" ? "Offline. Last known values below." : "Values may be out of date."}
         </p>
       )}
-      <dl className={`host-cells${conol ? " host-cells-conol" : ""}`}>
+      {hasCells ? (
+        <dl className={`host-cells${conol ? " host-cells-conol" : ""}`}>
         {cpu !== null && (
           <div>
             <dt>
@@ -665,6 +667,9 @@ function HostTile({
           </div>
         )}
       </dl>
+      ) : (
+        <p className="quiet tile-note">No readings yet</p>
+      )}
     </TileFrame>
   );
 }
@@ -1079,6 +1084,7 @@ function DevicePage(props: {
         <HostView
           device={device}
           history={history}
+          hasHistory={ids.length > 0}
           tileHistory={hostTileHistory}
           historyFailed={failed}
           historyAt={telemetry.loadedAt}

@@ -270,9 +270,10 @@ Additional paths are sorted and sampled with `statvfs`. An unreadable
 mount, a path with control characters or a volume reporting zero available
 bytes is omitted. A missing mount clears its current readings on the next
 report. The dashboard hides cleared mounts and any mount whose path,
-free space and capacity do not belong to the latest root sample. It keeps
+free space and capacity do not belong to the latest root sample,
+including for viewers with storage-only grants. It keeps
 the last complete sample visible while a host is offline. The gateway retains
-series IDs and history so a returning disk at the same path resumes its series.
+series IDs and history in `app.capabilities` so a returning disk at the same path resumes its series.
 Deploy the gateway with the updated plugin before upgrading agents.
 Endpoint 4 gains read-only extensions on first observation without pairing
 again. For example, `/data` produces `x.host.disk-data-free`. After the
