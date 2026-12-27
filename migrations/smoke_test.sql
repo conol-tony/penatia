@@ -152,4 +152,87 @@ BEGIN
 END
 $$;
 
+-- Agent updates (0006): target/size/unique checks, artifact size FK, append-only audit.
+DO $$
+DECLARE
+    rel_id bigint;
+    sha text := repeat('a', 64);
+    sig text := repeat('b', 128);
+    kid text := repeat('c', 16);
+    enr text := repeat('1', 32);
+BEGIN
+    INSERT INTO app.agent_releases (major, minor, patch, os, arch, size, sha256, manifest, signature, key_id, created_by)
+    VALUES (0, 2, 1, 'linux', 'x86_64', 4, sha, 'PAR1 0.2.1 linux x86_64 4 ' || sha, sig, kid, 'user:1')
+    RETURNING id INTO rel_id;
+
+    INSERT INTO app.agent_release_artifacts (release_id, size, bytes)
+    VALUES (rel_id, 4, E'\\x7f454c46');
+
+    -- Duplicate (os, arch, major, minor, patch) rejected.
+    BEGIN
+        INSERT INTO app.agent_releases (major, minor, patch, os, arch, size, sha256, manifest, signature, key_id, created_by)
+        VALUES (0, 2, 1, 'linux', 'x86_64', 4, sha, 'PAR1 0.2.1 linux x86_64 4 ' || sha, sig, kid, 'user:1');
+        RAISE EXCEPTION 'duplicate release accepted';
+    EXCEPTION WHEN unique_violation THEN NULL;
+    END;
+
+    -- Invalid target rejected.
+    BEGIN
+        INSERT INTO app.agent_releases (major, minor, patch, os, arch, size, sha256, manifest, signature, key_id, created_by)
+        VALUES (0, 2, 2, 'windows', 'x86_64', 4, sha, 'PAR1 0.2.2 windows x86_64 4 ' || sha, sig, kid, 'user:1');
+        RAISE EXCEPTION 'invalid target accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Invalid size (0 or > 32 MiB) rejected.
+    BEGIN
+        INSERT INTO app.agent_releases (major, minor, patch, os, arch, size, sha256, manifest, signature, key_id, created_by)
+        VALUES (0, 2, 3, 'linux', 'x86_64', 0, sha, 'PAR1 0.2.3 linux x86_64 0 ' || sha, sig, kid, 'user:1');
+        RAISE EXCEPTION 'zero size release accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+    BEGIN
+        INSERT INTO app.agent_releases (major, minor, patch, os, arch, size, sha256, manifest, signature, key_id, created_by)
+        VALUES (0, 2, 4, 'linux', 'x86_64', 33554433, sha, 'PAR1 0.2.4 linux x86_64 33554433 ' || sha, sig, kid, 'user:1');
+        RAISE EXCEPTION 'oversize release accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Artifact length mismatch rejected.
+    BEGIN
+        UPDATE app.agent_release_artifacts SET bytes = E'\\x00' WHERE release_id = rel_id;
+        RAISE EXCEPTION 'mismatched artifact length accepted';
+    EXCEPTION WHEN check_violation THEN NULL;
+    END;
+
+    -- Status row tied to pairing.
+    INSERT INTO app.pairings (enrollment, instance, name, credential)
+    VALUES (enr, 'dev.conol.host@' || enr, 'Test host', repeat('d', 64));
+    INSERT INTO app.agent_update_status (enrollment, policy, version, os, arch, mode, state)
+    VALUES (enr, 'canary', '0.2.0', 'linux', 'x86_64', 'auto', 'idle');
+
+    -- Agent update audit is append-only (UPDATE, DELETE, TRUNCATE).
+    INSERT INTO app.agent_update_audit (principal, op, release_id, detail)
+    VALUES ('user:1', 'publish', rel_id, '0.2.1 linux-x86_64');
+    BEGIN
+        UPDATE app.agent_update_audit SET detail = 'tampered';
+        RAISE EXCEPTION 'agent_update_audit row was updated';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'app.agent_update_audit is append-only' THEN RAISE; END IF;
+    END;
+    BEGIN
+        DELETE FROM app.agent_update_audit;
+        RAISE EXCEPTION 'agent_update_audit row was deleted';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'app.agent_update_audit is append-only' THEN RAISE; END IF;
+    END;
+    BEGIN
+        TRUNCATE app.agent_update_audit;
+        RAISE EXCEPTION 'agent_update_audit was truncated';
+    EXCEPTION WHEN raise_exception THEN
+        IF SQLERRM <> 'app.agent_update_audit is append-only' THEN RAISE; END IF;
+    END;
+END
+$$;
+
 ROLLBACK;

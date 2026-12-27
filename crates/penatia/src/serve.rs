@@ -6,6 +6,7 @@
 //! at the API with nothing else installed.
 
 mod provision;
+mod updates;
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
@@ -15,9 +16,9 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use penatia_app_http::{
-    App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditRef,
-    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
-    LocationServiceError, LocationSnapshot, LocationsService, Tokens,
+    AgentUpdatesService, App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent,
+    LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp,
+    LocationMutation, LocationServiceError, LocationSnapshot, LocationsService, Tokens,
 };
 use penatia_core::Core;
 use penatia_core::audit::{AuditError, MemoryAudit};
@@ -59,6 +60,10 @@ pub struct Config {
     /// Hex Ed25519 public keys trusted to sign plugins.
     #[serde(default)]
     trusted_keys: Vec<String>,
+    /// Optional override for Ed25519 public keys trusted to sign agent releases.
+    /// Absent inherits built-in keys; explicit empty list disables offers/uploads.
+    #[serde(default)]
+    agent_release_keys: Option<Vec<String>>,
     #[serde(default, rename = "principal")]
     principals: Vec<PrincipalConfig>,
     #[serde(default, rename = "plugin")]
@@ -210,6 +215,7 @@ async fn serve_in_memory(args: &ServeArgs) -> Result<()> {
         dispatch: None,
         history: None,
         locations: None,
+        updates: None,
         web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
@@ -520,10 +526,20 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let trusted =
         TrustedKeys::from_bytes(&trusted).context("`trusted_keys` holds an invalid key")?;
 
+    let agent_release_keys = match &config.agent_release_keys {
+        None => penatia_wire::release::ReleaseKeys::default_trusted()
+            .context("built-in agent release keys are invalid")?,
+        Some(hexes) => penatia_wire::release::ReleaseKeys::from_hex(
+            hexes.iter().map(String::as_str),
+        )
+        .context("`agent_release_keys` must hold up to 4 distinct 64-hex Ed25519 public keys")?,
+    };
+
     let plugin_runtime = Arc::new(PluginRuntime::new()?);
     let plugins: Plugins = Arc::default();
     let mut catalog = HashMap::new();
     let mut provision = None;
+    let mut updates_service: Option<Arc<updates::Updates>> = None;
     for plugin in config.plugins.iter().filter(|p| !p.enrollment_only) {
         if let Some(cfg) = &plugin.session
             && let Some(addr) = cfg.discovery
@@ -556,6 +572,13 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                 templates.insert(manifest.plugin.id.clone(), template);
                 catalog.insert(manifest.plugin.id, manifest.capabilities);
             }
+            if templates.contains_key(provision::HOST) {
+                updates_service = Some(Arc::new(updates::Updates::new(
+                    store.clone(),
+                    handle.clone(),
+                    agent_release_keys.clone(),
+                )));
+            }
             let (claims, pending) = tokio::sync::mpsc::channel(16);
             let handler = Arc::new(move |line, stream| {
                 let _ = claims.try_send((line, stream));
@@ -574,6 +597,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
                         port: cfg.bind.port(),
                         known: HashMap::new(),
                         seen: HashMap::new(),
+                        updates: updates_service.clone(),
                     },
                     addr,
                     pending,
@@ -612,6 +636,7 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
         dispatch: Some(dispatcher(core.clone(), plugins.clone())),
         history: Some(history(store.clone())),
         locations: Some(Arc::new(StoreLocations(store.clone()))),
+        updates: updates_service.map(|u| u as Arc<dyn AgentUpdatesService>),
         web: web_dir(args),
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;

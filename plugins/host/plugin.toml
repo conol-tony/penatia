@@ -22,6 +22,10 @@ deadline_ms = 200
 "x.host.cpu-model" = { label = "CPU model" }
 "x.host.os-version" = { label = "OS version" }
 "x.host.gpu-scan" = { label = "GPU scan" }
+"x.host.agent-version" = { label = "Agent version" }
+"x.host.agent-platform" = { label = "Agent platform" }
+"x.host.agent-build" = { label = "Agent build" }
+"x.host.agent-update-version" = { label = "Update version" }
 "x.host.memory-percent" = { label = "Memory" }
 "x.host.memory-used" = { label = "Memory used" }
 "x.host.memory-total" = { label = "Memory total" }
@@ -130,4 +134,49 @@ choices = [
   { value = "unknown", label = "No snapshot" },
   { value = "stale", label = "Out of date" },
   { value = "invalid", label = "Unreadable" },
+]
+
+[capabilities."x.host.agent-update-mode"]
+label = "Update mode"
+choices = [
+  { value = "auto", label = "Automatic" },
+  { value = "notify", label = "Notify only" },
+  { value = "off", label = "Off" },
+  { value = "manual", label = "Manual" },
+]
+
+[capabilities."x.host.agent-update"]
+label = "Agent update"
+choices = [
+  { value = "idle", label = "Idle" },
+  { value = "available", label = "Update available" },
+  { value = "downloading", label = "Downloading" },
+  { value = "staged", label = "Staged" },
+  { value = "probation", label = "Verifying" },
+  { value = "applied", label = "Updated" },
+  { value = "failed", label = "Update failed", warning = true },
+  { value = "rolled-back", label = "Rolled back", warning = true },
+]
+
+[capabilities."x.host.agent-update-code"]
+label = "Update detail"
+choices = [
+  { value = "sig", label = "Invalid signature" },
+  { value = "digest", label = "Checksum mismatch" },
+  { value = "size", label = "Invalid size" },
+  { value = "target", label = "Target mismatch" },
+  { value = "downgrade", label = "Version not newer" },
+  { value = "format", label = "Invalid executable" },
+  { value = "offset", label = "Chunk offset mismatch" },
+  { value = "io", label = "Filesystem error" },
+  { value = "space", label = "Insufficient disk space" },
+  { value = "selftest", label = "Self-test failed" },
+  { value = "swap", label = "Binary swap failed" },
+  { value = "exec", label = "Restart failed" },
+  { value = "probation", label = "Probation failed" },
+  { value = "gone", label = "Release unavailable" },
+  { value = "timeout", label = "Timed out" },
+  { value = "config", label = "Invalid configuration" },
+  { value = "history", label = "Update history error" },
+  { value = "unsupported", label = "Unsupported install" },
 ]

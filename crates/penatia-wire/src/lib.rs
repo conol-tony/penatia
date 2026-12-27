@@ -1,4 +1,6 @@
 //! Common wire operations for the gateway and native devices. See docs/device-*.md.
+pub mod release;
+
 pub use hmac::Mac;
 use hmac::{Hmac, KeyInit};
 pub use p256::{PublicKey, SecretKey};

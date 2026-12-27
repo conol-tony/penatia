@@ -4,7 +4,7 @@
 import type { Capability, Device, Endpoint, Scalar } from "./api";
 import { driveLabel } from "./driveHealth";
 import { bytes, withUnit } from "./format";
-import { type HostHealth, consumed, hostCapabilities, isHost, offenders, signals } from "./host";
+import { HOST, type HostHealth, consumed, hostCapabilities, isHost, offenders, signals } from "./host";
 
 export const CAP = {
   power: "0x0006/0x0000",
@@ -147,6 +147,17 @@ export function warnings(device: Device, health?: HostHealth) {
         alerts.add("Low battery");
       const warning = c.choices.find((choice) => choice.warning && choice.value === c.value);
       if (warning) alerts.add(`${label(c)} · ${warning.label}`);
+    }
+  }
+  if (isHost(device)) {
+    const caps = hostCapabilities(device);
+    const updateState = caps.get(HOST.agentUpdate)?.value;
+    const updateMode = caps.get(HOST.agentUpdateMode)?.value;
+    const updateTarget = caps.get(HOST.agentUpdateVersion)?.value;
+    if (updateState === "available" && (updateMode === "notify" || updateMode === "manual")) {
+      alerts.add(
+        typeof updateTarget === "string" ? `Agent update available (${updateTarget})` : "Agent update available",
+      );
     }
   }
   return [...alerts];

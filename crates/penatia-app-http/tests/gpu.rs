@@ -150,6 +150,7 @@ fn app_with_gpu(buckets: HashMap<SeriesId, Vec<HistoryBucket>>) -> App {
         dispatch: Some(Arc::new(|_| {})),
         history: Some(history),
         locations: None,
+        updates: None,
         web: None,
     }
 }

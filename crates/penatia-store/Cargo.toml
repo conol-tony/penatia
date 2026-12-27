@@ -11,7 +11,9 @@ publish.workspace = true
 
 [dependencies]
 deadpool-postgres.workspace = true
+hex.workspace = true
 penatia-core.workspace = true
+penatia-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -20,7 +22,9 @@ tokio-postgres.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+ed25519-dalek.workspace = true
 rand.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

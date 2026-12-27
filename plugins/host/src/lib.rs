@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU32;
 
+pub mod agent;
 pub mod conol;
 pub mod drive;
 pub mod gpu;

@@ -1071,9 +1071,10 @@ async fn locations_upgrade_restore() {
 
     let before_upgrade = snapshot_legacy_tables(&app).await;
 
-    // 2. Apply 0005 through Store::connect, then run a second Store::connect AND direct SQL re-run.
+    // 2. Apply remaining migrations (0005+) through Store::connect, then run a second Store::connect AND direct SQL re-run.
     let (store, applied) = db.connect_store().await;
-    assert_eq!(applied, vec!["0005_locations.sql"]);
+    let expected: Vec<&str> = MIGRATIONS[4..].iter().map(|(name, _)| *name).collect();
+    assert_eq!(applied, expected);
     let (store_again, applied_again) = db.connect_store().await;
     assert!(applied_again.is_empty());
     drop(store_again);

@@ -1,5 +1,14 @@
-import { useState, type FormEvent } from "react";
-import { api, ApiError, type Candidate, type Device, type Pairing } from "./api";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  api,
+  ApiError,
+  type Candidate,
+  type ComputerUpdate,
+  type Device,
+  type Pairing,
+  type UpdatePolicy,
+} from "./api";
+import { MODE_LABELS, POLICY_LABELS, describeAgentUpdate } from "./agentUpdates";
 import { type Polled, usePoll } from "./hooks";
 
 interface Actions {
@@ -103,7 +112,7 @@ function Removal({ pairing, token, reload }: Actions & { pairing: Pairing }) {
   );
 }
 
-export type ProvisioningState = Polled<{ discovered: Candidate[]; paired: Pairing[] }>;
+export type ProvisioningState = Polled<{ discovered: Candidate[]; paired: Pairing[]; agent_updates?: boolean }>;
 
 export function useProvisioning(token: string): ProvisioningState {
   return usePoll("provisioning", 4000, (signal) => api.provisioning(token, signal));
@@ -131,13 +140,115 @@ export function discoveryActive(state: ProvisioningState, devices: Device[], con
   );
 }
 
+function HostUpdateSettings(props: { token: string; enrollment: string; open: boolean }) {
+  const { token, enrollment, open } = props;
+  const [computer, setComputer] = useState<ComputerUpdate | null>(null);
+  const [loaded, setLoaded] = useState(false);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  const fetchOne = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const list = await api.agentUpdates(token, signal);
+        const found = list.find((c) => c.enrollment === enrollment) ?? null;
+        setComputer(found);
+        setLoaded(true);
+        setError("");
+      } catch (e) {
+        if (signal?.aborted) return;
+        if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
+          setComputer(null);
+          setLoaded(true);
+          setError("");
+          return;
+        }
+        setLoaded(true);
+        setError(e instanceof ApiError ? e.message : "Could not load agent update policy.");
+      }
+    },
+    [token, enrollment],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    setLoaded(false);
+    const controller = new AbortController();
+    void fetchOne(controller.signal);
+    return () => controller.abort();
+  }, [open, fetchOne]);
+
+  async function onPolicyChange(nextPolicy: UpdatePolicy) {
+    if (!computer || nextPolicy === computer.policy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api.setAgentUpdatePolicy(token, enrollment, computer.policy, nextPolicy);
+      setComputer(updated);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Could not change update policy.");
+      void fetchOne();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  if (!open) return null;
+  if (!loaded && !computer && !error) return <p className="quiet small">Loading update policy…</p>;
+  if (!computer) {
+    return error ? (
+      <p className="alert-text" role="alert">
+        {error}
+      </p>
+    ) : null;
+  }
+  const summary = describeAgentUpdate(computer);
+  return (
+    <div className="enrollment">
+      <div>
+        <strong>Agent updates</strong>
+        <p className="quiet small">
+          {computer.version ? `v${computer.version}` : "Unknown version"}
+          {computer.platform ? ` · ${computer.platform}` : ""}
+          {computer.mode ? ` · ${MODE_LABELS[computer.mode] ?? computer.mode}` : ""}
+          {" · "}
+          {summary.headline}
+        </p>
+      </div>
+      <label>
+        Rollout policy
+        <select
+          aria-label="Rollout policy"
+          value={computer.policy}
+          disabled={busy}
+          onChange={(e) => void onPolicyChange(e.currentTarget.value as UpdatePolicy)}
+        >
+          <option value="auto">{POLICY_LABELS.auto}</option>
+          <option value="canary">{POLICY_LABELS.canary}</option>
+          <option value="hold">{POLICY_LABELS.hold}</option>
+        </select>
+      </label>
+      <a className="button button-quiet" href="#/updates">
+        Manage releases
+      </a>
+      {error && (
+        <p className="alert-text" role="alert">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** Device settings: identifiers and revocation, out of the way of monitoring. */
 export function DeviceSettings({ state, device, token, reload }: Actions & { state: ProvisioningState; device: Device }) {
+  const [open, setOpen] = useState(false);
   if (hidden(state) || !state.data) return null;
   const pairing = state.data.paired.find((p) => p.instance === device.plugin);
+  const isPairedHost = Boolean(pairing && pairing.id !== "legacy" && device.plugin.startsWith("dev.conol.host@"));
   const actions = { token, reload: () => (state.reload(), reload()) };
   return (
-    <details className="panel provisioning settings">
+    <details className="panel provisioning settings" open={open} onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary>Device settings</summary>
       <dl className="identifiers figures">
         <div>
@@ -165,6 +276,9 @@ export function DeviceSettings({ state, device, token, reload }: Actions & { sta
           </div>
         )}
       </dl>
+      {isPairedHost && state.data.agent_updates === true && pairing && (
+        <HostUpdateSettings token={token} enrollment={pairing.id} open={open} />
+      )}
       {pairing && <Removal key={pairing.id} pairing={pairing} {...actions} />}
     </details>
   );

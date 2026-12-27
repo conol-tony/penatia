@@ -1,5 +1,6 @@
 #![allow(unsafe_code)] // generated WIT bindings
 
+use super::agent::{self, AgentInfo};
 use super::conol::{ConolReportV1, Counts, HARNESSES, SLOTS};
 use super::drive::{
     self, CapType, CapValue, DRIVE_SCAN_CAP, STORAGE_ENDPOINT, SUFFIXES, TimerAction, Tracker,
@@ -289,6 +290,27 @@ fn conol_metrics(report: Option<&ConolReportV1>) -> Vec<Metric> {
     metrics
 }
 
+// Declared with `None` (all null). Extends endpoint 1 without altering series
+// or triggering host/Conol watchdogs. Last-known values survive disconnects.
+fn agent_metrics(info: Option<&AgentInfo>) -> Vec<Metric> {
+    vec![
+        text("agent-version", info.map(|i| i.version.as_str())),
+        text("agent-platform", info.map(|i| i.platform.as_str())),
+        text("agent-build", info.map(|i| i.build.as_str())),
+        text("agent-update-mode", info.map(|i| i.mode)),
+        text("agent-update", info.map(|i| i.state)),
+        text("agent-update-version", info.and_then(|i| i.to.as_deref())),
+        text("agent-update-code", info.and_then(|i| i.code)),
+    ]
+}
+
+fn observe_agent(info: &AgentInfo) -> Vec<Effect> {
+    agent_metrics(Some(info))
+        .into_iter()
+        .map(|m| observe(PROCESSOR_ENDPOINT, m))
+        .collect()
+}
+
 fn observe(endpoint: u16, m: Metric) -> Effect {
     Effect::Observe(Observation {
         device: DEVICE.into(),
@@ -451,6 +473,7 @@ impl Guest for Host {
             .map(|(number, label, mut metrics)| {
                 if number == PROCESSOR_ENDPOINT {
                     metrics.push(text("gpu-scan", None));
+                    metrics.extend(agent_metrics(None));
                 }
                 if number == AGENTS_ENDPOINT {
                     metrics.extend(conol_metrics(None));
@@ -489,6 +512,11 @@ impl Guest for Host {
                     };
                     let out = DRIVES.with(|t| t.borrow_mut().on_frame(&frame));
                     return Ok(apply_drive(out));
+                }
+                if let Some(record) = agent::envelope(&rx.data) {
+                    return Ok(AgentInfo::decode(&record)
+                        .map(|info| observe_agent(&info))
+                        .unwrap_or_default());
                 }
                 match route_serial_line(&rx.data) {
                     IncomingLine::Gpu(record) => {

@@ -141,8 +141,11 @@ systemctl --user enable --now penatia-agent.service
 journalctl --user -u penatia-agent.service -n 20
 ```
 
-Use `systemctl --user restart penatia-agent` after a binary update or
+Use `systemctl --user restart penatia-agent` after a manual binary update or
 `systemctl --user disable --now penatia-agent` to stop and disable it.
+Automatic updates on `~/.local/bin/penatia-agent` replace the binary atomically
+and `exec` in place without invoking `systemctl`; see
+[agent updates](agent-updates.md).
 
 ## Optional Conol session counts
 
@@ -273,7 +276,7 @@ judged when the agent reports that count; the dashboard never guesses it.
 
 | Endpoint | Metrics | Meaning |
 | --- | --- | --- |
-| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version`, `gpu-scan`, `gpu-<id>-*` | Aggregate CPU usage, raw load averages, logical CPU count, optional CPU/OS descriptions, and optional [GPU readings](gpu-monitoring.md) |
+| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version`, `gpu-scan`, `gpu-<id>-*`, `agent-version`, `agent-platform`, `agent-build`, `agent-update-mode`, `agent-update`, `agent-update-version`, `agent-update-code` | Aggregate CPU usage, raw load averages, logical CPU count, optional CPU/OS descriptions, optional [GPU readings](gpu-monitoring.md), and agent identity/update lifecycle status |
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Storage | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
@@ -285,6 +288,14 @@ Endpoint 5 also declares the `x.conol.*` readings described under
 [Conol sessions](#conol-sessions). Endpoint 4 also exposes per-drive SMART
 health (`x.host.drive-scan` and dynamic `x.host.drive-<id>-*` capabilities)
 described in [hard drive health monitoring](disk-health.md).
+
+Agent identity and update status travel in a separate dot-acknowledged P1 JSON
+record (`{"agent":{"v":1,"ver":...,"plat":...,"build":...,"mode":...,"state":...,"to":...,"code":...}}`)
+sent at session start, on state change, and every 10 minutes. The host Wasm
+guest reserves the `{"agent":...}` envelope independently of host and Conol
+reports, emits the seven nullable text capabilities on endpoint 1 with zero
+numeric telemetry, never refreshes host/Conol watchdogs from it, and retains
+the last-known values across disconnects. See [agent updates](agent-updates.md).
 
 The agent always samples `/`. The dashboard keeps the root history chart
 and applies the 85% and 95% used thresholds to each mount independently.

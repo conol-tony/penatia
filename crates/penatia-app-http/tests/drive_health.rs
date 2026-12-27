@@ -135,6 +135,7 @@ fn drive_app(buckets_by_series: HashMap<SeriesId, Vec<HistoryBucket>>) -> App {
         })),
         history: Some(history),
         locations: None,
+        updates: None,
         web: None,
     }
 }

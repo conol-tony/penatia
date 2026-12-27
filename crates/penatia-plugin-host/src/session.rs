@@ -36,6 +36,11 @@ pub struct Hub(Arc<Mutex<HashMap<String, Route>>>);
 /// The handshake worker never waits for the owner's decision.
 pub type ClaimHandler = Arc<dyn Fn(String, TcpStream) + Send + Sync>;
 
+/// Per-connection in-band control handler (`au1 ` frames) created fresh for
+/// each authenticated peer on enabled routes.
+pub type Control = Box<dyn FnMut(&[u8]) -> io::Result<Vec<u8>> + Send>;
+pub type ControlFactory = Arc<dyn Fn() -> Control + Send + Sync>;
+
 impl Hub {
     pub fn bind(addr: SocketAddr) -> io::Result<(Self, SocketAddr)> {
         Self::bind_with_claims(addr, None)
@@ -75,6 +80,15 @@ impl Hub {
     }
 
     pub fn register(&self, id: &str, key: String) -> io::Result<Listener> {
+        self.register_with_control(id, key, None)
+    }
+
+    pub fn register_with_control(
+        &self,
+        id: &str,
+        key: String,
+        control: Option<ControlFactory>,
+    ) -> io::Result<Listener> {
         if key.len() != 64
             || !key
                 .bytes()
@@ -100,6 +114,7 @@ impl Hub {
             _hub: self.clone(),
             rx: Arc::new(Mutex::new(rx)),
             revoked,
+            control,
         })
     }
 
@@ -167,6 +182,7 @@ pub struct Listener {
     _hub: Hub,
     rx: Arc<Mutex<mpsc::Receiver<Peer>>>,
     revoked: Arc<AtomicBool>,
+    control: Option<ControlFactory>,
 }
 
 impl Listener {
@@ -184,7 +200,8 @@ impl Listener {
                     }
                     peer.send(b"ready")?;
                     tracing::info!("device session authenticated");
-                    return peer.run(outgoing, sink, &self.revoked);
+                    let mut control = self.control.as_ref().map(|factory| factory());
+                    return peer.run(outgoing, sink, &self.revoked, control.as_mut());
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -325,15 +342,19 @@ impl Peer {
         mac(&self.key, &self.nonces, 'D', self.rx, body)
             .verify_slice(&tag)
             .map_err(|_| io::ErrorKind::PermissionDenied)?;
-        self.rx += 1;
+        self.rx = self.rx.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
         Ok(body)
     }
 
     fn send(&mut self, body: &[u8]) -> io::Result<()> {
-        let tag = mac(&self.key, &self.nonces, 'G', self.tx, body)
+        if body.len() > MAX_LINE - 66 || body.contains(&b'\n') || body.contains(&b'\r') {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let seq = self.tx;
+        self.tx = self.tx.checked_add(1).ok_or(io::ErrorKind::InvalidData)?;
+        let tag = mac(&self.key, &self.nonces, 'G', seq, body)
             .finalize()
             .into_bytes();
-        self.tx += 1;
         let mut line = hex::encode(tag).into_bytes();
         line.push(b' ');
         line.extend_from_slice(body);
@@ -346,6 +367,7 @@ impl Peer {
         outgoing: &mpsc::Receiver<Vec<u8>>,
         sink: &PortSink,
         revoked: &AtomicBool,
+        mut control: Option<&mut Control>,
     ) -> io::Result<()> {
         let timeout = Duration::from_secs(35);
         let mut until = Instant::now() + timeout;
@@ -362,7 +384,38 @@ impl Peer {
                 if revoked.load(Ordering::Acquire) {
                     return self.send(b"leave");
                 }
-                let mut data = self.verify(&record)?.to_vec();
+                let body = self.verify(&record)?;
+                let is_reserved_au1 = body == b"au1"
+                    || (body.starts_with(b"au1")
+                        && body.get(3).is_some_and(|b| !b.is_ascii_alphanumeric()));
+                if is_reserved_au1 && let Some(handler) = control.as_deref_mut() {
+                    if body.len() > MAX_LINE - 66 {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let response = match handler(body) {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            if revoked.load(Ordering::Acquire) {
+                                return self.send(b"leave");
+                            }
+                            return Err(err);
+                        }
+                    };
+                    if response.is_empty()
+                        || response.len() > MAX_LINE - 66
+                        || response.contains(&b'\n')
+                        || response.contains(&b'\r')
+                    {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    if revoked.load(Ordering::Acquire) {
+                        return self.send(b"leave");
+                    }
+                    self.send(&response)?;
+                    until = Instant::now() + timeout;
+                    continue;
+                }
+                let mut data = body.to_vec();
                 data.push(b'\n');
                 sink(PortInput::Data(data));
                 self.send(b".")?;
@@ -491,5 +544,347 @@ mod tests {
             .unwrap();
             assert_eq!(read(&mut device), line('G', seq, "leave"));
         }
+    }
+
+    fn connect_p1(addr: SocketAddr, id: &str, key: &str) -> (BufReader<TcpStream>, String) {
+        let stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut device = BufReader::new(stream);
+        let nonce = "b".repeat(32);
+        let nonces = read(&mut device) + &nonce;
+        let hello = if id == "legacy" {
+            "hello".to_owned()
+        } else {
+            format!("hello {id}")
+        };
+        let tag = hex::encode(
+            mac(key, &nonces, 'D', 0, hello.as_bytes())
+                .finalize()
+                .into_bytes(),
+        );
+        writeln!(device.get_mut(), "{nonce}\n{tag} {hello}").unwrap();
+        let ready_tag = hex::encode(mac(key, &nonces, 'G', 0, b"ready").finalize().into_bytes());
+        assert_eq!(read(&mut device), format!("{ready_tag} ready"));
+        (device, nonces)
+    }
+
+    fn frame(key: &str, nonces: &str, dir: char, seq: u32, body: &str) -> String {
+        let tag = hex::encode(
+            mac(key, nonces, dir, seq, body.as_bytes())
+                .finalize()
+                .into_bytes(),
+        );
+        format!("{tag} {body}")
+    }
+
+    #[test]
+    fn authenticated_controls_share_counters_and_bypass_guest() {
+        let key = "a".repeat(64);
+        let id = "1".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let factory: ControlFactory = Arc::new(|| {
+            Box::new(|body: &[u8]| {
+                if body.starts_with(b"au1 check") {
+                    Ok(b"au1 none".to_vec())
+                } else {
+                    Err(io::ErrorKind::InvalidData.into())
+                }
+            })
+        });
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _port = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |input| {
+                    let _ = tx.send(input);
+                }),
+            )
+            .unwrap();
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+
+        writeln!(dev.get_mut(), "{}", frame(&key, &nonces, 'D', 1, "{}")).unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 1, "."));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Data(b"{}\n".to_vec())
+        );
+
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(
+                &key,
+                &nonces,
+                'D',
+                2,
+                "au1 check 0.2.0 linux x86_64 - auto idle - -"
+            )
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 2, "au1 none"));
+        // Control frame never reaches the guest sink.
+        assert!(rx.try_recv().is_err());
+
+        // Subsequent normal report continues on seq 3.
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 3, r#"{"ok":1}"#)
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 3, "."));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Data(b"{\"ok\":1}\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn control_state_is_per_connection() {
+        let key = "a".repeat(64);
+        let id = "2".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let factory: ControlFactory = Arc::new(|| {
+            let mut calls = 0u32;
+            Box::new(move |_body: &[u8]| {
+                calls += 1;
+                Ok(format!("au1 data {calls} AAAA").into_bytes())
+            })
+        });
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _p1 = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev1, n1) = connect_p1(addr, &id, &key);
+        writeln!(dev1.get_mut(), "{}", frame(&key, &n1, 'D', 1, "au1 check")).unwrap();
+        assert_eq!(read(&mut dev1), frame(&key, &n1, 'G', 1, "au1 data 1 AAAA"));
+        writeln!(dev1.get_mut(), "{}", frame(&key, &n1, 'D', 2, "au1 check")).unwrap();
+        assert_eq!(read(&mut dev1), frame(&key, &n1, 'G', 2, "au1 data 2 AAAA"));
+        drop(dev1);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+
+        // Reconnect: fresh control closure must start back at calls=1.
+        let (tx2, _rx2) = mpsc::channel();
+        let _p2 = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx2.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev2, n2) = connect_p1(addr, &id, &key);
+        writeln!(dev2.get_mut(), "{}", frame(&key, &n2, 'D', 1, "au1 check")).unwrap();
+        assert_eq!(read(&mut dev2), frame(&key, &n2, 'G', 1, "au1 data 1 AAAA"));
+    }
+
+    #[test]
+    fn no_handler_preserves_dot_and_sink() {
+        let key = "a".repeat(64);
+        let id = "3".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let mut listener = hub.register(&id, key.clone()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _port = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 1, "."));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Data(b"au1 check\n".to_vec())
+        );
+    }
+
+    #[test]
+    fn revoke_during_control_wins() {
+        let key = "a".repeat(64);
+        let id = "4".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let hub_clone = hub.clone();
+        let id_clone = id.clone();
+        let factory: ControlFactory = Arc::new(move || {
+            let hub = hub_clone.clone();
+            let id = id_clone.clone();
+            Box::new(move |_body: &[u8]| {
+                hub.revoke(&id, "t".repeat(64));
+                Ok(b"au1 none".to_vec())
+            })
+        });
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let _port = listener.open(ENDPOINT, 0, Box::new(|_| {})).unwrap();
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 1, "leave"));
+    }
+
+    #[test]
+    fn invalid_mac_or_replay_never_reaches_control() {
+        let key = "a".repeat(64);
+        let id = "5".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let called = Arc::new(AtomicUsize::new(0));
+        let called_clone = called.clone();
+        let factory: ControlFactory = Arc::new(move || {
+            let called = called_clone.clone();
+            Box::new(move |_body: &[u8]| {
+                called.fetch_add(1, Ordering::SeqCst);
+                Ok(b"au1 none".to_vec())
+            })
+        });
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _port = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+        // Valid seq 1
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev), frame(&key, &nonces, 'G', 1, "au1 none"));
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        // Replay seq 1 -> rejected before control
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+        drop(dev);
+        drop(_port);
+
+        // Independently invalid MAC never reaches control or guest.
+        let (tx2, rx2) = mpsc::channel();
+        let _port2 = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx2.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev2, _nonces2) = connect_p1(addr, &id, &key);
+        writeln!(dev2.get_mut(), "{} au1 check", "0".repeat(64)).unwrap();
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn malformed_au1_lookalike_and_revoke_during_error() {
+        let key = "a".repeat(64);
+        let id = "6".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let factory: ControlFactory =
+            Arc::new(move || Box::new(move |_body: &[u8]| Err(io::ErrorKind::InvalidData.into())));
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _port = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx.send(i);
+                }),
+            )
+            .unwrap();
+
+        // Tab-delimited lookalike `au1\tcheck` is intercepted and never reaches the guest.
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1\tcheck")
+        )
+        .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+
+        // Simultaneous revoke + control handler error still sends `leave`.
+        let id2 = "7".repeat(32);
+        let hub2 = hub.clone();
+        let id2_clone = id2.clone();
+        let err_revoke_factory: ControlFactory = Arc::new(move || {
+            let hub = hub2.clone();
+            let id = id2_clone.clone();
+            Box::new(move |_body: &[u8]| {
+                hub.revoke(&id, "t".repeat(64));
+                Err(io::ErrorKind::InvalidData.into())
+            })
+        });
+        let mut listener2 = hub
+            .register_with_control(&id2, key.clone(), Some(err_revoke_factory))
+            .unwrap();
+        let _port2 = listener2.open(ENDPOINT, 0, Box::new(|_| {})).unwrap();
+        let (mut dev2, nonces2) = connect_p1(addr, &id2, &key);
+        writeln!(
+            dev2.get_mut(),
+            "{}",
+            frame(&key, &nonces2, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev2), frame(&key, &nonces2, 'G', 1, "leave"));
     }
 }

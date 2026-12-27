@@ -48,6 +48,8 @@ jobs:
         run: cargo fmt --all --check
       - name: clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: clippy (agent test-fixtures)
+        run: cargo clippy --locked -p penatia-agent --features test-fixtures --all-targets -- -D warnings
       - name: clippy (plugins, as Wasm guests)
         run: >
           cargo clippy --locked --target wasm32-unknown-unknown
@@ -83,6 +85,100 @@ jobs:
       - run: npm run build
       - name: unit tests
         run: node --test test/*.test.mjs
+
+  agent-matrix:
+    name: agent smoke (${{ matrix.triple }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+            musl: true
+          - os: macos-15
+            triple: aarch64-apple-darwin
+            musl: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.triple }}
+      - if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
+      - uses: Swatinem/rust-cache@v2
+      - name: wire & agent tests
+        run: cargo test --locked -p penatia-wire -p penatia-agent
+      - name: build & smoke standalone agent asset
+        run: deploy/build-agent.sh ${{ matrix.triple }} dist/agents
+      - name: verify combined gateway tarball packaging (arm64 PR dry run)
+        if: matrix.triple == 'aarch64-unknown-linux-musl'
+        run: |
+          set -euo pipefail
+          version="$(cargo metadata --locked --no-deps --format-version 1 \
+            | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="penatia-agent"))')"
+          cargo build --locked --release -p penatia
+          cargo xtask plugins
+          name="penatia-v${version}-aarch64-unknown-linux-gnu"
+          mkdir -p "dist/${name}"
+          cp target/release/penatia deploy/penatia-agent.service LICENSE README.md "dist/${name}/"
+          cp "dist/agents/penatia-agent-${version}-linux-aarch64" "dist/${name}/penatia-agent"
+          chmod 0755 "dist/${name}/penatia-agent"
+          cp -r migrations "dist/${name}/migrations"
+          cp -r target/plugins "dist/${name}/plugins"
+          tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          extracted_sha="$(tar -xzOf "dist/${name}.tar.gz" "${name}/penatia-agent" | sha256sum | awk '{print $1}')"
+          standalone_sha="$(sha256sum "dist/agents/penatia-agent-${version}-linux-aarch64" | awk '{print $1}')"
+          test "$extracted_sha" = "$standalone_sha"
+
+  e2e-browser:
+    name: provisioning & agent-updates e2e
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: penatia
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            . -> target/guests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: cargo build --locked -p penatia
+      - run: cargo xtask plugins
+      - run: cargo xtask agent-fixtures
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: npm --prefix web run build
+      - run: npm install --prefix web --no-save --package-lock=false playwright@1.63.0
+      - name: provisioning browser gate
+        run: |
+          psql -d postgres -c "CREATE DATABASE penatia_prov;"
+          PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_prov" \
+            NODE_PATH="$PWD/web/node_modules" node web/test/provisioning.cjs
+      - name: agent-updates browser gate
+        run: |
+          psql -d postgres -c "CREATE DATABASE penatia_au;"
+          PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_au" \
+            NODE_PATH="$PWD/web/node_modules" node web/test/agent-updates.cjs
 
   licenses:
     name: dependency licences

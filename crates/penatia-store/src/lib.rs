@@ -21,6 +21,7 @@ use penatia_core::model::{
 use penatia_core::registry::{Capability, Device, Endpoint};
 use tokio_postgres::NoTls;
 
+pub mod agent_updates;
 pub mod locations;
 
 pub use crate::locations::{
@@ -30,7 +31,7 @@ pub use crate::locations::{
 
 /// SQL migrations, embedded so the binary can always say what schema it
 /// expects. Applied in name order.
-pub const MIGRATIONS: [(&str, &str); 5] = [
+pub const MIGRATIONS: [(&str, &str); 6] = [
     (
         "0001_roles_and_schemas.sql",
         include_str!("../../../migrations/0001_roles_and_schemas.sql"),
@@ -50,6 +51,10 @@ pub const MIGRATIONS: [(&str, &str); 5] = [
     (
         "0005_locations.sql",
         include_str!("../../../migrations/0005_locations.sql"),
+    ),
+    (
+        "0006_agent_updates.sql",
+        include_str!("../../../migrations/0006_agent_updates.sql"),
     ),
 ];
 

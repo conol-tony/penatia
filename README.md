@@ -116,7 +116,9 @@ To report working, waiting and idle **Conol sessions**, run
 Sending session counts and public role codes is opt-in. P1 carries them in plaintext.
 
 For startup at login, see [macOS LaunchAgent and Linux systemd user
-installation](docs/host-monitoring.md).
+installation](docs/host-monitoring.md). For signed in-band automatic updates
+(`penatia agent-release`, staged canary/active rollout in the **Updates** UI,
+and offline `--rollback`), see [agent updates](docs/agent-updates.md).
 
 ### Adopt a WiFi remote
 

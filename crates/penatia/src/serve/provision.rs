@@ -209,6 +209,7 @@ pub(super) struct Manager {
     pub port: u16,
     pub known: HashMap<String, Pairing>,
     pub seen: HashMap<String, Candidate>,
+    pub updates: Option<Arc<updates::Updates>>,
 }
 
 impl Manager {
@@ -335,9 +336,17 @@ impl Manager {
             .with_context(|| format!("missing enrollment template for {base}"))?
             .clone();
         plugin.instance = Some(row.instance.clone());
-        let listener = self.hub.register(
+        let control = if base == HOST {
+            self.updates
+                .as_ref()
+                .map(|updates| updates.control_for(row.enrollment.clone()))
+        } else {
+            None
+        };
+        let listener = self.hub.register_with_control(
             &row.enrollment,
             row.credential.clone().context("missing credential")?,
+            control,
         )?;
         let (name, running, _) = start_plugin(
             &plugin,
@@ -372,7 +381,11 @@ impl Manager {
                     .filter(|row| row.release.is_none())
                     .map(|row| json!({"id":row.enrollment,"instance":row.instance,"name":row.name}))
                     .collect();
-                Ok(json!({"discovered":discovered,"paired":paired}))
+                if self.updates.is_some() {
+                    Ok(json!({"discovered":discovered,"paired":paired,"agent_updates":true}))
+                } else {
+                    Ok(json!({"discovered":discovered,"paired":paired}))
+                }
             }
             Enrollment::Adopt(request) => {
                 let candidate = self
@@ -408,6 +421,9 @@ impl Manager {
                     .await
                     .map_err(|_| "Could not revoke pairing")?;
                 self.hub.revoke(&id, token.clone());
+                if let Some(updates) = &self.updates {
+                    updates.notify_change();
+                }
                 row.credential = None;
                 row.delivery = None;
                 row.release = Some(token);

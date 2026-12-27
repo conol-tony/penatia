@@ -41,8 +41,13 @@ use serde::Deserialize;
 use serde_json::{Value as Json_, json};
 use sha2::{Digest, Sha256};
 
+pub mod agent_updates;
 pub mod locations;
 
+pub use crate::agent_updates::{
+    AgentUpdatesService, ComputerUpdateDto, ReleaseDto, ReleasesView, UpdateEventDto,
+    UpdateServiceError, supported_targets,
+};
 pub use crate::locations::{
     DENIAL_LOG_TIMEOUT, LOCATIONS_TIMEOUT, LocationAuditEvent, LocationAuditRef,
     LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
@@ -123,6 +128,8 @@ pub struct App {
     pub history: Option<History>,
     /// `None`: no locations storage configured.
     pub locations: Option<Arc<dyn LocationsService>>,
+    /// `None`: agent updates are disabled on this gateway.
+    pub updates: Option<Arc<dyn AgentUpdatesService>>,
     /// The built web UI (`index.html` and its assets). `None`: API only.
     pub web: Option<PathBuf>,
 }
@@ -142,6 +149,21 @@ pub fn router(app: App) -> Router {
         .route(
             "/api/v1/locations/audit",
             get(locations::get_locations_audit),
+        )
+        .route(
+            "/api/v1/agent-releases",
+            get(agent_updates::get_releases).post(agent_updates::post_release),
+        )
+        .route(
+            "/api/v1/agent-releases/{id}",
+            axum::routing::patch(agent_updates::patch_release)
+                .delete(agent_updates::delete_release),
+        )
+        .route("/api/v1/agent-updates", get(agent_updates::get_fleet))
+        .route("/api/v1/agent-updates/audit", get(agent_updates::get_audit))
+        .route(
+            "/api/v1/agent-updates/{enrollment}",
+            axum::routing::put(agent_updates::put_policy),
         )
         .route("/api/v1/commands", post(command))
         .route("/api/v1/audit", get(audit))
@@ -959,6 +981,7 @@ mod tests {
             dispatch: Some(dispatch),
             history: None,
             locations: None,
+            updates: None,
             web: None,
         }
     }

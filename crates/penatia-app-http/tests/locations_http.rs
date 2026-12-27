@@ -552,6 +552,7 @@ fn fixture_app(locations: Option<Arc<dyn LocationsService>>) -> App {
         dispatch: Some(dispatch),
         history: Some(history),
         locations,
+        updates: None,
         web: None,
     }
 }

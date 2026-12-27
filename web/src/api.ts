@@ -155,7 +155,10 @@ async function request<T>(token: string, path: string, init: RequestInit = {}, t
     body !== null && typeof body === "object" && "error" in body
       ? String((body as { error: unknown }).error)
       : `HTTP ${response.status}`;
-  const code = body && typeof body === "object" && "code" in body ? String(body.code) : undefined;
+  const code =
+    body !== null && typeof body === "object" && "code" in body && typeof (body as { code: unknown }).code === "string"
+      ? (body as { code: string }).code
+      : undefined;
   const details = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
   throw new ApiError(response.status, message, code, details);
 }
@@ -175,6 +178,59 @@ export interface Pairing {
   name: string;
 }
 
+export type ReleaseStage = "draft" | "canary" | "active" | "withdrawn";
+export type UpdatePolicy = "auto" | "canary" | "hold";
+
+export interface AgentRelease {
+  id: string;
+  version: string;
+  platform: string;
+  size: number;
+  sha256: string;
+  manifest: string;
+  signature: string;
+  key_id: string;
+  state: ReleaseStage;
+  notes: string;
+  created_at: number;
+  created_by: string;
+}
+
+export interface ReleasesResponse {
+  releases: AgentRelease[];
+  key_ids: string[];
+  targets: string[];
+}
+
+export interface ComputerUpdate {
+  enrollment: string;
+  instance: string;
+  device_id: number | null;
+  name: string;
+  version: string | null;
+  platform: string | null;
+  key_ids: string[];
+  mode: "auto" | "notify" | "off" | "manual" | null;
+  policy: UpdatePolicy;
+  state: "idle" | "available" | "downloading" | "staged" | "probation" | "applied" | "failed" | "rolled-back" | null;
+  subject: string | null;
+  code: string | null;
+  offered_version: string | null;
+  eligible_version: string | null;
+  last_check_at: number | null;
+  changed_at: number | null;
+}
+
+export interface UpdateEvent {
+  seq: string;
+  at: number;
+  principal: string;
+  op: string;
+  release_id: string | null;
+  enrollment: string | null;
+  detail: string;
+}
+
 export const api = {
   locations: (token: string, signal: AbortSignal) =>
     request<Catalog>(token, "/api/v1/locations", { signal }),
@@ -190,7 +246,68 @@ export const api = {
     request<{ events: LocationEvent[] }>(token, "/api/v1/locations/audit?limit=100", { signal }),
 
   provisioning: (token: string, signal: AbortSignal) =>
-    request<{ discovered: Candidate[]; paired: Pairing[] }>(token, "/api/v1/provisioning", { signal }),
+    request<{ discovered: Candidate[]; paired: Pairing[]; agent_updates?: boolean }>(token, "/api/v1/provisioning", { signal }),
+
+  agentReleases: (token: string, signal?: AbortSignal) =>
+    request<ReleasesResponse>(token, "/api/v1/agent-releases", { signal }),
+
+  uploadAgentRelease: (token: string, file: File, manifest: string, signature: string, signal?: AbortSignal) =>
+    request<{ release: AgentRelease }>(
+      token,
+      "/api/v1/agent-releases",
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "X-Penatia-Manifest": manifest,
+          "X-Penatia-Signature": signature,
+        },
+        body: file,
+        signal,
+      },
+      150_000,
+    ),
+
+  patchAgentRelease: (
+    token: string,
+    id: string,
+    body: { expected_state: ReleaseStage; state?: ReleaseStage; notes?: string },
+    signal?: AbortSignal,
+  ) =>
+    request<{ release: AgentRelease }>(token, "/api/v1/agent-releases/" + encodeURIComponent(id), {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  deleteAgentRelease: (token: string, id: string, signal?: AbortSignal) =>
+    request<{ deleted: string }>(token, "/api/v1/agent-releases/" + encodeURIComponent(id), {
+      method: "DELETE",
+      signal,
+    }),
+
+  agentUpdates: (token: string, signal?: AbortSignal) =>
+    request<{ computers: ComputerUpdate[] }>(token, "/api/v1/agent-updates", { signal }).then((r) => r.computers),
+
+  setAgentUpdatePolicy: (
+    token: string,
+    enrollment: string,
+    expected_policy: UpdatePolicy,
+    policy: UpdatePolicy,
+    signal?: AbortSignal,
+  ) =>
+    request<{ computer: ComputerUpdate }>(token, "/api/v1/agent-updates/" + encodeURIComponent(enrollment), {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ expected_policy, policy }),
+      signal,
+    }).then((r) => r.computer),
+
+  agentUpdateAudit: (token: string, limit = 50, signal?: AbortSignal) =>
+    request<{ events: UpdateEvent[] }>(token, `/api/v1/agent-updates/audit?limit=${limit}`, { signal }).then(
+      (r) => r.events,
+    ),
 
   adopt: (token: string, { id, kind }: Candidate, name: string) =>
     request<{ id: string }>(token, "/api/v1/provisioning", {

@@ -1,4 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useState } from "react";
+import { MODE_LABELS, describeAgentUpdate } from "./agentUpdates";
 import type { Capability, Device, Point, Telemetry } from "./api";
 import { nearest, zeroAxis } from "./chart";
 import { CONOL, CONOL_SERIES, SLOTS, type Scope, byAgent, environments, scopeIds, sessions, summarize } from "./conol";
@@ -1123,6 +1124,32 @@ export function HostView({
         />
       )}
       {live && <Verdict list={list} />}
+      {(() => {
+        const str = (id: string) => {
+          const v = caps.get(id)?.value;
+          return typeof v === "string" && v.length > 0 ? v : null;
+        };
+        const version = str(HOST.agentVersion);
+        const mode = str(HOST.agentUpdateMode);
+        const state = str(HOST.agentUpdate);
+        const subject = str(HOST.agentUpdateVersion);
+        const code = str(HOST.agentUpdateCode);
+        const summary = describeAgentUpdate({ version, mode, state, subject, code });
+        if (!version && !state && !caps.has(HOST.agentVersion)) return null;
+        return (
+          <p className={`host-agent-line ${summary.isWarning ? "alert-text" : "quiet"}`}>
+            <span>
+              Agent {version ? <code>{version}</code> : "version unknown"}
+              {mode ? ` · ${MODE_LABELS[mode] ?? mode}` : ""}
+            </span>
+            <span>·</span>
+            <span>
+              {summary.headline}
+              {summary.detail ? ` (${summary.detail})` : ""}
+            </span>
+          </p>
+        );
+      })()}
       <div className="summary-row">
         {caps.has(HOST.cpu) && (
           <Tile

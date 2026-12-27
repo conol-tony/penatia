@@ -1321,19 +1321,25 @@ dependencies = [
 
 [[package]]
 name = "penatia"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
+ "ed25519-dalek",
+ "getrandom",
  "hex",
  "penatia-app-http",
  "penatia-core",
  "penatia-plugin-host",
  "penatia-store",
  "penatia-wire",
+ "rustix",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
  "tokio",
+ "tokio-postgres",
  "toml",
  "tracing",
  "tracing-subscriber",
@@ -1341,9 +1347,10 @@ dependencies = [
 
 [[package]]
 name = "penatia-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "ed25519-dalek",
  "hex",
  "libc",
  "penatia-plugin-host-monitor",
@@ -1362,11 +1369,14 @@ dependencies = [
 
 [[package]]
 name = "penatia-app-http"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
+ "ed25519-dalek",
+ "hex",
  "http-body-util",
  "penatia-core",
+ "penatia-wire",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -1378,7 +1388,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rand",
  "serde",
@@ -1389,7 +1399,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-daikin-remote"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1398,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-host"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1417,7 +1427,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-host-monitor"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1427,20 +1437,24 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-test-fixture"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "wit-bindgen 0.64.1",
 ]
 
 [[package]]
 name = "penatia-store"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "deadpool-postgres",
+ "ed25519-dalek",
+ "hex",
  "penatia-core",
+ "penatia-wire",
  "rand",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "tokio-postgres",
@@ -1449,13 +1463,17 @@ dependencies = [
 
 [[package]]
 name = "penatia-wire"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
+ "base64",
+ "ed25519-dalek",
  "hex",
  "hmac 0.13.0",
  "p256",
+ "proptest",
  "rand",
  "sha2 0.11.3",
+ "thiserror",
 ]
 
 [[package]]
@@ -3002,7 +3020,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "hex",
