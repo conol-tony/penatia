@@ -199,13 +199,68 @@ test("state machine locks edits after 409 stale_revision and treats 404 disabled
   s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: s.fetchEpoch });
   assert.equal(canEditLocations(s), true);
 
-  // 404 disabled on write drops catalog instead of saying "Locations changed".
+  // 404 disabled on write drops catalog, advances fetchEpoch, and ignores late GETs from older epochs.
+  const epochBeforeDisabled = s.fetchEpoch;
   s = reduceLocationState(s, { type: "open", editor: { op: "create_site" } });
   s = reduceLocationState(s, { type: "submit_start" });
   s = reduceLocationState(s, { type: "submit_error", error: { status: 404, code: "disabled", message: "disabled" } });
   assert.equal(s.catalog, undefined);
   assert.equal(s.blockedError?.code, "disabled");
   assert.equal(s.notice, "");
+  assert.equal(canEditLocations(s), false);
+  assert.ok(s.fetchEpoch > epochBeforeDisabled);
+
+  // Late success and late error from the older epoch must NOT resurrect admin catalog or overwrite disabled state.
+  s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: epochBeforeDisabled });
+  assert.equal(s.catalog, undefined);
+  assert.equal(s.blockedError?.code, "disabled");
+  assert.equal(canEditLocations(s), false);
+
+  s = reduceLocationState(s, { type: "poll_error", error: { status: 503, message: "late err" }, epoch: epochBeforeDisabled });
+  assert.equal(s.catalog, undefined);
+  assert.equal(s.blockedError?.code, "disabled");
+  assert.equal(s.pollError?.code, "disabled");
+
+  // Explicit reload clears blockedError and allows a fresh epoch GET to restore the catalog.
+  s = reduceLocationState(s, { type: "reload" });
+  assert.equal(s.blockedError, undefined);
+  s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: s.fetchEpoch });
+  assert.equal(s.catalog?.revision, 6);
+  assert.equal(canEditLocations(s), true);
+});
+
+test("confirmed write with repeated 503 refreshes preserves stale warning across route changes until retry succeeds", () => {
+  let s = initialLocationState();
+  s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 5 }, epoch: s.fetchEpoch });
+  s = reduceLocationState(s, { type: "open", editor: { op: "place", device: { id: 1, name: "Remote" } } });
+  s = reduceLocationState(s, { type: "submit_start" });
+  s = reduceLocationState(s, { type: "submit_ok", revision: 6, changed: true });
+  assert.equal(s.refreshingAfterWrite, true);
+  assert.equal(s.minRevision, 6);
+  assert.equal(canEditLocations(s), false);
+
+  // Repeated 503 GETs keep the previous snapshot, stale error, and edit lock intact.
+  s = reduceLocationState(s, { type: "poll_error", error: { status: 503, message: "unavailable" }, epoch: s.fetchEpoch });
+  s = reduceLocationState(s, { type: "poll_error", error: { status: 503, message: "unavailable" }, epoch: s.fetchEpoch });
+  assert.equal(s.catalog?.revision, 5);
+  assert.equal(s.refreshingAfterWrite, true);
+  assert.equal(s.staleRefreshError?.status, 503);
+  assert.equal(canEditLocations(s), false);
+
+  // Navigating from device page to Overview preserves refresh & stale-error flags.
+  s = reduceLocationState(s, { type: "route_change" });
+  assert.equal(s.refreshingAfterWrite, true);
+  assert.equal(s.staleRefreshError?.status, 503);
+  assert.equal(canEditLocations(s), false);
+
+  // Explicit retry followed by qualifying revision 6 clears stale warning and unlocks edits.
+  s = reduceLocationState(s, { type: "reload" });
+  assert.equal(s.refreshingAfterWrite, true);
+  assert.equal(s.staleRefreshError, undefined);
+  s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: s.fetchEpoch });
+  assert.equal(s.refreshingAfterWrite, false);
+  assert.equal(s.staleRefreshError, undefined);
+  assert.equal(canEditLocations(s), true);
 });
 
 test("randomized state-machine interleavings preserve invariants I3, I7, I8, I9 and grouping partition", () => {

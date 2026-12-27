@@ -37,7 +37,7 @@ function makeFixture() {
 
   // Test controls for simulating transient failures, delayed GETs, and revocations.
   const hooks = {
-    nextGetStatus: null,
+    nextGetStatuses: [],
     holdGet: false,
     pendingGets: [],
     auditStatus: 200,
@@ -84,9 +84,8 @@ function makeFixture() {
     if (req.method() === "GET") {
       locationGets++;
       const respond = () => {
-        if (hooks.nextGetStatus !== null) {
-          const st = hooks.nextGetStatus;
-          hooks.nextGetStatus = null;
+        if (hooks.nextGetStatuses.length > 0) {
+          const st = hooks.nextGetStatuses.shift();
           return reply({ error: `HTTP ${st}` }, st);
         }
         if (hooks.getDenied) return reply({ error: "Forbidden" }, 403);
@@ -328,7 +327,7 @@ async function runCoreAndRegressions(browser) {
   // 4. Open draft survives transient 503 poll AND unrelated device registration (Fable #1 / Astra #3).
   await click("Rename House / Lab");
   await dialog.getByRole("textbox").fill("Study Draft");
-  fx.hooks.nextGetStatus = 503;
+  fx.hooks.nextGetStatuses.push(503);
   // Trigger visibility refresh to simulate a 30s poll hitting 503.
   const getsBefore503 = fx.locationGets();
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -382,7 +381,7 @@ async function runCoreAndRegressions(browser) {
   assert.equal(await page.locator(".tile").count(), 1);
 
   // Trigger a 503 locations poll while Overview is filtered -> filter & labels must stay!
-  fx.hooks.nextGetStatus = 503;
+  fx.hooks.nextGetStatuses.push(503);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForTimeout(200);
   assert.equal(await page.getByLabel("Filter by location").inputValue(), `room-${houseLab.id}`);
@@ -524,6 +523,101 @@ async function runCoreAndRegressions(browser) {
   fx.releaseGets();
   await page.getByText(/permission to access/).waitFor();
   assert.equal(await page.getByText("Office Secret").count(), 0);
+
+  // 11. Confirmed device-page move followed by repeated 503 refreshes surfaces stale-data warning
+  // + Retry on BOTH Device page and Overview, then recovers via Retry without replaying POST (Astra re-review #1).
+  fx.hooks.getDenied = false;
+  fx.catalog.sites.length = 0;
+  fx.catalog.rooms.length = 0;
+  fx.catalog.sites.push({ id: 60, name: "Home" }, { id: 61, name: "Office" });
+  fx.catalog.rooms.push({ id: 70, name: "Lab", site_id: 60 }, { id: 71, name: "Lab", site_id: 61 });
+  fx.catalog.placements.forEach(p => {
+    p.site_id = p.device_id === 1 ? 60 : null;
+    p.room_id = p.device_id === 1 ? 70 : null;
+  });
+  fx.catalog.revision++;
+  await click("Retry");
+  await visible("Home");
+
+  await page.goto("https://fixture.invalid/#/devices/1");
+  await visible("Home / Lab");
+  const writesBeforeMove = fx.writes.length;
+  fx.hooks.nextGetStatuses.push(503, 503);
+  await click("Set location");
+  await siteSelect().selectOption("61");
+  await roomSelect().selectOption("71");
+  await click("Save");
+  await dialog.waitFor({ state: "hidden" });
+
+  // Device page keeps showing previous placement with clear stale-data warning, inline hint, Retry, and disabled Set location.
+  await page.getByText(/previous snapshot until refreshed/).waitFor();
+  await page.getByText(/Previous location \(refresh failed\)/).waitFor();
+  assert.equal(await button("Set location").isDisabled(), true, "Set location must stay disabled after failed post-write refresh");
+  assert.equal(fx.writes.length, writesBeforeMove + 1, "confirmed move must send exactly one POST");
+
+  // Second failing background poll keeps warning and gate intact.
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(200);
+  await page.getByText(/previous snapshot until refreshed/).waitFor();
+  assert.equal(await button("Set location").isDisabled(), true);
+  assert.equal(fx.writes.length, writesBeforeMove + 1);
+
+  // Navigate to Overview: stale-data warning & Retry remain visible alongside the retained grouping/labels.
+  await page.locator(".switcher-row").getByText("Overview").click();
+  await page.getByText(/previous snapshot until refreshed/).waitFor();
+  await button("Retry").waitFor({ state: "visible" });
+  if ((await button("Group by location").getAttribute("aria-pressed")) !== "true") {
+    await click("Group by location");
+  }
+  await page.locator(".location-group").filter({ hasText: "Home / Lab" }).waitFor();
+
+  // Click Retry -> fresh GET lands, warning clears, Remote moves into Office / Lab group, and editing re-enables with zero replay.
+  await click("Retry");
+  await page.locator(".location-refresh-hint").waitFor({ state: "hidden" });
+  await page.locator(".location-group").filter({ hasText: "Office / Lab" }).getByText("Remote", { exact: true }).waitFor();
+  assert.equal(await page.locator(".location-group").filter({ hasText: "Home / Lab" }).count(), 0);
+  await page.locator(".tile").filter({ hasText: "Remote" }).click();
+  await visible("Office / Lab");
+  assert.equal(await button("Set location").isDisabled(), false, "Set location must re-enable after qualifying refresh");
+  assert.equal(fx.writes.length, writesBeforeMove + 1, "recovery must never replay the POST");
+
+  // 12. Delayed older GET cannot undo a definitive 404 disabled POST response (Astra re-review #2).
+  await page.goto("https://fixture.invalid/#/locations");
+  await visible("Home");
+  await click("Rename Home");
+  // Start a held background GET carrying the previous admin snapshot while the dialog is open.
+  fx.hooks.holdGet = true;
+  const getsBeforeHeld = fx.locationGets();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForFunction(() => true);
+  while (fx.locationGets() === getsBeforeHeld) await page.waitForTimeout(20);
+
+  // POST returns 404 disabled.
+  fx.hooks.writeOverride = () => ({ status: 404, json: { code: "disabled", error: "locations disabled" } });
+  await dialog.getByRole("textbox").fill("Home Disabled");
+  await click("Save");
+  await dialog.waitFor({ state: "hidden" });
+  await page.getByText(/no location service/).waitFor();
+  assert.equal(await button("New site").count(), 0);
+  assert.equal(await button("View audit").count(), 0);
+
+  // Release the held older admin GET -> must be ignored; disabled state and hidden controls must persist.
+  fx.releaseGets();
+  await page.waitForTimeout(250);
+  await page.getByText(/no location service/).waitFor();
+  assert.equal(await button("New site").count(), 0, "late GET from older epoch must not re-enable New site");
+  assert.equal(await button("View audit").count(), 0, "late GET from older epoch must not restore View audit");
+
+  // Background poll while blocked must not issue a GET until explicit Retry.
+  const getsWhileBlocked = fx.locationGets();
+  await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+  await page.waitForTimeout(200);
+  assert.equal(fx.locationGets(), getsWhileBlocked, "blocked disabled state must stay quiet until Retry");
+
+  // Explicit Retry issues a fresh GET and recovers when the service is available again.
+  await click("Retry");
+  await visible("Home");
+  assert.equal(await button("New site").isDisabled(), false);
 
   assert.deepEqual(errors, []);
   await page.close();

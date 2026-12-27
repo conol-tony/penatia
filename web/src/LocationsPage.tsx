@@ -107,6 +107,11 @@ export function LocationProvider({
   const lastFocusedNoticeSeqRef = useRef(0);
   const prevDraftRef = useRef<LocationDraft | undefined>(undefined);
 
+  const abortFetch = useCallback(() => {
+    inFlightRef.current?.controller.abort();
+    inFlightRef.current = null;
+  }, []);
+
   const startFetch = useCallback(
     (epoch: number, force: boolean) => {
       if (!devicesReadyRef.current) return;
@@ -288,10 +293,12 @@ export function LocationProvider({
         const next = apply({ type: "submit_error", error: toLocationError(e) });
         if (next.revalidatingAccess || next.refreshingAfterWrite) {
           startFetch(next.fetchEpoch, true);
+        } else if (next.blockedError || (e instanceof ApiError && e.status === 401)) {
+          abortFetch();
         }
       }
     },
-    [token, onUnauthorized, apply, startFetch],
+    [token, onUnauthorized, apply, startFetch, abortFetch],
   );
 
   const catalog = state.catalog;
@@ -333,6 +340,22 @@ export function LocationProvider({
           <button ref={dismissBtnRef} type="button" className="button button-quiet" onClick={dismissNotice}>
             Dismiss
           </button>
+        </div>
+      )}
+      {catalog && (state.staleRefreshError || state.refreshingAfterWrite) && (
+        <div className="notice location-refresh-hint" role="status">
+          <span>
+            {state.staleRefreshError
+              ? state.refreshingAfterWrite
+                ? "Locations could not be refreshed after your last change. Displayed placements and filters still show the previous snapshot until refreshed."
+                : "Locations could not be refreshed. Showing last known data."
+              : "Refreshing locations… Displayed placements and filters reflect the previous snapshot until updated."}
+          </span>
+          {state.staleRefreshError && (
+            <button type="button" className="button button-quiet" onClick={reload}>
+              Retry
+            </button>
+          )}
         </div>
       )}
       {children}
@@ -526,13 +549,18 @@ function LocationDialog({
 }
 
 export function DeviceLocation({ device, compact = false }: { device: Device; compact?: boolean }) {
-  const { catalog, index, edit, canEdit } = useLocations();
+  const { catalog, index, edit, canEdit, refreshing, staleRefreshError } = useLocations();
   if (!catalog) return null;
   const location = index.get(device.id);
   if (compact) return location ? <p className="location-path">{location.label}</p> : null;
   return (
     <div className="device-location">
       <span className="location-path">{location?.label ?? "Location pending"}</span>
+      {refreshing && (
+        <span className="quiet small" role="status">
+          {staleRefreshError ? "· Previous location (refresh failed)" : "· Refreshing…"}
+        </span>
+      )}
       {catalog.can_manage &&
         location &&
         (catalog.sites.length ? (
@@ -627,8 +655,7 @@ export function LocationsPage({
   devices: Device[];
   onUnauthorized: () => void;
 }) {
-  const { catalog, edit, canEdit, refreshing, revalidatingAccess, index, error, staleRefreshError, reload, auditForbidden } =
-    useLocations();
+  const { catalog, edit, canEdit, refreshing, revalidatingAccess, index, error, reload, auditForbidden } = useLocations();
   const [audit, setAudit] = useState(false);
 
   // Immediately close audit view if admin access disappears or is being revalidated.
@@ -744,18 +771,6 @@ export function LocationsPage({
           </div>
         )}
       </header>
-      {staleRefreshError && (
-        <div className="notice location-refresh-hint" role="status">
-          <span>
-            {refreshing
-              ? "Locations could not be refreshed. Retry before making another change."
-              : "Locations could not be refreshed. Showing last known data."}
-          </span>
-          <button type="button" className="button button-quiet" onClick={reload}>
-            Retry
-          </button>
-        </div>
-      )}
       {showAudit ? (
         <Audit token={token} devices={devices} onUnauthorized={onUnauthorized} onForbidden={handleAuditForbidden} />
       ) : (

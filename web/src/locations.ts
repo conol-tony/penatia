@@ -199,6 +199,7 @@ export function reduceLocationState(state: LocationClientState, action: Location
           refreshingAfterWrite: false,
           minRevision: null,
           revalidatingAccess: false,
+          fetchEpoch: state.fetchEpoch + 1,
         };
       }
       if (error.status === 403 || error.status === 404) {
@@ -213,6 +214,7 @@ export function reduceLocationState(state: LocationClientState, action: Location
           refreshingAfterWrite: false,
           minRevision: null,
           revalidatingAccess: false,
+          fetchEpoch: state.fetchEpoch + 1,
         };
       }
       // Transient failure (status 0 / 5xx): keep last good catalog & open draft
@@ -289,6 +291,7 @@ export function reduceLocationState(state: LocationClientState, action: Location
           refreshingAfterWrite: false,
           minRevision: null,
           revalidatingAccess: false,
+          fetchEpoch: state.fetchEpoch + 1,
         };
       }
       if (error.status === 403) {
@@ -321,6 +324,7 @@ export function reduceLocationState(state: LocationClientState, action: Location
           refreshingAfterWrite: false,
           minRevision: null,
           revalidatingAccess: false,
+          fetchEpoch: state.fetchEpoch + 1,
         };
       }
       if (error.code === "stale_revision" || error.status === 404 || error.status === 0 || error.status >= 500) {
