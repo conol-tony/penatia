@@ -1,8 +1,8 @@
 #![allow(unsafe_code)] // generated WIT bindings
 
-use super::conol::{self, ConolReportV1, Counts, HARNESSES, SLOTS};
-use super::gpu::{self, ObsValue, SpecType, TimerAction, Tracker, TrackerOutput};
-use super::{KINDS, Report};
+use super::conol::{ConolReportV1, Counts, HARNESSES, SLOTS};
+use super::gpu::{ObsValue, SpecType, TimerAction, Tracker, TrackerOutput};
+use super::{IncomingLine, KINDS, Report, route_serial_line};
 use std::cell::{Cell, RefCell};
 
 wit_bindgen::generate!({ world: "device-plugin", path: "../../wit" });
@@ -347,34 +347,31 @@ impl Guest for Host {
     fn on_event(event: Event) -> Result<Vec<Effect>, Error> {
         // The P1 backend delivers one authenticated, length-bounded line per event.
         match event {
-            Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => {
-                if gpu::envelope(&rx.data) {
-                    let Some(record) = gpu::Record::parse(&rx.data) else {
-                        return Ok(vec![]);
-                    };
+            Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => match route_serial_line(&rx.data)
+            {
+                IncomingLine::Gpu(record) => {
                     let out = GPU.with(|t| t.borrow_mut().on_record(&record));
-                    return Ok(apply_gpu(out));
+                    Ok(apply_gpu(out))
                 }
-                if let Some(record) = conol::envelope(&rx.data) {
-                    let report = ConolReportV1::decode(&record);
+                IncomingLine::GpuMalformed | IncomingLine::Unknown => Ok(vec![]),
+                IncomingLine::Conol(report) => {
                     if report.is_some() {
                         timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
                     } else {
                         timer::cancel(CONOL_WATCHDOG);
                     }
-                    return Ok(observe_conol(report.as_ref()));
+                    Ok(observe_conol(report.as_ref()))
                 }
-                let Some(report) = Report::parse(&rx.data) else {
-                    return Ok(vec![]);
-                };
-                timer::set(WATCHDOG, EXPIRY_MS, false);
-                GPU.with(|t| t.borrow_mut().on_host_report());
-                let mut effects = vec![availability(true)];
-                for (endpoint, _, metrics) in groups(&report) {
-                    effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
+                IncomingLine::Host(report) => {
+                    timer::set(WATCHDOG, EXPIRY_MS, false);
+                    GPU.with(|t| t.borrow_mut().on_host_report());
+                    let mut effects = vec![availability(true)];
+                    for (endpoint, _, metrics) in groups(&report) {
+                        effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
+                    }
+                    Ok(effects)
                 }
-                Ok(effects)
-            }
+            },
             Event::SerialClosed(handle) if Some(handle) == PORT.get() => {
                 Self::teardown()?;
                 let mut effects = open()?;

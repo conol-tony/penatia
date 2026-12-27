@@ -1788,18 +1788,21 @@ mod tests {
                 (
                     0u64..=12_000u64, // monotonic time delta (ms)
                     prop_oneof![
-                        Just(0u8), // host report
-                        Just(1u8), // empty record
+                        Just(0u8), // host report via route_serial_line
+                        Just(1u8), // empty GPU record via route_serial_line
                         Just(2u8), // serial closed (teardown + open + offline)
                         Just(3u8), // watchdog timer 4
                         Just(4u8), // guest restart (fresh tracker + open)
-                        (0u8..10u8).prop_map(|k| 20u8 + k), // malformed GPU lines through routing boundary
-                        (1u8..8u8).prop_map(|mask| 10u8 + mask), // non-empty subset of 3 IDs
+                        Just(5u8), // valid Conol record via route_serial_line
+                        (0u8..10u8).prop_map(|k| 20u8 + k), // malformed GPU lines through route_serial_line
+                        (1u8..8u8).prop_map(|mask| 10u8 + mask), // non-empty subset of 3 IDs via route_serial_line
                     ],
                 ),
                 1..60,
             )
         ) {
+            const HOST_LINE: &[u8] = br#"{"cpu":12,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[100,200],"disk":[1,2],"load":[1,2,3],"agents":[0,0,0,0,0,0,0,0]}"#;
+            const CONOL_LINE: &[u8] = br#"{"conol":{"v":1,"s":[]}}"#;
             let ids = ["00000000000a", "00000000000b", "00000000000c"];
             let mut now_ms: u64 = 1_000;
             let mut tracker = Tracker::new();
@@ -1810,20 +1813,102 @@ mod tests {
             let mut inherited_resolved = false;
             let mut timer4_deadline: Option<u64> = inherited_deadline;
             let mut host_live = false;
+            let mut host_watchdog_deadline: Option<u64> = None;
+            let mut host_report_count: u64 = 0;
+            let mut conol_set = false;
+            let mut conol_watchdog_deadline: Option<u64> = Some(now_ms + u64::from(WATCHDOG_MS));
+            let mut conol_report_count: u64 = 0;
             let mut declared: BTreeSet<String> = BTreeSet::new();
             let mut live: BTreeSet<String> = BTreeSet::new();
             let mut retained: BTreeMap<String, ObsValue> = BTreeMap::new();
             let mut scan_set = false;
 
+            // Dispatch a raw serial line through the exact same production `route_serial_line`
+            // used by `guest.rs`, updating host, Conol, and GPU state mirrors.
+            let dispatch = |line: &[u8],
+                            now_ms: u64,
+                            tracker: &mut Tracker,
+                            host_live: &mut bool,
+                            host_watchdog_deadline: &mut Option<u64>,
+                            host_report_count: &mut u64,
+                            conol_set: &mut bool,
+                            conol_watchdog_deadline: &mut Option<u64>,
+                            conol_report_count: &mut u64|
+             -> Option<TrackerOutput> {
+                match crate::route_serial_line(line) {
+                    crate::IncomingLine::Gpu(record) => Some(tracker.on_record(&record)),
+                    crate::IncomingLine::GpuMalformed | crate::IncomingLine::Unknown => None,
+                    crate::IncomingLine::Conol(report) => {
+                        if report.is_some() {
+                            *conol_watchdog_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
+                            *conol_set = true;
+                            *conol_report_count += 1;
+                        } else {
+                            *conol_watchdog_deadline = None;
+                            *conol_set = false;
+                        }
+                        None
+                    }
+                    crate::IncomingLine::Host(_) => {
+                        *host_watchdog_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
+                        *host_live = true;
+                        *host_report_count += 1;
+                        tracker.on_host_report();
+                        None
+                    }
+                }
+            };
+
             for (dt, op) in ops {
                 now_ms = now_ms.saturating_add(dt);
                 match op {
                     0 => {
-                        tracker.on_host_report();
-                        host_live = true;
+                        let out = dispatch(
+                            HOST_LINE,
+                            now_ms,
+                            &mut tracker,
+                            &mut host_live,
+                            &mut host_watchdog_deadline,
+                            &mut host_report_count,
+                            &mut conol_set,
+                            &mut conol_watchdog_deadline,
+                            &mut conol_report_count,
+                        );
+                        prop_assert!(out.is_none());
+                        prop_assert!(host_live);
+                    }
+                    5 => {
+                        let out = dispatch(
+                            CONOL_LINE,
+                            now_ms,
+                            &mut tracker,
+                            &mut host_live,
+                            &mut host_watchdog_deadline,
+                            &mut host_report_count,
+                            &mut conol_set,
+                            &mut conol_watchdog_deadline,
+                            &mut conol_report_count,
+                        );
+                        prop_assert!(out.is_none());
                     }
                     1 => {
-                        let out = tracker.on_record(&Record::empty());
+                        let wire = encode(&Record::empty());
+                        let host_before = (host_live, host_watchdog_deadline, host_report_count);
+                        let conol_before = (conol_set, conol_watchdog_deadline, conol_report_count);
+                        let out = dispatch(
+                            wire.as_bytes(),
+                            now_ms,
+                            &mut tracker,
+                            &mut host_live,
+                            &mut host_watchdog_deadline,
+                            &mut host_report_count,
+                            &mut conol_set,
+                            &mut conol_watchdog_deadline,
+                            &mut conol_report_count,
+                        )
+                        .expect("empty GPU line must route to GPU");
+                        prop_assert_eq!((host_live, host_watchdog_deadline, host_report_count), host_before);
+                        prop_assert_eq!((conol_set, conol_watchdog_deadline, conol_report_count), conol_before);
                         if !host_live {
                             prop_assert!(out.extend.is_empty());
                             prop_assert!(out.observations.is_empty());
@@ -1853,7 +1938,10 @@ mod tests {
                         }
                     }
                     2 => {
-                        // Simulate guest.rs SerialClosed: teardown cancels 4, open(now) runs, then offline() runs.
+                        // Simulate guest.rs SerialClosed: teardown cancels 1/2/4, open(now) runs, then offline() runs.
+                        host_watchdog_deadline = None;
+                        conol_watchdog_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
+                        conol_set = false;
                         timer4_deadline = None;
                         let open_out = tracker.on_open(now_ms);
                         if !inherited_resolved {
@@ -1931,13 +2019,16 @@ mod tests {
                         inherited_resolved = false;
                         timer4_deadline = inherited_deadline;
                         host_live = false;
+                        host_watchdog_deadline = None;
+                        conol_set = false;
+                        conol_watchdog_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
                         declared.clear();
                         live.clear();
                         scan_set = false;
                     }
                     20..=29 => {
-                        // Feed malformed GPU lines through the exact guest.rs routing boundary:
-                        // gpu::envelope -> gpu::Record::parse (else fall through to conol -> Report).
+                        // Feed malformed GPU lines through the exact production `route_serial_line`
+                        // dispatcher and assert zero mutation to host, Conol, tracker, or timers.
                         let cases: [&[u8]; 10] = [
                             br#"{"gpu":[1,[],null]}"#,
                             br#"{"gpu":1e999,"cpu":12,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[1,2],"disk":[1,2],"load":[1,2,3],"agents":[0,0,0,0,0,0,0,0]}"#,
@@ -1951,18 +2042,22 @@ mod tests {
                             br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"ok","src":{"mali-devfreq":null},"util":10}]}}"#,
                         ];
                         let line = cases[(op - 20) as usize];
-                        // Must be intercepted by gpu::envelope and rejected by Record::parse,
-                        // so neither tracker, conol, nor Report::parse sees or mutates state.
-                        prop_assert!(envelope(line));
-                        prop_assert!(Record::parse(line).is_none());
-                        // Confirm why interception matters: without gpu::envelope, Report::parse
-                        // or conol::envelope would have parsed the valid host/conol payload.
-                        if op == 22 {
-                            prop_assert!(crate::Report::parse(line).is_some());
-                        }
-                        if op == 23 {
-                            prop_assert!(crate::conol::envelope(line).is_some());
-                        }
+                        let host_before = (host_live, host_watchdog_deadline, host_report_count);
+                        let conol_before = (conol_set, conol_watchdog_deadline, conol_report_count);
+                        let out = dispatch(
+                            line,
+                            now_ms,
+                            &mut tracker,
+                            &mut host_live,
+                            &mut host_watchdog_deadline,
+                            &mut host_report_count,
+                            &mut conol_set,
+                            &mut conol_watchdog_deadline,
+                            &mut conol_report_count,
+                        );
+                        prop_assert!(out.is_none(), "malformed GPU line must produce no tracker output");
+                        prop_assert_eq!((host_live, host_watchdog_deadline, host_report_count), host_before);
+                        prop_assert_eq!((conol_set, conol_watchdog_deadline, conol_report_count), conol_before);
                     }
                     m => {
                         let mask = m - 10;
@@ -1972,7 +2067,23 @@ mod tests {
                             .filter(|(i, _)| (mask & (1 << i)) != 0)
                             .map(|(_, id)| sample_gpu(id))
                             .collect();
-                        let out = tracker.on_record(&Record { v: 1, g: subset.clone(), more: None });
+                        let wire = encode(&Record { v: 1, g: subset.clone(), more: None });
+                        let host_before = (host_live, host_watchdog_deadline, host_report_count);
+                        let conol_before = (conol_set, conol_watchdog_deadline, conol_report_count);
+                        let out = dispatch(
+                            wire.as_bytes(),
+                            now_ms,
+                            &mut tracker,
+                            &mut host_live,
+                            &mut host_watchdog_deadline,
+                            &mut host_report_count,
+                            &mut conol_set,
+                            &mut conol_watchdog_deadline,
+                            &mut conol_report_count,
+                        )
+                        .expect("valid GPU line must route to GPU");
+                        prop_assert_eq!((host_live, host_watchdog_deadline, host_report_count), host_before);
+                        prop_assert_eq!((conol_set, conol_watchdog_deadline, conol_report_count), conol_before);
                         if !host_live {
                             prop_assert!(out.extend.is_empty() && out.observations.is_empty());
                             prop_assert_eq!(out.timer, TimerAction::None);
