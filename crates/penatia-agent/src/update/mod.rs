@@ -703,6 +703,18 @@ impl Updater {
         let mut subject = None;
         let mut code = mode_reason;
 
+        if mode == Mode::Manual
+            && mode_reason == Some(ReasonCode::Unsupported)
+            && let Some(ref st) = durable
+            && let Some(ref bt) = st.backup_tmp
+            && let Some(install_dir) = exe_path.parent()
+        {
+            eprintln!(
+                "Agent updates in manual mode (unsupported): unresolved temporary backup {}",
+                install_dir.join(&bt.name).display()
+            );
+        }
+
         // Clean up stale staged partials (> 7 days) inside `.penatia-agent-update`
         // ONLY for an eligible managed install (R2-5, R4-2). Never scans the
         // executable directory for arbitrary `.prev.tmp-*` names!
@@ -1062,7 +1074,7 @@ impl Updater {
 
         // Hold `handoff_lock` for BOTH `Won` and `WatchdogWon` so credential
         // deletion + directory sync is strictly serialized BEFORE the watchdog's
-        // `finalize_before_exec` can replace the process (R3-1).
+        // `finalize_before_terminal` can replace or exit the process (R3-1, R4-1).
         let handoff_guard = match claim {
             Some(RemovalClaim::Won(ref lock)) | Some(RemovalClaim::WatchdogWon(ref lock)) => {
                 Some(lock.lock().unwrap())
@@ -1175,7 +1187,7 @@ impl Updater {
             }
             Some(RemovalClaim::WatchdogWon(_)) => {
                 // Release `handoff_lock` now that `gateway.json` is durably deleted
-                // and synced, so watchdog can finish `finalize_before_exec`, then
+                // and synced, so watchdog can finish `finalize_before_terminal`, then
                 // join watchdog (never returning Ok to re-enroll on unresolved probation!).
                 drop(handoff_guard);
                 if let Some(gate) = self.probation_gate.take() {
@@ -1640,6 +1652,28 @@ impl Updater {
             self.set_failed(Some(ver), ReasonCode::Size);
             return;
         };
+        // Reconcile any unresolved previous `backup_tmp` BEFORE overwriting it
+        // with a new temporary backup record (R5-1).
+        if let Some(ref mut st) = self.durable
+            && st.backup_tmp.is_some()
+        {
+            let reconciled = cleanup_recorded_backup_tmp(
+                &ident.install_dir,
+                &ident.exe_name,
+                cfg_fd,
+                st,
+                self.version,
+            );
+            if reconciled.is_err() || st.backup_tmp.is_some() {
+                if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
+                    staging.discard(&sha);
+                }
+                self.active_offer = None;
+                self.set_failed(Some(ver), ReasonCode::Io);
+                self.schedule_backoff();
+                return;
+            }
+        }
         if let Some(ref mut st) = self.durable {
             if let Err(code) = st.charge_attempt(ver, self.version, unix_now_secs()) {
                 if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
@@ -1810,6 +1844,8 @@ impl Updater {
                             self.config_dir.as_ref(),
                             self.durable.as_mut(),
                         ) {
+                            // Retain `st.backup_tmp` if cleanup fails; it is cleared ONLY
+                            // inside `cleanup_recorded_backup_tmp` once durably absent (R5-1).
                             let _ = cleanup_recorded_backup_tmp(
                                 &ident.install_dir,
                                 &ident.exe_name,
@@ -1819,7 +1855,6 @@ impl Updater {
                             );
                         }
                         if let Some(ref mut st) = self.durable {
-                            st.backup_tmp = None;
                             st.record_failure_cooldown(ver, unix_now_secs());
                             if let Some(ref cfg_fd) = self.config_dir {
                                 let _ = save_state(cfg_fd, st);
@@ -2017,21 +2052,31 @@ impl Updater {
     }
 
     fn discard_prepared(&mut self, prepared: &PreparedCandidate) {
+        let mut durably_absent = false;
         if let Some(ref ident) = self.ident {
             if let Ok(dir_fd) = open_dir_nofollow_checked(&ident.install_dir, false, false) {
-                cleanup_verified_backup_tmp(
+                durably_absent = cleanup_verified_backup_tmp(
                     &dir_fd,
                     &prepared.backup_tmp_name,
                     prepared.backup_tmp_dev,
                     prepared.backup_tmp_ino,
-                );
+                )
+                .unwrap_or(false);
             }
             if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
                 staging.discard(&prepared.signed.manifest.sha256);
             }
         }
-        if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
-            && st.backup_tmp.is_some()
+        // R5-1: Clear `st.backup_tmp` ONLY when the temporary backup file is
+        // durably confirmed absent (unlinked + install dir synced, or ENOENT +
+        // synced). Retain the record on any transient I/O error so the next
+        // boot or preparation attempt can reconcile it cleanly!
+        if durably_absent
+            && let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
+            && st
+                .backup_tmp
+                .as_ref()
+                .is_some_and(|bt| bt.name == prepared.backup_tmp_name)
         {
             st.backup_tmp = None;
             let _ = save_state(cfg_fd, st);
@@ -2067,6 +2112,18 @@ impl Updater {
                 }
                 if let Ok(Ok(prepared)) = rx.try_recv() {
                     self.discard_prepared(&prepared);
+                } else if let (Some(ident), Some(cfg_fd), Some(st)) = (
+                    self.ident.as_ref(),
+                    self.config_dir.as_ref(),
+                    self.durable.as_mut(),
+                ) {
+                    let _ = cleanup_recorded_backup_tmp(
+                        &ident.install_dir,
+                        &ident.exe_name,
+                        cfg_fd,
+                        st,
+                        self.version,
+                    );
                 }
             }
             None => {}
@@ -3971,6 +4028,342 @@ mod tests {
             "watchdog failed-restore handoff MUST delete pending removal credential before exiting"
         );
         assert!(!cred_path.exists());
+    }
+
+    #[test]
+    fn failed_backup_tmp_delete_during_cancellation_retains_record_and_recovers_on_boot() {
+        // R5-1 regression test: if unlinking `backup_tmp` fails during
+        // `cancel_transfer_and_join(true)` (e.g. read-only install_dir while
+        // config_dir stays writable), `st.backup_tmp` MUST be retained so the
+        // next boots recover cleanly to `Mode::Auto` (both link and copy modes),
+        // preserving attempt history and unrelated files!
+        let signing = SigningKey::from_bytes(&[41u8; 32]);
+        let target = Target::current().unwrap();
+        let payload = make_valid_elf(256);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let m = Manifest::new(Version(9, 1, 0), target, payload.len() as u32, digest).unwrap();
+        let signed = SignedRelease::sign(&signing, m);
+
+        for force_copy in [false, true] {
+            for read_only_cancel in [false, true] {
+                let (_tmp, home, exe) = setup_home();
+                let bin_dir = exe.parent().unwrap().to_path_buf();
+                let cfg_path = home.join(".config/penatia-agent");
+                let cfg_dir = open_dir_nofollow_checked(&cfg_path, false, true).unwrap();
+                let unrelated_marker = bin_dir.join("penatia-agent.prev.tmp-0123456789abcdef");
+                fs::write(&unrelated_marker, b"unrelated-cancel-marker").unwrap();
+
+                let mut u = Updater::boot_with_options(
+                    &home,
+                    &exe,
+                    Some(&exe),
+                    vec![],
+                    ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                    None,
+                    Duration::from_secs(300),
+                    600,
+                    true,
+                )
+                .unwrap();
+                assert_eq!(u.mode, Mode::Auto);
+
+                let ident = u.ident.clone().unwrap();
+                let staging = StagingDir::open_in(&bin_dir).unwrap();
+                let staged_name = StagingDir::partial_name(&digest);
+                let staged_path = staging.path().join(&staged_name);
+                fs::write(&staged_path, &payload).unwrap();
+                fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o700)).unwrap();
+                let staged_file = File::open(&staged_path).unwrap();
+                let staged_meta = staged_file.metadata().unwrap();
+
+                let tmp_name = install::generate_backup_tmp_name();
+                let dir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
+                let backup = install::prepare_backup_tmp(
+                    &dir_fd,
+                    "penatia-agent",
+                    &tmp_name,
+                    &ident.image,
+                    agent_version(),
+                    force_copy,
+                )
+                .unwrap();
+                let tmp_path = bin_dir.join(&tmp_name);
+                assert!(tmp_path.exists());
+                if !force_copy {
+                    assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
+                }
+
+                // Persist charged attempt + recorded `backup_tmp` with (dev, ino).
+                let st = u.durable.as_mut().unwrap();
+                st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                    .unwrap();
+                let bad_before = st.bad.clone();
+                st.backup_tmp = Some(BackupTempRecord {
+                    name: tmp_name.clone(),
+                    version: agent_version().to_string(),
+                    sha256: ident.image.sha256.clone(),
+                    size: ident.image.size as u32,
+                    dev: Some(backup.dev),
+                    ino: Some(backup.ino),
+                });
+                save_state(&cfg_dir, st).unwrap();
+
+                u.active_offer = Some(signed.clone());
+                u.worker = Some(WorkerJob::Ready(PreparedCandidate {
+                    signed: signed.clone(),
+                    staged_name,
+                    _staged_file: staged_file,
+                    staged_dev: staged_meta.dev(),
+                    staged_ino: staged_meta.ino(),
+                    backup_tmp_name: tmp_name.clone(),
+                    _backup_tmp_file: backup.file,
+                    backup_tmp_dev: backup.dev,
+                    backup_tmp_ino: backup.ino,
+                    backup_meta: backup.meta,
+                    job_id: 1,
+                }));
+
+                if read_only_cancel {
+                    // Make install_dir read-only during cancellation while config_dir stays writable!
+                    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
+                }
+                u.cancel_transfer_and_join(true);
+                if read_only_cancel {
+                    let StateLoad::Loaded(after_cancel) =
+                        load_state(&cfg_dir, &exe.to_string_lossy())
+                    else {
+                        panic!("journal unreadable after failed delete");
+                    };
+                    assert!(
+                        tmp_path.exists(),
+                        "read-only install_dir should have prevented temp deletion"
+                    );
+                    assert_eq!(
+                        after_cancel.backup_tmp.as_ref().map(|b| b.name.as_str()),
+                        Some(tmp_name.as_str()),
+                        "failed temp unlink during cancellation MUST retain backup_tmp record!"
+                    );
+                    assert_eq!(after_cancel.bad, bad_before);
+                    // Restore directory permissions before subsequent boots!
+                    fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+                } else {
+                    assert!(!tmp_path.exists());
+                    let StateLoad::Loaded(after_cancel) =
+                        load_state(&cfg_dir, &exe.to_string_lossy())
+                    else {
+                        panic!("journal unreadable after clean cancel");
+                    };
+                    assert!(after_cancel.backup_tmp.is_none());
+                }
+
+                // Two consecutive fresh boots MUST both report `Mode::Auto`,
+                // `nlink == 1`, temp file absent, `backup_tmp == None`,
+                // unchanged attempt history, and unrelated marker preserved!
+                for boot_n in 1..=2 {
+                    let u_boot = Updater::boot_with_options(
+                        &home,
+                        &exe,
+                        Some(&exe),
+                        vec![],
+                        ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                        None,
+                        Duration::from_secs(300),
+                        600,
+                        true,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        u_boot.mode,
+                        Mode::Auto,
+                        "boot #{boot_n} must recover to Mode::Auto (force_copy={force_copy}, ro={read_only_cancel})"
+                    );
+                    assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
+                    assert!(!tmp_path.exists());
+                    let StateLoad::Loaded(st_boot) = load_state(&cfg_dir, &exe.to_string_lossy())
+                    else {
+                        panic!("journal unreadable on boot #{boot_n}");
+                    };
+                    assert!(st_boot.backup_tmp.is_none());
+                    assert_eq!(st_boot.bad, bad_before);
+                    assert_eq!(
+                        fs::read(&unrelated_marker).unwrap(),
+                        b"unrelated-cancel-marker"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn changed_device_number_and_older_version_backup_tmp_recover_to_auto() {
+        // Fable R5 note 1: if a filesystem (e.g. btrfs) assigns a different
+        // device number (`st_dev`) after reboot while a recorded backup_tmp
+        // hard link or exact copy remains, boot MUST still reconcile it to
+        // `Mode::Auto` while continuing to preserve:
+        //  - unrelated files matching the filename pattern,
+        //  - a different-inode file on the SAME device, and
+        //  - wrong-content files even when `dev` differs!
+        for force_copy in [false, true] {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let live_meta = fs::metadata(&exe).unwrap();
+            let rec_name = "penatia-agent.prev.tmp-2222333344445555";
+            let rec_path = bin_dir.join(rec_name);
+            if force_copy {
+                fs::write(&rec_path, &live_bytes).unwrap();
+                fs::set_permissions(&rec_path, fs::Permissions::from_mode(0o700)).unwrap();
+            } else {
+                fs::hard_link(&exe, &rec_path).unwrap();
+                assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
+            }
+            let rmeta = fs::metadata(&rec_path).unwrap();
+            let marker = bin_dir.join("penatia-agent.prev.tmp-0123456789abcdef");
+            fs::write(&marker, b"keep-marker-dev-change").unwrap();
+
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: live_sha,
+                size: live_bytes.len() as u32,
+                // Simulate mount device-number change across reboot!
+                dev: Some(live_meta.dev().wrapping_add(77)),
+                ino: Some(rmeta.ino()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                u.mode,
+                Mode::Auto,
+                "changed-dev leftover backup_tmp must reconcile to Auto (force_copy={force_copy})"
+            );
+            assert!(!rec_path.exists());
+            assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
+            assert_eq!(fs::read(&marker).unwrap(), b"keep-marker-dev-change");
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert!(after.backup_tmp.is_none());
+        }
+
+        // Same-device DIFFERENT inode MUST still be preserved (Astra R5 check)!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let live_meta = fs::metadata(&exe).unwrap();
+            let rec_name = "penatia-agent.prev.tmp-6666777788889999";
+            let rec_path = bin_dir.join(rec_name);
+            fs::write(&rec_path, &live_bytes).unwrap();
+            let rmeta = fs::metadata(&rec_path).unwrap();
+
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: live_sha,
+                size: live_bytes.len() as u32,
+                dev: Some(live_meta.dev()),
+                ino: Some(rmeta.ino().wrapping_add(999)),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+            let _u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert!(
+                rec_path.exists(),
+                "same-device file with mismatched recorded inode MUST be preserved"
+            );
+        }
+
+        // Fable R5 note 3: older-version `backup_tmp` (e.g. prep crash followed
+        // by rollback) with exact recorded SHA-256 & size IS cleaned on boot!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let older_bytes = make_valid_elf(192);
+            let older_sha = hex::encode(Sha256::digest(&older_bytes));
+            let rec_name = "penatia-agent.prev.tmp-abcdef0123456789";
+            let rec_path = bin_dir.join(rec_name);
+            fs::write(&rec_path, &older_bytes).unwrap();
+            let ometa = fs::metadata(&rec_path).unwrap();
+
+            let mut st = UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha));
+            st.charge_attempt(Version(9, 2, 0), Version(9, 1, 0), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: "9.1.0".into(),
+                sha256: older_sha,
+                size: older_bytes.len() as u32,
+                dev: Some(ometa.dev()),
+                ino: Some(ometa.ino()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Auto);
+            assert!(
+                !rec_path.exists(),
+                "verified older-version backup_tmp must be cleaned after rollback"
+            );
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert!(after.backup_tmp.is_none());
+        }
     }
 
     #[test]
