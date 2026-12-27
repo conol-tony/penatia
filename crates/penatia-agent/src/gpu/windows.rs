@@ -1030,7 +1030,10 @@ mod tests {
         // higher address (02:00.0) carries verified 4090 (0x268410DE).
         // Pass 1 must match verified 02:00.0 -> 4090 and invalidate stale 01:00.0 -> 4090!
         let swapped_a = dual_csv
-            .replace("00000000:01:00.0, 0x268410DE", "00000000:02:00.0, 0x268410DE")
+            .replace(
+                "00000000:01:00.0, 0x268410DE",
+                "00000000:02:00.0, 0x268410DE",
+            )
             .replace("00000000:02:00.0, 0x220410DE", "00000000:01:00.0, [N/A]");
         let map_a: HashMap<_, _> = nvidia::parse(&swapped_a)
             .into_iter()
@@ -1061,7 +1064,10 @@ mod tests {
             merge_windows_adapters_with_cache(&adapters, &seed_map, &pdh_u, &pdh_m, &mut cache_b);
         let swapped_b = dual_csv
             .replace("00000000:01:00.0, 0x268410DE", "00000000:02:00.0, [N/A]")
-            .replace("00000000:02:00.0, 0x220410DE", "00000000:01:00.0, 0x220410DE");
+            .replace(
+                "00000000:02:00.0, 0x220410DE",
+                "00000000:01:00.0, 0x220410DE",
+            );
         let map_b: HashMap<_, _> = nvidia::parse(&swapped_b)
             .into_iter()
             .map(|r| (r.pci_addr.clone(), r))
