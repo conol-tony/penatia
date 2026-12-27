@@ -296,13 +296,41 @@ struct GpuInfo<'a> {
     clock_max: Option<f64>,
 }
 
-/// True when the top-level JSON object carries a `gpu` key. Such lines never
-/// reach the host report parser, whether valid or invalid.
+/// True when the top-level JSON object carries a `gpu` key, even if its value
+/// is unrepresentable (such as `1e999`) or malformed. Such lines never reach
+/// the host report parser.
 pub fn envelope(bytes: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(bytes)
-        .ok()
-        .and_then(|v| v.as_object().map(|o| o.contains_key("gpu")))
-        .unwrap_or(false)
+    struct TopLevelHasGpu(bool);
+
+    impl<'de> serde::Deserialize<'de> for TopLevelHasGpu {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct Visitor;
+            impl<'de> serde::de::Visitor<'de> for Visitor {
+                type Value = TopLevelHasGpu;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    f.write_str("a JSON object")
+                }
+
+                fn visit_map<A: serde::de::MapAccess<'de>>(
+                    self,
+                    mut map: A,
+                ) -> Result<Self::Value, A::Error> {
+                    let mut found = false;
+                    while let Some(key) = map.next_key::<String>()? {
+                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                        if key == "gpu" {
+                            found = true;
+                        }
+                    }
+                    Ok(TopLevelHasGpu(found))
+                }
+            }
+            deserializer.deserialize_map(Visitor)
+        }
+    }
+
+    serde_json::from_slice::<TopLevelHasGpu>(bytes).is_ok_and(|t| t.0)
 }
 
 pub fn is_valid_id(id: &str) -> bool {
@@ -316,20 +344,20 @@ pub fn is_valid_wire_string(s: &str, max_len: usize) -> bool {
             .all(|b| (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\')
 }
 
-/// Replace non-printable ASCII, `"`, and `\` with `?`, trim whitespace, and cap byte length.
+/// Replace non-printable ASCII bytes, `"`, and `\` with `?`, trim whitespace, and cap byte length.
 pub fn sanitize_wire_string(raw: &str, max_len: usize) -> String {
     let cleaned: String = raw
         .trim()
-        .chars()
-        .map(|c| {
-            let u = c as u32;
-            if (0x20..=0x7e).contains(&u) && c != '"' && c != '\\' {
-                c
+        .as_bytes()
+        .iter()
+        .take(max_len)
+        .map(|&b| {
+            if (0x20..=0x7e).contains(&b) && b != b'"' && b != b'\\' {
+                b as char
             } else {
                 '?'
             }
         })
-        .take(max_len)
         .collect();
     cleaned.trim().to_owned()
 }
@@ -392,7 +420,7 @@ impl Gpu {
             return false;
         }
         if let Some(a) = self.awake
-            && (!a.is_finite() || !(0.0..=100.0).contains(&a))
+            && (self.vendor != Vendor::Intel || !a.is_finite() || !(0.0..=100.0).contains(&a))
         {
             return false;
         }
@@ -467,39 +495,49 @@ impl Gpu {
 
         self.util = self
             .util
-            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-            .map(round1);
+            .filter(|v| v.is_finite())
+            .map(round1)
+            .filter(|v| (0.0..=100.0).contains(v));
         if self.util.is_none() {
             self.src = UtilSource::None;
         }
-        self.awake = self
-            .awake
-            .filter(|v| v.is_finite() && (0.0..=100.0).contains(v))
-            .map(round1);
+        self.awake = if self.vendor == Vendor::Intel {
+            self.awake
+                .filter(|v| v.is_finite())
+                .map(round1)
+                .filter(|v| (0.0..=100.0).contains(v))
+        } else {
+            None
+        };
         self.vram = self.vram.filter(|[used, total]| {
             self.mem == MemKind::Dedicated && *total > 0 && *total <= MAX_SAFE_INT && used <= total
         });
         self.shared = self.shared.filter(|s| *s <= MAX_SAFE_INT);
         self.temp = self
             .temp
-            .filter(|v| v.is_finite() && (-50.0..=200.0).contains(v))
-            .map(round1);
+            .filter(|v| v.is_finite())
+            .map(round1)
+            .filter(|v| (-50.0..=200.0).contains(v));
         self.power = self.power.and_then(|[draw, limit]| {
             let d = draw
-                .filter(|v| v.is_finite() && (0.0..=100_000.0).contains(v))
-                .map(round1);
+                .filter(|v| v.is_finite())
+                .map(round1)
+                .filter(|v| (0.0..=100_000.0).contains(v));
             let l = limit
-                .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100_000.0)
-                .map(round1);
+                .filter(|v| v.is_finite())
+                .map(round1)
+                .filter(|v| *v > 0.0 && *v <= 100_000.0);
             (d.is_some() || l.is_some()).then_some([d, l])
         });
         self.clock = self.clock.and_then(|[actual, max]| {
             let a = actual
-                .filter(|v| v.is_finite() && (0.0..=100_000.0).contains(v))
-                .map(round1);
+                .filter(|v| v.is_finite())
+                .map(round1)
+                .filter(|v| (0.0..=100_000.0).contains(v));
             let m = max
-                .filter(|v| v.is_finite() && (0.0..=100_000.0).contains(v))
-                .map(round1);
+                .filter(|v| v.is_finite())
+                .map(round1)
+                .filter(|v| (0.0..=100_000.0).contains(v));
             (a.is_some() || m.is_some()).then_some([a, m])
         });
         if matches!(self.st, State::Asleep | State::Unavailable) {
@@ -547,6 +585,22 @@ impl Record {
         if bytes.len() > MAX_PAYLOAD_BYTES {
             return None;
         }
+        // Reject positional sequence encodings and explicit `null` for optional fields
+        // (only elements inside `power` and `clock` pairs may be null).
+        let raw: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let root = raw.as_object().filter(|o| o.len() == 1)?;
+        let raw_rec = root.get("gpu")?.as_object()?;
+        if raw_rec.get("more").is_some_and(serde_json::Value::is_null) {
+            return None;
+        }
+        let raw_gpus = raw_rec.get("g")?.as_array()?;
+        for item in raw_gpus {
+            let obj = item.as_object()?;
+            if obj.values().any(serde_json::Value::is_null) {
+                return None;
+            }
+        }
+        // Typed deserialize preserves duplicate-key rejection and `deny_unknown_fields`.
         let env: Envelope = serde_json::from_slice(bytes).ok()?;
         let rec = env.gpu;
         if rec.v != 1 || rec.g.len() > MAX_GPUS {
@@ -780,17 +834,19 @@ impl Tracker {
     }
 
     /// Host went offline (serial closed or host watchdog expired).
+    ///
+    /// Cancels timer 4 only when this instance actually emitted a clear, so a
+    /// freshly restarted instance that sees an early disconnect before any GPU
+    /// record preserves the `open()` watchdog that clears an inherited `gpu-scan`.
     pub fn on_offline(&mut self) -> TrackerOutput {
         self.host_live = false;
-        let mut out = TrackerOutput {
-            timer: TimerAction::Cancel,
-            ..TrackerOutput::default()
-        };
+        let mut out = TrackerOutput::default();
         if self.scan_set || self.known.iter().any(|(_, live)| *live) {
             out.observations
                 .push((SCAN_CAPABILITY.to_owned(), ObsValue::Null));
             self.null_live_gpus(&mut out.observations);
             self.scan_set = false;
+            out.timer = TimerAction::Cancel;
         }
         out
     }
@@ -876,7 +932,7 @@ mod tests {
         Gpu {
             id: id.to_owned(),
             model: "A".repeat(MAX_MODEL_LEN),
-            vendor: Vendor::Nvidia,
+            vendor: Vendor::Intel,
             drv: Some("D".repeat(MAX_DRIVER_LEN)),
             kind: GpuKind::Integrated,
             mem: MemKind::Dedicated,
@@ -970,7 +1026,7 @@ mod tests {
             more: None,
         })
         .len();
-        assert!(mali_len < 220, "mali_len={mali_len}");
+        assert_eq!(mali_len, 202, "mali_len={mali_len}");
 
         let one_nv_len = encode(&Record {
             v: 1,
@@ -978,9 +1034,9 @@ mod tests {
             more: None,
         })
         .len();
-        assert!(one_nv_len < 300, "one_nv_len={one_nv_len}");
+        assert_eq!(one_nv_len, 287, "one_nv_len={one_nv_len}");
 
-        // Four realistic discrete GPUs fit within 958 bytes with all 4 GPUs preserved (more=None).
+        // Four realistic discrete GPUs fit within 958 bytes (dropping drv and shortening model) with all 4 GPUs preserved (more=None).
         let rec = Record {
             v: 1,
             g: vec![
@@ -992,11 +1048,7 @@ mod tests {
             more: None,
         };
         let wire = encode(&rec);
-        assert!(
-            wire.len() <= MAX_PAYLOAD_BYTES,
-            "four realistic GPUs took {} bytes: {wire}",
-            wire.len()
-        );
+        assert_eq!(wire.len(), 957, "four realistic GPUs: {wire}");
         let parsed = Record::parse(wire.as_bytes()).unwrap();
         assert_eq!(parsed.g.len(), 4);
         assert_eq!(parsed.more, None);
@@ -1011,7 +1063,7 @@ mod tests {
             more: None,
         };
         let worst2_wire = encode(&worst2);
-        assert!(worst2_wire.len() <= MAX_PAYLOAD_BYTES);
+        assert_eq!(worst2_wire.len(), 723, "worst2_wire={worst2_wire}");
         let parsed2 = Record::parse(worst2_wire.as_bytes()).unwrap();
         assert_eq!(parsed2.g.len(), 2);
         assert!(parsed2.g.iter().all(|g| g.drv.is_some()));
@@ -1185,8 +1237,65 @@ mod tests {
             // Non-none src with no util, or none src with util
             r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"ok","src":"none","util":10}]}}"#,
             r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"mali-devfreq","temp":40}]}}"#,
+            // Positional serde sequence encodings and explicit nulls for optional scalar fields
+            r#"{"gpu":[1,[],null]}"#,
+            r#"{"gpu":{"v":1,"g":[],"more":null}}"#,
+            r#"{"gpu":{"v":1,"g":[["000000000001","G","arm",null,"integrated","shared","unavailable","none",null,null,null,null,null,null,null]]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","drv":null,"kind":"integrated","mem":"shared","st":"unavailable","src":"none"}]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","temp":40,"util":null}]}}"#,
+            // Non-Intel awake rejected
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","awake":50}]}}"#,
         ] {
             assert!(Record::parse(bad.as_bytes()).is_none(), "accepted: {bad}");
+        }
+
+        // Unrepresentable number under `"gpu"` still triggers envelope routing so host parser never sees it.
+        assert!(envelope(br#"{"gpu":1e999,"cpu":10}"#));
+        assert!(Record::parse(br#"{"gpu":1e999,"cpu":10}"#).is_none());
+
+        // Tiny power limit that rounds to 0.0 is dropped during encode while retaining draw.
+        let mut tiny = sample_gpu("000000000001");
+        tiny.power = Some([Some(312.4), Some(0.04)]);
+        let wire = encode(&Record {
+            v: 1,
+            g: vec![tiny],
+            more: None,
+        });
+        let decoded = Record::parse(wire.as_bytes()).expect("rounded tiny limit must decode");
+        assert_eq!(decoded.g[0].power, Some([Some(312.4), None]));
+    }
+
+    #[test]
+    fn capability_name_cases_match_shared_fixture() {
+        #[derive(Deserialize)]
+        struct ValidCase {
+            name: String,
+            id: Option<String>,
+            suffix: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Cases {
+            valid: Vec<ValidCase>,
+            invalid: Vec<String>,
+        }
+        let raw =
+            include_str!("../../../crates/penatia-agent/tests/fixtures/gpu/capability-cases.json");
+        let cases: Cases = serde_json::from_str(raw).unwrap();
+        for c in cases.valid {
+            if let (Some(id), Some(suffix)) = (c.id, c.suffix) {
+                assert_eq!(capability_name(&id, &suffix), c.name);
+                assert_eq!(
+                    split_capability_name(&c.name),
+                    Some((id.as_str(), suffix.as_str()))
+                );
+            } else {
+                assert_eq!(c.name, SCAN_CAPABILITY);
+                assert_eq!(split_capability_name(&c.name), None);
+            }
+        }
+        for bad in cases.invalid {
+            assert_ne!(bad, SCAN_CAPABILITY);
+            assert_eq!(split_capability_name(&bad), None, "{bad}");
         }
     }
 
@@ -1368,10 +1477,10 @@ mod tests {
             w0.observations,
             vec![(SCAN_CAPABILITY.to_owned(), ObsValue::Null)]
         );
-        // Offline before anything was set emits nothing.
+        // Offline before anything was set emits nothing and preserves any open() watchdog.
         let off0 = tracker.on_offline();
         assert!(off0.observations.is_empty());
-        assert_eq!(off0.timer, TimerAction::Cancel);
+        assert_eq!(off0.timer, TimerAction::None);
 
         tracker.on_host_report();
         tracker.on_record(&Record {
@@ -1495,7 +1604,7 @@ mod tests {
             proptest::option::of(-50.0f64..=200.0),
             proptest::option::of((
                 proptest::option::of(0.0f64..=100_000.0),
-                proptest::option::of(0.1f64..=100_000.0),
+                proptest::option::of(prop_oneof![0.0001f64..=0.2, 0.1f64..=100_000.0]),
             )),
             proptest::option::of((
                 proptest::option::of(0.0f64..=100_000.0),
@@ -1592,19 +1701,23 @@ mod tests {
                 prop_oneof![
                     Just(0u8), // host report
                     Just(1u8), // empty record
-                    Just(2u8), // offline
-                    Just(3u8), // watchdog
-                    Just(4u8), // restart
+                    Just(2u8), // serial closed (teardown + open + offline)
+                    Just(3u8), // watchdog timer 4
+                    Just(4u8), // guest restart (fresh tracker + open)
+                    Just(5u8), // invalid GPU line (positional / unrepresentable / bad)
                     (1u8..8u8).prop_map(|mask| 10u8 + mask), // non-empty subset of 3 IDs
                 ],
-                1..40,
+                1..50,
             )
         ) {
             let ids = ["00000000000a", "00000000000b", "00000000000c"];
             let mut tracker = Tracker::new();
+            let mut timer4_armed = tracker.on_open() == TimerAction::Arm;
             let mut host_live = false;
             let mut declared: BTreeSet<String> = BTreeSet::new();
             let mut live: BTreeSet<String> = BTreeSet::new();
+            let mut retained: BTreeMap<String, ObsValue> = BTreeMap::new();
+            let mut scan_set = false;
 
             for op in ops {
                 match op {
@@ -1615,38 +1728,92 @@ mod tests {
                     1 => {
                         let out = tracker.on_record(&Record::empty());
                         if !host_live {
-                            prop_assert!(out.extend.is_empty() && out.observations.is_empty());
+                            prop_assert!(out.extend.is_empty());
+                            prop_assert!(out.observations.is_empty());
+                            prop_assert_eq!(out.timer, TimerAction::None);
                         } else {
                             let map: BTreeMap<_, _> = out.observations.into_iter().collect();
-                            prop_assert_eq!(map.get(SCAN_CAPABILITY), Some(&ObsValue::Text(r#"{"v":1,"n":0,"more":0}"#.into())));
+                            prop_assert_eq!(map.len(), 1 + live.len() * SUFFIXES.len());
+                            prop_assert_eq!(
+                                map.get(SCAN_CAPABILITY),
+                                Some(&ObsValue::Text(r#"{"v":1,"n":0,"more":0}"#.into()))
+                            );
                             for id in &live {
                                 for s in SUFFIXES {
                                     prop_assert_eq!(map.get(&capability_name(id, s.suffix)), Some(&ObsValue::Null));
                                 }
                             }
+                            for (k, v) in map {
+                                prop_assert!(k.starts_with(GPU_CAP_PREFIX));
+                                retained.insert(k, v);
+                            }
                             live.clear();
+                            scan_set = true;
                             prop_assert_eq!(out.timer, TimerAction::Cancel);
+                            timer4_armed = false;
                         }
                     }
                     2 => {
+                        // Simulate SerialClosed: teardown cancels 4, open re-arms 4, then offline runs.
+                        timer4_armed = false;
+                        if tracker.on_open() == TimerAction::Arm {
+                            timer4_armed = true;
+                        }
                         let out = tracker.on_offline();
+                        let expected_clear = scan_set || !live.is_empty();
                         host_live = false;
+                        if expected_clear {
+                            prop_assert_eq!(out.observations.len(), 1 + live.len() * SUFFIXES.len());
+                            prop_assert_eq!(out.timer, TimerAction::Cancel);
+                            timer4_armed = false;
+                            for (k, v) in out.observations {
+                                prop_assert_eq!(&v, &ObsValue::Null);
+                                retained.insert(k, v);
+                            }
+                        } else {
+                            prop_assert!(out.observations.is_empty());
+                            prop_assert_eq!(out.timer, TimerAction::None);
+                            // Timer 4 from open() MUST remain armed so inherited scan clears!
+                            prop_assert!(timer4_armed);
+                        }
                         live.clear();
-                        prop_assert_eq!(out.timer, TimerAction::Cancel);
-                        prop_assert!(out.observations.iter().all(|(_, v)| *v == ObsValue::Null));
+                        scan_set = false;
                     }
                     3 => {
+                        if !timer4_armed {
+                            continue;
+                        }
+                        timer4_armed = false;
                         let out = tracker.on_watchdog();
+                        prop_assert_eq!(out.observations.len(), 1 + live.len() * SUFFIXES.len());
+                        for (k, v) in out.observations {
+                            prop_assert_eq!(&v, &ObsValue::Null);
+                            retained.insert(k, v);
+                        }
+                        prop_assert_eq!(retained.get(SCAN_CAPABILITY), Some(&ObsValue::Null));
                         live.clear();
-                        prop_assert!(out.observations.iter().any(|(k, v)| k == SCAN_CAPABILITY && *v == ObsValue::Null));
-                        prop_assert!(out.observations.iter().all(|(_, v)| *v == ObsValue::Null));
+                        scan_set = false;
                     }
                     4 => {
-                        // Guest restart: fresh instance.
+                        // Guest restart: fresh instance, core retains prior observations.
                         tracker = Tracker::new();
+                        timer4_armed = tracker.on_open() == TimerAction::Arm;
+                        prop_assert!(timer4_armed);
                         host_live = false;
                         declared.clear();
                         live.clear();
+                        scan_set = false;
+                    }
+                    5 => {
+                        // Malformed GPU envelopes must route to GPU and never parse or mutate tracker/host/Conol.
+                        for bad in [
+                            br#"{"gpu":[1,[],null]}"#.as_slice(),
+                            br#"{"gpu":1e999,"cpu":10}"#.as_slice(),
+                            br#"{"gpu":{"v":1,"g":[],"more":null}}"#.as_slice(),
+                        ] {
+                            prop_assert!(envelope(bad));
+                            prop_assert!(Record::parse(bad).is_none());
+                        }
                     }
                     m => {
                         let mask = m - 10;
@@ -1659,26 +1826,39 @@ mod tests {
                         let out = tracker.on_record(&Record { v: 1, g: subset.clone(), more: None });
                         if !host_live {
                             prop_assert!(out.extend.is_empty() && out.observations.is_empty());
+                            prop_assert_eq!(out.timer, TimerAction::None);
                             continue;
                         }
+                        let new_ids: BTreeSet<String> = subset
+                            .iter()
+                            .filter(|g| !declared.contains(&g.id))
+                            .map(|g| g.id.clone())
+                            .collect();
+                        prop_assert_eq!(out.extend.len(), new_ids.len() * SUFFIXES.len());
                         for decl in &out.extend {
                             let (id, _) = split_capability_name(&decl.id).unwrap();
                             prop_assert!(!declared.contains(id), "re-declared {id}");
                         }
-                        for g in &subset {
-                            declared.insert(g.id.clone());
-                        }
+                        declared.extend(new_ids);
+                        let new_live: BTreeSet<String> = subset.iter().map(|g| g.id.clone()).collect();
+                        let gone_count = live.difference(&new_live).count();
                         let map: BTreeMap<_, _> = out.observations.into_iter().collect();
+                        prop_assert_eq!(map.len(), 1 + (subset.len() + gone_count) * SUFFIXES.len());
                         let expected_scan = format!(r#"{{"v":1,"n":{},"more":0}}"#, subset.len());
                         prop_assert_eq!(map.get(SCAN_CAPABILITY), Some(&ObsValue::Text(expected_scan)));
-                        let new_live: BTreeSet<String> = subset.iter().map(|g| g.id.clone()).collect();
                         for gone in live.difference(&new_live) {
                             for s in SUFFIXES {
                                 prop_assert_eq!(map.get(&capability_name(gone, s.suffix)), Some(&ObsValue::Null));
                             }
                         }
+                        for (k, v) in map {
+                            prop_assert!(k.starts_with(GPU_CAP_PREFIX));
+                            retained.insert(k, v);
+                        }
                         live = new_live;
+                        scan_set = true;
                         prop_assert_eq!(out.timer, TimerAction::Arm);
+                        timer4_armed = true;
                     }
                 }
             }

@@ -35,7 +35,7 @@ fn start() -> (
         ..HostConfig::new(PLUGIN)
     };
     let mut instance = runtime
-        .instantiate(&common::compile(&runtime, &built), &built.manifest, config)
+        .instantiate(&common::compile(&runtime, built), &built.manifest, config)
         .unwrap();
     let mut init = instance.init(vec![]).unwrap();
     let decl = init.value.devices.remove(0);
@@ -288,4 +288,77 @@ fn four_gpus_stay_within_plugin_limits() {
     assert!(started.elapsed() < std::time::Duration::from_millis(200));
     assert_eq!(gpu.extensions[0].2.len(), 32);
     assert_eq!(apply_all(&mut core, &decl, &gpu, 2000), 0);
+}
+
+#[test]
+fn malformed_gpu_envelope_does_not_refresh_host_or_retire_gpus() {
+    let (mut instance, decl, _, mut core, _) = start();
+    let host = instance.on_event(&line(1, HOST)).unwrap();
+    assert_eq!(apply_all(&mut core, &decl, &host, 1000), 0);
+    let gpu = instance.on_event(&line(1, MALI_GPU)).unwrap();
+    assert_eq!(apply_all(&mut core, &decl, &gpu, 2000), 0);
+
+    // Unrepresentable `"gpu":1e999` prepended to an otherwise valid HOST object must
+    // be intercepted by the GPU envelope and produce zero effects and zero timers.
+    let hostile_host = HOST.replacen('{', r#"{"gpu":1e999,"#, 1);
+    let positional = r#"{"gpu":[1,[],null]}"#;
+    let null_more = r#"{"gpu":{"v":1,"g":[],"more":null}}"#;
+    let arm_awake = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","awake":50}]}}"#;
+
+    for bad in [hostile_host.as_str(), positional, null_more, arm_awake] {
+        let res = instance.on_event(&line(1, bad)).unwrap();
+        assert!(res.value.is_empty(), "bad input produced effects: {bad}");
+        assert!(
+            res.extensions.is_empty(),
+            "bad input produced extensions: {bad}"
+        );
+        assert!(res.timers.is_empty(), "bad input touched timers: {bad}");
+    }
+}
+
+#[test]
+fn restart_and_early_disconnect_still_clears_inherited_scan_on_watchdog() {
+    // Fresh instance after a prior crash (no GPU record seen yet).
+    let (mut instance, decl, init_timers, mut core, _) = start();
+    assert!(init_timers.iter().any(|t| matches!(
+        t,
+        TimerRequest::Set {
+            id: GPU_WATCHDOG,
+            after_ms: 25_000,
+            repeat: false
+        }
+    )));
+    // SerialClosed before any GPU record: teardown cancels 4, open() re-arms 4,
+    // and offline() must NOT cancel 4 again.
+    let closed = instance.on_event(&Event::SerialClosed(1)).unwrap();
+    let gpu_timer_ops: Vec<TimerRequest> = closed
+        .timers
+        .iter()
+        .copied()
+        .filter(|t| {
+            matches!(
+                t,
+                TimerRequest::Set {
+                    id: GPU_WATCHDOG,
+                    ..
+                } | TimerRequest::Cancel { id: GPU_WATCHDOG }
+            )
+        })
+        .collect();
+    assert!(
+        matches!(
+            gpu_timer_ops.last(),
+            Some(TimerRequest::Set {
+                id: GPU_WATCHDOG,
+                after_ms: 25_000,
+                repeat: false
+            })
+        ),
+        "timer 4 must remain armed after early disconnect, got {gpu_timer_ops:?}"
+    );
+    // When timer 4 fires later, it nulls x.host.gpu-scan so inherited state clears.
+    let expired = instance.on_event(&Event::Timer(GPU_WATCHDOG)).unwrap();
+    assert_eq!(apply_all(&mut core, &decl, &expired, 26_000), 0);
+    let obs = observed(&expired.value);
+    assert!(matches!(obs.get("x.host.gpu-scan"), Some(Value::Null)));
 }
