@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 wit_bindgen::generate!({ world: "device-plugin", path: "../../wit" });
 use exports::penatia::plugin::plugin::Guest;
 use penatia::plugin::types::*;
-use penatia::plugin::{emit, serial, timer};
+use penatia::plugin::{clock, emit, serial, timer};
 
 const DEVICE: &str = "host";
 const WATCHDOG: u32 = 1;
@@ -263,7 +263,7 @@ fn apply_gpu(out: TrackerOutput) -> Vec<Effect> {
         emit::extend(DEVICE, PROCESSOR_ENDPOINT, &decls);
     }
     match out.timer {
-        TimerAction::Arm => timer::set(GPU_WATCHDOG, EXPIRY_MS, false),
+        TimerAction::Arm(after_ms) => timer::set(GPU_WATCHDOG, after_ms, false),
         TimerAction::Cancel => timer::cancel(GPU_WATCHDOG),
         TimerAction::None => {}
     }
@@ -303,21 +303,19 @@ fn availability(available: bool) -> Effect {
     })
 }
 
-fn open() -> Result<(), Error> {
+fn open() -> Result<Vec<Effect>, Error> {
     PORT.set(Some(serial::open("session://device", 0)?));
     // Values left by an instance that failed are cleared even if this agent
     // never sends a Conol or GPU record.
     timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
-    if matches!(GPU.with(|t| t.borrow_mut().on_open()), TimerAction::Arm) {
-        timer::set(GPU_WATCHDOG, EXPIRY_MS, false);
-    }
-    Ok(())
+    let gpu_out = GPU.with(|t| t.borrow_mut().on_open(clock::monotonic_ms()));
+    Ok(apply_gpu(gpu_out))
 }
 
 struct Host;
 impl Guest for Host {
     fn init(_: PluginConfig) -> Result<InitResult, Error> {
-        open()?;
+        let _ = open()?;
         let endpoints = groups(&Report::default())
             .into_iter()
             .map(|(number, label, mut metrics)| {
@@ -379,8 +377,9 @@ impl Guest for Host {
             }
             Event::SerialClosed(handle) if Some(handle) == PORT.get() => {
                 Self::teardown()?;
-                open()?;
-                Ok(offline())
+                let mut effects = open()?;
+                effects.extend(offline());
+                Ok(effects)
             }
             Event::Timer(WATCHDOG) => Ok(offline()),
             Event::Timer(CONOL_WATCHDOG) => Ok(observe_conol(None)),

@@ -304,8 +304,23 @@ fn malformed_gpu_envelope_does_not_refresh_host_or_retire_gpus() {
     let positional = r#"{"gpu":[1,[],null]}"#;
     let null_more = r#"{"gpu":{"v":1,"g":[],"more":null}}"#;
     let arm_awake = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","awake":50}]}}"#;
+    let obj_vendor = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":{"arm":null},"kind":"integrated","mem":"shared","st":"unavailable","src":"none"}]}}"#;
+    let obj_kind = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":{"integrated":null},"mem":"shared","st":"unavailable","src":"none"}]}}"#;
+    let obj_mem = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":"integrated","mem":{"shared":null},"st":"unavailable","src":"none"}]}}"#;
+    let obj_st = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":"integrated","mem":"shared","st":{"unavailable":null},"src":"none"}]}}"#;
+    let obj_src = r#"{"gpu":{"v":1,"g":[{"id":"3f9c0a17b2e4","model":"Mali-G52","vendor":"arm","kind":"integrated","mem":"shared","st":"ok","src":{"mali-devfreq":null},"util":10}]}}"#;
 
-    for bad in [hostile_host.as_str(), positional, null_more, arm_awake] {
+    for bad in [
+        hostile_host.as_str(),
+        positional,
+        null_more,
+        arm_awake,
+        obj_vendor,
+        obj_kind,
+        obj_mem,
+        obj_st,
+        obj_src,
+    ] {
         let res = instance.on_event(&line(1, bad)).unwrap();
         assert!(res.value.is_empty(), "bad input produced effects: {bad}");
         assert!(
@@ -328,34 +343,41 @@ fn restart_and_early_disconnect_still_clears_inherited_scan_on_watchdog() {
             repeat: false
         }
     )));
-    // SerialClosed before any GPU record: teardown cancels 4, open() re-arms 4,
-    // and offline() must NOT cancel 4 again.
-    let closed = instance.on_event(&Event::SerialClosed(1)).unwrap();
-    let gpu_timer_ops: Vec<TimerRequest> = closed
-        .timers
-        .iter()
-        .copied()
-        .filter(|t| {
-            matches!(
-                t,
-                TimerRequest::Set {
-                    id: GPU_WATCHDOG,
-                    ..
-                } | TimerRequest::Cancel { id: GPU_WATCHDOG }
-            )
-        })
-        .collect();
-    assert!(
-        matches!(
-            gpu_timer_ops.last(),
+    // Repeated SerialClosed events before any GPU record must preserve the
+    // original 25 s deadline rather than resetting after_ms to 25_000 each time.
+    let mut prev_remaining = 25_000u32;
+    for handle in 1u32..=3 {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        let closed = instance.on_event(&Event::SerialClosed(handle)).unwrap();
+        let gpu_timer_ops: Vec<TimerRequest> = closed
+            .timers
+            .iter()
+            .copied()
+            .filter(|t| {
+                matches!(
+                    t,
+                    TimerRequest::Set {
+                        id: GPU_WATCHDOG,
+                        ..
+                    } | TimerRequest::Cancel { id: GPU_WATCHDOG }
+                )
+            })
+            .collect();
+        match gpu_timer_ops.last() {
             Some(TimerRequest::Set {
                 id: GPU_WATCHDOG,
-                after_ms: 25_000,
-                repeat: false
-            })
-        ),
-        "timer 4 must remain armed after early disconnect, got {gpu_timer_ops:?}"
-    );
+                after_ms,
+                repeat: false,
+            }) => {
+                assert!(
+                    *after_ms < prev_remaining,
+                    "disconnect {handle} postponed deadline: {after_ms} >= {prev_remaining}"
+                );
+                prev_remaining = *after_ms;
+            }
+            other => panic!("timer 4 must remain armed with shrinking deadline, got {other:?}"),
+        }
+    }
     // When timer 4 fires later, it nulls x.host.gpu-scan so inherited state clears.
     let expired = instance.on_event(&Event::Timer(GPU_WATCHDOG)).unwrap();
     assert_eq!(apply_all(&mut core, &decl, &expired, 26_000), 0);

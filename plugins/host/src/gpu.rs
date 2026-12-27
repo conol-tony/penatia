@@ -19,6 +19,9 @@ pub const DEGRADED_MODEL_LEN: usize = 16;
 pub const MAX_DRIVER_LEN: usize = 24;
 pub const GPU_ID_LEN: usize = 12;
 
+/// GPU watchdog expiry (ms), matching host and Conol watchdogs.
+pub const WATCHDOG_MS: u32 = 25_000;
+
 pub const SCAN_CAPABILITY: &str = "x.host.gpu-scan";
 pub const GPU_CAP_PREFIX: &str = "x.host.gpu-";
 
@@ -585,18 +588,34 @@ impl Record {
         if bytes.len() > MAX_PAYLOAD_BYTES {
             return None;
         }
-        // Reject positional sequence encodings and explicit `null` for optional fields
+        // Reject positional sequence encodings, object-valued Serde unit enums
+        // (e.g. `{"vendor":{"arm":null}}`), and explicit `null` for optional fields
         // (only elements inside `power` and `clock` pairs may be null).
         let raw: serde_json::Value = serde_json::from_slice(bytes).ok()?;
         let root = raw.as_object().filter(|o| o.len() == 1)?;
         let raw_rec = root.get("gpu")?.as_object()?;
-        if raw_rec.get("more").is_some_and(serde_json::Value::is_null) {
+        if !raw_rec.get("v").is_some_and(serde_json::Value::is_u64) {
+            return None;
+        }
+        if let Some(more) = raw_rec.get("more")
+            && !more.is_u64()
+        {
             return None;
         }
         let raw_gpus = raw_rec.get("g")?.as_array()?;
         for item in raw_gpus {
             let obj = item.as_object()?;
             if obj.values().any(serde_json::Value::is_null) {
+                return None;
+            }
+            for key in ["id", "model", "vendor", "kind", "mem", "st", "src"] {
+                if !obj.get(key).is_some_and(serde_json::Value::is_string) {
+                    return None;
+                }
+            }
+            if let Some(drv) = obj.get("drv")
+                && !drv.is_string()
+            {
                 return None;
             }
         }
@@ -719,7 +738,8 @@ pub enum ObsValue {
 pub enum TimerAction {
     #[default]
     None,
-    Arm,
+    /// Arm timer 4 for the given duration in milliseconds.
+    Arm(u32),
     Cancel,
 }
 
@@ -736,6 +756,11 @@ pub struct Tracker {
     known: Vec<(String, bool)>,
     host_live: bool,
     scan_set: bool,
+    /// Monotonic deadline (ms) by which an inherited `gpu-scan` from a prior
+    /// instance must be cleared if no GPU record or clear has happened yet.
+    inherited_deadline_ms: Option<u64>,
+    /// True once this instance has published a GPU record or cleared `gpu-scan`.
+    inherited_resolved: bool,
 }
 
 impl Tracker {
@@ -744,6 +769,8 @@ impl Tracker {
             known: Vec::new(),
             host_live: false,
             scan_set: false,
+            inherited_deadline_ms: None,
+            inherited_resolved: false,
         }
     }
 
@@ -751,8 +778,35 @@ impl Tracker {
         self.host_live
     }
 
-    pub fn on_open(&mut self) -> TimerAction {
-        TimerAction::Arm
+    /// Called when the serial session is opened (at `init` and after `SerialClosed`).
+    ///
+    /// Arms timer 4 to clear any inherited `gpu-scan` from a prior instance while
+    /// preserving the original 25 s deadline across repeated early disconnects.
+    /// If the original deadline has already elapsed, clears `gpu-scan` immediately.
+    pub fn on_open(&mut self, now_ms: u64) -> TrackerOutput {
+        if self.inherited_resolved {
+            return TrackerOutput::default();
+        }
+        let deadline = *self
+            .inherited_deadline_ms
+            .get_or_insert_with(|| now_ms.saturating_add(u64::from(WATCHDOG_MS)));
+        if now_ms >= deadline {
+            self.inherited_resolved = true;
+            self.inherited_deadline_ms = None;
+            return TrackerOutput {
+                extend: Vec::new(),
+                observations: vec![(SCAN_CAPABILITY.to_owned(), ObsValue::Null)],
+                timer: TimerAction::None,
+            };
+        }
+        let remaining = u32::try_from(deadline - now_ms)
+            .unwrap_or(WATCHDOG_MS)
+            .clamp(1, WATCHDOG_MS);
+        TrackerOutput {
+            extend: Vec::new(),
+            observations: Vec::new(),
+            timer: TimerAction::Arm(remaining),
+        }
     }
 
     pub fn on_host_report(&mut self) {
@@ -765,6 +819,8 @@ impl Tracker {
             return TrackerOutput::default();
         }
         let mut out = TrackerOutput::default();
+        self.inherited_resolved = true;
+        self.inherited_deadline_ms = None;
 
         if record.g.is_empty() {
             self.null_live_gpus(&mut out.observations);
@@ -829,7 +885,7 @@ impl Tracker {
             }
         }
 
-        out.timer = TimerAction::Arm;
+        out.timer = TimerAction::Arm(WATCHDOG_MS);
         out
     }
 
@@ -846,6 +902,8 @@ impl Tracker {
                 .push((SCAN_CAPABILITY.to_owned(), ObsValue::Null));
             self.null_live_gpus(&mut out.observations);
             self.scan_set = false;
+            self.inherited_resolved = true;
+            self.inherited_deadline_ms = None;
             out.timer = TimerAction::Cancel;
         }
         out
@@ -859,6 +917,8 @@ impl Tracker {
             .push((SCAN_CAPABILITY.to_owned(), ObsValue::Null));
         self.null_live_gpus(&mut out.observations);
         self.scan_set = false;
+        self.inherited_resolved = true;
+        self.inherited_deadline_ms = None;
         out
     }
 
@@ -1243,6 +1303,12 @@ mod tests {
             r#"{"gpu":{"v":1,"g":[["000000000001","G","arm",null,"integrated","shared","unavailable","none",null,null,null,null,null,null,null]]}}"#,
             r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","drv":null,"kind":"integrated","mem":"shared","st":"unavailable","src":"none"}]}}"#,
             r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","temp":40,"util":null}]}}"#,
+            // Object-valued Serde unit enums must be rejected
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":{"arm":null},"kind":"integrated","mem":"shared","st":"unavailable","src":"none"}]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":{"integrated":null},"mem":"shared","st":"unavailable","src":"none"}]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":{"shared":null},"st":"unavailable","src":"none"}]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":{"unavailable":null},"src":"none"}]}}"#,
+            r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"ok","src":{"mali-devfreq":null},"util":10}]}}"#,
             // Non-Intel awake rejected
             r#"{"gpu":{"v":1,"g":[{"id":"000000000001","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"partial","src":"none","awake":50}]}}"#,
         ] {
@@ -1372,7 +1438,7 @@ mod tests {
         };
         let first = tracker.on_record(&rec);
         assert_eq!(first.extend.len(), 8);
-        assert_eq!(first.timer, TimerAction::Arm);
+        assert_eq!(first.timer, TimerAction::Arm(WATCHDOG_MS));
         let obs: BTreeMap<_, _> = first.observations.into_iter().collect();
         assert_eq!(
             obs[SCAN_CAPABILITY],
@@ -1398,7 +1464,7 @@ mod tests {
         // Second record with same GPU must not re-declare.
         let second = tracker.on_record(&rec);
         assert!(second.extend.is_empty());
-        assert_eq!(second.timer, TimerAction::Arm);
+        assert_eq!(second.timer, TimerAction::Arm(WATCHDOG_MS));
     }
 
     #[test]
@@ -1470,15 +1536,36 @@ mod tests {
     #[test]
     fn offline_and_watchdog_clear_everything() {
         let mut tracker = Tracker::new();
-        assert_eq!(tracker.on_open(), TimerAction::Arm);
+        assert_eq!(tracker.on_open(1_000).timer, TimerAction::Arm(WATCHDOG_MS));
+        // Repeated early disconnects preserve the original 25 s deadline rather than extending it.
+        assert_eq!(
+            tracker.on_open(11_000).timer,
+            TimerAction::Arm(WATCHDOG_MS - 10_000)
+        );
+        assert_eq!(
+            tracker.on_open(21_000).timer,
+            TimerAction::Arm(WATCHDOG_MS - 20_000)
+        );
+        // Once the original deadline has elapsed, open clears gpu-scan immediately.
+        let expired_open = tracker.on_open(26_000);
+        assert_eq!(
+            expired_open.observations,
+            vec![(SCAN_CAPABILITY.to_owned(), ObsValue::Null)]
+        );
+        assert_eq!(expired_open.timer, TimerAction::None);
+
         // Watchdog before any record still clears gpu-scan (for previous-instance leftovers).
-        let w0 = tracker.on_watchdog();
+        let mut fresh = Tracker::new();
+        assert_eq!(fresh.on_open(0).timer, TimerAction::Arm(WATCHDOG_MS));
+        let w0 = fresh.on_watchdog();
         assert_eq!(
             w0.observations,
             vec![(SCAN_CAPABILITY.to_owned(), ObsValue::Null)]
         );
         // Offline before anything was set emits nothing and preserves any open() watchdog.
-        let off0 = tracker.on_offline();
+        let mut fresh2 = Tracker::new();
+        assert_eq!(fresh2.on_open(0).timer, TimerAction::Arm(WATCHDOG_MS));
+        let off0 = fresh2.on_offline();
         assert!(off0.observations.is_empty());
         assert_eq!(off0.timer, TimerAction::None);
 
@@ -1698,28 +1785,38 @@ mod tests {
         #[test]
         fn prop_tracker_matches_reference_model(
             ops in proptest::collection::vec(
-                prop_oneof![
-                    Just(0u8), // host report
-                    Just(1u8), // empty record
-                    Just(2u8), // serial closed (teardown + open + offline)
-                    Just(3u8), // watchdog timer 4
-                    Just(4u8), // guest restart (fresh tracker + open)
-                    Just(5u8), // invalid GPU line (positional / unrepresentable / bad)
-                    (1u8..8u8).prop_map(|mask| 10u8 + mask), // non-empty subset of 3 IDs
-                ],
-                1..50,
+                (
+                    0u64..=12_000u64, // monotonic time delta (ms)
+                    prop_oneof![
+                        Just(0u8), // host report
+                        Just(1u8), // empty record
+                        Just(2u8), // serial closed (teardown + open + offline)
+                        Just(3u8), // watchdog timer 4
+                        Just(4u8), // guest restart (fresh tracker + open)
+                        (0u8..10u8).prop_map(|k| 20u8 + k), // malformed GPU lines through routing boundary
+                        (1u8..8u8).prop_map(|mask| 10u8 + mask), // non-empty subset of 3 IDs
+                    ],
+                ),
+                1..60,
             )
         ) {
             let ids = ["00000000000a", "00000000000b", "00000000000c"];
+            let mut now_ms: u64 = 1_000;
             let mut tracker = Tracker::new();
-            let mut timer4_armed = tracker.on_open() == TimerAction::Arm;
+            let init_open = tracker.on_open(now_ms);
+            prop_assert_eq!(init_open.timer, TimerAction::Arm(WATCHDOG_MS));
+            prop_assert!(init_open.observations.is_empty());
+            let mut inherited_deadline: Option<u64> = Some(now_ms + u64::from(WATCHDOG_MS));
+            let mut inherited_resolved = false;
+            let mut timer4_deadline: Option<u64> = inherited_deadline;
             let mut host_live = false;
             let mut declared: BTreeSet<String> = BTreeSet::new();
             let mut live: BTreeSet<String> = BTreeSet::new();
             let mut retained: BTreeMap<String, ObsValue> = BTreeMap::new();
             let mut scan_set = false;
 
-            for op in ops {
+            for (dt, op) in ops {
+                now_ms = now_ms.saturating_add(dt);
                 match op {
                     0 => {
                         tracker.on_host_report();
@@ -1749,23 +1846,49 @@ mod tests {
                             }
                             live.clear();
                             scan_set = true;
+                            inherited_resolved = true;
+                            inherited_deadline = None;
                             prop_assert_eq!(out.timer, TimerAction::Cancel);
-                            timer4_armed = false;
+                            timer4_deadline = None;
                         }
                     }
                     2 => {
-                        // Simulate SerialClosed: teardown cancels 4, open re-arms 4, then offline runs.
-                        timer4_armed = false;
-                        if tracker.on_open() == TimerAction::Arm {
-                            timer4_armed = true;
+                        // Simulate guest.rs SerialClosed: teardown cancels 4, open(now) runs, then offline() runs.
+                        timer4_deadline = None;
+                        let open_out = tracker.on_open(now_ms);
+                        if !inherited_resolved {
+                            let dl = inherited_deadline.unwrap();
+                            if now_ms >= dl {
+                                prop_assert_eq!(
+                                    open_out.observations,
+                                    vec![(SCAN_CAPABILITY.to_owned(), ObsValue::Null)]
+                                );
+                                prop_assert_eq!(open_out.timer, TimerAction::None);
+                                retained.insert(SCAN_CAPABILITY.to_owned(), ObsValue::Null);
+                                inherited_resolved = true;
+                                inherited_deadline = None;
+                            } else {
+                                let rem = u32::try_from(dl - now_ms).unwrap().clamp(1, WATCHDOG_MS);
+                                prop_assert!(open_out.observations.is_empty());
+                                prop_assert_eq!(open_out.timer, TimerAction::Arm(rem));
+                                // Deadline MUST NOT be postponed past the original init + 25 s deadline.
+                                prop_assert!(now_ms + u64::from(rem) <= dl);
+                                timer4_deadline = Some(now_ms + u64::from(rem));
+                            }
+                        } else {
+                            prop_assert!(open_out.observations.is_empty());
+                            prop_assert_eq!(open_out.timer, TimerAction::None);
                         }
+
                         let out = tracker.on_offline();
                         let expected_clear = scan_set || !live.is_empty();
                         host_live = false;
                         if expected_clear {
                             prop_assert_eq!(out.observations.len(), 1 + live.len() * SUFFIXES.len());
                             prop_assert_eq!(out.timer, TimerAction::Cancel);
-                            timer4_armed = false;
+                            timer4_deadline = None;
+                            inherited_resolved = true;
+                            inherited_deadline = None;
                             for (k, v) in out.observations {
                                 prop_assert_eq!(&v, &ObsValue::Null);
                                 retained.insert(k, v);
@@ -1773,17 +1896,21 @@ mod tests {
                         } else {
                             prop_assert!(out.observations.is_empty());
                             prop_assert_eq!(out.timer, TimerAction::None);
-                            // Timer 4 from open() MUST remain armed so inherited scan clears!
-                            prop_assert!(timer4_armed);
+                            if !inherited_resolved {
+                                // Timer 4 from open() MUST remain armed with original deadline.
+                                prop_assert_eq!(timer4_deadline, inherited_deadline);
+                            }
                         }
                         live.clear();
                         scan_set = false;
                     }
                     3 => {
-                        if !timer4_armed {
+                        if timer4_deadline.is_none() {
                             continue;
                         }
-                        timer4_armed = false;
+                        timer4_deadline = None;
+                        inherited_resolved = true;
+                        inherited_deadline = None;
                         let out = tracker.on_watchdog();
                         prop_assert_eq!(out.observations.len(), 1 + live.len() * SUFFIXES.len());
                         for (k, v) in out.observations {
@@ -1797,22 +1924,44 @@ mod tests {
                     4 => {
                         // Guest restart: fresh instance, core retains prior observations.
                         tracker = Tracker::new();
-                        timer4_armed = tracker.on_open() == TimerAction::Arm;
-                        prop_assert!(timer4_armed);
+                        let open_out = tracker.on_open(now_ms);
+                        prop_assert_eq!(open_out.timer, TimerAction::Arm(WATCHDOG_MS));
+                        prop_assert!(open_out.observations.is_empty());
+                        inherited_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
+                        inherited_resolved = false;
+                        timer4_deadline = inherited_deadline;
                         host_live = false;
                         declared.clear();
                         live.clear();
                         scan_set = false;
                     }
-                    5 => {
-                        // Malformed GPU envelopes must route to GPU and never parse or mutate tracker/host/Conol.
-                        for bad in [
-                            br#"{"gpu":[1,[],null]}"#.as_slice(),
-                            br#"{"gpu":1e999,"cpu":10}"#.as_slice(),
-                            br#"{"gpu":{"v":1,"g":[],"more":null}}"#.as_slice(),
-                        ] {
-                            prop_assert!(envelope(bad));
-                            prop_assert!(Record::parse(bad).is_none());
+                    20..=29 => {
+                        // Feed malformed GPU lines through the exact guest.rs routing boundary:
+                        // gpu::envelope -> gpu::Record::parse (else fall through to conol -> Report).
+                        let cases: [&[u8]; 10] = [
+                            br#"{"gpu":[1,[],null]}"#,
+                            br#"{"gpu":1e999,"cpu":12,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[1,2],"disk":[1,2],"load":[1,2,3],"agents":[0,0,0,0,0,0,0,0]}"#,
+                            br#"{"gpu":1,"cpu":12,"memory":[3,4],"swap":[0,0],"root":[5,8],"network":[1,2],"disk":[1,2],"load":[1,2,3],"agents":[0,0,0,0,0,0,0,0]}"#,
+                            br#"{"gpu":1,"conol":{"v":1,"s":[]}}"#,
+                            br#"{"gpu":{"v":1,"g":[],"more":null}}"#,
+                            br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":{"arm":null},"kind":"integrated","mem":"shared","st":"unavailable","src":"none"}]}}"#,
+                            br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":"arm","kind":{"integrated":null},"mem":"shared","st":"unavailable","src":"none"}]}}"#,
+                            br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":"arm","kind":"integrated","mem":{"shared":null},"st":"unavailable","src":"none"}]}}"#,
+                            br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":{"unavailable":null},"src":"none"}]}}"#,
+                            br#"{"gpu":{"v":1,"g":[{"id":"00000000000a","model":"G","vendor":"arm","kind":"integrated","mem":"shared","st":"ok","src":{"mali-devfreq":null},"util":10}]}}"#,
+                        ];
+                        let line = cases[(op - 20) as usize];
+                        // Must be intercepted by gpu::envelope and rejected by Record::parse,
+                        // so neither tracker, conol, nor Report::parse sees or mutates state.
+                        prop_assert!(envelope(line));
+                        prop_assert!(Record::parse(line).is_none());
+                        // Confirm why interception matters: without gpu::envelope, Report::parse
+                        // or conol::envelope would have parsed the valid host/conol payload.
+                        if op == 22 {
+                            prop_assert!(crate::Report::parse(line).is_some());
+                        }
+                        if op == 23 {
+                            prop_assert!(crate::conol::envelope(line).is_some());
                         }
                     }
                     m => {
@@ -1834,11 +1983,13 @@ mod tests {
                             .filter(|g| !declared.contains(&g.id))
                             .map(|g| g.id.clone())
                             .collect();
-                        prop_assert_eq!(out.extend.len(), new_ids.len() * SUFFIXES.len());
-                        for decl in &out.extend {
-                            let (id, _) = split_capability_name(&decl.id).unwrap();
-                            prop_assert!(!declared.contains(id), "re-declared {id}");
-                        }
+                        let expected_decls: BTreeSet<String> = new_ids
+                            .iter()
+                            .flat_map(|id| SUFFIXES.iter().map(move |s| capability_name(id, s.suffix)))
+                            .collect();
+                        let actual_decls: BTreeSet<String> = out.extend.iter().map(|d| d.id.clone()).collect();
+                        prop_assert_eq!(out.extend.len(), expected_decls.len());
+                        prop_assert_eq!(actual_decls, expected_decls);
                         declared.extend(new_ids);
                         let new_live: BTreeSet<String> = subset.iter().map(|g| g.id.clone()).collect();
                         let gone_count = live.difference(&new_live).count();
@@ -1857,8 +2008,10 @@ mod tests {
                         }
                         live = new_live;
                         scan_set = true;
-                        prop_assert_eq!(out.timer, TimerAction::Arm);
-                        timer4_armed = true;
+                        inherited_resolved = true;
+                        inherited_deadline = None;
+                        prop_assert_eq!(out.timer, TimerAction::Arm(WATCHDOG_MS));
+                        timer4_deadline = Some(now_ms + u64::from(WATCHDOG_MS));
                     }
                 }
             }
