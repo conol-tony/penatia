@@ -164,19 +164,24 @@ struct Worker {
 
 impl Worker {
     fn start(config: Config) -> Self {
-        let mut state = PlatformWorkerState::new(config);
-        Self::start_with(move |want_nvidia| state.poll(want_nvidia))
+        // Construct platform state INSIDE the worker thread so non-Send OS handles
+        // (e.g. Windows PDH pointers) never cross thread boundaries.
+        Self::start_with(move || {
+            let mut state = PlatformWorkerState::new(config);
+            move |want_nvidia| state.poll(want_nvidia)
+        })
     }
 
-    fn start_with<F>(provider: F) -> Self
+    fn start_with<F, P>(make_provider: F) -> Self
     where
-        F: FnMut(bool) -> Option<WorkerPayload> + Send + 'static,
+        F: FnOnce() -> P + Send + 'static,
+        P: FnMut(bool) -> Option<WorkerPayload> + 'static,
     {
         let shared = Arc::new((Mutex::new(WorkerSlot::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
         let thread = match thread::Builder::new()
             .name("penatia-gpu-worker".into())
-            .spawn(move || worker_loop(bg, provider))
+            .spawn(move || worker_loop(bg, make_provider))
         {
             Ok(h) => Some(h),
             Err(e) => {
@@ -269,11 +274,15 @@ impl Drop for ExitSignal {
     }
 }
 
-fn worker_loop<F>(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, mut provider: F)
+fn worker_loop<F, P>(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, make_provider: F)
 where
-    F: FnMut(bool) -> Option<WorkerPayload>,
+    F: FnOnce() -> P,
+    P: FnMut(bool) -> Option<WorkerPayload>,
 {
+    // Declared BEFORE `provider` so Rust's reverse drop order destroys `provider`
+    // (including any OS handle destructors) completely before signaling `exited`.
     let _exit_signal = ExitSignal(Arc::clone(&shared));
+    let mut provider = make_provider();
     let mut last_seen = 0u64;
     loop {
         let (target, want_nvidia) = {
@@ -313,6 +322,102 @@ where
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+type PdhMaps = (HashMap<windows::Luid, f64>, HashMap<windows::Luid, u64>);
+
+/// Dedicated single-flight PDH runner that keeps all non-`Send` PDH handles on
+/// its own thread, bounds both open and collect by a hard deadline, and never
+/// spawns unbounded threads or blocks NVIDIA sampling when PDH stalls.
+#[cfg(any(target_os = "windows", test))]
+struct BoundedPdh {
+    req_tx: std::sync::mpsc::SyncSender<()>,
+    res_rx: std::sync::mpsc::Receiver<Result<PdhMaps, &'static str>>,
+    in_flight: bool,
+}
+
+#[cfg(any(target_os = "windows", test))]
+impl BoundedPdh {
+    fn start_with<F, P>(make_backend: F) -> Option<Self>
+    where
+        F: FnOnce() -> P + Send + 'static,
+        P: FnMut() -> Result<PdhMaps, &'static str> + 'static,
+    {
+        let (req_tx, req_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (res_tx, res_rx) = std::sync::mpsc::sync_channel::<Result<PdhMaps, &'static str>>(1);
+        thread::Builder::new()
+            .name("penatia-pdh-worker".into())
+            .spawn(move || {
+                let mut backend = make_backend();
+                while req_rx.recv().is_ok() {
+                    let res = backend();
+                    if res_tx.send(res).is_err() {
+                        break;
+                    }
+                }
+            })
+            .ok()?;
+        Some(Self {
+            req_tx,
+            res_rx,
+            in_flight: false,
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    fn start_windows() -> Option<Self> {
+        Self::start_with(|| {
+            let mut session: Option<windows::ffi::PdhSession> = None;
+            move || {
+                if session.is_none() {
+                    session = windows::ffi::PdhSession::open();
+                    if session.is_none() {
+                        return Err("PDH session open failed");
+                    }
+                }
+                match session.as_mut().expect("opened").collect() {
+                    Ok(maps) => Ok(maps),
+                    Err(_) => {
+                        session = None;
+                        Err("PDH collect failed")
+                    }
+                }
+            }
+        })
+    }
+
+    fn poll_bounded(&mut self, timeout: Duration) -> Result<PdhMaps, &'static str> {
+        // If an earlier open/collect timed out, check non-blockingly whether it
+        // finished before issuing a new single-flight request.
+        if self.in_flight {
+            match self.res_rx.try_recv() {
+                Ok(_) => self.in_flight = false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return Err("PDH call still in progress");
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.in_flight = false;
+                    return Err("PDH helper exited");
+                }
+            }
+        }
+        if self.req_tx.try_send(()).is_err() {
+            return Err("PDH helper busy");
+        }
+        self.in_flight = true;
+        match self.res_rx.recv_timeout(timeout) {
+            Ok(res) => {
+                self.in_flight = false;
+                res
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err("PDH timed out"),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.in_flight = false;
+                Err("PDH helper exited")
+            }
+        }
+    }
+}
+
 struct PlatformWorkerState {
     config: Config,
     nv_client: nvidia::Client,
@@ -320,7 +425,7 @@ struct PlatformWorkerState {
     #[cfg(target_os = "macos")]
     mac_backoff: Backoff,
     #[cfg(target_os = "windows")]
-    pdh: Option<windows::ffi::PdhSession>,
+    pdh: Option<BoundedPdh>,
     #[cfg(target_os = "windows")]
     pdh_backoff: Backoff,
 }
@@ -334,7 +439,7 @@ impl PlatformWorkerState {
             #[cfg(target_os = "macos")]
             mac_backoff: Backoff::new(),
             #[cfg(target_os = "windows")]
-            pdh: windows::ffi::PdhSession::open(),
+            pdh: BoundedPdh::start_windows(),
             #[cfg(target_os = "windows")]
             pdh_backoff: Backoff::new(),
         }
@@ -410,37 +515,27 @@ impl PlatformWorkerState {
             let mut pdh_ok = false;
             if self.pdh_backoff.allowed(now) {
                 if self.pdh.is_none() {
-                    self.pdh = windows::ffi::PdhSession::open();
-                    if self.pdh.is_none() {
-                        self.pdh_backoff
-                            .record_failure("pdh", "PDH session open failed", now);
-                    }
+                    self.pdh = BoundedPdh::start_windows();
                 }
-                if let Some(session) = self.pdh.as_mut() {
-                    let pdh_start = Instant::now();
-                    match session.collect() {
+                match self.pdh.as_mut() {
+                    Some(pdh) => match pdh.poll_bounded(PDH_BUDGET) {
                         Ok((u, m)) => {
-                            if pdh_start.elapsed() > PDH_BUDGET {
-                                self.pdh_backoff.record_failure(
-                                    "pdh",
-                                    "PDH collect exceeded 1.5 s budget",
-                                    Instant::now(),
-                                );
-                            } else {
-                                self.pdh_backoff.record_ok();
-                                pdh_util = u;
-                                pdh_mem = m;
-                                pdh_ok = true;
-                            }
+                            self.pdh_backoff.record_ok();
+                            pdh_util = u;
+                            pdh_mem = m;
+                            pdh_ok = true;
                         }
-                        Err(_) => {
-                            self.pdh = None;
-                            self.pdh_backoff.record_failure(
-                                "pdh",
-                                "PDH collect failed",
-                                Instant::now(),
-                            );
+                        Err(reason) => {
+                            self.pdh_backoff
+                                .record_failure("pdh", reason, Instant::now());
                         }
+                    },
+                    None => {
+                        self.pdh_backoff.record_failure(
+                            "pdh",
+                            "PDH helper failed to start",
+                            Instant::now(),
+                        );
                     }
                 }
             }
@@ -579,7 +674,7 @@ pub struct Sampler {
     #[cfg(target_os = "windows")]
     win_inventory: Option<(Instant, Vec<windows::DxgiAdapter>)>,
     #[cfg(target_os = "windows")]
-    win_pci_cache: HashMap<String, windows::Luid>,
+    win_pci_cache: HashMap<String, windows::CachedPciLink>,
     sent_empty: bool,
     last_had_gpus: bool,
     last_enum_err: Option<String>,
@@ -1062,10 +1157,12 @@ mod tests {
         //    request 1's late result MUST NOT be stored as fresh.
         let (started_tx, started_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
-        let worker = Worker::start_with(move |_| {
-            let _ = started_tx.send(());
-            let _ = release_rx.recv();
-            Some(WorkerPayload::Nvidia(HashMap::new()))
+        let worker = Worker::start_with(move || {
+            move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv();
+                Some(WorkerPayload::Nvidia(HashMap::new()))
+            }
         });
         let req1 = worker.request(true);
         started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
@@ -1082,11 +1179,64 @@ mod tests {
         let drop_start = Instant::now();
         drop(worker);
         assert!(
-            drop_start.elapsed() < Duration::from_secs(1),
+            drop_start.elapsed() < Duration::from_millis(600),
             "Worker::drop hung on blocked provider: {:?}",
             drop_start.elapsed()
         );
         let _ = release_tx.send(());
+
+        // 2. Slow destructor on provider state: Drop MUST still return within ~WORKER_DROP_TIMEOUT
+        //    (ExitSignal must NOT fire before the provider finishes dropping).
+        struct SlowDrop(Duration);
+        impl Drop for SlowDrop {
+            fn drop(&mut self) {
+                thread::sleep(self.0);
+            }
+        }
+        let slow_worker = Worker::start_with(|| {
+            let guard = SlowDrop(Duration::from_millis(1_050));
+            move |_| {
+                let _ = &guard;
+                Some(WorkerPayload::Nvidia(HashMap::new()))
+            }
+        });
+        let t = slow_worker.request(true);
+        slow_worker.wait_for(t, Duration::from_secs(1));
+        assert!(slow_worker.take_fresh().is_some());
+        let drop_start = Instant::now();
+        drop(slow_worker);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(600),
+            "Worker::drop waited on slow provider destructor: {:?}",
+            drop_start.elapsed()
+        );
+
+        // 3. BoundedPdh: a blocked open/collect times out promptly at budget, rejects new
+        //    work while in-flight without spawning another thread, and recovers once unblocked.
+        let (pdh_unblock_tx, pdh_unblock_rx) = mpsc::channel();
+        let mut pdh = BoundedPdh::start_with(move || {
+            let mut first = true;
+            move || {
+                if first {
+                    first = false;
+                    let _ = pdh_unblock_rx.recv();
+                }
+                Ok((HashMap::from([((0, 1), 42.0)]), HashMap::new()))
+            }
+        })
+        .unwrap();
+        let t0 = Instant::now();
+        assert!(pdh.poll_bounded(Duration::from_millis(80)).is_err());
+        assert!(t0.elapsed() < Duration::from_millis(300));
+        // Second call while still blocked returns immediately as busy.
+        let t1 = Instant::now();
+        assert!(pdh.poll_bounded(Duration::from_millis(80)).is_err());
+        assert!(t1.elapsed() < Duration::from_millis(50));
+        // Unblock and verify recovery on next poll.
+        pdh_unblock_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(30));
+        let (u, _) = pdh.poll_bounded(Duration::from_millis(200)).unwrap();
+        assert_eq!(u.get(&(0, 1)), Some(&42.0));
     }
 
     #[cfg(all(target_os = "linux", unix))]

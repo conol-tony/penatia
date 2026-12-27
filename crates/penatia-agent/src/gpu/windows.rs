@@ -5,7 +5,7 @@
 //! adapter identity/merge logic compile and are tested on every platform;
 //! DXGI/PDH FFI lives under `#[cfg(windows)]`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use penatia_plugin_host_monitor::gpu::{
     Gpu, GpuKind, MAX_SAFE_INT, MemKind, State, UtilSource, Vendor,
@@ -96,32 +96,39 @@ pub fn classify_dxgi_adapter(
     }
 }
 
-/// Merge DXGI adapters with optional `nvidia-smi` and PDH readings using an
-/// unambiguous PCI-address-to-LUID cache learned from prior verified matches.
+/// Verified association between a `nvidia-smi` PCI address and a DXGI adapter,
+/// learned strictly from a unique full-query `vendor:device` match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CachedPciLink {
+    pub luid: Luid,
+    pub vendor_id: u32,
+    pub device_id: u32,
+}
+
+/// Merge DXGI adapters with optional `nvidia-smi` and PDH readings using a
+/// verified PCI-address-to-LUID cache learned strictly from full-query matches.
 ///
 /// Every Windows adapter keeps ONE stable DXGI-derived `win` identity ordered by
 /// `(vendor:device:subsys:rev, luid)`, regardless of whether `nvidia-smi` worked,
 /// failed, timed out, returned partial rows, or used a reduced query.
 ///
 /// An `nvidia-smi` row is joined to a DXGI adapter ONLY when the hardware match is
-/// unambiguous:
-/// 1. Single NVIDIA DXGI adapter + single `nvidia-smi` row (matching `vendor:device`
-///    when present), OR
-/// 2. Full query (`pci_vendor_device` present) where exactly one NVIDIA DXGI adapter
-///    and one `nvidia-smi` row share that `(vendor_id, device_id)`, OR
-/// 3. Reduced query matching a previously cached `pci_addr -> LUID`, OR
-/// 4. Reduced query where an exact case-insensitive model description uniquely matches
-///    one NVIDIA DXGI adapter and one `nvidia-smi` row.
+/// verified without guessing:
+/// 1. Full query (`pci_vendor_device` present) where exactly one NVIDIA DXGI adapter
+///    and one `nvidia-smi` row share that `(vendor_id, device_id)` — records/updates
+///    the verified `(pci_addr -> luid, vendor_id, device_id)` cache entry; OR
+/// 2. Reduced query (`pci_vendor_device` absent) matching an existing verified cache
+///    entry whose LUID and `(vendor_id, device_id)` are still present in DXGI.
 ///
-/// Ambiguous rows (e.g. two identical NVIDIA cards without a proven PCI-to-LUID link,
-/// or an uncached reduced query with non-unique/unmatched names) are never guessed;
-/// those adapters retain their per-LUID DXGI/PDH readings.
+/// Reduced rows never populate the cache, never match by cardinality or model name,
+/// and ambiguous or unverified rows remain unjoined so each adapter retains its
+/// accurate per-LUID DXGI/PDH readings.
 pub fn merge_windows_adapters_with_cache(
     adapters: &[DxgiAdapter],
     nv_map: &HashMap<String, nvidia::Reading>,
     pdh_util: &HashMap<Luid, f64>,
     pdh_mem: &HashMap<Luid, u64>,
-    pci_cache: &mut HashMap<String, Luid>,
+    pci_cache: &mut HashMap<String, CachedPciLink>,
 ) -> Vec<Gpu> {
     let mut sorted: Vec<&DxgiAdapter> = adapters.iter().collect();
     sorted.sort_by(|a, b| {
@@ -139,79 +146,65 @@ pub fn merge_windows_adapters_with_cache(
         .copied()
         .filter(|a| a.vendor == Vendor::Nvidia)
         .collect();
-    let active_nv_luids: HashSet<Luid> = nv_adapters.iter().map(|a| a.luid).collect();
-    pci_cache.retain(|_, luid| active_nv_luids.contains(luid));
+    let active_nv: HashMap<Luid, (u32, u32)> = nv_adapters
+        .iter()
+        .map(|a| (a.luid, (a.vendor_id, a.device_id)))
+        .collect();
+    // Discard any cached entry whose LUID disappeared or changed hardware IDs.
+    pci_cache.retain(|_, link| active_nv.get(&link.luid) == Some(&(link.vendor_id, link.device_id)));
 
     let mut dxgi_vd_counts: HashMap<String, usize> = HashMap::new();
-    let mut dxgi_desc_counts: HashMap<String, usize> = HashMap::new();
     for a in &nv_adapters {
         *dxgi_vd_counts
             .entry(format!("{:04x}:{:04x}", a.vendor_id, a.device_id))
             .or_insert(0) += 1;
-        let desc = a.description.trim().to_ascii_lowercase();
-        if !desc.is_empty() {
-            *dxgi_desc_counts.entry(desc).or_insert(0) += 1;
-        }
     }
 
     let mut nv_rows: Vec<&nvidia::Reading> = nv_map.values().collect();
     nv_rows.sort_by(|a, b| a.pci_addr.cmp(&b.pci_addr));
 
     let mut row_vd_counts: HashMap<&str, usize> = HashMap::new();
-    let mut row_name_counts: HashMap<String, usize> = HashMap::new();
     for r in &nv_rows {
         if let Some(vd) = r.pci_vendor_device.as_deref() {
             *row_vd_counts.entry(vd).or_insert(0) += 1;
-        }
-        let name = r.name.trim().to_ascii_lowercase();
-        if !name.is_empty() {
-            *row_name_counts.entry(name).or_insert(0) += 1;
         }
     }
 
     let mut matched_by_luid: HashMap<Luid, &nvidia::Reading> = HashMap::new();
     for r in &nv_rows {
-        let candidate_luid = if nv_adapters.len() == 1 && nv_rows.len() == 1 {
-            let a = nv_adapters[0];
-            let expected_vd = format!("{:04x}:{:04x}", a.vendor_id, a.device_id);
-            let vd_ok = r
-                .pci_vendor_device
-                .as_deref()
-                .is_none_or(|vd| vd == expected_vd);
-            vd_ok.then_some(a.luid)
-        } else if let Some(vd) = r.pci_vendor_device.as_deref() {
+        if let Some(vd) = r.pci_vendor_device.as_deref() {
+            // Full query: require a unique verified (vendor_id, device_id) match on both sides.
             if dxgi_vd_counts.get(vd).copied() == Some(1)
                 && row_vd_counts.get(vd).copied() == Some(1)
-            {
-                nv_adapters
+                && let Some(a) = nv_adapters
                     .iter()
                     .find(|a| format!("{:04x}:{:04x}", a.vendor_id, a.device_id) == vd)
-                    .map(|a| a.luid)
-            } else {
-                None
-            }
-        } else if let Some(&cached) = pci_cache.get(&r.pci_addr) {
-            Some(cached)
-        } else {
-            let name = r.name.trim().to_ascii_lowercase();
-            if !name.is_empty()
-                && dxgi_desc_counts.get(&name).copied() == Some(1)
-                && row_name_counts.get(&name).copied() == Some(1)
+                && !matched_by_luid.contains_key(&a.luid)
             {
-                nv_adapters
-                    .iter()
-                    .find(|a| a.description.trim().to_ascii_lowercase() == name)
-                    .map(|a| a.luid)
-            } else {
-                None
+                // Drop any contradictory PCI address previously pointing to this LUID.
+                pci_cache.retain(|addr, link| addr == &r.pci_addr || link.luid != a.luid);
+                pci_cache.insert(
+                    r.pci_addr.clone(),
+                    CachedPciLink {
+                        luid: a.luid,
+                        vendor_id: a.vendor_id,
+                        device_id: a.device_id,
+                    },
+                );
+                matched_by_luid.insert(a.luid, r);
+            } else if let Some(cached) = pci_cache.get(&r.pci_addr) {
+                // Full query returned a vendor:device that contradicts the cached entry -> discard.
+                let cached_vd = format!("{:04x}:{:04x}", cached.vendor_id, cached.device_id);
+                if cached_vd != vd {
+                    pci_cache.remove(&r.pci_addr);
+                }
             }
-        };
-
-        if let Some(luid) = candidate_luid
-            && !matched_by_luid.contains_key(&luid)
+        } else if let Some(&cached) = pci_cache.get(&r.pci_addr)
+            && active_nv.get(&cached.luid) == Some(&(cached.vendor_id, cached.device_id))
+            && !matched_by_luid.contains_key(&cached.luid)
         {
-            matched_by_luid.insert(luid, r);
-            pci_cache.insert(r.pci_addr.clone(), luid);
+            // Reduced query: use ONLY a previously verified PCI -> (LUID, vendor, device) link.
+            matched_by_luid.insert(cached.luid, r);
         }
     }
 
@@ -872,8 +865,8 @@ mod tests {
         assert_eq!(partial[1].src, UtilSource::NvidiaSmi);
         assert_eq!(partial[1].util, Some(62.0));
 
-        // Reduced query (pci_vendor_device = None) MUST assign RTX 4090 row to RTX 4090,
-        // NEVER to RTX 3090 (both with cached PCI mapping AND stateless without cache)!
+        // Reduced query (pci_vendor_device = None) WITH verified cache from the prior full query
+        // assigns RTX 4090 to RTX 4090 and leaves RTX 3090 on PDH.
         let reduced_rows = nvidia::parse_reduced(
             "00000000:01:00.0, 560.35.03, 55, 4096, 24564, 61, 200.0, 450.0, NVIDIA GeForce RTX 4090\n",
         );
@@ -881,35 +874,83 @@ mod tests {
             .into_iter()
             .map(|r| (r.pci_addr.clone(), r))
             .collect();
-        for reduced in [
-            merge_windows_adapters_with_cache(&adapters, &reduced_map, &pdh_u, &pdh_m, &mut cache),
-            merge_windows_adapters(&adapters, &reduced_map, &pdh_u, &pdh_m),
-        ] {
-            assert_eq!(reduced[0].id, outage[0].id);
-            assert_eq!(reduced[1].id, outage[1].id);
-            assert_eq!(reduced[0].model, "NVIDIA GeForce RTX 3090");
-            assert_eq!(reduced[0].src, UtilSource::PdhEngine);
-            assert_eq!(reduced[0].util, Some(20.0));
-            assert_eq!(reduced[1].model, "NVIDIA GeForce RTX 4090");
-            assert_eq!(reduced[1].src, UtilSource::NvidiaSmi);
-            assert_eq!(reduced[1].util, Some(55.0));
-        }
+        let reduced_cached =
+            merge_windows_adapters_with_cache(&adapters, &reduced_map, &pdh_u, &pdh_m, &mut cache);
+        assert_eq!(reduced_cached[0].id, outage[0].id);
+        assert_eq!(reduced_cached[1].id, outage[1].id);
+        assert_eq!(reduced_cached[0].model, "NVIDIA GeForce RTX 3090");
+        assert_eq!(reduced_cached[0].src, UtilSource::PdhEngine);
+        assert_eq!(reduced_cached[0].util, Some(20.0));
+        assert_eq!(reduced_cached[1].model, "NVIDIA GeForce RTX 4090");
+        assert_eq!(reduced_cached[1].src, UtilSource::NvidiaSmi);
+        assert_eq!(reduced_cached[1].util, Some(55.0));
 
-        // Uncached reduced query with unrecognized model name must NOT guess and misassign to 3090.
-        let ambiguous_reduced = nvidia::parse_reduced(
-            "00000000:09:00.0, 560.35.03, 77, 4096, 24564, 61, 200.0, 450.0, Unknown RTX Variant\n",
+        // Uncached reduced query NEVER guesses by cardinality or model name — even when DXGI
+        // temporarily reports only the 3090 while reduced CLI reports the 4090, then restores both!
+        let mut fresh_cache = HashMap::new();
+        let step1 = merge_windows_adapters_with_cache(
+            &adapters,
+            &reduced_map,
+            &pdh_u,
+            &pdh_m,
+            &mut fresh_cache,
         );
-        let ambiguous_map: HashMap<_, _> = ambiguous_reduced
-            .into_iter()
-            .map(|r| (r.pci_addr.clone(), r))
-            .collect();
-        let kept_pdh = merge_windows_adapters(&adapters, &ambiguous_map, &pdh_u, &pdh_m);
-        assert_eq!(kept_pdh[0].model, "NVIDIA GeForce RTX 3090");
-        assert_eq!(kept_pdh[0].src, UtilSource::PdhEngine);
-        assert_eq!(kept_pdh[0].util, Some(20.0));
-        assert_eq!(kept_pdh[1].model, "NVIDIA GeForce RTX 4090");
-        assert_eq!(kept_pdh[1].src, UtilSource::PdhEngine);
-        assert_eq!(kept_pdh[1].util, Some(10.0));
+        assert_eq!(step1[0].model, "NVIDIA GeForce RTX 3090");
+        assert_eq!(step1[0].src, UtilSource::PdhEngine);
+        assert_eq!(step1[0].util, Some(20.0));
+        assert_eq!(step1[1].model, "NVIDIA GeForce RTX 4090");
+        assert_eq!(step1[1].src, UtilSource::PdhEngine);
+        assert_eq!(step1[1].util, Some(10.0));
+        assert!(
+            fresh_cache.is_empty(),
+            "reduced row must never populate cache"
+        );
+
+        let step2 = merge_windows_adapters_with_cache(
+            std::slice::from_ref(&adapters[1]),
+            &reduced_map,
+            &pdh_u,
+            &pdh_m,
+            &mut fresh_cache,
+        );
+        assert_eq!(step2.len(), 1);
+        assert_eq!(step2[0].id, outage[0].id);
+        assert_eq!(step2[0].model, "NVIDIA GeForce RTX 3090");
+        assert_eq!(step2[0].src, UtilSource::PdhEngine);
+        assert_eq!(step2[0].util, Some(20.0));
+        assert!(
+            fresh_cache.is_empty(),
+            "single-adapter shortcut must never learn from reduced row"
+        );
+
+        let step3 = merge_windows_adapters_with_cache(
+            &adapters,
+            &reduced_map,
+            &pdh_u,
+            &pdh_m,
+            &mut fresh_cache,
+        );
+        assert_eq!(step3[0].id, outage[0].id);
+        assert_eq!(step3[0].model, "NVIDIA GeForce RTX 3090");
+        assert_eq!(step3[0].src, UtilSource::PdhEngine);
+        assert_eq!(step3[0].util, Some(20.0));
+        assert_eq!(step3[1].id, outage[1].id);
+        assert_eq!(step3[1].model, "NVIDIA GeForce RTX 4090");
+        assert_eq!(step3[1].src, UtilSource::PdhEngine);
+        assert_eq!(step3[1].util, Some(10.0));
+
+        // Dropping the 4090 from DXGI prunes its verified cache entry instead of reassigning to 3090.
+        let after_drop = merge_windows_adapters_with_cache(
+            std::slice::from_ref(&adapters[1]),
+            &reduced_map,
+            &pdh_u,
+            &pdh_m,
+            &mut cache,
+        );
+        assert_eq!(after_drop[0].id, outage[0].id);
+        assert_eq!(after_drop[0].model, "NVIDIA GeForce RTX 3090");
+        assert_eq!(after_drop[0].src, UtilSource::PdhEngine);
+        assert!(cache.is_empty());
 
         // Two identical NVIDIA cards have ambiguous PCI-to-LUID order -> keep per-LUID PDH readings.
         let twin1 = adapters[0].clone();
