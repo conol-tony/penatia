@@ -100,8 +100,9 @@ timer that exports `smartctl --json=c` snapshots into `/run/penatia-smart/`.
 The agent validates that each export file is a regular file (opened with
 `O_NOFOLLOW`, verified via `fstat`), owned by `uid 0` inside a root-owned
 directory, not group- or world-writable, at most 1 MiB, at most 15 minutes old,
-and matching sysfs identity (by serial number when both sides have one, or by
-model equality / libata 16-byte prefix / SAS product suffix otherwise).
+and matching sysfs identity (every comparable serial and model field must agree,
+allowing only libata's fixed 16-byte SCSI INQUIRY model truncation and a
+whitespace-separated SAS vendor prefix before the product name).
 
 **Install** (requires `smartmontools` installed):
 

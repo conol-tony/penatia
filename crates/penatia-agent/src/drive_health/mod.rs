@@ -126,14 +126,30 @@ fn build_sweep(g: u32, outcome: Result<(Vec<(DriveRecord, Instant)>, bool), Reas
         Ok((raw_drives, more)) => {
             let mut drives = Vec::with_capacity(raw_drives.len());
             for (record, measured_at) in raw_drives {
-                if record.is_valid() {
-                    drives.push(MeasuredDrive {
-                        record,
-                        measured_at,
-                    });
-                } else {
-                    eprintln!("drive {}: dropped invalid record before send", record.node);
+                if !record.is_valid() {
+                    // Never drop an unsendable record and emit ScanState::Ok with a reduced `n`,
+                    // which could falsely retire an existing drive on the gateway.
+                    eprintln!(
+                        "drive {}: invalid record encountered; reporting scan error",
+                        record.node
+                    );
+                    return Sweep {
+                        g,
+                        drives: Vec::new(),
+                        summary: DrivesSummary {
+                            v: 1,
+                            g,
+                            n: 0,
+                            state: ScanState::Error,
+                            reason: Some(Reason::Invalid),
+                            more: None,
+                        },
+                    };
                 }
+                drives.push(MeasuredDrive {
+                    record,
+                    measured_at,
+                });
             }
             let n = drives.len() as u8;
             Sweep {
@@ -491,18 +507,59 @@ mod tests {
             Some(&CapValue::Bool(false))
         );
 
-        // Next sweep fails enumeration -> Error summary -> failing drive is NOT retired.
-        *shared.lock().unwrap() = Some(Arc::new(build_sweep(2, Err(Reason::Invalid))));
-        while let Some(line) = outbox.next_line_at(now + Duration::from_secs(600)) {
-            let frame = Frame::parse(line.as_bytes()).unwrap();
-            for obs in tracker.on_frame(&frame).observations {
-                published.insert(obs.capability, obs.value);
+        // Feed actual malformed Windows, macOS, Linux, and unsendable-record outcomes through
+        // build_sweep -> Outbox -> Frame::parse -> Tracker; the failing drive must survive every one!
+        let mut bad_rec = dummy_record("bbbbbbbbbbbb", 6, "sdb", 0);
+        bad_rec.v = 2; // invalid record
+
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("sys/block/sda/device")).unwrap();
+        std::fs::write(dir.path().join("sys/block/sda/removable"), b"0\n").unwrap(); // missing size!
+
+        let malformed_sweeps = vec![
+            build_sweep(
+                2,
+                windows::parse_storage_json(br#"{"disks":null,"parts":[]}"#, 2)
+                    .map(|(r, m)| (r.into_iter().map(|x| (x, now)).collect(), m))
+                    .ok_or(Reason::Invalid),
+            ),
+            build_sweep(
+                3,
+                windows::parse_storage_json(br#"{"disks":[null,{"DeviceId":"1"}]}"#, 3)
+                    .map(|(r, m)| (r.into_iter().map(|x| (x, now)).collect(), m))
+                    .ok_or(Reason::Invalid),
+            ),
+            build_sweep(
+                4,
+                macos::parse_system_profiler(br#"{"SPNVMeDataType":[{"_items":42}]}"#)
+                    .map(|_| (vec![], false)),
+            ),
+            build_sweep(
+                5,
+                linux::scan_sysfs(dir.path())
+                    .map(|_| (vec![], false))
+                    .map_err(|_| Reason::Invalid),
+            ),
+            build_sweep(6, Ok((vec![(bad_rec, now)], false))),
+        ];
+
+        for (step, sweep) in malformed_sweeps.into_iter().enumerate() {
+            assert_eq!(sweep.summary.state, ScanState::Error, "step {step}");
+            *shared.lock().unwrap() = Some(Arc::new(sweep));
+            while let Some(line) =
+                outbox.next_line_at(now + Duration::from_secs(600 * (step as u64 + 1)))
+            {
+                let frame = Frame::parse(line.as_bytes()).unwrap();
+                for obs in tracker.on_frame(&frame).observations {
+                    published.insert(obs.capability, obs.value);
+                }
             }
+            assert_eq!(
+                published.get(&capability_id("aaaaaaaaaaaa", "health")),
+                Some(&CapValue::Bool(false)),
+                "step {step} must not retire existing failing drive"
+            );
         }
-        assert_eq!(
-            published.get(&capability_id("aaaaaaaaaaaa", "health")),
-            Some(&CapValue::Bool(false))
-        );
     }
 
     proptest! {

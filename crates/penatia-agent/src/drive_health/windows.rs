@@ -14,7 +14,15 @@ use super::{IdentityInput, assign_ids};
 #[cfg(windows)]
 const PS_SCRIPT: &str = r#"$ErrorActionPreference = 'Stop'; $sys = if ($env:SystemDrive) { ($env:SystemDrive -replace ':','') } else { [System.Environment]::SystemDirectory.Substring(0,1) }; $disks = @(Get-PhysicalDisk | ForEach-Object { $rc = $null; try { $rc = $_ | Get-StorageReliabilityCounter -ErrorAction SilentlyContinue } catch {}; [pscustomobject]@{ DeviceId = "$($_.DeviceId)"; FriendlyName = "$($_.FriendlyName)"; SerialNumber = "$($_.SerialNumber)"; UniqueId = "$($_.UniqueId)"; Size = [uint64]$_.Size; MediaType = [int]$_.MediaType; BusType = [int]$_.BusType; HealthStatus = [int]$_.HealthStatus; Temperature = if ($rc) { $rc.Temperature } else { $null }; Wear = if ($rc) { $rc.Wear } else { $null }; PowerOnHours = if ($rc) { $rc.PowerOnHours } else { $null } } }); $diskInfo = @{}; Get-Disk | ForEach-Object { $diskInfo["$($_.Number)"] = @{ Serial = "$($_.SerialNumber)"; BusType = [int]$_.BusType } }; $parts = @(Get-Partition | Where-Object { $_.DriveLetter } | ForEach-Object { $di = $diskInfo["$($_.DiskNumber)"]; [pscustomobject]@{ DriveLetter = "$($_.DriveLetter)"; DiskNumber = [int]$_.DiskNumber; SerialNumber = if ($di) { $di.Serial } else { "" }; DiskBusType = if ($di) { $di.BusType } else { $null } } }); [pscustomobject]@{ disks = $disks; parts = $parts; system = $sys } | ConvertTo-Json -Depth 4 -Compress"#;
 
-fn array_or_single(val: &Value) -> Option<Vec<&Value>> {
+fn disks_array(val: &Value) -> Option<Vec<&Value>> {
+    match val {
+        Value::Array(arr) => Some(arr.iter().collect()),
+        obj @ Value::Object(_) => Some(vec![obj]),
+        _ => None,
+    }
+}
+
+fn parts_array(val: &Value) -> Option<Vec<&Value>> {
     match val {
         Value::Array(arr) => Some(arr.iter().collect()),
         obj @ Value::Object(_) => Some(vec![obj]),
@@ -89,7 +97,7 @@ struct WinDisk {
 pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool)> {
     let root = serde_json::from_slice::<Value>(json).ok()?;
     let obj = root.as_object()?;
-    let raw_disks = array_or_single(obj.get("disks")?)?;
+    let raw_disks = disks_array(obj.get("disks")?)?;
     let system_letter = str_field(obj, "system")
         .and_then(|s| s.chars().next())
         .filter(|c| c.is_ascii_alphabetic())
@@ -98,27 +106,22 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
     let mut seen_nodes = HashSet::new();
     let mut disks: Vec<WinDisk> = Vec::new();
     for raw in raw_disks {
-        let Some(d) = raw.as_object() else {
-            continue;
-        };
-        let Some(device_id) = d
+        let d = raw.as_object()?;
+        let device_id = d
             .get("DeviceId")
             .and_then(|v| {
                 v.as_str()
                     .map(|s| s.trim().to_owned())
                     .or_else(|| v.as_u64().map(|n| n.to_string()))
             })
-            .filter(|s| !s.is_empty())
-        else {
-            continue;
-        };
+            .filter(|s| !s.is_empty())?;
         let node = format!("pd{device_id}");
         if node.len() > 16
             || !node
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         {
-            continue;
+            return None;
         }
         // Reject duplicate device nodes so weak IDs and volume joins cannot collide.
         if !seen_nodes.insert(node.clone()) {
@@ -184,9 +187,8 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
 
     let mut mounts_by_idx: Vec<(bool, BTreeSet<String>)> =
         vec![(false, BTreeSet::new()); disks.len()];
-    if let Some(parts_val) = obj.get("parts")
-        && let Some(parts) = array_or_single(parts_val)
-    {
+    if let Some(parts_val) = obj.get("parts") {
+        let parts = parts_array(parts_val)?;
         for raw in parts {
             let Some(p) = raw.as_object() else {
                 continue;
@@ -218,8 +220,9 @@ pub fn parse_storage_json(json: &[u8], g: u32) -> Option<(Vec<DriveRecord>, bool
                         .position(|d| !d.is_storage_space && d.serial.as_deref() == Some(sn))
                 })
                 .or_else(|| {
-                    // Only fall back to DiskNumber when serial is absent (not ambiguous).
-                    if part_serial.is_some() {
+                    // Only use DiskNumber fallback when serial is absent AND Get-Disk positively
+                    // resolved a non-virtual DiskBusType (prevents linking unresolved logical disks).
+                    if part_serial.is_some() || part_bus.is_none() {
                         return None;
                     }
                     let dn = part_disk_num.as_deref()?;
@@ -426,8 +429,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_empty_object_and_duplicate_device_ids() {
-        assert!(parse_storage_json(b"{}", 1).is_none());
+    fn rejects_empty_object_null_disks_malformed_rows_and_duplicate_device_ids() {
+        for bad in [
+            &b"{}"[..],
+            br#"{"disks":null,"parts":[]}"#,
+            br#"{"disks":[{}],"parts":[]}"#,
+            br#"{"disks":[null,{"DeviceId":"1"}],"parts":[]}"#,
+            br#"{"disks":[{"DeviceId":"bad/id"}],"parts":[]}"#,
+        ] {
+            assert!(
+                parse_storage_json(bad, 1).is_none(),
+                "must reject {}",
+                String::from_utf8_lossy(bad)
+            );
+        }
         assert_eq!(
             parse_storage_json(br#"{"disks":[],"parts":[],"system":"C"}"#, 1)
                 .unwrap()
@@ -443,6 +458,23 @@ mod tests {
             "parts":[]
         }"#;
         assert!(parse_storage_json(dup, 1).is_none());
+    }
+
+    #[test]
+    fn missing_get_disk_row_does_not_link_by_disk_number() {
+        let missing_row = br#"{
+            "disks":[
+                {"DeviceId":"2","FriendlyName":"Physical Disk 2","SerialNumber":"","UniqueId":"u2","Size":1000,"MediaType":4,"BusType":11,"HealthStatus":0}
+            ],
+            "parts":[
+                {"DriveLetter":"C","DiskNumber":2,"SerialNumber":"","DiskBusType":null}
+            ],
+            "system":"C"
+        }"#;
+        let (recs, _) = parse_storage_json(missing_row, 1).unwrap();
+        assert_eq!(recs.len(), 1);
+        assert_eq!(recs[0].root, None);
+        assert!(recs[0].mounts.is_empty());
     }
 
     proptest! {

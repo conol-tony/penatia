@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use penatia_plugin_host_monitor::drive::{
-    Bus, DriveRecord, DriveState, Kind, MAX_SAFE_INT, OsVerdict, Reason, Source, sanitize_model,
-    sanitize_sn,
+    Bus, DriveRecord, DriveState, Kind, MAX_DRIVES_PER_SWEEP, MAX_SAFE_INT, OsVerdict, Reason,
+    Source, sanitize_model, sanitize_sn,
 };
 use serde_json::Value;
 
@@ -71,68 +71,63 @@ fn is_whole_bsd_disk(s: &str) -> bool {
     whole_disk_name(s).as_deref() == Some(s)
 }
 
-fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) {
-    match val {
-        Value::Array(arr) => {
-            for item in arr {
-                collect_items(item, bus, out);
-            }
-        }
-        Value::Object(obj) => {
-            if let Some(bsd) = obj
-                .get("bsd_name")
-                .and_then(Value::as_str)
+fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) -> Result<(), Reason> {
+    let arr = val.as_array().ok_or(Reason::Invalid)?;
+    for item in arr {
+        let obj = item.as_object().ok_or(Reason::Invalid)?;
+        if let Some(bsd_val) = obj.get("bsd_name") {
+            let bsd = bsd_val
+                .as_str()
                 .map(str::trim)
                 .filter(|s| is_whole_bsd_disk(s))
-            {
-                let model = obj
-                    .get("device_model")
-                    .or_else(|| obj.get("_name"))
+                .ok_or(Reason::Invalid)?;
+            let model = obj
+                .get("device_model")
+                .or_else(|| obj.get("_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let serial = obj
+                .get("device_serial")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let cap = obj
+                .get("size_in_bytes")
+                .and_then(Value::as_u64)
+                .filter(|&c| c > 0 && c <= MAX_SAFE_INT);
+            let kind = if bus == Bus::Nvme {
+                Kind::Ssd
+            } else {
+                match obj
+                    .get("spsata_medium_type")
                     .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let serial = obj
-                    .get("device_serial")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let cap = obj
-                    .get("size_in_bytes")
-                    .and_then(Value::as_u64)
-                    .filter(|&c| c > 0 && c <= MAX_SAFE_INT);
-                let kind = if bus == Bus::Nvme {
-                    Kind::Ssd
-                } else {
-                    match obj
-                        .get("spsata_medium_type")
-                        .and_then(Value::as_str)
-                        .map(|s| s.to_ascii_lowercase())
-                        .as_deref()
-                    {
-                        Some(s) if s.contains("solid state") => Kind::Ssd,
-                        Some(s) if s.contains("rotational") => Kind::Hdd,
-                        _ => Kind::Unknown,
-                    }
-                };
-                let os_verdict = parse_os_verdict(obj.get("smart_status").and_then(Value::as_str));
-                out.push(MacDisk {
-                    bsd_name: bsd.to_owned(),
-                    model,
-                    serial,
-                    cap,
-                    bus,
-                    kind,
-                    os_verdict,
-                });
-            }
-            if let Some(items) = obj.get("_items") {
-                collect_items(items, bus, out);
-            }
+                    .map(|s| s.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some(s) if s.contains("solid state") => Kind::Ssd,
+                    Some(s) if s.contains("rotational") => Kind::Hdd,
+                    _ => Kind::Unknown,
+                }
+            };
+            let os_verdict = parse_os_verdict(obj.get("smart_status").and_then(Value::as_str));
+            out.push(MacDisk {
+                bsd_name: bsd.to_owned(),
+                model,
+                serial,
+                cap,
+                bus,
+                kind,
+                os_verdict,
+            });
         }
-        _ => {}
+        if let Some(items) = obj.get("_items") {
+            collect_items(items, bus, out)?;
+        }
     }
+    Ok(())
 }
 
 /// Strictly parse `system_profiler -json SPNVMeDataType SPSerialATADataType`.
@@ -152,10 +147,10 @@ pub fn parse_system_profiler(json: &[u8]) -> Result<Vec<MacDisk>, Reason> {
     }
     let mut out = Vec::new();
     if let Some(v) = nvme {
-        collect_items(v, Bus::Nvme, &mut out);
+        collect_items(v, Bus::Nvme, &mut out)?;
     }
     if let Some(v) = sata {
-        collect_items(v, Bus::Sata, &mut out);
+        collect_items(v, Bus::Sata, &mut out)?;
     }
     out.sort_by(|a, b| a.bsd_name.cmp(&b.bsd_name));
     out.dedup_by(|a, b| a.bsd_name == b.bsd_name);
@@ -193,13 +188,15 @@ pub fn parse_diskutil_json(json: &[u8]) -> Vec<String> {
 }
 
 /// Build wire `DriveRecord`s from parsed macOS inventory, mount map, and optional smartctl reads.
+/// Assigns hardware IDs over the FULL inventory BEFORE limiting to `MAX_DRIVES_PER_SWEEP` so
+/// duplicate identities spanning the 16-drive limit still downgrade consistently.
 pub fn build_records(
     g: u32,
-    disks: &[MacDisk],
+    all_disks: &[MacDisk],
     mounts_by_disk: &std::collections::HashMap<String, (bool, Vec<String>)>,
     smart_by_disk: &std::collections::HashMap<String, Result<SmartRead, Reason>>,
 ) -> Vec<DriveRecord> {
-    let id_inputs: Vec<IdentityInput<'_>> = disks
+    let id_inputs: Vec<IdentityInput<'_>> = all_disks
         .iter()
         .map(|d| IdentityInput {
             node: &d.bsd_name,
@@ -211,9 +208,10 @@ pub fn build_records(
         .collect();
     let ids = assign_ids(&id_inputs);
 
-    disks
+    all_disks
         .iter()
         .zip(ids)
+        .take(usize::from(MAX_DRIVES_PER_SWEEP))
         .map(|(disk, (id, weak))| {
             let (is_root, mounts) = mounts_by_disk
                 .get(&disk.bsd_name)
@@ -353,10 +351,7 @@ pub fn sweep(
     }
     let all_disks = parse_system_profiler(&sp.stdout)?;
     let more = all_disks.len() > usize::from(MAX_DRIVES_PER_SWEEP);
-    let disks: Vec<MacDisk> = all_disks
-        .into_iter()
-        .take(usize::from(MAX_DRIVES_PER_SWEEP))
-        .collect();
+    let probed_disks = &all_disks[..all_disks.len().min(usize::from(MAX_DRIVES_PER_SWEEP))];
 
     let mut mount_paths = vec!["/".to_owned()];
     if let Ok(entries) = std::fs::read_dir("/Volumes") {
@@ -418,11 +413,13 @@ pub fn sweep(
         .collect();
 
     let mut smart_by_disk = HashMap::new();
+    let mut probed_at: HashMap<String, Instant> = HashMap::new();
     if let Some(bin) = find_smartctl(cfg.smartctl_override.as_deref()) {
-        for disk in &disks {
+        for disk in probed_disks {
             let rem = deadline.saturating_duration_since(Instant::now());
             if rem.is_zero() {
                 smart_by_disk.insert(disk.bsd_name.clone(), Err(Reason::Timeout));
+                probed_at.insert(disk.bsd_name.clone(), Instant::now());
                 continue;
             }
             let args: Vec<&str> = if disk.bus == Bus::Nvme {
@@ -441,14 +438,18 @@ pub fn sweep(
                     smart_by_disk.insert(disk.bsd_name.clone(), Err(Reason::ToolMissing));
                 }
             }
+            probed_at.insert(disk.bsd_name.clone(), Instant::now());
         }
     }
 
-    let now = Instant::now();
+    let fallback_now = Instant::now();
     Ok((
-        build_records(g, &disks, &mounts_by_disk, &smart_by_disk)
+        build_records(g, &all_disks, &mounts_by_disk, &smart_by_disk)
             .into_iter()
-            .map(|r| (r, now))
+            .map(|r| {
+                let ts = probed_at.get(&r.node).copied().unwrap_or(fallback_now);
+                (r, ts)
+            })
             .collect(),
         more,
     ))
@@ -505,13 +506,48 @@ mod tests {
     }
 
     #[test]
-    fn rejects_truncated_or_empty_object_profiler_output() {
+    fn rejects_truncated_or_malformed_profiler_output() {
         assert!(parse_system_profiler(b"").is_err());
         assert!(parse_system_profiler(b"{\"SPNVMeDataType\":").is_err());
         assert!(parse_system_profiler(b"{}").is_err());
+        // Malformed container type and malformed bsd_name must fail, not return Ok([]).
+        assert!(parse_system_profiler(br#"{"SPNVMeDataType":[{"_items":42}]}"#).is_err());
+        assert!(
+            parse_system_profiler(br#"{"SPNVMeDataType":[{"_items":[{"bsd_name":"disk0junk"}]}]}"#)
+                .is_err()
+        );
+        assert!(parse_system_profiler(br#"{"SPNVMeDataType":[null]}"#).is_err());
         assert_eq!(
             parse_system_profiler(br#"{"SPNVMeDataType":[],"SPSerialATADataType":[]}"#).unwrap(),
             vec![]
+        );
+    }
+
+    #[test]
+    fn duplicate_spanning_16_drive_limit_becomes_weak() {
+        let mut disks: Vec<MacDisk> = (0..17)
+            .map(|i| MacDisk {
+                bsd_name: format!("disk{i}"),
+                model: Some(format!("Model {i}")),
+                serial: Some(format!("SER0000{i:02}")),
+                cap: Some(1_000_000_000),
+                bus: Bus::Nvme,
+                kind: Kind::Ssd,
+                os_verdict: Some(OsVerdict::Verified),
+            })
+            .collect();
+        // Positions 0 and 16 share the exact same model and serial across the 16-drive cutoff.
+        disks[0].model = Some("Clone SSD".into());
+        disks[0].serial = Some("DUP_SERIAL_1".into());
+        disks[16].model = Some("Clone SSD".into());
+        disks[16].serial = Some("DUP_SERIAL_1".into());
+
+        let recs = build_records(1, &disks, &HashMap::new(), &HashMap::new());
+        assert_eq!(recs.len(), 16);
+        assert_eq!(
+            recs[0].weak,
+            Some(true),
+            "duplicate spanning 16-drive limit must downgrade to weak"
         );
     }
 

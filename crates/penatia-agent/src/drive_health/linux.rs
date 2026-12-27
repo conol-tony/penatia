@@ -110,7 +110,7 @@ pub fn scan_sysfs(root: &Path) -> std::io::Result<Vec<SysfsDisk>> {
         let Some(node) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
-        if skip_block_name(&node) || !is_valid_node(&node) {
+        if skip_block_name(&node) {
             continue;
         }
         let path = entry.path();
@@ -120,15 +120,28 @@ pub fn scan_sysfs(root: &Path) -> std::io::Result<Vec<SysfsDisk>> {
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         }
-        let Some(removable) = read_required_attr(&path.join("removable"))? else {
-            continue;
-        };
-        if removable != "0" {
-            continue;
+        if !is_valid_node(&node) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "invalid block device node name",
+            ));
         }
-        let Some(size_str) = read_required_attr(&path.join("size"))? else {
-            continue;
-        };
+        let removable = read_required_attr(&path.join("removable"))?.ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "missing sysfs removable attribute")
+        })?;
+        match removable.as_str() {
+            "0" => {}
+            "1" => continue,
+            _ => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidData,
+                    "invalid sysfs removable attribute",
+                ));
+            }
+        }
+        let size_str = read_required_attr(&path.join("size"))?.ok_or_else(|| {
+            std::io::Error::new(ErrorKind::InvalidData, "missing sysfs size attribute")
+        })?;
         let sectors = size_str
             .parse::<u64>()
             .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "invalid sysfs size"))?;
@@ -500,11 +513,36 @@ pub fn read_hwmon_temp(root: &Path, node: &str, kind: Kind) -> Option<f64> {
     None
 }
 
+fn models_match(exp_model: &str, sys_model: &str) -> bool {
+    if exp_model == sys_model {
+        return true;
+    }
+    // Libata SCSI INQUIRY truncates ATA models longer than 16 bytes to a fixed 16-byte field.
+    if exp_model.len() > 16
+        && exp_model
+            .as_bytes()
+            .get(..16)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::trim)
+            == Some(sys_model)
+    {
+        return true;
+    }
+    // SAS/SCSI smartctl reports "VENDOR PRODUCT" while sysfs reports "PRODUCT" alone.
+    if let Some(prefix) = exp_model.strip_suffix(sys_model)
+        && prefix.ends_with(char::is_whitespace)
+        && !prefix.trim().is_empty()
+    {
+        return true;
+    }
+    false
+}
+
 /// Compare export identity against sysfs identity:
-/// - When both serial numbers are present, decide on serial equality alone.
-/// - Otherwise fall back to model matching, accepting equality, libata 16-byte
-///   sysfs prefix truncation (`export.starts_with(sysfs)`), or SAS vendor prefix
-///   (`export.ends_with(sysfs)`).
+/// - Reject whenever comparable serials disagree.
+/// - Reject whenever comparable models disagree outside exact equality,
+///   libata's fixed 16-byte SCSI INQUIRY truncation, or a whitespace-separated
+///   SAS/SCSI vendor+product form.
 pub fn export_identity_matches(
     exp_model: Option<&str>,
     exp_serial: Option<&str>,
@@ -514,17 +552,14 @@ pub fn export_identity_matches(
     fn norm(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|v| !v.is_empty())
     }
-    if let (Some(es), Some(ss)) = (norm(exp_serial), norm(sysfs_serial)) {
-        return es == ss;
+    if let (Some(es), Some(ss)) = (norm(exp_serial), norm(sysfs_serial))
+        && es != ss
+    {
+        return false;
     }
-    if let (Some(em), Some(sm)) = (norm(exp_model), norm(sysfs_model)) {
-        if em == sm {
-            return true;
-        }
-        // Libata SCSI INQUIRY truncates ATA models to 16 bytes; SAS prefixes vendor.
-        if em.starts_with(sm) || em.ends_with(sm) {
-            return true;
-        }
+    if let (Some(em), Some(sm)) = (norm(exp_model), norm(sysfs_model))
+        && !models_match(em, sm)
+    {
         return false;
     }
     true
@@ -1003,10 +1038,22 @@ mod tests {
     }
 
     #[test]
-    fn scan_sysfs_errors_on_corrupt_required_size() {
+    fn scan_sysfs_errors_on_corrupt_or_missing_required_attrs() {
         let dir = TempDir::new().unwrap();
         make_block(dir.path(), "sda", "0", "not-a-number", "1");
         assert!(scan_sysfs(dir.path()).is_err());
+
+        // Missing size on a non-removable candidate disk.
+        let dir2 = TempDir::new().unwrap();
+        let base2 = dir2.path().join("sys/block/sda");
+        fs::create_dir_all(base2.join("device")).unwrap();
+        write_f(&base2.join("removable"), b"0\n");
+        assert!(scan_sysfs(dir2.path()).is_err());
+
+        // Corrupt removable attribute (not "0" or "1").
+        let dir3 = TempDir::new().unwrap();
+        make_block(dir3.path(), "sda", "corrupt", "1000", "1");
+        assert!(scan_sysfs(dir3.path()).is_err());
     }
 
     #[test]
@@ -1357,6 +1404,36 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(res_sas.0.metrics.unwrap().pass, Some(true));
+
+        // Negative cases (Astra round 2 finding 3):
+        // - Prefix shorter than 16 bytes (not libata truncation)
+        assert!(!export_identity_matches(
+            Some("SSD1000"),
+            None,
+            Some("SSD100"),
+            None
+        ));
+        // - Suffix without whitespace vendor boundary
+        assert!(!export_identity_matches(
+            Some("OLDSSD"),
+            None,
+            Some("SSD"),
+            None
+        ));
+        // - Conflicting models even with identical placeholder serials
+        assert!(!export_identity_matches(
+            Some("ABC"),
+            Some("00000000"),
+            Some("DEF"),
+            Some("00000000")
+        ));
+        // - Valid 16-byte truncation where 16th byte is whitespace (trimmed to <16)
+        assert!(export_identity_matches(
+            Some("Example Drive   1TB"),
+            None,
+            Some("Example Drive"),
+            None
+        ));
     }
 
     proptest! {
@@ -1370,7 +1447,7 @@ mod tests {
         fn prop_ids_are_stable_under_reorder_and_rename(
             wwid1 in "[a-z0-9.]{6,20}",
             wwid2 in "[a-z0-9.]{6,20}",
-            model1 in "[A-Za-z0-9 ]{3,16}",
+            model1 in "[A-Za-z0-9][A-Za-z0-9 ]{1,14}[A-Za-z0-9]",
             serial1 in "[A-Za-z0-9]{5,16}",
             node1 in "[a-z]{3}[0-9]",
             node2 in "[a-z]{3}[0-9]",
