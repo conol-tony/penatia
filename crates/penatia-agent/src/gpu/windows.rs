@@ -172,39 +172,52 @@ pub fn merge_windows_adapters_with_cache(
     }
 
     let mut matched_by_luid: HashMap<Luid, &nvidia::Reading> = HashMap::new();
+
+    // Pass 1: resolve all verified current rows (those with a parsed `vendor:device`)
+    // FIRST, invalidating stale cache entries in both directions before any unverified
+    // or `[N/A]`-device-ID row can consult `pci_cache`.
     for r in &nv_rows {
-        if let Some(vd) = r.pci_vendor_device.as_deref() {
-            // Full query: require a unique verified (vendor_id, device_id) match on both sides.
-            if dxgi_vd_counts.get(vd).copied() == Some(1)
-                && row_vd_counts.get(vd).copied() == Some(1)
-                && let Some(a) = nv_adapters
-                    .iter()
-                    .find(|a| format!("{:04x}:{:04x}", a.vendor_id, a.device_id) == vd)
-                && !matched_by_luid.contains_key(&a.luid)
-            {
-                // Drop any contradictory PCI address previously pointing to this LUID.
-                pci_cache.retain(|addr, link| addr == &r.pci_addr || link.luid != a.luid);
-                pci_cache.insert(
-                    r.pci_addr.clone(),
-                    CachedPciLink {
-                        luid: a.luid,
-                        vendor_id: a.vendor_id,
-                        device_id: a.device_id,
-                    },
-                );
-                matched_by_luid.insert(a.luid, r);
-            } else if let Some(cached) = pci_cache.get(&r.pci_addr) {
-                // Full query returned a vendor:device that contradicts the cached entry -> discard.
-                let cached_vd = format!("{:04x}:{:04x}", cached.vendor_id, cached.device_id);
-                if cached_vd != vd {
-                    pci_cache.remove(&r.pci_addr);
-                }
+        let Some(vd) = r.pci_vendor_device.as_deref() else {
+            continue;
+        };
+        if dxgi_vd_counts.get(vd).copied() == Some(1)
+            && row_vd_counts.get(vd).copied() == Some(1)
+            && let Some(a) = nv_adapters
+                .iter()
+                .find(|a| format!("{:04x}:{:04x}", a.vendor_id, a.device_id) == vd)
+            && !matched_by_luid.contains_key(&a.luid)
+        {
+            // Invalidate stale links in both directions: remove any other PCI address
+            // previously bound to this LUID, and replace any old entry for `r.pci_addr`.
+            pci_cache.retain(|addr, link| addr != &r.pci_addr && link.luid != a.luid);
+            pci_cache.insert(
+                r.pci_addr.clone(),
+                CachedPciLink {
+                    luid: a.luid,
+                    vendor_id: a.vendor_id,
+                    device_id: a.device_id,
+                },
+            );
+            matched_by_luid.insert(a.luid, r);
+        } else if let Some(cached) = pci_cache.get(&r.pci_addr) {
+            // Contradictory vendor:device for a cached PCI address -> discard.
+            let cached_vd = format!("{:04x}:{:04x}", cached.vendor_id, cached.device_id);
+            if cached_vd != vd {
+                pci_cache.remove(&r.pci_addr);
             }
-        } else if let Some(&cached) = pci_cache.get(&r.pci_addr)
+        }
+    }
+
+    // Pass 2: apply cached verified links ONLY to remaining rows whose `vendor:device`
+    // was omitted (reduced query) or `[N/A]` and whose cached LUID is still unmatched.
+    for r in &nv_rows {
+        if r.pci_vendor_device.is_some() {
+            continue;
+        }
+        if let Some(&cached) = pci_cache.get(&r.pci_addr)
             && active_nv.get(&cached.luid) == Some(&(cached.vendor_id, cached.device_id))
             && !matched_by_luid.contains_key(&cached.luid)
         {
-            // Reduced query: use ONLY a previously verified PCI -> (LUID, vendor, device) link.
             matched_by_luid.insert(cached.luid, r);
         }
     }
@@ -967,6 +980,111 @@ mod tests {
         assert_eq!(twin_res[0].util, Some(11.0));
         assert_eq!(twin_res[1].src, UtilSource::PdhEngine);
         assert_eq!(twin_res[1].util, Some(88.0));
+    }
+
+    #[test]
+    fn verified_current_row_beats_stale_cached_lower_pci_address() {
+        let card4090 = DxgiAdapter {
+            luid: (0, 0x1001),
+            description: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            subsys_id: 0x1111,
+            revision: 0xa1,
+            dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+            vendor: Vendor::Nvidia,
+            kind: GpuKind::Discrete,
+            mem: MemKind::Dedicated,
+        };
+        let card3090 = DxgiAdapter {
+            luid: (0, 0x1002),
+            description: "NVIDIA GeForce RTX 3090".into(),
+            vendor_id: 0x10de,
+            device_id: 0x2204,
+            subsys_id: 0x2222,
+            revision: 0xa1,
+            dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+            vendor: Vendor::Nvidia,
+            kind: GpuKind::Discrete,
+            mem: MemKind::Dedicated,
+        };
+        let adapters = [card4090, card3090];
+        let pdh_u = HashMap::from([((0, 0x1001), 10.0), ((0, 0x1002), 20.0)]);
+        let pdh_m = HashMap::new();
+
+        // Seed cache from dual full CSV: 01:00.0 = 4090 (62%), 02:00.0 = 3090 (18%).
+        let dual_csv = fixture("nvidia-smi-dual.csv");
+        let seed_map: HashMap<_, _> = nvidia::parse(&dual_csv)
+            .into_iter()
+            .map(|r| (r.pci_addr.clone(), r))
+            .collect();
+        let mut cache = HashMap::new();
+        let seeded =
+            merge_windows_adapters_with_cache(&adapters, &seed_map, &pdh_u, &pdh_m, &mut cache);
+        assert_eq!(seeded[0].model, "NVIDIA GeForce RTX 3090, Founders");
+        assert_eq!(seeded[0].util, Some(18.0));
+        assert_eq!(seeded[1].model, "NVIDIA GeForce RTX 4090");
+        assert_eq!(seeded[1].util, Some(62.0));
+
+        // Case A: bus addresses swap AND lower address (01:00.0) has [N/A] device ID while
+        // higher address (02:00.0) carries verified 4090 (0x268410DE).
+        // Pass 1 must match verified 02:00.0 -> 4090 and invalidate stale 01:00.0 -> 4090!
+        let swapped_a = dual_csv
+            .replace("00000000:01:00.0, 0x268410DE", "00000000:02:00.0, 0x268410DE")
+            .replace("00000000:02:00.0, 0x220410DE", "00000000:01:00.0, [N/A]");
+        let map_a: HashMap<_, _> = nvidia::parse(&swapped_a)
+            .into_iter()
+            .map(|r| (r.pci_addr.clone(), r))
+            .collect();
+        for _ in 0..2 {
+            let res =
+                merge_windows_adapters_with_cache(&adapters, &map_a, &pdh_u, &pdh_m, &mut cache);
+            assert_eq!(res[0].id, seeded[0].id);
+            assert_eq!(res[1].id, seeded[1].id);
+            // 3090 keeps per-LUID PDH (20%) instead of stealing 4090's identity.
+            assert_eq!(res[0].model, "NVIDIA GeForce RTX 3090");
+            assert_eq!(res[0].src, UtilSource::PdhEngine);
+            assert_eq!(res[0].util, Some(20.0));
+            // 4090 gets its verified 62% CLI row at 02:00.0.
+            assert_eq!(res[1].model, "NVIDIA GeForce RTX 4090");
+            assert_eq!(res[1].src, UtilSource::NvidiaSmi);
+            assert_eq!(res[1].util, Some(62.0));
+            // Stale 01:00.0 entry was invalidated; only verified 02:00.0 -> 4090 remains.
+            assert!(!cache.contains_key("0000:01:00.0"));
+            assert_eq!(cache.get("0000:02:00.0").map(|l| l.luid), Some((0, 0x1001)));
+        }
+
+        // Case B (reverse address order): re-seed, then swap so lower address (01:00.0) has
+        // verified 3090 (0x220410DE) and higher address (02:00.0) has [N/A].
+        let mut cache_b = HashMap::new();
+        let _ =
+            merge_windows_adapters_with_cache(&adapters, &seed_map, &pdh_u, &pdh_m, &mut cache_b);
+        let swapped_b = dual_csv
+            .replace("00000000:01:00.0, 0x268410DE", "00000000:02:00.0, [N/A]")
+            .replace("00000000:02:00.0, 0x220410DE", "00000000:01:00.0, 0x220410DE");
+        let map_b: HashMap<_, _> = nvidia::parse(&swapped_b)
+            .into_iter()
+            .map(|r| (r.pci_addr.clone(), r))
+            .collect();
+        for _ in 0..2 {
+            let res =
+                merge_windows_adapters_with_cache(&adapters, &map_b, &pdh_u, &pdh_m, &mut cache_b);
+            assert_eq!(res[0].id, seeded[0].id);
+            assert_eq!(res[1].id, seeded[1].id);
+            // 3090 gets its verified 18% CLI row at 01:00.0.
+            assert_eq!(res[0].model, "NVIDIA GeForce RTX 3090, Founders");
+            assert_eq!(res[0].src, UtilSource::NvidiaSmi);
+            assert_eq!(res[0].util, Some(18.0));
+            // 4090 falls back cleanly to per-LUID PDH (10%), never taking 02:00.0's stale 3090 link.
+            assert_eq!(res[1].model, "NVIDIA GeForce RTX 4090");
+            assert_eq!(res[1].src, UtilSource::PdhEngine);
+            assert_eq!(res[1].util, Some(10.0));
+            assert!(!cache_b.contains_key("0000:02:00.0"));
+            assert_eq!(
+                cache_b.get("0000:01:00.0").map(|l| l.luid),
+                Some((0, 0x1002))
+            );
+        }
     }
 
     #[test]
