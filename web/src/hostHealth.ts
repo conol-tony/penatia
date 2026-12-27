@@ -15,10 +15,13 @@ import {
   HOST,
   type HostHealth,
   type HysteresisMemory,
+  cores,
   evaluateCpuWindow,
   evaluateHostHealth,
   hostCapabilities,
+  hostVolumes,
   isHost,
+  reading,
 } from "./host";
 
 interface RawCpuWindow {
@@ -227,21 +230,22 @@ export function useHostHealth(
           (cpuState.lastSampleAt !== null && evalNow - cpuState.lastSampleAt > CPU_SAMPLE_TTL_MS))
           ? "exp"
           : "fresh";
-      const sig = [
+      const volumes = hostVolumes(caps);
+      const sig = JSON.stringify([
         d.availability,
-        caps.get(HOST.diskFree)?.value,
-        caps.get(HOST.diskTotal)?.value,
-        caps.get(HOST.memory)?.value,
-        caps.get(HOST.swapUsed)?.value,
-        caps.get(HOST.swapTotal)?.value,
-        caps.get(HOST.load5)?.value,
-        caps.get(HOST.cpuCount)?.value,
-        raw?.fetchedAt ?? "none",
-        failedWithoutData ? "fail" : "ok",
+        caps.has(HOST.cpu),
+        volumes.map((v) => [v.key, v.mount, v.free, v.total]),
+        reading(caps, HOST.memory),
+        reading(caps, HOST.swapUsed),
+        reading(caps, HOST.swapTotal),
+        reading(caps, HOST.load5),
+        cores(caps),
+        raw?.fetchedAt ?? null,
+        failedWithoutData,
         cpuState.status,
-        cpuState.mean !== null ? cpuState.mean.toFixed(2) : "null",
+        cpuState.mean,
         expiredFlag,
-      ].join("|");
+      ]);
 
       const prevSig = lastObservation.current.get(d.id);
       const existing = health[d.id];
