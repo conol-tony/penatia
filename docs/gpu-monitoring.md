@@ -20,7 +20,7 @@ not been probed on live hardware are marked **fixture-only (unverified)**.
 | Linux · NVIDIA Jetson (`tegra` sysfs) | Utilization (`load / 10`), `GPU-therm` / `gpu-thermal` temperature | Integrated / shared | **Fixture-only (unverified)** |
 | Windows · DXGI + PDH | Busiest GPU engine type utilization, dedicated VRAM usage (positively discrete NVIDIA only) | Dedicated or unknown | **Fixture-only (unverified)** — runs after Windows agent lands |
 
-## Why Intel iGPUs show "Powered up" instead of utilization
+## Why Linux Intel iGPUs show "Powered up" instead of utilization
 
 On stock Linux kernels with `kernel.perf_event_paranoid >= 2`, unprivileged
 processes cannot open system-wide i915 PMU busy counters (`rcs0-busy`). Rather
@@ -29,6 +29,9 @@ than fabricating utilization from clocks or requiring root, Penatia reads
 separate `awake` capability labelled **Powered up** ("Share of time the GPU was
 out of standby"). It is never labelled as utilization, never alerts, and is null
 on the first sample, counter reset, zero interval, or when RC6 is disabled.
+Windows Intel GPUs sampled through DXGI/PDH report real engine utilization
+(`src: "pdh-engine"`, `driver: "dxgi"`), so the dashboard selects the
+`-utilization` series for DXGI/PDH providers and `-awake` for Linux `i915`/`xe`.
 
 ## Dedicated VRAM vs. shared memory
 
@@ -72,13 +75,17 @@ Each GPU ID is the first 12 lowercase hex characters of
 - `pci`: `<dddd:bb:dd.f>\0<vvvv>:<dddd>` (lowercase) — PCI GPUs on Linux.
 - `of`: `<device name>\0<first compatible>` — SoC GPUs (for example `fde60000.gpu\0arm,mali-bifrost`).
 - `apple`: `<model>\0<IOAccelerator service ordinal>` — Apple Silicon.
-- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal sorted by LUID>` — all Windows DXGI adapters (stable whether or not `nvidia-smi` succeeds).
+- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal sorted by LUID>` — all Windows DXGI adapters (including NVIDIA cards, so identity never changes when `nvidia-smi` fails, times out, or returns a reduced/partial query).
 
 Identity never depends on DRM card numbering or whether a sensor or CLI succeeded.
-Moving a card to a different PCI slot starts a new series; installing an
-identical card in the same slot continues the existing series; two identical
-Windows adapters may swap histories across boots because LUIDs are assigned per
-boot.
+On Windows, `nvidia-smi` readings are merged onto a DXGI adapter only when the
+hardware match is unambiguous (a single NVIDIA adapter, a unique `vendor:device`
+pair, a cached PCI-to-LUID link learned from a prior full query, or a unique
+exact model description); ambiguous multi-card matches retain their exact
+per-LUID DXGI/PDH metrics rather than guessing across adapters. Moving a card to
+a different PCI slot starts a new series; installing an identical card in the
+same slot continues the existing series; two identical Windows adapters may swap
+histories across boots because LUIDs are assigned per boot.
 
 ## Wire protocol, 958-byte budget, cadence, and storage cost
 
@@ -93,11 +100,15 @@ the host report (and optional Conol record) is accepted:
   `model` to 16 bytes, keeping all 4 GPUs), and two worst-case GPUs `723 B`
   intact.
 - **Cadence and expiry:** hosts with at least one GPU send one line every 6 s
-  tick (25 s guest watchdog expiry). Hosts with no GPU send one empty record
-  `{"gpu":{"v":1,"g":[]}}` per connection (and once if GPUs disappear), storing
-  zero telemetry rows. Enumeration errors (including before the first successful
-  macOS `ioreg` or Windows DXGI scan) send nothing so the watchdog ages out
-  stale values rather than reporting "No GPU detected".
+  tick (25 s guest watchdog expiry; repeated early disconnects preserve the
+  original 25 s inherited-scan deadline rather than postponing it). Hosts with
+  no GPU send one empty record `{"gpu":{"v":1,"g":[]}}` per connection (and once
+  if GPUs disappear), storing zero telemetry rows. Enumeration errors (including
+  unreadable Linux identity files, unrecognized or statistics-free `ioreg`
+  output, and before the first successful macOS `ioreg` or Windows DXGI scan)
+  never emit an empty record: previously known GPUs stay listed as `unavailable`
+  or the tick omits the GPU line so the watchdog ages out stale values rather
+  than falsely reporting "No GPU detected".
 - **Storage and retention:** at 6 s cadence (14,400 samples/day per live
   numeric series), a Mali SoC adds ~43,200 rows/day, an Intel i915 host adds
   ~28,800 rows/day, an Apple Silicon Mac adds ~28,800 rows/day, and a fully
@@ -110,7 +121,9 @@ the host report (and optional Conol record) is accepted:
   runs for the active card. Discrete `amdgpu` cards skip hwmon reads when
   `suspended`. Command-backed providers (`ioreg`, `nvidia-smi`, Windows PDH) run
   on a single background worker thread with a hard 1.5 s process-group deadline
-  (no console window on Windows) and never block host reports.
+  (no console window on Windows), orphaned-pipe cleanup on early exit, start-time
+  freshness and superseded-generation checks, PDH failure/budget backoff, and a
+  bounded shutdown wait, so they never block host reports.
 
 ## Alerts
 
