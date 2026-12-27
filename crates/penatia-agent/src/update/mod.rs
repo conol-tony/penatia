@@ -3857,9 +3857,15 @@ mod tests {
         let cred_check = cred_path.clone();
         let started_barrier = Arc::new(std::sync::Barrier::new(2));
         let sb_bg = Arc::clone(&started_barrier);
+        let locked_barrier = Arc::new(std::sync::Barrier::new(2));
+        let lb_bg = Arc::clone(&locked_barrier);
 
         let gate = ProbationGate::start(Duration::from_millis(15), move |handoff| {
+            // Pause right after winning timeout so main thread deterministically
+            // claims removal AND acquires `handoff_lock` before failed restore
+            // attempts to exit!
             sb_bg.wait();
+            lb_bg.wait();
             run_watchdog_timeout(
                 handoff,
                 &wd_cfg,
@@ -3886,10 +3892,16 @@ mod tests {
         };
         {
             let _guard = lock.lock().unwrap();
-            // Hold the lock across a 120 ms delay before deleting `gateway.json`;
-            // failed watchdog MUST either wait for this deletion or have already
-            // deleted `gateway.json` itself before calling `do_exit(1)`.
+            // Now release the watchdog WHILE we hold `handoff_lock` across a 120 ms
+            // delay before deleting + syncing `gateway.json`: the failed restore
+            // MUST block on `handoff_lock` and MUST NOT exit before `gateway.json`
+            // is durably gone!
+            locked_barrier.wait();
             thread::sleep(Duration::from_millis(120));
+            assert!(
+                !exit_called.load(Ordering::SeqCst),
+                "failed watchdog must block on handoff_lock while removal is in progress"
+            );
             let _ = fs::remove_file(&cred_path);
             File::open(&cfg_path).unwrap().sync_all().unwrap();
         }
