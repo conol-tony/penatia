@@ -192,7 +192,14 @@ Use **Gateway → Sign out** to remove it.
 
 * **Overview** (`#/`) counts devices and those that need attention, with
   the reasons, then a tile for each device: its status, a one-line verdict
-  and key readings with one-hour trends.
+  and key readings with one-hour trends. Filter by site, room or unassigned
+  devices, or choose **Group by location** to compare rooms.
+* **Locations** (`#/locations`) shows sites, their rooms and device placements.
+  Administrators can create, rename and delete empty locations, and use
+  **View audit** to review recent changes. **Set location** here or on a
+  device page can assign a site alone, a room within that site, or
+  **Unassigned**. When another editor changes the catalog, review the
+  refreshed list before resubmitting. Readers see only their visible locations.
 * **Device** (`#/devices/<id>`) opens from a tile or the device list.
   The Daikin page separates measured room climate from the AC settings
   the remote last sent. Infrared is one-way. A successful command confirms
@@ -223,6 +230,8 @@ Playwright is an optional test dependency.
 
 ```sh
 npm install --prefix web --no-save --package-lock=false playwright@1.63.0
+# Isolated location CRUD, permission and revision tests against web/dist
+node web/test/locations.cjs
 env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
 ```

@@ -1,5 +1,6 @@
 // The gateway's HTTP API, as the web UI uses it. Same origin, bearer token.
 
+import type { Catalog, LocationChange, LocationEvent } from "./locations";
 import { type ExpectedTelemetry, decodeTelemetry } from "./telemetry";
 
 export type Scalar = boolean | number | string | null;
@@ -93,6 +94,7 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    readonly code?: string,
   ) {
     super(message);
   }
@@ -152,7 +154,8 @@ async function request<T>(token: string, path: string, init: RequestInit = {}, t
     body !== null && typeof body === "object" && "error" in body
       ? String((body as { error: unknown }).error)
       : `HTTP ${response.status}`;
-  throw new ApiError(response.status, message);
+  const code = body && typeof body === "object" && "code" in body ? String(body.code) : undefined;
+  throw new ApiError(response.status, message, code);
 }
 
 export interface Candidate {
@@ -171,6 +174,19 @@ export interface Pairing {
 }
 
 export const api = {
+  locations: (token: string, signal: AbortSignal) =>
+    request<Catalog>(token, "/api/v1/locations", { signal }),
+
+  changeLocation: (token: string, revision: number, change: LocationChange) =>
+    request<{ revision: number; changed: boolean; id: number }>(token, "/api/v1/locations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ revision, ...change }),
+    }),
+
+  locationAudit: (token: string, signal: AbortSignal) =>
+    request<{ events: LocationEvent[] }>(token, "/api/v1/locations/audit?limit=100", { signal }),
+
   provisioning: (token: string, signal: AbortSignal) =>
     request<{ discovered: Candidate[]; paired: Pairing[] }>(token, "/api/v1/provisioning", { signal }),
 
