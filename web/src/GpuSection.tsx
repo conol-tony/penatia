@@ -6,10 +6,12 @@ import { zeroAxis } from "./chart";
 import { bytes, byteTicks, percent } from "./format";
 import {
   type Gpu,
+  type GpuLoadSeriesKind,
   formatVramPair,
   gpuHistoryIds,
   gpuLoadSeriesKind,
   readGpus,
+  rememberHostGpuLoadKinds,
 } from "./gpu";
 import { type HostHealth, type Level, hostCapabilities, signal } from "./host";
 import { Mark, points, windowOf } from "./HostView";
@@ -65,7 +67,8 @@ function formatPower(power: number | null, limit: number | null): string {
 export function GpuSection({ device, token, range, live, health, onAccessLoss }: Props) {
   const caps = hostCapabilities(device);
   const { scan, gpus } = useMemo(() => readGpus(caps), [caps]);
-  const historyIds = useMemo(() => gpuHistoryIds(gpus), [gpus]);
+  const loadKinds = useMemo(() => rememberHostGpuLoadKinds(device.id, gpus), [device.id, gpus]);
+  const historyIds = useMemo(() => gpuHistoryIds(gpus, loadKinds), [gpus, loadKinds]);
   const idSet = useMemo(() => new Set(historyIds), [historyIds]);
   const membershipKey = device.endpoints
     .flatMap((e) => e.capabilities.filter((c) => idSet.has(c.id)).map((c) => `${e.number}:${c.id}`))
@@ -132,6 +135,7 @@ export function GpuSection({ device, token, range, live, health, onAccessLoss }:
               <GpuCard
                 key={gpu.id}
                 gpu={gpu}
+                loadSeriesKind={gpuLoadSeriesKind(gpu, loadKinds[gpu.id])}
                 live={live}
                 tempLevel={tempLevel}
                 range={range}
@@ -158,6 +162,7 @@ export function GpuSection({ device, token, range, live, health, onAccessLoss }:
 
 function GpuCard(props: {
   gpu: Gpu;
+  loadSeriesKind: GpuLoadSeriesKind;
   live: boolean;
   tempLevel: Level | undefined;
   range: Range;
@@ -168,10 +173,21 @@ function GpuCard(props: {
   cursor: Cursor | null;
   onCursor: (c: Cursor | null) => void;
 }) {
-  const { gpu, live, tempLevel, range, window: w, history, historyStart: hStart, fetchedAt, cursor, onCursor } = props;
+  const {
+    gpu,
+    loadSeriesKind,
+    live,
+    tempLevel,
+    range,
+    window: w,
+    history,
+    historyStart: hStart,
+    fetchedAt,
+    cursor,
+    onCursor,
+  } = props;
   const kindChip = gpu.kind === "integrated" ? "Integrated" : gpu.kind === "discrete" ? "Discrete" : null;
 
-  const loadSeriesKind = gpuLoadSeriesKind(gpu);
   const loadCapId =
     loadSeriesKind === "awake"
       ? `x.host.gpu-${gpu.id}-awake`

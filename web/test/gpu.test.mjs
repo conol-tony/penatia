@@ -18,6 +18,7 @@ after(() => server.close());
 const {
   GPU_CAP,
   GPU_SCAN_ID,
+  clearGpuLoadKindMemory,
   gpuHistoryIds,
   gpuLabel,
   gpuLoadSeriesKind,
@@ -25,6 +26,7 @@ const {
   gpuSignature,
   gpuSummary,
   readGpus,
+  rememberGpuLoadKinds,
 } = await server.ssrLoadModule("/src/gpu.ts");
 const {
   CPU_BUCKET_MS,
@@ -281,6 +283,44 @@ test("intel_pdh_charts_utilization_not_awake", () => {
   assert.match(html, /Utilization/);
   assert.match(html, /64%/);
   assert.doesNotMatch(html, /Powered up/);
+
+  // Degraded 958 B budget record (driver dropped) going 64% -> unavailable (src: "none") -> 64%
+  // MUST retain "-utilization" across the gap and NEVER flip to "-awake"!
+  clearGpuLoadKindMemory();
+  const degradedLive = readGpus(makeCaps(noDrvEntries)).gpus;
+  let mem = rememberGpuLoadKinds(degradedLive, {});
+  assert.deepEqual(gpuHistoryIds(degradedLive, mem), ["x.host.gpu-998877665544-utilization"]);
+
+  const degradedGapEntries = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 5000),
+    cap(
+      "x.host.gpu-998877665544-info",
+      gpuInfo({
+        model: "Intel Iris Xe",
+        vendor: "intel",
+        driver: undefined,
+        kind: "integrated",
+        mem: "shared",
+        state: "unavailable",
+        src: "none",
+        vram_total: undefined,
+        power_limit: undefined,
+        clock_max: undefined,
+      }),
+      5000,
+    ),
+    cap("x.host.gpu-998877665544-utilization", null, 5000),
+    cap("x.host.gpu-998877665544-awake", null, 5000),
+  ];
+  const degradedGap = readGpus(makeCaps(degradedGapEntries)).gpus;
+  mem = rememberGpuLoadKinds(degradedGap, mem);
+  assert.equal(gpuLoadSeriesKind(degradedGap[0], mem[degradedGap[0].id]), "utilization");
+  assert.deepEqual(gpuHistoryIds(degradedGap, mem), ["x.host.gpu-998877665544-utilization"]);
+
+  // Recovery tick stays on "-utilization".
+  const degradedRecovered = readGpus(makeCaps(noDrvEntries)).gpus;
+  mem = rememberGpuLoadKinds(degradedRecovered, mem);
+  assert.deepEqual(gpuHistoryIds(degradedRecovered, mem), ["x.host.gpu-998877665544-utilization"]);
 });
 
 test("shared_memory_has_no_percentage", () => {

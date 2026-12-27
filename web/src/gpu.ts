@@ -357,31 +357,83 @@ export function gpuSummary(caps: Map<string, Capability>): string | null {
   return null;
 }
 
-/**
- * Select which load history series a GPU uses:
- * - Linux Intel i915/xe report RC6 residency ("awake") rather than utilization.
- * - Windows DXGI/PDH and all other providers report utilization ("utilization").
- */
-export function gpuLoadSeriesKind(gpu: Gpu): "awake" | "utilization" {
+export type GpuLoadSeriesKind = "awake" | "utilization";
+export type LoadSeriesMemory = Record<string, GpuLoadSeriesKind>;
+
+const hostLoadKindMemory = new Map<number, LoadSeriesMemory>();
+
+/** Clear remembered per-host GPU load series kinds (for tests). */
+export function clearGpuLoadKindMemory(): void {
+  hostLoadKindMemory.clear();
+}
+
+function explicitLoadSeriesKind(gpu: Gpu): GpuLoadSeriesKind | null {
   if (gpu.driver === "i915" || gpu.driver === "xe") return "awake";
   if (gpu.src === "pdh-engine" || gpu.driver === "dxgi" || gpu.utilization !== null) {
     return "utilization";
   }
+  if (gpu.awake !== null) return "awake";
+  return null;
+}
+
+/**
+ * Select which load history series a GPU uses:
+ * - Linux Intel i915/xe report RC6 residency ("awake") rather than utilization.
+ * - Windows DXGI/PDH and all other providers report utilization ("utilization").
+ * - When a degraded record drops `driver` and a reading is temporarily absent
+ *   (`src: "none"`, `utilization: null`, `awake: null`), retain `remembered`
+ *   so an Intel PDH GPU never flips back to `-awake` mid-gap.
+ */
+export function gpuLoadSeriesKind(
+  gpu: Gpu,
+  remembered?: GpuLoadSeriesKind,
+): GpuLoadSeriesKind {
+  const explicit = explicitLoadSeriesKind(gpu);
+  if (explicit) return explicit;
+  if (remembered) return remembered;
   if (gpu.vendor === "intel") return "awake";
   return "utilization";
+}
+
+/** Purely update per-GPU load series memory from any explicit provider/driver/metric evidence. */
+export function rememberGpuLoadKinds(
+  gpus: Gpu[],
+  previous?: LoadSeriesMemory,
+): LoadSeriesMemory {
+  const next: LoadSeriesMemory = { ...(previous ?? {}) };
+  for (const g of gpus) {
+    const explicit = explicitLoadSeriesKind(g);
+    if (explicit) {
+      next[g.id] = explicit;
+    }
+  }
+  return next;
+}
+
+/** Update and return the sticky per-host load series memory for `deviceId`. */
+export function rememberHostGpuLoadKinds(deviceId: number, gpus: Gpu[]): LoadSeriesMemory {
+  const prev = hostLoadKindMemory.get(deviceId);
+  const next = rememberGpuLoadKinds(gpus, prev);
+  if (hostLoadKindMemory.size >= 256 && !hostLoadKindMemory.has(deviceId)) {
+    const oldest = hostLoadKindMemory.keys().next().value;
+    if (oldest !== undefined) hostLoadKindMemory.delete(oldest);
+  }
+  hostLoadKindMemory.set(deviceId, next);
+  return next;
 }
 
 /**
  * History capability IDs for the GPU section (at most three per GPU).
  *
- * Derived from GPU provider/driver metadata rather than live numeric presence
- * so a transient null sample or sleep state never changes the telemetry window
- * key or discards chart history.
+ * Derived from GPU provider/driver metadata and remembered load kind so a
+ * degraded 958-byte record (dropped `driver`) combined with a transient null
+ * or unavailable sample never changes the telemetry window key or discards
+ * chart history.
  */
-export function gpuHistoryIds(gpus: Gpu[]): string[] {
+export function gpuHistoryIds(gpus: Gpu[], remembered?: LoadSeriesMemory): string[] {
   const ids: string[] = [];
   for (const g of gpus) {
-    const loadKind = gpuLoadSeriesKind(g);
+    const loadKind = gpuLoadSeriesKind(g, remembered?.[g.id]);
     ids.push(
       loadKind === "awake"
         ? `x.host.gpu-${g.id}-awake`
