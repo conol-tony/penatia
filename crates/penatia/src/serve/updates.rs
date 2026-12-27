@@ -147,20 +147,16 @@ impl SessionState {
         }
         let chunk_len = (grant.size - offset).min(CHUNK_SIZE as u32);
         let budget = u64::from(grant.size).saturating_mul(3);
-        // Bound per-session transfer history while ALWAYS preferring to keep
-        // unexpired cooldown entries (N3).
+        // Bound per-session transfer history while NEVER evicting an active
+        // unexpired cooldown entry (N3): drop idle/expired entries first; if
+        // every slot is committed to an active cooldown, refuse with Busy!
         if self.transfers.len() >= MAX_SESSION_TRANSFERS && !self.transfers.contains_key(&grant.id)
         {
             self.transfers
                 .retain(|_, t| t.cooldown_until.is_some_and(|u| now < u));
-            if self.transfers.len() >= MAX_SESSION_TRANSFERS
-                && let Some(&evict_id) = self
-                    .transfers
-                    .iter()
-                    .min_by_key(|(_, t)| t.cooldown_until.unwrap_or(now))
-                    .map(|(id, _)| id)
-            {
-                self.transfers.remove(&evict_id);
+            if self.transfers.len() >= MAX_SESSION_TRANSFERS {
+                self.grant = None;
+                return ControlResponse::Busy;
             }
         }
         let tracker = self.transfers.entry(grant.id).or_insert(TransferTracker {
@@ -270,6 +266,45 @@ fn is_guaranteed_pre_commit_error(err: &UpdateStoreError) -> bool {
         err,
         UpdateStoreError::Missing(_) | UpdateStoreError::Conflict(_) | UpdateStoreError::Invalid(_)
     )
+}
+
+/// Production cancellation-safe mutation helper (R2-12, R3-4): spawns the
+/// store operation onto `handle` so dropping/timing out an outer HTTP handler
+/// mid-`COMMIT` cannot orphan an un-invalidated commit, and arms RAII drop
+/// guards on BOTH the outer future and the spawned inner task.
+async fn run_invalidating_with_gen<T, F>(
+    handle: &Handle,
+    generation: &Arc<AtomicU64>,
+    op: F,
+) -> Result<T, UpdateServiceError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, UpdateStoreError>> + Send + 'static,
+{
+    let mut outer_guard = InvalidateGuard::new(Arc::clone(generation));
+    let inner_gen = Arc::clone(generation);
+    let join = handle.spawn(async move {
+        let mut inner_guard = InvalidateGuard::new(inner_gen);
+        let res = op.await;
+        match &res {
+            Err(err) if is_guaranteed_pre_commit_error(err) => inner_guard.disarm(),
+            _ => inner_guard.fire_now(),
+        }
+        res
+    });
+    match join.await {
+        Ok(res) => {
+            // Inner task already fired (or disarmed on clean pre-commit error).
+            outer_guard.disarm();
+            res.map_err(map_store_error)
+        }
+        Err(err) => {
+            // Inner task panicked/cancelled -> fire outer guard to stay safe!
+            outer_guard.fire_now();
+            tracing::warn!(%err, "agent update mutation task failed");
+            Err(UpdateServiceError::Unavailable)
+        }
+    }
 }
 
 pub struct Updates {
@@ -403,39 +438,13 @@ impl Updates {
         Ok(encoded.into_bytes())
     }
 
-    /// Run a store mutation with cancellation-safe cache invalidation (R2-12):
-    /// spawns the DB call so an outer timeout/cancel cannot orphan an in-flight
-    /// `COMMIT` without bumping `generation`, and arms RAII drop guards on both
-    /// inner task and outer future.
+    /// Run a store mutation with cancellation-safe cache invalidation (R2-12).
     async fn run_invalidating<T, F>(&self, op: F) -> Result<T, UpdateServiceError>
     where
         T: Send + 'static,
         F: Future<Output = Result<T, UpdateStoreError>> + Send + 'static,
     {
-        let mut outer_guard = InvalidateGuard::new(Arc::clone(&self.generation));
-        let inner_gen = Arc::clone(&self.generation);
-        let join = self.handle.spawn(async move {
-            let mut inner_guard = InvalidateGuard::new(inner_gen);
-            let res = op.await;
-            match &res {
-                Err(err) if is_guaranteed_pre_commit_error(err) => inner_guard.disarm(),
-                _ => inner_guard.fire_now(),
-            }
-            res
-        });
-        match join.await {
-            Ok(res) => {
-                // Inner task already fired (or disarmed on clean pre-commit error).
-                outer_guard.disarm();
-                res.map_err(map_store_error)
-            }
-            Err(err) => {
-                // Inner task panicked/cancelled -> fire outer guard to stay safe!
-                outer_guard.fire_now();
-                tracing::warn!(%err, "agent update mutation task failed");
-                Err(UpdateServiceError::Unavailable)
-            }
-        }
+        run_invalidating_with_gen(&self.handle, &self.generation, op).await
     }
 
     fn handle_get(
@@ -968,6 +977,30 @@ mod tests {
             "idle entries must be evicted before unexpired cooldown entries"
         );
 
+        // Saturation test (Astra R3 non-blocking): when ALL MAX_SESSION_TRANSFERS
+        // slots hold unexpired cooldowns, a new release returns Busy without
+        // evicting any active cooldown!
+        let mut state_sat = SessionState::new();
+        for id in 1..=MAX_SESSION_TRANSFERS as i64 {
+            state_sat.transfers.insert(
+                id,
+                TransferTracker {
+                    bytes_served: 1000,
+                    cooldown_until: Some(t + BUDGET_COOLDOWN),
+                },
+            );
+        }
+        state_sat.grant = Some(make_grant(9999, 2));
+        assert_eq!(
+            state_sat.serve_chunk(&generation, sha, 0, t, |_, _, _, _| {
+                SliceFetch::Bytes(payload.clone())
+            }),
+            ControlResponse::Busy
+        );
+        assert_eq!(state_sat.transfers.len(), MAX_SESSION_TRANSFERS);
+        assert!(state_sat.transfers.contains_key(&1));
+        assert!(state_sat.grant.is_none());
+
         // After 60s cooldown -> succeeds again.
         t += BUDGET_COOLDOWN + Duration::from_secs(1);
         state_b.grant = Some(make_grant(7, 2));
@@ -981,56 +1014,83 @@ mod tests {
 
     #[tokio::test]
     async fn dropped_mutation_future_still_invalidates_generation() {
-        // R2-12: dropping/cancelling an invalidating mutation future before
-        // completion MUST still bump generation immediately AND upon inner
-        // commit completion, while guaranteed pre-commit errors do NOT bump!
+        // R2-12 + R3-4: exercise the ACTUAL production `run_invalidating_with_gen`
+        // AND verify a warm `SessionState` cached grant is invalidated on cancel!
         let generation = Arc::new(AtomicU64::new(1));
-
-        // 1. Pre-commit error disarms cleanly (no generation bump).
-        {
-            let mut g = InvalidateGuard::new(Arc::clone(&generation));
-            let err = UpdateStoreError::Conflict("stale".into());
-            if is_guaranteed_pre_commit_error(&err) {
-                g.disarm();
-            }
-        }
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-
-        // 2. Dropping an in-flight mutation future fires outer guard immediately
-        //    AND inner spawned task fires inner guard when COMMIT finishes!
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        let gen_outer = Arc::clone(&generation);
-        let gen_inner = Arc::clone(&generation);
         let handle = tokio::runtime::Handle::current();
 
-        let fut = async move {
-            let mut outer = InvalidateGuard::new(gen_outer);
-            let join = handle.spawn(async move {
-                let mut inner = InvalidateGuard::new(gen_inner);
+        let payload = vec![0x77u8; CHUNK_SIZE * 2 + 50];
+        let sha: [u8; 32] = Sha256::digest(&payload).into();
+        let key_id = KeyId::from_verifying_key(&SigningKey::from_bytes(&[3u8; 32]).verifying_key());
+        let now = Instant::now();
+        let mut session = SessionState::new();
+        session.grant = Some(Grant {
+            id: 42,
+            target: Target::LinuxX86_64,
+            key_id,
+            sha256: sha,
+            size: payload.len() as u32,
+            expected_next_offset: None,
+            generation: 1,
+            block: None,
+        });
+        // Warm the 2 s block cache with chunk 0.
+        let mut fetches = 0usize;
+        let first = session.serve_chunk(&generation, sha, 0, now, |_, _, _, off| {
+            fetches += 1;
+            SliceFetch::Bytes(payload[off as usize..].to_vec())
+        });
+        assert!(matches!(first, ControlResponse::Data { offset: 0, .. }));
+        assert_eq!(fetches, 1);
+
+        // 1. Pre-commit Conflict through production `run_invalidating_with_gen`
+        //    MUST NOT bump generation or invalidate the warm cache!
+        let conflict = run_invalidating_with_gen(&handle, &generation, async {
+            Err::<(), UpdateStoreError>(UpdateStoreError::Conflict("stale".into()))
+        })
+        .await;
+        assert!(matches!(conflict, Err(UpdateServiceError::Conflict(_))));
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+
+        // 2. Dropping an in-flight production `run_invalidating_with_gen` future
+        //    mid-COMMIT MUST immediately bump generation (invalidating the warm
+        //    grant cache so chunk 1 re-fetches and returns Gone!) AND bump again
+        //    when the spawned inner COMMIT completes!
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let mut fut = Box::pin(run_invalidating_with_gen(
+            &handle,
+            &generation,
+            async move {
                 let _ = started_tx.send(());
                 let _ = release_rx.await;
-                inner.fire_now();
-            });
-            let _ = join.await;
-            outer.disarm();
-        };
-        let mut pinned = Box::pin(fut);
-        // Poll once until the inner task starts, then DROP the outer future!
+                Ok::<(), UpdateStoreError>(())
+            },
+        ));
         tokio::select! {
-            _ = &mut pinned => unreachable!(),
+            _ = &mut fut => unreachable!(),
             _ = started_rx => {}
         }
-        drop(pinned);
+        drop(fut);
+        let gen_after_drop = generation.load(Ordering::Acquire);
         assert!(
-            generation.load(Ordering::Acquire) >= 2,
-            "dropping outer future must bump generation immediately"
+            gen_after_drop >= 2,
+            "dropping production run_invalidating future must bump generation immediately"
         );
-        // Now let the inner spawned task finish its COMMIT!
+        // Warm grant cache MUST now be invalidated -> chunk 1 triggers DB re-check -> Gone!
+        let after_cancel =
+            session.serve_chunk(&generation, sha, CHUNK_SIZE as u32, now, |_, _, _, _| {
+                fetches += 1;
+                SliceFetch::Gone
+            });
+        assert_eq!(fetches, 2, "cancelled mutation must evict warm block cache");
+        assert_eq!(after_cancel, ControlResponse::Gone);
+
+        // Let the spawned inner task finish its COMMIT -> generation bumps again!
         let _ = release_tx.send(());
         tokio::time::sleep(Duration::from_millis(25)).await;
         assert!(
-            generation.load(Ordering::Acquire) >= 3,
+            generation.load(Ordering::Acquire) > gen_after_drop,
             "spawned inner task must also bump generation after COMMIT completes"
         );
     }
