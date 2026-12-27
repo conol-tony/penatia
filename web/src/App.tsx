@@ -604,10 +604,10 @@ function HostTile({
             {w && <MiniTrend points={points(history, HOST.memory)} window={w} max={100} tone="s3" caption="1 h" />}
           </div>
         )}
-        {volumes.map(({ key, mount, used, total, percentUsed }) => (
+        {volumes.map(({ key, label, used, total, percentUsed }) => (
           <div key={key} className="cell-disk">
             <dt>
-              <span>Disk {mount}</span> <Mark level={level(key)} />
+              <span>{label}</span> <Mark level={level(key)} />
             </dt>
             <dd>
               {percent(percentUsed)} <span className="cell-unit">used</span>

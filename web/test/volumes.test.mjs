@@ -53,3 +53,21 @@ test("removed, stale or incomplete volumes do not alert and legacy root stays vi
   assert.equal(hostVolumes(caps).length, 1);
   assert.equal(signals(caps)[0].phrase, "Disk 40% full");
 });
+
+test("storage is owned by the volume renderer even for retired or partial groups", async () => {
+  const { presentation } = await server.ssrLoadModule("/src/model.ts");
+  const caps = fixture();
+  caps.set("x.host.cpu-percent", { value: 10 });
+  caps.set("x.host.disk-_53ystem_2fxarts-mount", { value: null, reported_at: 10 });
+  caps.set("x.host.disk-_53ystem_2fxarts-free", { value: null, reported_at: 10 });
+  caps.set("x.host.disk-orphan-used", { value: 9, reported_at: 8 });
+  caps.set("x.host.other", { value: 12 });
+  const device = { endpoints: [{ number: 4, capabilities: [...caps].map(([id, c]) => ({ id, ...c })) }] };
+  assert.deepEqual(presentation(device).other.flatMap(e => e.capabilities.map(c => c.id)), ["x.host.other"]);
+  caps.get("x.host.disk-backup-total").reported_at = 9;
+  assert.deepEqual(hostVolumes(caps).map(v => v.label), ["Root volume · /", "Volume /data"]);
+  caps.get("x.host.disk-backup-total").reported_at = 10;
+  assert.equal(hostVolumes(caps).length, 3);
+  caps.set("x.host.os-version", { value: "Windows 11" });
+  assert.equal(hostVolumes(caps)[0].label, "System drive");
+});
