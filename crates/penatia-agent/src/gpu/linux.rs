@@ -153,17 +153,35 @@ pub mod pci_ids {
     }
 }
 
-fn parse_uevent(device_dir: &Path) -> HashMap<String, String> {
+fn parse_uevent(device_dir: &Path) -> io::Result<HashMap<String, String>> {
     let mut map = HashMap::new();
-    let Ok(text) = read_bounded(&device_dir.join("uevent")) else {
-        return map;
+    let text = match read_bounded(&device_dir.join("uevent")) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(map),
+        Err(e) => return Err(e),
     };
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
             map.insert(k.trim().to_owned(), v.trim().to_owned());
         }
     }
-    map
+    Ok(map)
+}
+
+fn check_device_accessible(device_dir: &Path) -> io::Result<bool> {
+    match fs::metadata(device_dir) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Positive AMD discrete VRAM vendor check.
+/// Kernels <= 6.7 expose `mem_info_vram_vendor` unconditionally and print `unknown`
+/// on APUs; only a real non-`unknown` vendor string classifies discrete GDDR/HBM.
+fn is_positive_vram_vendor(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
 }
 
 fn read_driver_name(device_dir: &Path, uevent: &HashMap<String, String>) -> Option<String> {
@@ -368,7 +386,10 @@ impl LinuxCollector {
 
                 for (_, card_dir) in cards {
                     let device_dir = card_dir.join("device");
-                    let uevent = parse_uevent(&device_dir);
+                    if !check_device_accessible(&device_dir)? {
+                        continue;
+                    }
+                    let uevent = parse_uevent(&device_dir)?;
                     let Some(driver) = read_driver_name(&device_dir, &uevent) else {
                         continue;
                     };
@@ -419,9 +440,11 @@ impl LinuxCollector {
                             }
                         }
                         "amdgpu" => {
-                            // Positive discrete classification: `mem_info_vram_vendor` is only populated
-                            // for discrete GDDR/HBM GPUs, never for APUs sharing system RAM.
-                            if read_trimmed(&device_dir.join("mem_info_vram_vendor")).is_some() {
+                            // Positive discrete classification: kernels <= 6.7 print `unknown`
+                            // for APUs, so only a non-`unknown` vendor string marks dedicated VRAM.
+                            let vram_vendor =
+                                read_trimmed(&device_dir.join("mem_info_vram_vendor"));
+                            if is_positive_vram_vendor(vram_vendor.as_deref()) {
                                 (GpuKind::Discrete, MemKind::Dedicated)
                             } else {
                                 (GpuKind::Unknown, MemKind::Unknown)
@@ -464,7 +487,10 @@ impl LinuxCollector {
 
                 for (name, node_dir) in nodes {
                     let device_dir = node_dir.join("device");
-                    let uevent = parse_uevent(&device_dir);
+                    if !check_device_accessible(&device_dir)? {
+                        continue;
+                    }
+                    let uevent = parse_uevent(&device_dir)?;
                     let driver = read_driver_name(&device_dir, &uevent);
                     let compats = read_compatible(&device_dir.join("of_node/compatible"));
                     let is_mali_compat = compats.iter().any(|c| c.starts_with("arm,mali-"));
@@ -951,6 +977,7 @@ impl LinuxCollector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn fixture_dir(name: &str) -> PathBuf {
@@ -1084,15 +1111,26 @@ mod tests {
         let mut c = LinuxCollector::new(empty.path().to_path_buf());
         assert!(c.sample_at(1_000, None).unwrap().is_empty());
 
-        let locked = tempfile::tempdir().unwrap();
-        let drm = locked.path().join("sys/class/drm");
-        fs::create_dir_all(&drm).unwrap();
-        fs::set_permissions(&drm, fs::Permissions::from_mode(0o000)).unwrap();
-        let mut c2 = LinuxCollector::new(locked.path().to_path_buf());
-        let res = c2.sample_at(1_000, None);
-        // Restore permissions before tempdir cleanup.
-        let _ = fs::set_permissions(&drm, fs::Permissions::from_mode(0o755));
-        assert!(res.is_err());
+        #[cfg(unix)]
+        {
+            let locked = tempfile::tempdir().unwrap();
+            let drm = locked.path().join("sys/class/drm");
+            fs::create_dir_all(&drm).unwrap();
+            fs::set_permissions(&drm, fs::Permissions::from_mode(0o000)).unwrap();
+            let mut c2 = LinuxCollector::new(locked.path().to_path_buf());
+            let res = c2.sample_at(1_000, None);
+            // Restore permissions before tempdir cleanup.
+            let _ = fs::set_permissions(&drm, fs::Permissions::from_mode(0o755));
+            assert!(res.is_err());
+
+            // Self-referencing device symlink (ELOOP) must fail enumeration, not return empty.
+            let eloop_dir = tempfile::tempdir().unwrap();
+            let card = eloop_dir.path().join("sys/class/drm/card0");
+            fs::create_dir_all(&card).unwrap();
+            std::os::unix::fs::symlink(card.join("device"), card.join("device")).unwrap();
+            let mut c3 = LinuxCollector::new(eloop_dir.path().to_path_buf());
+            assert!(c3.sample_at(1_000, None).is_err());
+        }
     }
 
     #[test]

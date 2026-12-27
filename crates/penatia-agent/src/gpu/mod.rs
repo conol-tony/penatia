@@ -21,6 +21,8 @@ const WORKER_FRESHNESS: Duration = Duration::from_secs(8);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const MISSING_BINARY_RETRY: Duration = Duration::from_secs(300);
+#[cfg(target_os = "windows")]
+const DXGI_INVENTORY_TTL: Duration = Duration::from_secs(60);
 
 /// Compute the stable 12-hex GPU ID:
 /// `hex(SHA-256("penatia-gpu-v1\0" + kind + "\0" + value))[..12]`.
@@ -160,10 +162,16 @@ impl Worker {
     fn start(config: Config) -> Self {
         let shared = Arc::new((Mutex::new(WorkerSlot::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
-        let thread = thread::Builder::new()
+        let thread = match thread::Builder::new()
             .name("penatia-gpu-worker".into())
             .spawn(move || worker_loop(bg, config))
-            .ok();
+        {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("gpu/worker: failed to start thread: {e}");
+                None
+            }
+        };
         Self { shared, thread }
     }
 
@@ -222,6 +230,8 @@ fn worker_loop(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, config: Config) {
     let mut mac_backoff = Backoff::new();
     #[cfg(target_os = "windows")]
     let mut pdh = windows::ffi::PdhSession::open();
+    #[cfg(target_os = "windows")]
+    let mut pdh_backoff = Backoff::new();
 
     let mut last_seen = 0u64;
     loop {
@@ -292,6 +302,14 @@ fn worker_loop(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, config: Config) {
                         nv_backoff.record_missing("nvidia", now);
                     }
                 }
+                if pdh.is_none() && pdh_backoff.allowed(now) {
+                    pdh = windows::ffi::PdhSession::open();
+                    if pdh.is_some() {
+                        pdh_backoff.record_ok();
+                    } else {
+                        pdh_backoff.record_failure("pdh", "PDH session open failed", now);
+                    }
+                }
                 let (pdh_util, pdh_mem) = pdh
                     .as_mut()
                     .map_or_else(|| (HashMap::new(), HashMap::new()), |s| s.collect());
@@ -349,6 +367,84 @@ fn worker_loop(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, config: Config) {
     }
 }
 
+/// Map macOS `ioreg` readings into wire `Gpu` structs, distinguishing
+/// "no successful scan yet" (`Err`) from a confirmed empty scan (`Ok(vec![])`).
+#[cfg(any(target_os = "macos", test))]
+pub fn resolve_mac_readings(
+    known_mac: &mut Option<Vec<(String, String, Option<String>)>>,
+    fresh: Option<&[macos::Reading]>,
+) -> Result<Vec<Gpu>, String> {
+    use penatia_plugin_host_monitor::gpu::{GpuKind, MemKind, State, UtilSource, Vendor};
+    match fresh {
+        Some(readings) => {
+            *known_mac = Some(
+                readings
+                    .iter()
+                    .map(|r| {
+                        (
+                            gpu_id("apple", &format!("{}\0{}", r.model, r.index)),
+                            r.model.clone(),
+                            r.driver.clone(),
+                        )
+                    })
+                    .collect(),
+            );
+            Ok(readings
+                .iter()
+                .map(|r| {
+                    let id = gpu_id("apple", &format!("{}\0{}", r.model, r.index));
+                    let mut g = Gpu {
+                        id,
+                        model: r.model.clone(),
+                        vendor: Vendor::Apple,
+                        drv: r.driver.clone(),
+                        kind: GpuKind::Integrated,
+                        mem: MemKind::Shared,
+                        st: State::Unavailable,
+                        src: if r.util.is_some() {
+                            UtilSource::AppleAgx
+                        } else {
+                            UtilSource::None
+                        },
+                        util: r.util,
+                        awake: None,
+                        vram: None,
+                        shared: r.shared_bytes,
+                        temp: None,
+                        power: None,
+                        clock: None,
+                    };
+                    g.st = g.compute_state(false);
+                    g
+                })
+                .collect())
+        }
+        None => match known_mac {
+            Some(known) => Ok(known
+                .iter()
+                .map(|(id, model, drv)| Gpu {
+                    id: id.clone(),
+                    model: model.clone(),
+                    vendor: Vendor::Apple,
+                    drv: drv.clone(),
+                    kind: GpuKind::Integrated,
+                    mem: MemKind::Shared,
+                    st: State::Unavailable,
+                    src: UtilSource::None,
+                    util: None,
+                    awake: None,
+                    vram: None,
+                    shared: None,
+                    temp: None,
+                    power: None,
+                    clock: None,
+                })
+                .collect()),
+            None => Err("awaiting initial ioreg scan".into()),
+        },
+    }
+}
+
 pub struct Sampler {
     config: Config,
     started: Instant,
@@ -356,7 +452,9 @@ pub struct Sampler {
     #[cfg(target_os = "linux")]
     linux: linux::LinuxCollector,
     #[cfg(target_os = "macos")]
-    known_mac: Vec<(String, String, Option<String>)>,
+    known_mac: Option<Vec<(String, String, Option<String>)>>,
+    #[cfg(target_os = "windows")]
+    win_inventory: Option<(Instant, Vec<windows::DxgiAdapter>)>,
     sent_empty: bool,
     last_had_gpus: bool,
     last_enum_err: Option<String>,
@@ -368,7 +466,15 @@ impl Sampler {
     }
 
     pub fn with_config(config: Config) -> Self {
-        let worker = (!config.disabled).then(|| Worker::start(config.clone()));
+        let worker = (!config.disabled).then(|| {
+            let w = Worker::start(config.clone());
+            // Kick off the initial async collection immediately on command-backed platforms
+            // so the first tick has a chance to observe fresh results without waiting.
+            if cfg!(any(target_os = "macos", target_os = "windows")) {
+                w.request(cfg!(target_os = "windows"));
+            }
+            w
+        });
         #[cfg(target_os = "linux")]
         let linux = linux::LinuxCollector::new(config.linux_root.clone());
         Self {
@@ -378,7 +484,9 @@ impl Sampler {
             #[cfg(target_os = "linux")]
             linux,
             #[cfg(target_os = "macos")]
-            known_mac: Vec::new(),
+            known_mac: None,
+            #[cfg(target_os = "windows")]
+            win_inventory: None,
             sent_empty: false,
             last_had_gpus: false,
             last_enum_err: None,
@@ -413,16 +521,24 @@ impl Sampler {
                 worker.wait_for(target, Duration::from_secs(2));
             }
         }
-        let mut gpus = self.collect_once().ok()?;
+        let payload = self.worker.as_ref().and_then(Worker::take_fresh);
+        let mut gpus = match self.collect_with_payload(&payload) {
+            Ok(g) => g,
+            Err(reason) => {
+                eprintln!("gpu/enum: {reason}");
+                return None;
+            }
+        };
         // Prime a 1-second RC6 baseline when an Intel i915/xe GPU is present so
-        // `--sample-gpu` can report `awake` on its own.
+        // `--sample-gpu` can report `awake` on its own without discarding any
+        // NVIDIA/worker metrics captured for sibling adapters on a hybrid host.
         if gpus.iter().any(|g| {
             g.vendor == gpu::Vendor::Intel
                 && g.awake.is_none()
                 && matches!(g.drv.as_deref(), Some("i915" | "xe"))
         }) {
             thread::sleep(Duration::from_secs(1));
-            if let Ok(second) = self.collect_once() {
+            if let Ok(second) = self.collect_with_payload(&payload) {
                 gpus = second;
             }
         }
@@ -445,7 +561,8 @@ impl Sampler {
         if self.config.disabled {
             return None;
         }
-        let result = self.collect_once();
+        let payload = self.worker.as_ref().and_then(Worker::take_fresh);
+        let result = self.collect_with_payload(&payload);
         // Trigger next async worker cycle after consuming current slot.
         let want_nvidia = self.want_nvidia();
         if let Some(worker) = &self.worker
@@ -502,8 +619,10 @@ impl Sampler {
         }
     }
 
-    fn collect_once(&mut self) -> Result<Vec<Gpu>, String> {
-        let payload = self.worker.as_ref().and_then(Worker::take_fresh);
+    fn collect_with_payload(
+        &mut self,
+        payload: &Option<WorkerPayload>,
+    ) -> Result<Vec<Gpu>, String> {
         #[cfg(target_os = "linux")]
         {
             let nv_map = match payload {
@@ -512,183 +631,54 @@ impl Sampler {
             };
             let now_ms = self.now_ms();
             self.linux
-                .sample_at(now_ms, nv_map.as_ref())
+                .sample_at(now_ms, nv_map)
                 .map_err(|e| e.to_string())
         }
         #[cfg(target_os = "macos")]
         {
-            use penatia_plugin_host_monitor::gpu::{GpuKind, MemKind, State, UtilSource, Vendor};
-            match payload {
-                Some(WorkerPayload::Mac(readings)) => {
-                    self.known_mac = readings
-                        .iter()
-                        .map(|r| {
-                            (
-                                gpu_id("apple", &format!("{}\0{}", r.model, r.index)),
-                                r.model.clone(),
-                                r.driver.clone(),
-                            )
-                        })
-                        .collect();
-                    Ok(readings
-                        .into_iter()
-                        .map(|r| {
-                            let id = gpu_id("apple", &format!("{}\0{}", r.model, r.index));
-                            let mut g = Gpu {
-                                id,
-                                model: r.model,
-                                vendor: Vendor::Apple,
-                                drv: r.driver,
-                                kind: GpuKind::Integrated,
-                                mem: MemKind::Shared,
-                                st: State::Unavailable,
-                                src: if r.util.is_some() {
-                                    UtilSource::AppleAgx
-                                } else {
-                                    UtilSource::None
-                                },
-                                util: r.util,
-                                awake: None,
-                                vram: None,
-                                shared: r.shared_bytes,
-                                temp: None,
-                                power: None,
-                                clock: None,
-                            };
-                            g.st = g.compute_state(false);
-                            g
-                        })
-                        .collect())
-                }
-                _ => Ok(self
-                    .known_mac
-                    .iter()
-                    .map(|(id, model, drv)| Gpu {
-                        id: id.clone(),
-                        model: model.clone(),
-                        vendor: Vendor::Apple,
-                        drv: drv.clone(),
-                        kind: GpuKind::Integrated,
-                        mem: MemKind::Shared,
-                        st: State::Unavailable,
-                        src: UtilSource::None,
-                        util: None,
-                        awake: None,
-                        vram: None,
-                        shared: None,
-                        temp: None,
-                        power: None,
-                        clock: None,
-                    })
-                    .collect()),
-            }
+            let fresh = match payload {
+                Some(WorkerPayload::Mac(readings)) => Some(readings.as_slice()),
+                _ => None,
+            };
+            resolve_mac_readings(&mut self.known_mac, fresh)
         }
         #[cfg(target_os = "windows")]
         {
-            use penatia_plugin_host_monitor::gpu::{GpuKind, MemKind, State, UtilSource, Vendor};
-            let adapters = windows::ffi::enumerate_dxgi();
+            let now = Instant::now();
+            let expired = self
+                .win_inventory
+                .as_ref()
+                .is_none_or(|(at, _)| now.saturating_duration_since(*at) >= DXGI_INVENTORY_TTL);
+            if expired {
+                match windows::ffi::enumerate_dxgi() {
+                    Ok(adapters) => {
+                        self.win_inventory = Some((now, adapters));
+                    }
+                    Err(err) => {
+                        // Never report a DXGI enumeration error as an empty GPU set.
+                        return Err(err);
+                    }
+                }
+            }
+            let adapters = &self.win_inventory.as_ref().expect("just populated").1;
             let (nv_map, pdh_util, pdh_mem) = match payload {
                 Some(WorkerPayload::Windows {
                     nvidia,
                     pdh_util,
                     pdh_mem,
                 }) => (nvidia, pdh_util, pdh_mem),
-                _ => (HashMap::new(), HashMap::new(), HashMap::new()),
+                _ => {
+                    return Ok(windows::merge_windows_adapters(
+                        adapters,
+                        &HashMap::new(),
+                        &HashMap::new(),
+                        &HashMap::new(),
+                    ));
+                }
             };
-            let mut by_sig: HashMap<String, usize> = HashMap::new();
-            let mut out = Vec::new();
-            let mut nv_used = false;
-            if !nv_map.is_empty() {
-                // Replace NVIDIA DXGI adapters with nvidia-smi results when working.
-                let mut nv_rows: Vec<&nvidia::Reading> = nv_map.values().collect();
-                nv_rows.sort_by(|a, b| a.pci_addr.cmp(&b.pci_addr));
-                for r in nv_rows {
-                    let pci_val = match &r.pci_vendor_device {
-                        Some(vd) => format!("{}\0{vd}", r.pci_addr),
-                        None => format!("{}\010de:0000", r.pci_addr),
-                    };
-                    let mut g = Gpu {
-                        id: gpu_id("pci", &pci_val),
-                        model: r.name.clone(),
-                        vendor: Vendor::Nvidia,
-                        drv: r
-                            .driver_version
-                            .as_ref()
-                            .map(|v| format!("nvidia {v}"))
-                            .or_else(|| Some("nvidia".into())),
-                        kind: GpuKind::Discrete,
-                        mem: MemKind::Dedicated,
-                        st: State::Unavailable,
-                        src: if r.util.is_some() {
-                            UtilSource::NvidiaSmi
-                        } else {
-                            UtilSource::None
-                        },
-                        util: r.util,
-                        awake: None,
-                        vram: r.vram,
-                        shared: None,
-                        temp: r.temp,
-                        power: r.power,
-                        clock: r.clock,
-                    };
-                    g.st = g.compute_state(false);
-                    out.push(g);
-                }
-                nv_used = true;
-            }
-            for a in adapters {
-                if nv_used && a.vendor == Vendor::Nvidia {
-                    continue;
-                }
-                let sig = format!(
-                    "{:04x}:{:04x}:{:08x}:{:02x}",
-                    a.vendor_id, a.device_id, a.subsys_id, a.revision
-                );
-                let ord = *by_sig
-                    .entry(sig.clone())
-                    .and_modify(|n| *n += 1)
-                    .or_insert(0);
-                let id = gpu_id("win", &format!("{sig}\0{ord}"));
-                let util = pdh_util.get(&a.luid).copied();
-                let vram = if a.kind == GpuKind::Discrete && a.dedicated_video_memory > 0 {
-                    pdh_mem
-                        .get(&a.luid)
-                        .copied()
-                        .filter(|u| *u <= a.dedicated_video_memory)
-                        .map(|u| [u, a.dedicated_video_memory])
-                } else {
-                    None
-                };
-                let mut g = Gpu {
-                    id,
-                    model: if a.description.is_empty() {
-                        "Windows GPU".into()
-                    } else {
-                        a.description
-                    },
-                    vendor: a.vendor,
-                    drv: Some("dxgi".into()),
-                    kind: a.kind,
-                    mem: a.mem,
-                    st: State::Unavailable,
-                    src: if util.is_some() {
-                        UtilSource::PdhEngine
-                    } else {
-                        UtilSource::None
-                    },
-                    util,
-                    awake: None,
-                    vram,
-                    shared: None,
-                    temp: None,
-                    power: None,
-                    clock: None,
-                };
-                g.st = g.compute_state(false);
-                out.push(g);
-            }
-            Ok(out)
+            Ok(windows::merge_windows_adapters(
+                adapters, nv_map, pdh_util, pdh_mem,
+            ))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
@@ -861,6 +851,105 @@ mod tests {
         assert_eq!(sampler.sample_blocking(), None);
     }
 
+    #[test]
+    fn mac_provider_failure_never_reports_empty_scan() {
+        let mut known = None;
+        // Before first successful ioreg scan: must return Err, never Ok(vec![]).
+        assert!(resolve_mac_readings(&mut known, None).is_err());
+
+        // Successful scan populates known inventory and returns live reading.
+        let m5 = macos::Reading {
+            index: 0,
+            model: "Apple M5".into(),
+            driver: Some("AGXAcceleratorG17G".into()),
+            util: Some(47.0),
+            shared_bytes: Some(2_021_539_840),
+        };
+        let live = resolve_mac_readings(&mut known, Some(&[m5])).unwrap();
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0].st, State::Ok);
+        assert_eq!(live[0].util, Some(47.0));
+
+        // Subsequent failure keeps known GPU listed as unavailable with same ID.
+        let degraded = resolve_mac_readings(&mut known, None).unwrap();
+        assert_eq!(degraded.len(), 1);
+        assert_eq!(degraded[0].id, live[0].id);
+        assert_eq!(degraded[0].st, State::Unavailable);
+        assert_eq!(degraded[0].util, None);
+
+        // Confirmed empty scan (Some(&[])) yields Ok(vec![]).
+        let mut empty_known = None;
+        assert_eq!(
+            resolve_mac_readings(&mut empty_known, Some(&[])).unwrap(),
+            vec![]
+        );
+    }
+
+    #[cfg(all(target_os = "linux", unix))]
+    #[test]
+    fn hybrid_sample_blocking_preserves_nvidia_and_intel_awake() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Card 0: NVIDIA discrete card.
+        let nv_dev = dir.path().join("sys/class/drm/card0/device");
+        fs::create_dir_all(&nv_dev).unwrap();
+        fs::write(
+            nv_dev.join("uevent"),
+            "DRIVER=nvidia\nPCI_SLOT_NAME=0000:01:00.0\n",
+        )
+        .unwrap();
+        fs::write(nv_dev.join("vendor"), "0x10de\n").unwrap();
+        fs::write(nv_dev.join("device"), "0x2684\n").unwrap();
+
+        // Card 1: Intel i915 integrated GPU.
+        let i915_dev = dir.path().join("sys/class/drm/card1/device");
+        let i915_gt = dir.path().join("sys/class/drm/card1/gt/gt0");
+        fs::create_dir_all(&i915_dev).unwrap();
+        fs::create_dir_all(&i915_gt).unwrap();
+        fs::write(
+            i915_dev.join("uevent"),
+            "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n",
+        )
+        .unwrap();
+        fs::write(i915_dev.join("vendor"), "0x8086\n").unwrap();
+        fs::write(i915_dev.join("device"), "0xa7a8\n").unwrap();
+        fs::write(i915_gt.join("rps_act_freq_mhz"), "0\n").unwrap();
+        fs::write(i915_gt.join("rps_max_freq_mhz"), "1400\n").unwrap();
+        fs::write(i915_gt.join("rc6_enable"), "1\n").unwrap();
+        fs::write(i915_gt.join("rc6_residency_ms"), "100000\n").unwrap();
+
+        // Fake nvidia-smi executable returning single RTX 4090 row.
+        let fake_cli = dir.path().join("fake-nvidia-smi");
+        fs::write(
+            &fake_cli,
+            "#!/bin/sh\nprintf '00000000:01:00.0, 0x268410DE, 560.35.03, 62, 8192, 24564, 68, 312.40, 450.00, 2520, 2850, NVIDIA GeForce RTX 4090\\n'\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut sampler = Sampler::with_config(Config {
+            disabled: false,
+            linux_root: dir.path().to_path_buf(),
+            nvidia_smi_override: Some(fake_cli),
+        });
+        let wire = sampler
+            .sample_blocking()
+            .expect("hybrid sample must succeed");
+        let rec = Record::parse(wire.as_bytes()).expect("hybrid wire line must decode");
+        assert_eq!(rec.g.len(), 2);
+        let nv = rec.g.iter().find(|g| g.vendor == Vendor::Nvidia).unwrap();
+        let intel = rec.g.iter().find(|g| g.vendor == Vendor::Intel).unwrap();
+        assert_eq!(
+            nv.st,
+            State::Ok,
+            "NVIDIA must NOT drop to unavailable after Intel RC6 sleep"
+        );
+        assert_eq!(nv.util, Some(62.0));
+        assert!(nv.vram.is_some());
+        assert!(intel.awake.is_some());
+    }
+
     proptest! {
         #[test]
         fn prop_parsers_never_panic_on_arbitrary_input(
@@ -879,55 +968,62 @@ mod tests {
 
         #[test]
         fn prop_collector_output_is_wire_valid(
-            nv_text in proptest::collection::vec(any::<char>(), 0..200).prop_map(|v| v.into_iter().collect::<String>()),
-            mac_text in proptest::collection::vec(any::<char>(), 0..200).prop_map(|v| v.into_iter().collect::<String>()),
+            util in prop_oneof![Just("[N/A]".to_owned()), (0u32..=120).prop_map(|n| n.to_string())],
+            used_mib in 0u64..=40_000,
+            total_mib in 0u64..=40_000,
+            temp in prop_oneof![Just("N/A".to_owned()), (-60i32..=220).prop_map(|t| t.to_string())],
+            p_draw in prop_oneof![Just("-".to_owned()), (0.0f64..=1200.0).prop_map(|v| format!("{v:.2}"))],
+            p_limit in prop_oneof![
+                Just("[Not Supported]".to_owned()),
+                (0.001f64..=0.09).prop_map(|v| format!("{v:.3}")),
+                (0.1f64..=1200.0).prop_map(|v| format!("{v:.2}")),
+            ],
+            mac_util in 0u32..=110,
+            mac_mem in 0u64..=1_000_000_000_000u64,
+            pdh_util in -5.0f64..=105.0,
         ) {
-            let mut gpus: Vec<Gpu> = Vec::new();
-            for r in nvidia::parse(&nv_text) {
-                let mut g = Gpu {
-                    id: gpu_id("pci", &format!("{}\010de:0001", r.pci_addr)),
-                    model: r.name,
-                    vendor: Vendor::Nvidia,
-                    drv: r.driver_version.map(|v| format!("nvidia {v}")),
-                    kind: gpu::GpuKind::Discrete,
-                    mem: gpu::MemKind::Dedicated,
-                    st: State::Unavailable,
-                    src: if r.util.is_some() { UtilSource::NvidiaSmi } else { UtilSource::None },
-                    util: r.util,
-                    awake: None,
-                    vram: r.vram,
-                    shared: None,
-                    temp: r.temp,
-                    power: r.power,
-                    clock: r.clock,
-                };
-                g.st = g.compute_state(false);
-                gpus.push(g);
-            }
-            for r in macos::parse(&mac_text) {
-                let mut g = Gpu {
-                    id: gpu_id("apple", &format!("{}\0{}", r.model, r.index)),
-                    model: r.model,
-                    vendor: Vendor::Apple,
-                    drv: r.driver,
-                    kind: gpu::GpuKind::Integrated,
-                    mem: gpu::MemKind::Shared,
-                    st: State::Unavailable,
-                    src: if r.util.is_some() { UtilSource::AppleAgx } else { UtilSource::None },
-                    util: r.util,
-                    awake: None,
-                    vram: None,
-                    shared: r.shared_bytes,
-                    temp: None,
-                    power: None,
-                    clock: None,
-                };
-                g.st = g.compute_state(false);
-                gpus.push(g);
-            }
+            let nv_csv = format!(
+                "00000000:01:00.0, 0x268410DE, 560.35.03, {util}, {used_mib}, {total_mib}, {temp}, {p_draw}, {p_limit}, 2100, 2520, NVIDIA RTX, Test\n"
+            );
+            let nv_rows = nvidia::parse(&nv_csv);
+            prop_assert_eq!(nv_rows.len(), 1);
+            let nv_map: HashMap<_, _> = nv_rows.into_iter().map(|r| (r.pci_addr.clone(), r)).collect();
+
+            // Production Windows merge + NVIDIA reading path.
+            let adapter = windows::DxgiAdapter {
+                luid: (0, 0x1001),
+                description: "NVIDIA RTX".into(),
+                vendor_id: 0x10de,
+                device_id: 0x2684,
+                subsys_id: 0x1111,
+                revision: 1,
+                dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+                vendor: Vendor::Nvidia,
+                kind: gpu::GpuKind::Discrete,
+                mem: gpu::MemKind::Dedicated,
+            };
+            let mut agg = windows::PdhAggregator::new();
+            let pdh_samples = [("pid_1_luid_0x0_0x1001_phys_0_eng_0_engtype_3D", pdh_util)];
+            let _ = agg.collect_engine(&pdh_samples);
+            let pdh_u = agg.collect_engine(&pdh_samples);
+            let mut gpus = windows::merge_windows_adapters(&[adapter], &nv_map, &pdh_u, &HashMap::new());
+            prop_assert_eq!(gpus.len(), 1);
+
+            // Production macOS parser + resolve_mac_readings path.
+            let mac_raw = format!(
+                "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {{\n    \"model\" = \"Apple M5\"\n    \"PerformanceStatistics\" = {{\"Device Utilization %\"={mac_util},\"In use system memory\"={mac_mem}}}\n  }}\n"
+            );
+            let mac_rows = macos::parse(&mac_raw);
+            prop_assert_eq!(mac_rows.len(), 1);
+            let mut known = None;
+            let mac_gpus = resolve_mac_readings(&mut known, Some(&mac_rows)).unwrap();
+            prop_assert_eq!(mac_gpus.len(), 1);
+            gpus.extend(mac_gpus);
+
             let wire = gpu::encode(&Record { v: 1, g: gpus, more: None });
             prop_assert!(wire.len() <= MAX_PAYLOAD_BYTES);
             let parsed = Record::parse(wire.as_bytes()).expect("collector output must be wire-valid");
+            prop_assert_eq!(parsed.g.len(), 2);
             for g in &parsed.g {
                 prop_assert!(g.validate());
             }

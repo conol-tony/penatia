@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use penatia_plugin_host_monitor::gpu::MAX_SAFE_INT;
+use penatia_plugin_host_monitor::gpu::{MAX_SAFE_INT, round1};
 
 use crate::run::{self, RunError};
 
@@ -123,8 +123,12 @@ fn parse_line(line: &str, reduced: bool) -> Option<Reading> {
         _ => None,
     };
     let temp = parse_f64(parts[offset + 4]).filter(|v| (-50.0..=200.0).contains(v));
-    let p_draw = parse_f64(parts[offset + 5]).filter(|v| (0.0..=100_000.0).contains(v));
-    let p_limit = parse_f64(parts[offset + 6]).filter(|v| *v > 0.0 && *v <= 100_000.0);
+    let p_draw = parse_f64(parts[offset + 5])
+        .map(round1)
+        .filter(|v| (0.0..=100_000.0).contains(v));
+    let p_limit = parse_f64(parts[offset + 6])
+        .map(round1)
+        .filter(|v| *v > 0.0 && *v <= 100_000.0);
     let power = (p_draw.is_some() || p_limit.is_some()).then_some([p_draw, p_limit]);
 
     let (clock, name_idx) = if reduced {
@@ -241,6 +245,9 @@ impl Client {
             Err(RunError::Io(_)) => return Err(QueryError::Failed),
         };
         if out.status.success() {
+            if out.truncated {
+                return Err(QueryError::Failed);
+            }
             let text = String::from_utf8_lossy(&out.stdout);
             let readings = if self.reduced {
                 parse_reduced(&text)
@@ -264,6 +271,9 @@ impl Client {
                 Err(RunError::Io(_)) => return Err(QueryError::Failed),
             };
             if retry.status.success() {
+                if retry.truncated {
+                    return Err(QueryError::Failed);
+                }
                 let text = String::from_utf8_lossy(&retry.stdout);
                 let readings = parse_reduced(&text);
                 return if readings.is_empty() {
@@ -295,11 +305,31 @@ mod tests {
     }
 
     fn status_ok() -> std::process::ExitStatus {
-        Command::new("true").status().unwrap()
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .status()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("true").status().unwrap()
+        }
     }
 
     fn status_err() -> std::process::ExitStatus {
-        Command::new("false").status().unwrap()
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "exit", "1"])
+                .status()
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        {
+            Command::new("false").status().unwrap()
+        }
     }
 
     #[test]
@@ -332,6 +362,12 @@ mod tests {
         assert_eq!(rows[0].power, None);
         assert_eq!(rows[0].clock, None);
         assert_eq!(rows[0].name, "NVIDIA GeForce RTX 4090");
+
+        // Sub-0.05 W power limit rounds to 0.0 and is dropped while keeping draw.
+        let tiny = "00000000:01:00.0, 0x268410DE, 560.35.03, 62, 8192, 24564, 68, 312.40, 0.04, 2520, 2850, NVIDIA GeForce RTX 4090";
+        let rows = parse(tiny);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].power, Some([Some(312.4), None]));
     }
 
     #[test]

@@ -1,13 +1,40 @@
 //! Windows DXGI + PDH GPU collector.
 //!
 //! **Status: unverified / fixture-only** — TONY-WIN-MINIPC was unreachable during
-//! planning and implementation. Pure PDH instance-name parsing and aggregation
-//! compile and are tested on every platform; DXGI/PDH FFI lives under `#[cfg(windows)]`.
+//! planning and implementation. Pure PDH instance-name parsing, aggregation, and
+//! adapter identity/merge logic compile and are tested on every platform;
+//! DXGI/PDH FFI lives under `#[cfg(windows)]`.
 
 use std::collections::HashMap;
 
+use penatia_plugin_host_monitor::gpu::{
+    Gpu, GpuKind, MAX_SAFE_INT, MemKind, State, UtilSource, Vendor,
+};
+
+use super::{gpu_id, nvidia};
+
 /// 64-bit Windows LUID (`high`, `low`) formatted as `(u32, u32)`.
 pub type Luid = (u32, u32);
+
+/// PDH sample statuses representing valid data (`PDH_CSTATUS_VALID_DATA = 0`,
+/// `PDH_CSTATUS_NEW_DATA = 1`).
+pub const fn is_pdh_sample_ok(cstatus: u32) -> bool {
+    cstatus == 0 || cstatus == 1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DxgiAdapter {
+    pub luid: Luid,
+    pub description: String,
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub subsys_id: u32,
+    pub revision: u32,
+    pub dedicated_video_memory: u64,
+    pub vendor: Vendor,
+    pub kind: GpuKind,
+    pub mem: MemKind,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EngineInstance {
@@ -46,6 +73,173 @@ pub fn parse_memory_instance(instance: &str) -> Option<Luid> {
     let high = parse_hex_u32(parts.next()?)?;
     let low = parse_hex_u32(parts.next()?)?;
     Some((high, low))
+}
+
+/// Classify a DXGI adapter conservatively without mistaking AMD APU UMA reservations
+/// for dedicated VRAM.
+pub fn classify_dxgi_adapter(
+    vendor_id: u32,
+    dedicated_video_memory: u64,
+) -> (Vendor, GpuKind, MemKind) {
+    let vendor = match vendor_id {
+        0x10de => Vendor::Nvidia,
+        0x1002 => Vendor::Amd,
+        0x8086 => Vendor::Intel,
+        _ => Vendor::Other,
+    };
+    if vendor == Vendor::Nvidia && dedicated_video_memory > 0 {
+        (vendor, GpuKind::Discrete, MemKind::Dedicated)
+    } else if vendor == Vendor::Intel && dedicated_video_memory == 0 {
+        (vendor, GpuKind::Integrated, MemKind::Shared)
+    } else {
+        (vendor, GpuKind::Unknown, MemKind::Unknown)
+    }
+}
+
+/// Merge DXGI adapters with optional `nvidia-smi` and PDH readings.
+///
+/// Every Windows adapter keeps ONE stable DXGI-derived `win` identity ordered by
+/// `(vendor:device:subsys:rev, luid)`, regardless of whether `nvidia-smi` worked,
+/// failed, timed out, returned partial rows, or used a reduced query.
+pub fn merge_windows_adapters(
+    adapters: &[DxgiAdapter],
+    nv_map: &HashMap<String, nvidia::Reading>,
+    pdh_util: &HashMap<Luid, f64>,
+    pdh_mem: &HashMap<Luid, u64>,
+) -> Vec<Gpu> {
+    let mut sorted: Vec<&DxgiAdapter> = adapters.iter().collect();
+    sorted.sort_by(|a, b| {
+        (a.vendor_id, a.device_id, a.subsys_id, a.revision, a.luid).cmp(&(
+            b.vendor_id,
+            b.device_id,
+            b.subsys_id,
+            b.revision,
+            b.luid,
+        ))
+    });
+
+    // Sort nvidia-smi readings deterministically by PCI address for stable matching.
+    let mut nv_rows: Vec<&nvidia::Reading> = nv_map.values().collect();
+    nv_rows.sort_by(|a, b| a.pci_addr.cmp(&b.pci_addr));
+    let mut nv_used = vec![false; nv_rows.len()];
+
+    let mut by_sig: HashMap<String, usize> = HashMap::new();
+    let mut out = Vec::with_capacity(sorted.len());
+
+    for a in sorted {
+        let sig = format!(
+            "{:04x}:{:04x}:{:08x}:{:02x}",
+            a.vendor_id, a.device_id, a.subsys_id, a.revision
+        );
+        let ord = *by_sig
+            .entry(sig.clone())
+            .and_modify(|n| *n += 1)
+            .or_insert(0);
+        let id = gpu_id("win", &format!("{sig}\0{ord}"));
+
+        // If this is an NVIDIA adapter, try to match a single unused nvidia-smi row:
+        // prefer exact vendor:device match, else fall back to next unused row when
+        // reduced query omitted pci.device_id. Never suppress unmatched NVIDIA adapters.
+        let matched_nv = if a.vendor == Vendor::Nvidia {
+            let expected_vd = format!("{:04x}:{:04x}", a.vendor_id, a.device_id);
+            let exact = nv_rows.iter().enumerate().position(|(i, r)| {
+                !nv_used[i] && r.pci_vendor_device.as_deref() == Some(expected_vd.as_str())
+            });
+            let fallback = if exact.is_none() {
+                nv_rows
+                    .iter()
+                    .enumerate()
+                    .position(|(i, r)| !nv_used[i] && r.pci_vendor_device.is_none())
+            } else {
+                None
+            };
+            exact.or(fallback).map(|idx| {
+                nv_used[idx] = true;
+                nv_rows[idx]
+            })
+        } else {
+            None
+        };
+
+        if let Some(r) = matched_nv {
+            let mut g = Gpu {
+                id,
+                model: if !r.name.is_empty() {
+                    r.name.clone()
+                } else if !a.description.is_empty() {
+                    a.description.clone()
+                } else {
+                    "NVIDIA GPU".into()
+                },
+                vendor: Vendor::Nvidia,
+                drv: r
+                    .driver_version
+                    .as_ref()
+                    .map(|v| format!("nvidia {v}"))
+                    .or_else(|| Some("nvidia".into())),
+                kind: GpuKind::Discrete,
+                mem: MemKind::Dedicated,
+                st: State::Unavailable,
+                src: if r.util.is_some() {
+                    UtilSource::NvidiaSmi
+                } else {
+                    UtilSource::None
+                },
+                util: r.util,
+                awake: None,
+                vram: r.vram,
+                shared: None,
+                temp: r.temp,
+                power: r.power,
+                clock: r.clock,
+            };
+            g.st = g.compute_state(false);
+            out.push(g);
+            continue;
+        }
+
+        let util = pdh_util.get(&a.luid).copied();
+        let vram = if a.kind == GpuKind::Discrete && a.dedicated_video_memory > 0 {
+            pdh_mem
+                .get(&a.luid)
+                .copied()
+                .filter(|u| {
+                    *u <= a.dedicated_video_memory && a.dedicated_video_memory <= MAX_SAFE_INT
+                })
+                .map(|u| [u, a.dedicated_video_memory])
+        } else {
+            None
+        };
+        let mut g = Gpu {
+            id,
+            model: if a.description.is_empty() {
+                "Windows GPU".into()
+            } else {
+                a.description.clone()
+            },
+            vendor: a.vendor,
+            drv: Some("dxgi".into()),
+            kind: a.kind,
+            mem: a.mem,
+            st: State::Unavailable,
+            src: if util.is_some() {
+                UtilSource::PdhEngine
+            } else {
+                UtilSource::None
+            },
+            util,
+            awake: None,
+            vram,
+            shared: None,
+            temp: None,
+            power: None,
+            clock: None,
+        };
+        g.st = g.compute_state(false);
+        out.push(g);
+    }
+
+    out
 }
 
 /// Stateful aggregator enforcing the PDH two-collection rule for rate counters.
@@ -133,16 +327,21 @@ pub mod ffi {
 
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::mem::{align_of, size_of};
     use std::ptr;
 
-    use penatia_plugin_host_monitor::gpu::{GpuKind, MAX_SAFE_INT, MemKind, Vendor};
+    use penatia_plugin_host_monitor::gpu::MAX_SAFE_INT;
     use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LUID, S_OK};
     use windows_sys::Win32::System::Performance::{
-        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_MORE_DATA, PdhAddEnglishCounterW,
-        PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW, PdhOpenQueryW,
+        PDH_FMT_COUNTERVALUE_ITEM_W, PDH_FMT_DOUBLE, PDH_HCOUNTER, PDH_HQUERY, PDH_MORE_DATA,
+        PdhAddEnglishCounterW, PdhCloseQuery, PdhCollectQueryData, PdhGetFormattedCounterArrayW,
+        PdhOpenQueryW,
     };
 
-    use super::{Luid, PdhAggregator, parse_memory_instance};
+    use super::{
+        DxgiAdapter, Luid, PdhAggregator, classify_dxgi_adapter, is_pdh_sample_ok,
+        parse_memory_instance,
+    };
 
     const DXGI_ADAPTER_FLAG_REMOTE: u32 = 1;
     const DXGI_ADAPTER_FLAG_SOFTWARE: u32 = 2;
@@ -171,20 +370,6 @@ pub mod ffi {
         ) -> i32;
     }
 
-    #[derive(Clone, Debug)]
-    pub struct DxgiAdapter {
-        pub luid: Luid,
-        pub description: String,
-        pub vendor_id: u32,
-        pub device_id: u32,
-        pub subsys_id: u32,
-        pub revision: u32,
-        pub dedicated_video_memory: u64,
-        pub vendor: Vendor,
-        pub kind: GpuKind,
-        pub mem: MemKind,
-    }
-
     // IID_IDXGIFactory1: {770aae78-f26f-4dba-a829-253c83d1b387}
     const IID_IDXGIFACTORY1: windows_sys::core::GUID = windows_sys::core::GUID {
         data1: 0x770a_ae78,
@@ -202,130 +387,141 @@ pub mod ffi {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn enumerate_dxgi() -> Vec<DxgiAdapter> {
+    pub fn enumerate_dxgi() -> Result<Vec<DxgiAdapter>, String> {
         let mut factory: *mut c_void = ptr::null_mut();
         // SAFETY: `CreateDXGIFactory1` initializes `factory` with an AddRef'd
         // `IDXGIFactory1` COM interface pointer on `S_OK`.
         let hr = unsafe { CreateDXGIFactory1(&IID_IDXGIFACTORY1, &mut factory) };
         if hr != S_OK || factory.is_null() {
-            return Vec::new();
+            return Err(format!("CreateDXGIFactory1 failed (0x{:08x})", hr as u32));
         }
+
         let mut adapters = Vec::new();
+        // SAFETY: `factory` is a non-null COM object pointer whose first word is its vtable pointer.
         let factory_vtbl = unsafe { *(factory as *const *const *const c_void) };
-        // IDXGIFactory1::EnumAdapters1 is vtable slot 12; IUnknown::Release is slot 2.
         type EnumAdapters1Fn = unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> i32;
         type ReleaseFn = unsafe extern "system" fn(*mut c_void) -> u32;
         type GetDesc1Fn = unsafe extern "system" fn(*mut c_void, *mut DXGI_ADAPTER_DESC1) -> i32;
 
-        // SAFETY: Standard Windows COM vtable layout for IDXGIFactory1.
+        // SAFETY: Standard Windows COM vtable layout for IDXGIFactory1:
+        // slot 2 is `IUnknown::Release`, slot 12 is `IDXGIFactory1::EnumAdapters1`.
         let enum_adapters1: EnumAdapters1Fn = unsafe { std::mem::transmute(*factory_vtbl.add(12)) };
+        // SAFETY: Slot 2 of any COM interface vtable is `IUnknown::Release`.
         let factory_release: ReleaseFn = unsafe { std::mem::transmute(*factory_vtbl.add(2)) };
 
         let mut idx = 0u32;
+        let mut enum_error: Option<String> = None;
         loop {
             let mut adapter: *mut c_void = ptr::null_mut();
             // SAFETY: `factory` is a valid IDXGIFactory1 pointer; `adapter` receives an AddRef'd IDXGIAdapter1.
             let hr = unsafe { enum_adapters1(factory, idx, &mut adapter) };
-            if hr == DXGI_ERROR_NOT_FOUND || hr != S_OK || adapter.is_null() {
+            if hr == DXGI_ERROR_NOT_FOUND {
                 break;
             }
+            if hr != S_OK || adapter.is_null() {
+                enum_error = Some(format!("EnumAdapters1({idx}) failed (0x{:08x})", hr as u32));
+                break;
+            }
+            // SAFETY: `adapter` is a non-null IDXGIAdapter1 COM pointer whose first word is its vtable.
             let adapter_vtbl = unsafe { *(adapter as *const *const *const c_void) };
-            // IDXGIAdapter1::GetDesc1 is vtable slot 10; IUnknown::Release is slot 2.
+            // SAFETY: Slot 10 of IDXGIAdapter1 vtable is `GetDesc1`; slot 2 is `IUnknown::Release`.
             let get_desc1: GetDesc1Fn = unsafe { std::mem::transmute(*adapter_vtbl.add(10)) };
+            // SAFETY: Slot 2 of any COM interface vtable is `IUnknown::Release`.
             let adapter_release: ReleaseFn = unsafe { std::mem::transmute(*adapter_vtbl.add(2)) };
 
+            // SAFETY: `DXGI_ADAPTER_DESC1` is a plain C struct where all-zero bits are valid.
             let mut desc: DXGI_ADAPTER_DESC1 = unsafe { std::mem::zeroed() };
-            // SAFETY: `adapter` is valid and `desc` is properly aligned.
+            // SAFETY: `adapter` is valid and `desc` is properly aligned and writable.
             let dhr = unsafe { get_desc1(adapter, &mut desc) };
             // SAFETY: Release our COM reference to `adapter`.
             unsafe { adapter_release(adapter) };
 
-            if dhr == S_OK {
-                let flags = desc.Flags;
-                let skip = (flags & DXGI_ADAPTER_FLAG_SOFTWARE as u32) != 0
-                    || (flags & DXGI_ADAPTER_FLAG_REMOTE as u32) != 0;
-                if !skip {
-                    let vendor = match desc.VendorId {
-                        0x10de => Vendor::Nvidia,
-                        0x1002 => Vendor::Amd,
-                        0x8086 => Vendor::Intel,
-                        _ => Vendor::Other,
-                    };
-                    let dedicated = desc.DedicatedVideoMemory as u64;
-                    let is_discrete = vendor == Vendor::Nvidia
-                        || (vendor == Vendor::Amd && dedicated >= 512 * 1024 * 1024);
-                    let (kind, mem) = if is_discrete && dedicated > 0 {
-                        (GpuKind::Discrete, MemKind::Dedicated)
-                    } else if vendor == Vendor::Intel && dedicated == 0 {
-                        (GpuKind::Integrated, MemKind::Shared)
-                    } else {
-                        (GpuKind::Unknown, MemKind::Unknown)
-                    };
-                    adapters.push(DxgiAdapter {
-                        luid: (desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
-                        description: utf16_to_string(&desc.Description),
-                        vendor_id: desc.VendorId,
-                        device_id: desc.DeviceId,
-                        subsys_id: desc.SubSysId,
-                        revision: desc.Revision,
-                        dedicated_video_memory: dedicated.min(MAX_SAFE_INT),
-                        vendor,
-                        kind,
-                        mem,
-                    });
-                }
+            if dhr != S_OK {
+                enum_error = Some(format!("GetDesc1({idx}) failed (0x{:08x})", dhr as u32));
+                break;
+            }
+
+            let flags = desc.Flags;
+            let skip = (flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0
+                || (flags & DXGI_ADAPTER_FLAG_REMOTE) != 0;
+            if !skip {
+                let dedicated = (desc.DedicatedVideoMemory as u64).min(MAX_SAFE_INT);
+                let (vendor, kind, mem) = classify_dxgi_adapter(desc.VendorId, dedicated);
+                adapters.push(DxgiAdapter {
+                    luid: (desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart),
+                    description: utf16_to_string(&desc.Description),
+                    vendor_id: desc.VendorId,
+                    device_id: desc.DeviceId,
+                    subsys_id: desc.SubSysId,
+                    revision: desc.Revision,
+                    dedicated_video_memory: dedicated,
+                    vendor,
+                    kind,
+                    mem,
+                });
             }
             idx = idx.saturating_add(1);
         }
 
         // SAFETY: Release our COM reference to `factory`.
         unsafe { factory_release(factory) };
-        adapters
+        if let Some(err) = enum_error {
+            return Err(err);
+        }
+        Ok(adapters)
     }
 
     pub struct PdhSession {
-        query: isize,
-        engine_counter: isize,
-        mem_counter: isize,
+        query: PDH_HQUERY,
+        engine_counter: PDH_HCOUNTER,
+        mem_counter: PDH_HCOUNTER,
         aggregator: PdhAggregator,
     }
 
     impl PdhSession {
         pub fn open() -> Option<Self> {
-            let mut query: isize = 0;
-            // SAFETY: `PdhOpenQueryW` initializes `query` on `ERROR_SUCCESS`.
-            if unsafe { PdhOpenQueryW(ptr::null(), 0, &mut query) } != ERROR_SUCCESS {
+            let mut query: PDH_HQUERY = ptr::null_mut();
+            // SAFETY: `PdhOpenQueryW` initializes `query` with a valid PDH handle on `ERROR_SUCCESS`.
+            if unsafe { PdhOpenQueryW(ptr::null(), 0, &mut query) } != ERROR_SUCCESS
+                || query.is_null()
+            {
                 return None;
             }
-            let mut engine_counter: isize = 0;
-            let mut mem_counter: isize = 0;
+            let mut engine_counter: PDH_HCOUNTER = ptr::null_mut();
+            let mut mem_counter: PDH_HCOUNTER = ptr::null_mut();
             let eng_path = wide_nul(r"\GPU Engine(*)\Utilization Percentage");
             let mem_path = wide_nul(r"\GPU Adapter Memory(*)\Dedicated Usage");
-            // SAFETY: `query` is open and paths are NUL-terminated UTF-16.
+            // SAFETY: `query` is open and `eng_path` is a valid NUL-terminated UTF-16 string.
             let e_ok =
                 unsafe { PdhAddEnglishCounterW(query, eng_path.as_ptr(), 0, &mut engine_counter) }
                     == ERROR_SUCCESS;
+            // SAFETY: `query` is open and `mem_path` is a valid NUL-terminated UTF-16 string.
             let m_ok =
                 unsafe { PdhAddEnglishCounterW(query, mem_path.as_ptr(), 0, &mut mem_counter) }
                     == ERROR_SUCCESS;
             if !e_ok && !m_ok {
+                // SAFETY: `query` is a valid open handle owned exclusively by this function.
                 unsafe { PdhCloseQuery(query) };
                 return None;
             }
             Some(Self {
                 query,
-                engine_counter: if e_ok { engine_counter } else { 0 },
-                mem_counter: if m_ok { mem_counter } else { 0 },
+                engine_counter: if e_ok {
+                    engine_counter
+                } else {
+                    ptr::null_mut()
+                },
+                mem_counter: if m_ok { mem_counter } else { ptr::null_mut() },
                 aggregator: PdhAggregator::new(),
             })
         }
 
         pub fn collect(&mut self) -> (HashMap<Luid, f64>, HashMap<Luid, u64>) {
-            // SAFETY: `self.query` is an open PDH query handle.
+            // SAFETY: `self.query` is an open PDH query handle owned by `self`.
             if unsafe { PdhCollectQueryData(self.query) } != ERROR_SUCCESS {
                 return (HashMap::new(), HashMap::new());
             }
-            let engine_items = if self.engine_counter != 0 {
+            let engine_items = if !self.engine_counter.is_null() {
                 read_counter_array(self.engine_counter)
             } else {
                 Vec::new()
@@ -337,7 +533,7 @@ pub mod ffi {
             let util = self.aggregator.collect_engine(&refs);
 
             let mut mem_by_luid = HashMap::new();
-            if self.mem_counter != 0 {
+            if !self.mem_counter.is_null() {
                 for (name, val) in read_counter_array(self.mem_counter) {
                     if let Some(luid) = parse_memory_instance(&name)
                         && val.is_finite()
@@ -359,17 +555,18 @@ pub mod ffi {
 
     impl Drop for PdhSession {
         fn drop(&mut self) {
-            if self.query != 0 {
+            if !self.query.is_null() {
                 // SAFETY: Closing a valid PDH query handle once on drop.
                 unsafe { PdhCloseQuery(self.query) };
+                self.query = ptr::null_mut();
             }
         }
     }
 
-    fn read_counter_array(counter: isize) -> Vec<(String, f64)> {
+    fn read_counter_array(counter: PDH_HCOUNTER) -> Vec<(String, f64)> {
         let mut buf_size: u32 = 0;
         let mut item_count: u32 = 0;
-        // SAFETY: Sizing call with null buffer returns required byte size in `buf_size`.
+        // SAFETY: Sizing call with null buffer writes the required byte size into `buf_size`.
         let status = unsafe {
             PdhGetFormattedCounterArrayW(
                 counter,
@@ -382,42 +579,55 @@ pub mod ffi {
         if status != PDH_MORE_DATA || buf_size == 0 {
             return Vec::new();
         }
-        let mut raw = vec![0u8; buf_size as usize];
-        // SAFETY: `raw` has `buf_size` bytes for PDH_FMT_COUNTERVALUE_ITEM_W array + string data.
+        let item_size = size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+        let slots = (buf_size as usize).div_ceil(item_size).max(1);
+        let alloc_bytes = slots.saturating_mul(item_size);
+        let Ok(alloc_u32) = u32::try_from(alloc_bytes) else {
+            return Vec::new();
+        };
+        // SAFETY: `PDH_FMT_COUNTERVALUE_ITEM_W` is a C POD struct valid when zero-initialized.
+        let mut aligned: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> =
+            vec![unsafe { std::mem::zeroed() }; slots];
+        buf_size = alloc_u32;
+
+        // SAFETY: `aligned` is properly aligned for `PDH_FMT_COUNTERVALUE_ITEM_W` and has
+        // `buf_size` writable bytes for the array and trailing UTF-16 instance names.
         let status = unsafe {
             PdhGetFormattedCounterArrayW(
                 counter,
                 PDH_FMT_DOUBLE,
                 &mut buf_size,
                 &mut item_count,
-                raw.as_mut_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
+                aligned.as_mut_ptr(),
             )
         };
         if status != ERROR_SUCCESS {
             return Vec::new();
         }
-        let items = unsafe {
-            std::slice::from_raw_parts(
-                raw.as_ptr().cast::<PDH_FMT_COUNTERVALUE_ITEM_W>(),
-                item_count as usize,
-            )
-        };
-        let mut out = Vec::with_capacity(items.len());
-        for item in items {
-            if item.szName.is_null() || item.FmtValue.CStatus != 0 {
+
+        let count = (item_count as usize).min(slots);
+        let buf_start = aligned.as_ptr() as usize;
+        let buf_end = buf_start.saturating_add(alloc_bytes);
+        let mut out = Vec::with_capacity(count);
+
+        for item in &aligned[..count] {
+            if item.szName.is_null() || !is_pdh_sample_ok(item.FmtValue.CStatus) {
                 continue;
             }
-            let mut len = 0usize;
-            // SAFETY: `szName` is a NUL-terminated UTF-16 string inside `raw`.
-            unsafe {
-                while *item.szName.add(len) != 0 && len < 512 {
-                    len += 1;
-                }
-                let slice = std::slice::from_raw_parts(item.szName, len);
-                let name = String::from_utf16_lossy(slice);
-                let val = item.FmtValue.Anonymous.doubleValue;
-                out.push((name, val));
+            let name_addr = item.szName as usize;
+            if name_addr < buf_start || name_addr >= buf_end || name_addr % align_of::<u16>() != 0 {
+                continue;
             }
+            let max_u16 = ((buf_end - name_addr) / size_of::<u16>()).min(512);
+            // SAFETY: `item.szName` is 2-byte aligned and `[name_addr, name_addr + max_u16*2)`
+            // lies completely inside `aligned`.
+            let slice = unsafe { std::slice::from_raw_parts(item.szName, max_u16) };
+            let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+            let name = String::from_utf16_lossy(&slice[..len]);
+            // SAFETY: `PDH_FMT_DOUBLE` was requested and `CStatus` is valid/new data, so
+            // the `doubleValue` union field is initialized.
+            let val = unsafe { item.FmtValue.Anonymous.doubleValue };
+            out.push((name, val));
         }
         out
     }
@@ -480,5 +690,130 @@ mod tests {
         assert!(!res.contains_key(&(0, 2)), "100.6 rejected");
         assert!(!res.contains_key(&(0, 3)), "negative rejected");
         assert!(!res.contains_key(&(0, 4)), "NaN rejected");
+    }
+
+    #[test]
+    fn pdh_accepts_valid_and_new_data_status() {
+        assert!(is_pdh_sample_ok(0)); // PDH_CSTATUS_VALID_DATA
+        assert!(is_pdh_sample_ok(1)); // PDH_CSTATUS_NEW_DATA
+        assert!(!is_pdh_sample_ok(0x8000_07D5)); // PDH_CSTATUS_NO_DATA
+    }
+
+    #[test]
+    fn windows_reordered_adapters_keep_stable_ids() {
+        let a1 = DxgiAdapter {
+            luid: (0, 0x1001),
+            description: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            subsys_id: 0x1111,
+            revision: 0xa1,
+            dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+            vendor: Vendor::Nvidia,
+            kind: GpuKind::Discrete,
+            mem: MemKind::Dedicated,
+        };
+        let a2 = DxgiAdapter {
+            luid: (0, 0x2002),
+            ..a1.clone()
+        };
+        let pdh_u = HashMap::from([((0, 0x1001), 15.0), ((0, 0x2002), 80.0)]);
+        let pdh_m = HashMap::new();
+        let nv = HashMap::new();
+
+        let order1 = merge_windows_adapters(&[a1.clone(), a2.clone()], &nv, &pdh_u, &pdh_m);
+        let order2 = merge_windows_adapters(&[a2, a1], &nv, &pdh_u, &pdh_m);
+        assert_eq!(order1, order2);
+        assert_ne!(order1[0].id, order1[1].id);
+        assert_eq!(order1[0].util, Some(15.0));
+        assert_eq!(order1[1].util, Some(80.0));
+    }
+
+    #[test]
+    fn windows_nvidia_identity_survives_cli_outage_and_partial_results() {
+        let card1 = DxgiAdapter {
+            luid: (0, 0x1001),
+            description: "NVIDIA GeForce RTX 4090".into(),
+            vendor_id: 0x10de,
+            device_id: 0x2684,
+            subsys_id: 0x1111,
+            revision: 0xa1,
+            dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+            vendor: Vendor::Nvidia,
+            kind: GpuKind::Discrete,
+            mem: MemKind::Dedicated,
+        };
+        let card2 = DxgiAdapter {
+            luid: (0, 0x1002),
+            description: "NVIDIA GeForce RTX 3090".into(),
+            vendor_id: 0x10de,
+            device_id: 0x2204,
+            subsys_id: 0x2222,
+            revision: 0xa1,
+            dedicated_video_memory: 24 * 1024 * 1024 * 1024,
+            vendor: Vendor::Nvidia,
+            kind: GpuKind::Discrete,
+            mem: MemKind::Dedicated,
+        };
+        let adapters = [card1, card2];
+        let pdh_u = HashMap::from([((0, 0x1001), 10.0), ((0, 0x1002), 20.0)]);
+        let pdh_m = HashMap::new();
+
+        // Tick 0 / outage: empty nvidia-smi map -> both cards get stable DXGI IDs.
+        let outage = merge_windows_adapters(&adapters, &HashMap::new(), &pdh_u, &pdh_m);
+        assert_eq!(outage.len(), 2);
+
+        // Partial nvidia-smi (only RTX 4090 returned): RTX 4090 gets CLI metrics with SAME ID;
+        // RTX 3090 is NOT suppressed and keeps its DXGI/PDH view and SAME ID!
+        let nv_rows = nvidia::parse(&fixture("nvidia-smi-single.csv"));
+        let nv_map: HashMap<_, _> = nv_rows
+            .into_iter()
+            .map(|r| (r.pci_addr.clone(), r))
+            .collect();
+        let partial = merge_windows_adapters(&adapters, &nv_map, &pdh_u, &pdh_m);
+        assert_eq!(partial.len(), 2);
+        assert_eq!(partial[0].id, outage[0].id);
+        assert_eq!(partial[1].id, outage[1].id);
+        assert_eq!(partial[0].src, UtilSource::PdhEngine); // 0x2204 sorts before 0x2684
+        assert_eq!(partial[1].src, UtilSource::NvidiaSmi);
+        assert_eq!(partial[1].util, Some(62.0));
+
+        // Reduced query (pci_vendor_device = None) STILL keeps identical IDs!
+        let reduced_rows = nvidia::parse_reduced(
+            "00000000:01:00.0, 560.35.03, 55, 4096, 24564, 61, 200.0, 450.0, NVIDIA GeForce RTX 4090\n",
+        );
+        let reduced_map: HashMap<_, _> = reduced_rows
+            .into_iter()
+            .map(|r| (r.pci_addr.clone(), r))
+            .collect();
+        let reduced = merge_windows_adapters(&adapters, &reduced_map, &pdh_u, &pdh_m);
+        assert_eq!(reduced[0].id, outage[0].id);
+        assert_eq!(reduced[1].id, outage[1].id);
+    }
+
+    #[test]
+    fn windows_amd_apu_reserved_memory_is_not_dedicated_vram() {
+        let (vendor, kind, mem) = classify_dxgi_adapter(0x1002, 2 * 1024 * 1024 * 1024);
+        assert_eq!(vendor, Vendor::Amd);
+        assert_eq!(kind, GpuKind::Unknown);
+        assert_eq!(mem, MemKind::Unknown);
+
+        let apu = DxgiAdapter {
+            luid: (0, 0x3001),
+            description: "AMD Radeon 780M Graphics".into(),
+            vendor_id: 0x1002,
+            device_id: 0x15bf,
+            subsys_id: 0,
+            revision: 0,
+            dedicated_video_memory: 2 * 1024 * 1024 * 1024,
+            vendor,
+            kind,
+            mem,
+        };
+        let pdh_u = HashMap::from([((0, 0x3001), 25.0)]);
+        let pdh_m = HashMap::from([((0, 0x3001), 512 * 1024 * 1024)]);
+        let gpus = merge_windows_adapters(&[apu], &HashMap::new(), &pdh_u, &pdh_m);
+        assert_eq!(gpus.len(), 1);
+        assert_eq!(gpus[0].vram, None);
     }
 }

@@ -44,7 +44,9 @@ fn extract_dict_f64(line: &str, key: &str) -> Option<f64> {
 
 /// Parse `/usr/sbin/ioreg -r -c IOAccelerator -d 1 -l -w0` output.
 ///
-/// Emits one reading per service node that has a `"PerformanceStatistics"` dictionary.
+/// Emits one reading per service node that has a `"PerformanceStatistics"` dictionary,
+/// recording its true ordinal among all `IOAccelerator` service nodes so losing
+/// statistics on an earlier node never shifts a later GPU's identity.
 /// Only reads `"model"`, class name, `"Device Utilization %"`, and `"In use system memory"`.
 pub fn parse(ioreg: &str) -> Vec<Reading> {
     let mut out = Vec::new();
@@ -52,13 +54,14 @@ pub fn parse(ioreg: &str) -> Vec<Reading> {
     let mut current_model: Option<String> = None;
     let mut current_stats: Option<(Option<f64>, Option<u64>)> = None;
     let mut in_node = false;
+    let mut service_index = 0usize;
 
     let flush = |out: &mut Vec<Reading>,
+                 index: usize,
                  class: &mut Option<String>,
                  model: &mut Option<String>,
                  stats: &mut Option<(Option<f64>, Option<u64>)>| {
         if let Some((util, shared_bytes)) = stats.take() {
-            let index = out.len();
             out.push(Reading {
                 index,
                 model: model.take().unwrap_or_else(|| "Apple GPU".to_owned()),
@@ -77,10 +80,12 @@ pub fn parse(ioreg: &str) -> Vec<Reading> {
             if in_node {
                 flush(
                     &mut out,
+                    service_index,
                     &mut current_class,
                     &mut current_model,
                     &mut current_stats,
                 );
+                service_index += 1;
             }
             in_node = true;
             current_class = rest
@@ -112,6 +117,7 @@ pub fn parse(ioreg: &str) -> Vec<Reading> {
     if in_node {
         flush(
             &mut out,
+            service_index,
             &mut current_class,
             &mut current_model,
             &mut current_stats,
@@ -131,6 +137,11 @@ pub fn sample_ioreg() -> Result<Vec<Reading>, RunError> {
     )?;
     if !out.status.success() {
         return Err(RunError::Io(std::io::Error::other("ioreg failed")));
+    }
+    if out.truncated {
+        return Err(RunError::Io(std::io::Error::other(
+            "ioreg output truncated",
+        )));
     }
     Ok(parse(&String::from_utf8_lossy(&out.stdout)))
 }
@@ -188,5 +199,19 @@ mod tests {
         assert_eq!(readings[0].model, "Apple GPU");
         assert_eq!(readings[0].util, None);
         assert_eq!(readings[0].shared_bytes, None);
+
+        // Losing stats on node 0 must NOT shift node 1's service ordinal.
+        let two_nodes = r#"+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>
+    {
+      "model" = "Apple M5"
+    }
++-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x2, registered>
+    {
+      "model" = "Apple M5"
+      "PerformanceStatistics" = {"Device Utilization %"=33}
+    }"#;
+        let readings = parse(two_nodes);
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].index, 1);
     }
 }
