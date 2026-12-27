@@ -463,6 +463,7 @@ async function run() {
 
   // Switch host to canary -> wait for a REAL partial file on disk (0 < size < total),
   // THEN restart gateway to prove genuine nonzero-offset reconnect/resume!
+  const swapStartTs = Date.now();
   const policyResp = page.waitForResponse(
     (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
   );
@@ -530,6 +531,7 @@ async function run() {
     true,
     "MUST observe same-inode nonzero partial growth after gateway restart (R3-4)",
   );
+  const postUpgradeTs = Date.now();
   assert.equal(agentChild.pid, initialPid, "in-place exec upgrade must keep supervised PID");
   assert.equal(agentRestarts, 0, "clean upgrade must not crash/restart supervisor");
   assert.equal(sha256File(installedBin), sha910);
@@ -579,9 +581,12 @@ async function run() {
       );
       if (!r.ok) return false;
       const pts = r.json.series?.[0]?.points ?? [];
-      return pts.some((p) => p.t <= preUpgradeTs) && pts.some((p) => p.t >= preUpgradeTs);
+      return (
+        pts.some((p) => p.t <= preUpgradeTs && p.t <= swapStartTs) &&
+        pts.some((p) => p.t >= postUpgradeTs)
+      );
     },
-    20_000,
+    25_000,
     500,
   );
 
