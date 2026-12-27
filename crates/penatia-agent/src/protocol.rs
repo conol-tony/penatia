@@ -170,6 +170,7 @@ pub fn discover(target: Option<&Address>) -> Result<Gateway> {
     eprintln!("Ready to adopt · {} · {MODEL}", &device.id[..8]);
     if let Some(target) = target {
         let hostname = sysinfo::System::host_name()
+            .ok()
             .filter(|s| wire::valid_host(s))
             .unwrap_or_else(|| MODEL.into());
         let mut delay = 1;

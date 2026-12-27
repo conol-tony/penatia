@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::num::NonZeroU32;
 #[cfg(target_os = "linux")]
 use std::path::Path;
@@ -10,7 +11,7 @@ use penatia_plugin_host_monitor::Report;
 use penatia_plugin_host_monitor::{MAX_VOLUMES, Volume};
 use sysinfo::{Networks, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
-type Counters = HashMap<String, [u64; 2]>;
+type Counters = HashMap<OsString, [u64; 2]>;
 
 #[cfg(windows)]
 fn disks() -> Option<Counters> {
@@ -268,7 +269,7 @@ fn network_bytes(network: &mut Networks) -> Counters {
     network.refresh(true);
     network
         .iter()
-        .filter(|(name, _)| !matches!(name.as_str(), "lo" | "lo0"))
+        .filter(|(name, _)| !matches!(name.to_str(), Some("lo" | "lo0")))
         .map(|(name, data)| {
             (
                 name.clone(),
@@ -279,22 +280,22 @@ fn network_bytes(network: &mut Networks) -> Counters {
 }
 
 impl Collector {
-    pub fn new() -> Self {
-        let mut system = System::new();
+    pub fn new() -> Result<Self> {
+        let mut system = System::new()?;
         system.refresh_cpu_usage();
-        let mut network = Networks::new();
+        let mut network = Networks::new()?;
         let net_bytes = network_bytes(&mut network);
-        Self {
+        Ok(Self {
             #[cfg(windows)]
             volumes: Default::default(),
             cpu_model: system.cpus().first().and_then(|cpu| identity(cpu.brand())),
-            os_version: System::long_os_version().as_deref().and_then(identity),
+            os_version: System::long_os_version().ok().as_deref().and_then(identity),
             system,
             network,
             net_bytes,
             disk_bytes: disks(),
             previous: Instant::now(),
-        }
+        })
     }
 
     pub fn host_json(&mut self) -> Result<String> {
@@ -311,7 +312,8 @@ impl Collector {
         let sys = &mut self.system;
         sys.refresh_cpu_usage();
         sys.refresh_memory();
-        let load = System::load_average();
+        // Windows returns Err(Unsupported) in sysinfo 0.40; fall back to zeros to preserve the 3-number report schema.
+        let load = System::load_average().unwrap_or_default();
         let net = network_bytes(&mut self.network);
         let network = rates(&self.net_bytes, &net, elapsed);
         self.net_bytes = net;
@@ -362,7 +364,7 @@ mod tests {
 
     #[test]
     fn reports_logical_cpus_on_every_sample() {
-        let mut collector = Collector::new();
+        let mut collector = Collector::new().unwrap();
         let logical = collector.system.cpus().len();
         assert!(logical > 0);
         for _ in 0..2 {
@@ -453,7 +455,24 @@ mod tests {
         );
         let mac = r#"+-o IOBlockStorageDriver  <class IOBlockStorageDriver, id 0x123, registered>
         "Statistics" = {"Bytes (Write)"=500,"Bytes (Read)"=23}"#;
-        assert_eq!(ioreg(mac)["0x123"], [23, 500]);
+        assert_eq!(ioreg(mac)[std::ffi::OsStr::new("0x123")], [23, 500]);
+    }
+
+    #[test]
+    fn zero_load_fallback_produces_valid_report() {
+        let load = sysinfo::LoadAvg::default();
+        let report = Report {
+            load: [load.one, load.five, load.fifteen],
+            memory: [1, 2],
+            root: [1, 2],
+            ..Default::default()
+        };
+        assert_eq!(report.load, [0.0, 0.0, 0.0]);
+        let wire = crate::protocol::encode_host(report).unwrap();
+        assert_eq!(
+            Report::parse(wire.as_bytes()).unwrap().load,
+            [0.0, 0.0, 0.0]
+        );
     }
 
     #[test]

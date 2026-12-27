@@ -15,7 +15,8 @@ fn drive(path: &str) -> Option<String> {
 pub fn refresh(volumes: &mut Volumes) -> Result<[u64; 2]> {
     let system = drive(&env::var("SystemDrive")?).context("Invalid SystemDrive")?;
     // sysinfo enumerates fixed and removable volumes on Windows.
-    let disks = Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage());
+    let disks =
+        Disks::new_with_refreshed_list_specifics(DiskRefreshKind::nothing().with_storage())?;
     volumes.clear();
     for disk in &disks {
         if disk.is_removable() || disk.total_space() == 0 {

@@ -4,7 +4,7 @@ pub mod release;
 pub use hmac::Mac;
 use hmac::{Hmac, KeyInit};
 pub use p256::{PublicKey, SecretKey};
-use p256::{ecdh::diffie_hellman, elliptic_curve::sec1::ToEncodedPoint};
+use p256::{ecdh::diffie_hellman, elliptic_curve::sec1::ToSec1Point};
 use sha2::Sha256;
 
 pub const MAX_LINE: usize = 1024;
@@ -25,7 +25,7 @@ pub fn ephemeral() -> SecretKey {
 }
 
 pub fn point(private: &SecretKey) -> String {
-    hex::encode(&private.public_key().to_encoded_point(false).as_bytes()[1..])
+    hex::encode(&private.public_key().to_sec1_point(false).as_bytes()[1..])
 }
 
 pub fn public_key(point: &str) -> Option<PublicKey> {
