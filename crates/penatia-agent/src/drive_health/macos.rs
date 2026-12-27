@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use penatia_plugin_host_monitor::drive::{
-    Bus, DriveRecord, DriveState, Kind, MAX_SAFE_INT, OsVerdict, Reason, Source, is_valid_node,
-    sanitize_model, sanitize_sn,
+    Bus, DriveRecord, DriveState, Kind, MAX_SAFE_INT, OsVerdict, Reason, Source, sanitize_model,
+    sanitize_sn,
 };
 use serde_json::Value;
 
@@ -35,6 +35,42 @@ fn parse_os_verdict(raw: Option<&str>) -> Option<OsVerdict> {
     }
 }
 
+/// Strictly parse whole-disk BSD name (`disk0`) or complete slice syntax
+/// (`disk0s2`, `disk3s1s1`). Rejects trailing junk like `disk0junk` or `disk0s`.
+pub fn whole_disk_name(dev: &str) -> Option<String> {
+    let name = dev.trim().strip_prefix("/dev/").unwrap_or(dev.trim());
+    let rest = name.strip_prefix("disk")?;
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 {
+        return None;
+    }
+    let digits = &rest[..i];
+    // Remaining suffix (if any) must be one or more `s<digits>` slice components.
+    while i < bytes.len() {
+        if bytes[i] != b's' {
+            return None;
+        }
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+    }
+    let whole = format!("disk{digits}");
+    (whole.len() <= 16).then_some(whole)
+}
+
+fn is_whole_bsd_disk(s: &str) -> bool {
+    whole_disk_name(s).as_deref() == Some(s)
+}
+
 fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) {
     match val {
         Value::Array(arr) => {
@@ -47,7 +83,7 @@ fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) {
                 .get("bsd_name")
                 .and_then(Value::as_str)
                 .map(str::trim)
-                .filter(|s| is_valid_node(s))
+                .filter(|s| is_whole_bsd_disk(s))
             {
                 let model = obj
                     .get("device_model")
@@ -99,32 +135,31 @@ fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) {
     }
 }
 
-/// Parse `system_profiler -json SPNVMeDataType SPSerialATADataType`.
-pub fn parse_system_profiler(json: &[u8]) -> Vec<MacDisk> {
-    let Ok(root) = serde_json::from_slice::<Value>(json) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    if let Some(nvme) = root.get("SPNVMeDataType") {
-        collect_items(nvme, Bus::Nvme, &mut out);
+/// Strictly parse `system_profiler -json SPNVMeDataType SPSerialATADataType`.
+/// Distinguishes a valid empty list (`{"SPNVMeDataType":[],"SPSerialATADataType":[]}`)
+/// from malformed/truncated output (`Err(Reason::Invalid)`).
+pub fn parse_system_profiler(json: &[u8]) -> Result<Vec<MacDisk>, Reason> {
+    let root = serde_json::from_slice::<Value>(json).map_err(|_| Reason::Invalid)?;
+    let obj = root.as_object().ok_or(Reason::Invalid)?;
+    let nvme = obj.get("SPNVMeDataType");
+    let sata = obj.get("SPSerialATADataType");
+    let has_valid_section = nvme.is_some_and(Value::is_array) || sata.is_some_and(Value::is_array);
+    if !has_valid_section {
+        return Err(Reason::Invalid);
     }
-    if let Some(sata) = root.get("SPSerialATADataType") {
-        collect_items(sata, Bus::Sata, &mut out);
+    if nvme.is_some_and(|v| !v.is_array()) || sata.is_some_and(|v| !v.is_array()) {
+        return Err(Reason::Invalid);
+    }
+    let mut out = Vec::new();
+    if let Some(v) = nvme {
+        collect_items(v, Bus::Nvme, &mut out);
+    }
+    if let Some(v) = sata {
+        collect_items(v, Bus::Sata, &mut out);
     }
     out.sort_by(|a, b| a.bsd_name.cmp(&b.bsd_name));
     out.dedup_by(|a, b| a.bsd_name == b.bsd_name);
-    out
-}
-
-/// Strip APFS/partition slice suffixes (`disk0s2` or `disk0s2s1` -> `disk0`).
-pub fn whole_disk_name(dev: &str) -> Option<String> {
-    let name = dev.trim().strip_prefix("/dev/").unwrap_or(dev.trim());
-    let rest = name.strip_prefix("disk")?;
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    Some(format!("disk{digits}"))
+    Ok(out)
 }
 
 /// Parse `diskutil info -plist <path> | plutil -convert json -o - -` output into
@@ -192,8 +227,16 @@ pub fn build_records(
                         g,
                         id,
                         node: disk.bsd_name.clone(),
-                        model: disk.model.as_deref().and_then(sanitize_model),
-                        sn: disk.serial.as_deref().and_then(sanitize_sn),
+                        model: smart
+                            .model_name
+                            .as_deref()
+                            .or(disk.model.as_deref())
+                            .and_then(sanitize_model),
+                        sn: smart
+                            .serial_number
+                            .as_deref()
+                            .or(disk.serial.as_deref())
+                            .and_then(sanitize_sn),
                         bus: disk.bus,
                         kind: disk.kind,
                         cap: disk.cap,
@@ -210,6 +253,28 @@ pub fn build_records(
                         m: smart.metrics.clone(),
                     }
                 }
+                Some(Err(Reason::Timeout)) => DriveRecord {
+                    v: 1,
+                    g,
+                    id,
+                    node: disk.bsd_name.clone(),
+                    model: disk.model.as_deref().and_then(sanitize_model),
+                    sn: disk.serial.as_deref().and_then(sanitize_sn),
+                    bus: disk.bus,
+                    kind: disk.kind,
+                    cap: disk.cap,
+                    state: DriveState::Unavailable,
+                    reason: Some(Reason::Timeout),
+                    src: Source::Smartctl,
+                    os: disk.os_verdict,
+                    flags: None,
+                    weak: weak.then_some(true),
+                    age: 0,
+                    root: is_root.then_some(true),
+                    mounts,
+                    more: None,
+                    m: None,
+                },
                 other => {
                     let reason = match other {
                         Some(Ok(smart)) => smart.reason.unwrap_or(Reason::Unsupported),
@@ -267,7 +332,7 @@ pub fn sweep(
     g: u32,
     cfg: &super::Config,
     deadline: Instant,
-) -> Result<(Vec<DriveRecord>, bool), Reason> {
+) -> Result<(Vec<(DriveRecord, Instant)>, bool), Reason> {
     use super::run::{self, CMD_TIMEOUT, MAX_STDOUT, RunError};
     use super::smartctl;
     use penatia_plugin_host_monitor::drive::{MAX_DRIVES_PER_SWEEP, MAX_MOUNTS, is_valid_mount};
@@ -283,7 +348,10 @@ pub fn sweep(
         RunError::Timeout => Reason::Timeout,
         RunError::Spawn(_) => Reason::ToolMissing,
     })?;
-    let all_disks = parse_system_profiler(&sp.stdout);
+    if !sp.status.success() || sp.stdout_truncated {
+        return Err(Reason::Invalid);
+    }
+    let all_disks = parse_system_profiler(&sp.stdout)?;
     let more = all_disks.len() > usize::from(MAX_DRIVES_PER_SWEEP);
     let disks: Vec<MacDisk> = all_disks
         .into_iter()
@@ -317,7 +385,7 @@ pub fn sweep(
         ) else {
             continue;
         };
-        if !plist.status.success() {
+        if !plist.status.success() || plist.stdout_truncated {
             continue;
         }
         let rem2 = deadline.saturating_duration_since(Instant::now());
@@ -330,7 +398,7 @@ pub fn sweep(
         ) else {
             continue;
         };
-        if !json.status.success() {
+        if !json.status.success() || json.stdout_truncated {
             continue;
         }
         for disk_name in parse_diskutil_json(&json.stdout) {
@@ -357,12 +425,12 @@ pub fn sweep(
                 smart_by_disk.insert(disk.bsd_name.clone(), Err(Reason::Timeout));
                 continue;
             }
-            match run::run(
-                &bin,
-                &["--json=c", "-x", &disk.bsd_name],
-                rem.min(CMD_TIMEOUT),
-                MAX_STDOUT,
-            ) {
+            let args: Vec<&str> = if disk.bus == Bus::Nvme {
+                vec!["--json=c", "-x", &disk.bsd_name]
+            } else {
+                vec!["--json=c", "-n", "standby", "-x", &disk.bsd_name]
+            };
+            match run::run(&bin, &args, rem.min(CMD_TIMEOUT), MAX_STDOUT) {
                 Ok(out) => {
                     smart_by_disk.insert(disk.bsd_name.clone(), Ok(smartctl::parse(&out.stdout)));
                 }
@@ -376,8 +444,12 @@ pub fn sweep(
         }
     }
 
+    let now = Instant::now();
     Ok((
-        build_records(g, &disks, &mounts_by_disk, &smart_by_disk),
+        build_records(g, &disks, &mounts_by_disk, &smart_by_disk)
+            .into_iter()
+            .map(|r| (r, now))
+            .collect(),
         more,
     ))
 }
@@ -385,6 +457,7 @@ pub fn sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::collections::HashMap;
 
     const SP_FIXTURE: &[u8] =
@@ -397,11 +470,14 @@ mod tests {
         assert_eq!(parse_diskutil_json(DU_FIXTURE), vec!["disk0"]);
         assert_eq!(whole_disk_name("disk3s1s1").as_deref(), Some("disk3"));
         assert_eq!(whole_disk_name("/dev/disk0s2").as_deref(), Some("disk0"));
+        assert_eq!(whole_disk_name("disk0junk"), None);
+        assert_eq!(whole_disk_name("disk0s"), None);
+        assert_eq!(whole_disk_name("disk0s1a"), None);
     }
 
     #[test]
-    fn verified_maps_to_os_only() {
-        let disks = parse_system_profiler(SP_FIXTURE);
+    fn verified_maps_to_os_only_and_timeout_is_unavailable() {
+        let disks = parse_system_profiler(SP_FIXTURE).unwrap();
         assert_eq!(disks.len(), 1);
         assert_eq!(disks[0].bsd_name, "disk0");
         assert_eq!(disks[0].os_verdict, Some(OsVerdict::Verified));
@@ -417,5 +493,60 @@ mod tests {
         assert_eq!(r.root, Some(true));
         assert_eq!(r.m, None);
         assert!(r.is_valid());
+
+        // Timeout reports Unavailable / Timeout rather than Partial / Diskutil.
+        let mut timed_out = HashMap::new();
+        timed_out.insert("disk0".into(), Err(Reason::Timeout));
+        let t_records = build_records(2, &disks, &mounts, &timed_out);
+        assert_eq!(t_records[0].state, DriveState::Unavailable);
+        assert_eq!(t_records[0].reason, Some(Reason::Timeout));
+        assert_eq!(t_records[0].src, Source::Smartctl);
+        assert!(t_records[0].is_valid());
+    }
+
+    #[test]
+    fn rejects_truncated_or_empty_object_profiler_output() {
+        assert!(parse_system_profiler(b"").is_err());
+        assert!(parse_system_profiler(b"{\"SPNVMeDataType\":").is_err());
+        assert!(parse_system_profiler(b"{}").is_err());
+        assert_eq!(
+            parse_system_profiler(br#"{"SPNVMeDataType":[],"SPSerialATADataType":[]}"#).unwrap(),
+            vec![]
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn prop_macos_parsers_never_panic_and_emit_valid_records(
+            bsd in prop_oneof!["disk[0-9]{1,2}", "disk0junk", "bad"],
+            model in "[ -~\\u{0000}-\\u{00ff}]{0,60}",
+            serial in "[ -~]{0,20}",
+            cap in any::<u64>(),
+            smart_status in prop_oneof![Just("Verified"), Just("Failing"), Just("Not Supported"), Just("")],
+        ) {
+            let json = serde_json::json!({
+                "SPNVMeDataType": [{
+                    "_items": [{
+                        "bsd_name": bsd,
+                        "device_model": model,
+                        "device_serial": serial,
+                        "size_in_bytes": cap,
+                        "smart_status": smart_status,
+                    }]
+                }],
+                "SPSerialATADataType": []
+            });
+            if let Ok(disks) = parse_system_profiler(&serde_json::to_vec(&json).unwrap()) {
+                let records = build_records(1, &disks, &HashMap::new(), &HashMap::new());
+                for r in records {
+                    prop_assert!(r.is_valid(), "invalid macOS record: {r:?}");
+                }
+            }
+        }
+
+        #[test]
+        fn prop_diskutil_parser_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..=512)) {
+            let _ = parse_diskutil_json(&bytes);
+        }
     }
 }

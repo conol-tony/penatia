@@ -107,35 +107,37 @@ pub fn assign_ids(inputs: &[IdentityInput<'_>]) -> Vec<(String, bool)> {
 }
 
 #[derive(Clone, Debug)]
+pub struct MeasuredDrive {
+    pub record: DriveRecord,
+    /// Monotonic instant when `record.age` was accurate, so slow sibling probes
+    /// do not double-count into an export file's age.
+    pub measured_at: Instant,
+}
+
+#[derive(Clone, Debug)]
 pub struct Sweep {
     pub g: u32,
-    pub captured_at: Instant,
-    pub drives: Vec<DriveRecord>,
+    pub drives: Vec<MeasuredDrive>,
     pub summary: DrivesSummary,
 }
 
-fn run_platform_sweep(g: u32, cfg: &Config) -> Sweep {
-    let captured_at = Instant::now();
-    let deadline = captured_at + SWEEP_TIMEOUT;
-
-    #[cfg(target_os = "linux")]
-    let outcome = linux::sweep(g, cfg, deadline);
-    #[cfg(target_os = "macos")]
-    let outcome = macos::sweep(g, cfg, deadline);
-    #[cfg(target_os = "windows")]
-    let outcome = windows::sweep(g, cfg, deadline);
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-    let outcome: Result<(Vec<DriveRecord>, bool), Reason> = {
-        let _ = (cfg, deadline);
-        Err(Reason::Unsupported)
-    };
-
+fn build_sweep(g: u32, outcome: Result<(Vec<(DriveRecord, Instant)>, bool), Reason>) -> Sweep {
     match outcome {
-        Ok((drives, more)) => {
+        Ok((raw_drives, more)) => {
+            let mut drives = Vec::with_capacity(raw_drives.len());
+            for (record, measured_at) in raw_drives {
+                if record.is_valid() {
+                    drives.push(MeasuredDrive {
+                        record,
+                        measured_at,
+                    });
+                } else {
+                    eprintln!("drive {}: dropped invalid record before send", record.node);
+                }
+            }
             let n = drives.len() as u8;
             Sweep {
                 g,
-                captured_at,
                 drives,
                 summary: DrivesSummary {
                     v: 1,
@@ -149,7 +151,6 @@ fn run_platform_sweep(g: u32, cfg: &Config) -> Sweep {
         }
         Err(reason) => Sweep {
             g,
-            captured_at,
             drives: Vec::new(),
             summary: DrivesSummary {
                 v: 1,
@@ -163,14 +164,35 @@ fn run_platform_sweep(g: u32, cfg: &Config) -> Sweep {
     }
 }
 
+fn run_platform_sweep(g: u32, cfg: &Config) -> Sweep {
+    let deadline = Instant::now() + SWEEP_TIMEOUT;
+
+    #[cfg(target_os = "linux")]
+    let outcome = linux::sweep(g, cfg, deadline);
+    #[cfg(target_os = "macos")]
+    let outcome = macos::sweep(g, cfg, deadline);
+    #[cfg(target_os = "windows")]
+    let outcome = windows::sweep(g, cfg, deadline);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    let outcome: Result<(Vec<(DriveRecord, Instant)>, bool), Reason> = {
+        let _ = (cfg, deadline);
+        Err(Reason::Unsupported)
+    };
+
+    build_sweep(g, outcome)
+}
+
 fn log_reason_changes(last: &mut HashMap<String, Option<Reason>>, sweep: &Sweep) {
     for d in &sweep.drives {
-        let prev = last.get(&d.node).copied();
-        if prev != Some(d.reason) {
-            if let Some(reason) = d.reason {
-                eprintln!("drive {}: {:?} ({:?})", d.node, d.state, reason);
+        let prev = last.get(&d.record.node).copied();
+        if prev != Some(d.record.reason) {
+            if let Some(reason) = d.record.reason {
+                eprintln!(
+                    "drive {}: {:?} ({:?})",
+                    d.record.node, d.record.state, reason
+                );
             }
-            last.insert(d.node.clone(), d.reason);
+            last.insert(d.record.node.clone(), d.record.reason);
         }
     }
 }
@@ -231,7 +253,7 @@ impl Monitor {
 enum QueuedItem {
     Drive {
         record: Box<DriveRecord>,
-        captured_at: Instant,
+        measured_at: Instant,
     },
     Summary(DrivesSummary),
 }
@@ -272,8 +294,8 @@ impl Outbox {
         {
             for d in &sweep.drives {
                 self.queued.push_back(QueuedItem::Drive {
-                    record: Box::new(d.clone()),
-                    captured_at: sweep.captured_at,
+                    record: Box::new(d.record.clone()),
+                    measured_at: d.measured_at,
                 });
             }
             self.queued
@@ -284,9 +306,9 @@ impl Outbox {
         match self.queued.pop_front()? {
             QueuedItem::Drive {
                 record,
-                captured_at,
+                measured_at,
             } => {
-                let elapsed = now.saturating_duration_since(captured_at).as_secs();
+                let elapsed = now.saturating_duration_since(measured_at).as_secs();
                 let real_age = record
                     .age
                     .saturating_add(u32::try_from(elapsed).unwrap_or(MAX_AGE_SECS))
@@ -313,11 +335,18 @@ pub fn sample_drives() -> Vec<String> {
     }
     let sweep = run_platform_sweep(1, &cfg);
     let now = Instant::now();
-    let elapsed = now.saturating_duration_since(sweep.captured_at).as_secs() as u32;
     let mut lines: Vec<String> = sweep
         .drives
         .iter()
-        .map(|d| encode(d, d.age.saturating_add(elapsed).min(MAX_AGE_SECS)))
+        .map(|d| {
+            let elapsed = now.saturating_duration_since(d.measured_at).as_secs();
+            let real_age = d
+                .record
+                .age
+                .saturating_add(u32::try_from(elapsed).unwrap_or(MAX_AGE_SECS))
+                .min(MAX_AGE_SECS);
+            encode(&d.record, real_age)
+        })
         .collect();
     lines.push(encode_summary(&sweep.summary));
     lines
@@ -326,7 +355,12 @@ pub fn sample_drives() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use penatia_plugin_host_monitor::drive::{Bus, DriveState, Frame, Kind, Source};
+    use penatia_plugin_host_monitor::drive::{
+        Bus, CapValue, DriveState, Frame, Kind, MAX_PAYLOAD, Metrics, Source, Tracker,
+        capability_id,
+    };
+    use proptest::prelude::*;
+    use std::collections::BTreeMap;
 
     fn dummy_record(id: &str, g: u32, node: &str, age: u32) -> DriveRecord {
         DriveRecord {
@@ -356,22 +390,16 @@ mod tests {
     #[test]
     fn outbox_sends_one_line_per_tick_then_summary() {
         let now = Instant::now();
-        let sweep = Arc::new(Sweep {
-            g: 1,
-            captured_at: now,
-            drives: vec![
-                dummy_record("aaaaaaaaaaaa", 1, "nvme0n1", 0),
-                dummy_record("bbbbbbbbbbbb", 1, "sda", 0),
-            ],
-            summary: DrivesSummary {
-                v: 1,
-                g: 1,
-                n: 2,
-                state: ScanState::Ok,
-                reason: None,
-                more: None,
-            },
-        });
+        let sweep = Arc::new(build_sweep(
+            1,
+            Ok((
+                vec![
+                    (dummy_record("aaaaaaaaaaaa", 1, "nvme0n1", 0), now),
+                    (dummy_record("bbbbbbbbbbbb", 1, "sda", 0), now),
+                ],
+                false,
+            )),
+        ));
         let monitor = Monitor::from_shared(true, Arc::new(Mutex::new(Some(sweep))));
         let mut outbox = monitor.outbox();
 
@@ -392,28 +420,20 @@ mod tests {
     #[test]
     fn reconnect_requeues_latest_sweep_with_real_age() {
         let captured = Instant::now();
-        let sweep = Arc::new(Sweep {
-            g: 3,
-            captured_at: captured,
-            drives: vec![dummy_record("aaaaaaaaaaaa", 3, "nvme0n1", 5)],
-            summary: DrivesSummary {
-                v: 1,
-                g: 3,
-                n: 1,
-                state: ScanState::Ok,
-                reason: None,
-                more: None,
-            },
-        });
+        let sweep = Arc::new(build_sweep(
+            3,
+            Ok((
+                vec![(dummy_record("aaaaaaaaaaaa", 3, "nvme0n1", 5), captured)],
+                false,
+            )),
+        ));
         let monitor = Monitor::from_shared(true, Arc::new(Mutex::new(Some(sweep))));
 
-        // First connection drains the sweep.
         let mut conn1 = monitor.outbox();
         assert!(conn1.next_line_at(captured).is_some());
         assert!(conn1.next_line_at(captured).is_some());
         assert!(conn1.next_line_at(captured).is_none());
 
-        // Reconnect 45 seconds later re-queues the latest sweep with age = 5 + 45 = 50.
         let mut conn2 = monitor.outbox();
         let line = conn2
             .next_line_at(captured + Duration::from_secs(45))
@@ -436,5 +456,125 @@ mod tests {
         assert_eq!(sum.g, 0);
         assert_eq!(sum.n, 0);
         assert!(outbox.next_line().is_none());
+    }
+
+    #[test]
+    fn failed_enumeration_preserves_existing_failing_drive_in_tracker() {
+        let now = Instant::now();
+        let mut failing = dummy_record("aaaaaaaaaaaa", 1, "sda", 1);
+        failing.state = DriveState::Ok;
+        failing.reason = None;
+        failing.src = Source::Smartctl;
+        failing.m = Some(Metrics {
+            pass: Some(false),
+            ..Metrics::default()
+        });
+
+        let shared = Arc::new(Mutex::new(Some(Arc::new(build_sweep(
+            1,
+            Ok((vec![(failing, now)], false)),
+        )))));
+        let monitor = Monitor::from_shared(true, shared.clone());
+        let mut outbox = monitor.outbox();
+        let mut tracker = Tracker::new();
+        tracker.on_host_report();
+
+        let mut published: BTreeMap<String, CapValue> = BTreeMap::new();
+        while let Some(line) = outbox.next_line_at(now) {
+            let frame = Frame::parse(line.as_bytes()).unwrap();
+            for obs in tracker.on_frame(&frame).observations {
+                published.insert(obs.capability, obs.value);
+            }
+        }
+        assert_eq!(
+            published.get(&capability_id("aaaaaaaaaaaa", "health")),
+            Some(&CapValue::Bool(false))
+        );
+
+        // Next sweep fails enumeration -> Error summary -> failing drive is NOT retired.
+        *shared.lock().unwrap() = Some(Arc::new(build_sweep(2, Err(Reason::Invalid))));
+        while let Some(line) = outbox.next_line_at(now + Duration::from_secs(600)) {
+            let frame = Frame::parse(line.as_bytes()).unwrap();
+            for obs in tracker.on_frame(&frame).observations {
+                published.insert(obs.capability, obs.value);
+            }
+        }
+        assert_eq!(
+            published.get(&capability_id("aaaaaaaaaaaa", "health")),
+            Some(&CapValue::Bool(false))
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn prop_outbox_to_tracker_converges_across_sweeps_and_reconnects(
+            sweeps in prop::collection::vec(
+                (prop::collection::vec(0usize..3, 0..=3), any::<bool>(), any::<bool>()),
+                1..=12
+            )
+        ) {
+            let ids = ["aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"];
+            let nodes = ["nvme0n1", "sda", "sdb"];
+            let base = Instant::now();
+            let shared: Arc<Mutex<Option<Arc<Sweep>>>> = Arc::new(Mutex::new(None));
+            let monitor = Monitor::from_shared(true, shared.clone());
+            let mut outbox = monitor.outbox();
+            let mut tracker = Tracker::new();
+            tracker.on_host_report();
+            let mut published: BTreeMap<String, CapValue> = BTreeMap::new();
+            let mut tick = 0u64;
+
+            for (g, (idxs, is_error, reconnect)) in (1u32..).zip(sweeps) {
+                let mut unique = Vec::new();
+                for i in idxs {
+                    if !unique.contains(&i) {
+                        unique.push(i);
+                    }
+                }
+                let sweep = if is_error {
+                    build_sweep(g, Err(Reason::Timeout))
+                } else {
+                    let drives = unique
+                        .iter()
+                        .map(|&i| (dummy_record(ids[i], g, nodes[i], 0), base + Duration::from_secs(tick)))
+                        .collect();
+                    build_sweep(g, Ok((drives, false)))
+                };
+                *shared.lock().unwrap() = Some(Arc::new(sweep));
+                if reconnect {
+                    outbox = monitor.outbox();
+                }
+
+                let mut sent_drives = 0usize;
+                while let Some(line) = outbox.next_line_at(base + Duration::from_secs(tick)) {
+                    tick += 6;
+                    prop_assert!(line.len() <= MAX_PAYLOAD);
+                    let frame = Frame::parse(line.as_bytes()).expect("outbox must emit valid wire lines");
+                    match &frame {
+                        Frame::Drive(_) => sent_drives += 1,
+                        Frame::Summary(s) if s.state == ScanState::Ok => {
+                            prop_assert_eq!(sent_drives, usize::from(s.n));
+                            sent_drives = 0;
+                        }
+                        _ => {}
+                    }
+                    for obs in tracker.on_frame(&frame).observations {
+                        published.insert(obs.capability, obs.value);
+                    }
+                }
+
+                if !is_error {
+                    // After a successful sweep drains, live set matches `unique` exactly.
+                    for (i, id) in ids.iter().enumerate() {
+                        let info_val = published.get(&capability_id(id, "info"));
+                        if unique.contains(&i) {
+                            prop_assert!(matches!(info_val, Some(CapValue::Text(_))));
+                        } else if let Some(val) = info_val {
+                            prop_assert_eq!(val, &CapValue::Null);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

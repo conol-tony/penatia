@@ -364,20 +364,56 @@ mod tests {
         }
 
         #[test]
+        fn prop_structured_json_mutations_never_panic_and_keep_valid_metrics(
+            exit_status in prop_oneof![Just(serde_json::json!(0)), Just(serde_json::json!(2)), Just(serde_json::json!(24)), Just(serde_json::json!(999)), Just(serde_json::json!("bad"))],
+            temp in prop_oneof![Just(serde_json::json!(42)), Just(serde_json::json!(-999)), Just(serde_json::json!(999)), Just(serde_json::json!("hot")), Just(serde_json::Value::Null)],
+            wear in prop_oneof![Just(serde_json::json!(15)), Just(serde_json::json!(300)), Just(serde_json::json!(-1)), Just(serde_json::Value::Null)],
+            written in prop_oneof![Just(serde_json::json!(1953125)), Just(serde_json::json!(u64::MAX)), Just(serde_json::json!("many"))],
+            attr_val in prop_oneof![Just(serde_json::json!(0)), Just(serde_json::json!(u64::MAX)), Just(serde_json::json!(-5))],
+        ) {
+            let obj = serde_json::json!({
+                "smartctl": { "exit_status": exit_status, "messages": [{"string": "info"}] },
+                "temperature": { "current": temp },
+                "nvme_smart_health_information_log": {
+                    "percentage_used": wear,
+                    "data_units_written": written,
+                    "media_errors": attr_val,
+                    "critical_warning": wear,
+                },
+                "ata_smart_attributes": {
+                    "table": [
+                        {"id": 5, "name": "Reallocated_Sector_Ct", "raw": {"value": attr_val}},
+                        {"id": 197, "name": "Current_Pending_Sector", "raw": {"value": attr_val}},
+                    ]
+                }
+            });
+            let res = parse(&serde_json::to_vec(&obj).unwrap());
+            if let Some(m) = &res.metrics {
+                prop_assert!(m.is_valid());
+            }
+            if let Some(f) = res.flags {
+                prop_assert_eq!(f & 0x07, 0);
+            }
+        }
+
+        #[test]
         fn prop_no_pass_without_explicit_true(
             exit_status in 0u8..=255u8,
             temp in prop::option::of(-100i64..=300i64),
             wear in prop::option::of(0u64..=500u64),
-            passed_field in prop_oneof![
+            smart_status_val in prop_oneof![
                 Just(Value::Null),
-                Just(Value::Bool(false)),
-                Just(Value::from(1)),
-                Just(Value::from("true")),
+                Just(serde_json::json!({})),
+                Just(serde_json::json!({"passed": null})),
+                Just(serde_json::json!({"passed": false})),
+                Just(serde_json::json!({"passed": 1})),
+                Just(serde_json::json!({"passed": "true"})),
+                Just(serde_json::json!([true])),
             ]
         ) {
             let mut obj = serde_json::json!({
                 "smartctl": { "exit_status": exit_status },
-                "smart_status": { "passed": passed_field },
+                "smart_status": smart_status_val,
             });
             if let Some(t) = temp {
                 obj["temperature"] = serde_json::json!({ "current": t });

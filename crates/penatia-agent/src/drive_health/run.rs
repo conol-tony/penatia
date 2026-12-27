@@ -3,6 +3,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::process::{Command, ExitStatus, Stdio};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,8 +29,26 @@ pub enum RunError {
     Timeout,
 }
 
+#[cfg(unix)]
+fn kill_tree(child: &mut std::process::Child) {
+    if let Some(pid) = i32::try_from(child.id())
+        .ok()
+        .and_then(rustix::process::Pid::from_raw)
+    {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(not(unix))]
+fn kill_tree(child: &mut std::process::Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Run a command with no shell, minimal environment, capped stdout/stderr, and
-/// a hard timeout that kills and reaps the child.
+/// a hard deadline that bounds both the child and any descendant holding pipes.
 pub fn run(
     program: &Path,
     args: &[&str],
@@ -60,72 +79,79 @@ pub fn run_with_stdin(
         .env("LC_ALL", "C");
 
     #[cfg(unix)]
-    cmd.env(
-        "PATH",
-        "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/opt/homebrew/sbin:/opt/homebrew/bin",
-    );
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+        cmd.env(
+            "PATH",
+            "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin:/opt/homebrew/sbin:/opt/homebrew/bin",
+        );
+    }
 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
-        if let Ok(root) = std::env::var("SystemRoot") {
-            cmd.env("SystemRoot", root);
+        for var in ["SystemRoot", "SystemDrive"] {
+            if let Ok(val) = std::env::var(var) {
+                cmd.env(var, val);
+            }
         }
     }
 
+    let deadline = Instant::now() + timeout;
     let mut child = cmd.spawn().map_err(RunError::Spawn)?;
 
-    let stdin_handle = stdin_data.map(|data| {
+    if let Some(data) = stdin_data {
         let bytes = data.to_vec();
         let mut stdin = child.stdin.take().expect("piped stdin");
         thread::spawn(move || {
             let _ = stdin.write_all(&bytes);
-        })
-    });
+        });
+    }
 
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
 
-    let stdout_thread = thread::spawn(move || read_capped(stdout_pipe, max_stdout));
-    let stderr_thread = thread::spawn(move || read_capped(stderr_pipe, MAX_STDERR));
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = out_tx.send(read_capped(stdout_pipe, max_stdout));
+    });
+    thread::spawn(move || {
+        let _ = err_tx.send(read_capped(stderr_pipe, MAX_STDERR));
+    });
 
-    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = stdin_handle {
-                        let _ = h.join();
-                    }
-                    let _ = stdout_thread.join();
-                    let _ = stderr_thread.join();
+                    kill_tree(&mut child);
                     return Err(RunError::Timeout);
                 }
                 thread::sleep(POLL_INTERVAL);
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
-                }
-                let _ = stdout_thread.join();
-                let _ = stderr_thread.join();
+                kill_tree(&mut child);
                 return Err(RunError::Spawn(e));
             }
         }
     };
 
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
-    }
-    let (stdout, stdout_truncated) = stdout_thread.join().unwrap_or_default();
-    let (stderr, _) = stderr_thread.join().unwrap_or_default();
+    // Bound pipe draining to the SAME deadline so a grandchild retaining a pipe
+    // cannot hang future sweeps after the direct child exits.
+    let rem_out = deadline.saturating_duration_since(Instant::now());
+    let Ok((stdout, stdout_truncated)) = out_rx.recv_timeout(rem_out) else {
+        kill_tree(&mut child);
+        return Err(RunError::Timeout);
+    };
+    let rem_err = deadline.saturating_duration_since(Instant::now());
+    let Ok((stderr, _)) = err_rx.recv_timeout(rem_err) else {
+        kill_tree(&mut child);
+        return Err(RunError::Timeout);
+    };
 
     Ok(Output {
         status,
@@ -176,10 +202,30 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, RunError::Timeout));
         assert!(
-            started.elapsed() < Duration::from_secs(3),
+            started.elapsed() < Duration::from_secs(1),
             "hung child took {:?}",
             started.elapsed()
         );
+    }
+
+    #[test]
+    fn kills_and_reaps_descendant_holding_pipe() {
+        for script in ["sleep 5 & wait", "sleep 5 & exit 0"] {
+            let started = Instant::now();
+            let err = run(
+                Path::new("/bin/sh"),
+                &["-c", script],
+                Duration::from_millis(150),
+                MAX_STDOUT,
+            )
+            .unwrap_err();
+            assert!(matches!(err, RunError::Timeout), "script {script}");
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "script {script} took {:?}",
+                started.elapsed()
+            );
+        }
     }
 
     #[test]

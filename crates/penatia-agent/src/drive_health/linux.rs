@@ -1,8 +1,8 @@
 //! Linux sysfs inventory, mount topology, root export reader, smartctl, and hwmon fallback.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -44,6 +44,14 @@ fn read_trimmed(path: &Path) -> Option<String> {
     let raw = fs::read_to_string(path).ok()?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn read_required_attr(path: &Path) -> std::io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw.trim().to_owned())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 fn read_vpd_pg80(path: &Path) -> Option<String> {
@@ -92,14 +100,13 @@ fn detect_bus(node: &str, device_path: &Path) -> Bus {
 }
 
 /// Enumerate physical whole-disk block devices under `<root>/sys/block`.
+/// Propagates directory and required-attribute I/O failures so a broken sysfs
+/// scan emits `ScanState::Error` rather than falsely retiring drives.
 pub fn scan_sysfs(root: &Path) -> std::io::Result<Vec<SysfsDisk>> {
     let block_dir = root.join("sys/block");
     let mut disks = Vec::new();
     for entry in fs::read_dir(&block_dir)? {
-        let entry = match entry {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
+        let entry = entry?;
         let Some(node) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -108,16 +115,23 @@ pub fn scan_sysfs(root: &Path) -> std::io::Result<Vec<SysfsDisk>> {
         }
         let path = entry.path();
         let dev_path = path.join("device");
-        if !dev_path.exists() {
-            continue;
+        match fs::metadata(&dev_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
         }
-        if read_trimmed(&path.join("removable")).as_deref() != Some("0") {
-            continue;
-        }
-        let Some(sectors) = read_trimmed(&path.join("size")).and_then(|s| s.parse::<u64>().ok())
-        else {
+        let Some(removable) = read_required_attr(&path.join("removable"))? else {
             continue;
         };
+        if removable != "0" {
+            continue;
+        }
+        let Some(size_str) = read_required_attr(&path.join("size"))? else {
+            continue;
+        };
+        let sectors = size_str
+            .parse::<u64>()
+            .map_err(|_| std::io::Error::new(ErrorKind::InvalidData, "invalid sysfs size"))?;
         if sectors == 0 {
             continue;
         }
@@ -256,7 +270,6 @@ pub fn parse_mountinfo(text: &str) -> Vec<MountEntry> {
 }
 
 fn find_partition_parent(root: &Path, node_name: &str) -> Option<String> {
-    // Check /sys/class/block/<node_name>/../ or /sys/block/*/<node_name>
     let class_entry = root.join("sys/class/block").join(node_name);
     if class_entry.join("partition").exists()
         && let Ok(canon) = fs::canonicalize(&class_entry)
@@ -300,7 +313,6 @@ fn resolve_to_whole_disks(
         return;
     }
 
-    // Check if this path is a partition.
     if let Some(sys_path) = node_sysfs_path
         && sys_path.join("partition").exists()
         && let Some(parent) = sys_path.parent()
@@ -318,7 +330,6 @@ fn resolve_to_whole_disks(
         return;
     }
 
-    // Check slaves/ (dm-*, md*, etc.).
     let block_path = root.join("sys/block").join(node_name);
     let slaves_dir = node_sysfs_path
         .map(|p| p.join("slaves"))
@@ -347,7 +358,6 @@ fn resolve_to_whole_disks(
         }
     }
 
-    // Fallback: partition lookup by name (e.g. from btrfs devices/<name>).
     if let Some(parent) = find_partition_parent(root, node_name) {
         let parent_sys = root.join("sys/block").join(&parent);
         resolve_to_whole_disks(
@@ -490,8 +500,56 @@ pub fn read_hwmon_temp(root: &Path, node: &str, kind: Kind) -> Option<f64> {
     None
 }
 
+/// Compare export identity against sysfs identity:
+/// - When both serial numbers are present, decide on serial equality alone.
+/// - Otherwise fall back to model matching, accepting equality, libata 16-byte
+///   sysfs prefix truncation (`export.starts_with(sysfs)`), or SAS vendor prefix
+///   (`export.ends_with(sysfs)`).
+pub fn export_identity_matches(
+    exp_model: Option<&str>,
+    exp_serial: Option<&str>,
+    sysfs_model: Option<&str>,
+    sysfs_serial: Option<&str>,
+) -> bool {
+    fn norm(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|v| !v.is_empty())
+    }
+    if let (Some(es), Some(ss)) = (norm(exp_serial), norm(sysfs_serial)) {
+        return es == ss;
+    }
+    if let (Some(em), Some(sm)) = (norm(exp_model), norm(sysfs_model)) {
+        if em == sm {
+            return true;
+        }
+        // Libata SCSI INQUIRY truncates ATA models to 16 bytes; SAS prefixes vendor.
+        if em.starts_with(sm) || em.ends_with(sm) {
+            return true;
+        }
+        return false;
+    }
+    true
+}
+
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> Result<File, Reason> {
+    use rustix::fs::{Mode, OFlags, open};
+    match open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => Ok(File::from(fd)),
+        Err(e) if e == rustix::io::Errno::LOOP => Err(Reason::Invalid),
+        Err(e) if e == rustix::io::Errno::ACCESS || e == rustix::io::Errno::PERM => {
+            Err(Reason::Permission)
+        }
+        Err(_) => Err(Reason::Invalid),
+    }
+}
+
 /// Validate and read a root-exported SMART JSON file `<dir>/<node>.json`.
-/// Returns `None` if the file does not exist.
+/// Opens once with `O_NOFOLLOW`, validates `fstat` metadata on the open handle,
+/// and caps the read to 1 MiB. Returns `None` if the file does not exist.
 pub fn read_export_file(
     path: &Path,
     now: SystemTime,
@@ -499,10 +557,46 @@ pub fn read_export_file(
     sysfs_model: Option<&str>,
     sysfs_serial: Option<&str>,
 ) -> Option<Result<(SmartRead, u32), Reason>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(m) => m,
+    // Verify parent directory ownership/mode before reading (protects overridden PENATIA_SMART_DIR).
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        use std::os::unix::fs::MetadataExt;
+        match fs::symlink_metadata(parent) {
+            Ok(pmeta) => {
+                if !pmeta.is_dir() || pmeta.uid() != expected_uid || (pmeta.mode() & 0o022) != 0 {
+                    // Only report error if the target file itself exists.
+                    return match fs::symlink_metadata(path) {
+                        Err(e) if e.kind() == ErrorKind::NotFound => None,
+                        _ => Some(Err(Reason::Permission)),
+                    };
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => return None,
+            Err(_) => return Some(Err(Reason::Permission)),
+        }
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(m) if !m.file_type().is_file() => return Some(Err(Reason::Invalid)),
+        Ok(_) => {}
         Err(e) if e.kind() == ErrorKind::NotFound => return None,
         Err(_) => return Some(Err(Reason::Permission)),
+    }
+
+    #[cfg(unix)]
+    let file = match open_no_follow(path) {
+        Ok(f) => f,
+        Err(r) => return Some(Err(r)),
+    };
+    #[cfg(not(unix))]
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::NotFound => return None,
+        Err(_) => return Some(Err(Reason::Permission)),
+    };
+
+    let Ok(meta) = file.metadata() else {
+        return Some(Err(Reason::Permission));
     };
     if !meta.file_type().is_file() {
         return Some(Err(Reason::Invalid));
@@ -526,23 +620,27 @@ pub fn read_export_file(
     };
     let age_secs = match now.duration_since(mtime) {
         Ok(dur) if dur.as_secs() <= EXPORT_MAX_AGE_SECS => dur.as_secs() as u32,
+        Err(err) if err.duration() <= std::time::Duration::from_secs(2) => 0,
         _ => return Some(Err(Reason::ExportStale)),
     };
-    let Ok(bytes) = fs::read(path) else {
+    let mut bytes = Vec::new();
+    if file
+        .take(EXPORT_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
         return Some(Err(Reason::Permission));
-    };
+    }
     if bytes.len() as u64 > EXPORT_MAX_BYTES {
         return Some(Err(Reason::Invalid));
     }
     let smart = smartctl::parse(&bytes);
-    if let (Some(exp_model), Some(sys_model)) = (smart.model_name.as_deref(), sysfs_model)
-        && exp_model.trim() != sys_model.trim()
-    {
-        return Some(Err(Reason::ExportMismatch));
-    }
-    if let (Some(exp_sn), Some(sys_sn)) = (smart.serial_number.as_deref(), sysfs_serial)
-        && exp_sn.trim() != sys_sn.trim()
-    {
+    if !export_identity_matches(
+        smart.model_name.as_deref(),
+        smart.serial_number.as_deref(),
+        sysfs_model,
+        sysfs_serial,
+    ) {
         return Some(Err(Reason::ExportMismatch));
     }
     Some(Ok((smart, age_secs)))
@@ -565,17 +663,37 @@ fn find_smartctl(override_path: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+/// Fill missing SMART temperature from non-rotational hwmon without touching
+/// HDDs or adding metrics to sleeping drives.
+fn fill_ssd_hwmon_temp(
+    root: &Path,
+    node: &str,
+    kind: Kind,
+    state: DriveState,
+    metrics: &mut Option<Metrics>,
+) {
+    if state != DriveState::Ok || kind != Kind::Ssd {
+        return;
+    }
+    let needs_temp = metrics.as_ref().is_none_or(|m| m.temp.is_none());
+    if needs_temp && let Some(t) = read_hwmon_temp(root, node, kind) {
+        metrics.get_or_insert_with(Metrics::default).temp = Some(t);
+    }
+}
+
 /// Run a complete Linux drive health sweep (respecting the 90 s total budget).
-pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord>, bool), Reason> {
+pub fn sweep(
+    g: u32,
+    cfg: &Config,
+    deadline: Instant,
+) -> Result<(Vec<(DriveRecord, Instant)>, bool), Reason> {
     let root = Path::new("/");
     let all_disks = scan_sysfs(root).map_err(|_| Reason::Invalid)?;
     let more_drives = all_disks.len() > usize::from(MAX_DRIVES_PER_SWEEP);
-    let disks: Vec<SysfsDisk> = all_disks
-        .into_iter()
-        .take(usize::from(MAX_DRIVES_PER_SWEEP))
-        .collect();
 
-    let id_inputs: Vec<IdentityInput<'_>> = disks
+    // Assign IDs across the full inventory before truncation so collisions
+    // spanning the 16-drive limit still downgrade consistently.
+    let all_id_inputs: Vec<IdentityInput<'_>> = all_disks
         .iter()
         .map(|d| IdentityInput {
             node: &d.node,
@@ -585,18 +703,24 @@ pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord
             cap: d.cap,
         })
         .collect();
-    let ids = assign_ids(&id_inputs);
+    let all_ids = assign_ids(&all_id_inputs);
+
+    let disks_with_ids: Vec<(SysfsDisk, (String, bool))> = all_disks
+        .into_iter()
+        .zip(all_ids)
+        .take(usize::from(MAX_DRIVES_PER_SWEEP))
+        .collect();
 
     let mount_entries = fs::read_to_string(root.join("proc/self/mountinfo"))
         .map(|text| parse_mountinfo(&text))
         .unwrap_or_default();
-    let node_names: Vec<String> = disks.iter().map(|d| d.node.clone()).collect();
+    let node_names: Vec<String> = disks_with_ids.iter().map(|(d, _)| d.node.clone()).collect();
     let mount_map = map_mounts(root, &mount_entries, &node_names);
 
     let smartctl_bin = find_smartctl(cfg.smartctl_override.as_deref());
-    let mut records = Vec::with_capacity(disks.len());
+    let mut records = Vec::with_capacity(disks_with_ids.len());
 
-    for (disk, (id, weak)) in disks.iter().zip(ids) {
+    for (disk, (id, weak)) in &disks_with_ids {
         let (is_root, mut mounts) = mount_map
             .get(&disk.node)
             .cloned()
@@ -617,29 +741,51 @@ pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord
             disk.serial.as_deref(),
         ) {
             match res {
-                Ok((smart, age)) if matches!(smart.state, DriveState::Ok | DriveState::Asleep) => {
-                    records.push(DriveRecord {
-                        v: 1,
-                        g,
-                        id,
-                        node: disk.node.clone(),
-                        model: disk.model.as_deref().and_then(sanitize_model),
-                        sn: disk.serial.as_deref().and_then(sanitize_sn),
-                        bus: disk.bus,
-                        kind: disk.kind,
-                        cap: disk.cap,
-                        state: smart.state,
-                        reason: smart.reason,
-                        src: Source::Export,
-                        os: None,
-                        flags: smart.flags,
-                        weak: weak.then_some(true),
-                        age,
-                        root: is_root.then_some(true),
-                        mounts,
-                        more: more_mounts,
-                        m: smart.metrics,
-                    });
+                Ok((mut smart, age))
+                    if matches!(smart.state, DriveState::Ok | DriveState::Asleep) =>
+                {
+                    fill_ssd_hwmon_temp(
+                        root,
+                        &disk.node,
+                        disk.kind,
+                        smart.state,
+                        &mut smart.metrics,
+                    );
+                    let display_model = smart
+                        .model_name
+                        .as_deref()
+                        .or(disk.model.as_deref())
+                        .and_then(sanitize_model);
+                    let display_sn = smart
+                        .serial_number
+                        .as_deref()
+                        .or(disk.serial.as_deref())
+                        .and_then(sanitize_sn);
+                    records.push((
+                        DriveRecord {
+                            v: 1,
+                            g,
+                            id: id.clone(),
+                            node: disk.node.clone(),
+                            model: display_model,
+                            sn: display_sn,
+                            bus: disk.bus,
+                            kind: disk.kind,
+                            cap: disk.cap,
+                            state: smart.state,
+                            reason: smart.reason,
+                            src: Source::Export,
+                            os: None,
+                            flags: smart.flags,
+                            weak: weak.then_some(true),
+                            age,
+                            root: is_root.then_some(true),
+                            mounts,
+                            more: more_mounts,
+                            m: smart.metrics,
+                        },
+                        Instant::now(),
+                    ));
                     continue;
                 }
                 Ok((smart, _)) => {
@@ -656,71 +802,11 @@ pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord
         if let Some(bin) = &smartctl_bin {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
-                records.push(DriveRecord {
-                    v: 1,
-                    g,
-                    id,
-                    node: disk.node.clone(),
-                    model: disk.model.as_deref().and_then(sanitize_model),
-                    sn: disk.serial.as_deref().and_then(sanitize_sn),
-                    bus: disk.bus,
-                    kind: disk.kind,
-                    cap: disk.cap,
-                    state: DriveState::Unavailable,
-                    reason: Some(Reason::Timeout),
-                    src: Source::Smartctl,
-                    os: None,
-                    flags: None,
-                    weak: weak.then_some(true),
-                    age: 0,
-                    root: is_root.then_some(true),
-                    mounts,
-                    more: more_mounts,
-                    m: None,
-                });
-                continue;
-            }
-            let dev_arg = format!("/dev/{}", disk.node);
-            let args: Vec<&str> = if disk.bus == Bus::Nvme {
-                vec!["--json=c", "-x", &dev_arg]
-            } else {
-                vec!["--json=c", "-n", "standby", "-x", &dev_arg]
-            };
-            match run::run(bin, &args, remaining.min(CMD_TIMEOUT), MAX_STDOUT) {
-                Ok(out) => {
-                    let smart = smartctl::parse(&out.stdout);
-                    if matches!(smart.state, DriveState::Ok | DriveState::Asleep) {
-                        records.push(DriveRecord {
-                            v: 1,
-                            g,
-                            id,
-                            node: disk.node.clone(),
-                            model: disk.model.as_deref().and_then(sanitize_model),
-                            sn: disk.serial.as_deref().and_then(sanitize_sn),
-                            bus: disk.bus,
-                            kind: disk.kind,
-                            cap: disk.cap,
-                            state: smart.state,
-                            reason: smart.reason,
-                            src: Source::Smartctl,
-                            os: None,
-                            flags: smart.flags,
-                            weak: weak.then_some(true),
-                            age: 0,
-                            root: is_root.then_some(true),
-                            mounts,
-                            more: more_mounts,
-                            m: smart.metrics,
-                        });
-                        continue;
-                    }
-                    direct_err = smart.reason;
-                }
-                Err(RunError::Timeout) => {
-                    records.push(DriveRecord {
+                records.push((
+                    DriveRecord {
                         v: 1,
                         g,
-                        id,
+                        id: id.clone(),
                         node: disk.node.clone(),
                         model: disk.model.as_deref().and_then(sanitize_model),
                         sn: disk.serial.as_deref().and_then(sanitize_sn),
@@ -738,7 +824,93 @@ pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord
                         mounts,
                         more: more_mounts,
                         m: None,
-                    });
+                    },
+                    Instant::now(),
+                ));
+                continue;
+            }
+            let dev_arg = format!("/dev/{}", disk.node);
+            let args: Vec<&str> = if disk.bus == Bus::Nvme {
+                vec!["--json=c", "-x", &dev_arg]
+            } else {
+                vec!["--json=c", "-n", "standby", "-x", &dev_arg]
+            };
+            match run::run(bin, &args, remaining.min(CMD_TIMEOUT), MAX_STDOUT) {
+                Ok(out) => {
+                    let mut smart = smartctl::parse(&out.stdout);
+                    if matches!(smart.state, DriveState::Ok | DriveState::Asleep) {
+                        fill_ssd_hwmon_temp(
+                            root,
+                            &disk.node,
+                            disk.kind,
+                            smart.state,
+                            &mut smart.metrics,
+                        );
+                        let display_model = smart
+                            .model_name
+                            .as_deref()
+                            .or(disk.model.as_deref())
+                            .and_then(sanitize_model);
+                        let display_sn = smart
+                            .serial_number
+                            .as_deref()
+                            .or(disk.serial.as_deref())
+                            .and_then(sanitize_sn);
+                        records.push((
+                            DriveRecord {
+                                v: 1,
+                                g,
+                                id: id.clone(),
+                                node: disk.node.clone(),
+                                model: display_model,
+                                sn: display_sn,
+                                bus: disk.bus,
+                                kind: disk.kind,
+                                cap: disk.cap,
+                                state: smart.state,
+                                reason: smart.reason,
+                                src: Source::Smartctl,
+                                os: None,
+                                flags: smart.flags,
+                                weak: weak.then_some(true),
+                                age: 0,
+                                root: is_root.then_some(true),
+                                mounts,
+                                more: more_mounts,
+                                m: smart.metrics,
+                            },
+                            Instant::now(),
+                        ));
+                        continue;
+                    }
+                    direct_err = smart.reason;
+                }
+                Err(RunError::Timeout) => {
+                    records.push((
+                        DriveRecord {
+                            v: 1,
+                            g,
+                            id: id.clone(),
+                            node: disk.node.clone(),
+                            model: disk.model.as_deref().and_then(sanitize_model),
+                            sn: disk.serial.as_deref().and_then(sanitize_sn),
+                            bus: disk.bus,
+                            kind: disk.kind,
+                            cap: disk.cap,
+                            state: DriveState::Unavailable,
+                            reason: Some(Reason::Timeout),
+                            src: Source::Smartctl,
+                            os: None,
+                            flags: None,
+                            weak: weak.then_some(true),
+                            age: 0,
+                            root: is_root.then_some(true),
+                            mounts,
+                            more: more_mounts,
+                            m: None,
+                        },
+                        Instant::now(),
+                    ));
                     continue;
                 }
                 Err(RunError::Spawn(_)) => {
@@ -753,36 +925,39 @@ pub fn sweep(g: u32, cfg: &Config, deadline: Instant) -> Result<(Vec<DriveRecord
             temp: Some(t),
             ..Metrics::default()
         });
-        let reason = direct_err
-            .or(export_err)
+        let reason = export_err
+            .or(direct_err)
             .unwrap_or(if smartctl_bin.is_none() {
                 Reason::ToolMissing
             } else {
                 Reason::Permission
             });
 
-        records.push(DriveRecord {
-            v: 1,
-            g,
-            id,
-            node: disk.node.clone(),
-            model: disk.model.as_deref().and_then(sanitize_model),
-            sn: disk.serial.as_deref().and_then(sanitize_sn),
-            bus: disk.bus,
-            kind: disk.kind,
-            cap: disk.cap,
-            state: DriveState::Partial,
-            reason: Some(reason),
-            src: Source::Sysfs,
-            os: None,
-            flags: None,
-            weak: weak.then_some(true),
-            age: 0,
-            root: is_root.then_some(true),
-            mounts,
-            more: more_mounts,
-            m,
-        });
+        records.push((
+            DriveRecord {
+                v: 1,
+                g,
+                id: id.clone(),
+                node: disk.node.clone(),
+                model: disk.model.as_deref().and_then(sanitize_model),
+                sn: disk.serial.as_deref().and_then(sanitize_sn),
+                bus: disk.bus,
+                kind: disk.kind,
+                cap: disk.cap,
+                state: DriveState::Partial,
+                reason: Some(reason),
+                src: Source::Sysfs,
+                os: None,
+                flags: None,
+                weak: weak.then_some(true),
+                age: 0,
+                root: is_root.then_some(true),
+                mounts,
+                more: more_mounts,
+                m,
+            },
+            Instant::now(),
+        ));
     }
 
     Ok((records, more_drives))
@@ -812,12 +987,12 @@ mod tests {
     fn inventory_skips_removable_loop_dm_and_md() {
         let dir = TempDir::new().unwrap();
         make_block(dir.path(), "nvme0n1", "0", "2000409264", "0");
-        make_block(dir.path(), "sda", "1", "120176640", "1"); // removable USB
+        make_block(dir.path(), "sda", "1", "120176640", "1");
         make_block(dir.path(), "loop0", "0", "102400", "0");
         make_block(dir.path(), "dm-0", "0", "102400", "0");
         make_block(dir.path(), "md0", "0", "102400", "1");
         make_block(dir.path(), "sr0", "0", "102400", "1");
-        make_block(dir.path(), "sdb", "0", "0", "1"); // zero size
+        make_block(dir.path(), "sdb", "0", "0", "1");
 
         let disks = scan_sysfs(dir.path()).unwrap();
         assert_eq!(disks.len(), 1);
@@ -825,6 +1000,13 @@ mod tests {
         assert_eq!(disks[0].bus, Bus::Nvme);
         assert_eq!(disks[0].kind, Kind::Ssd);
         assert_eq!(disks[0].cap, Some(2_000_409_264 * 512));
+    }
+
+    #[test]
+    fn scan_sysfs_errors_on_corrupt_required_size() {
+        let dir = TempDir::new().unwrap();
+        make_block(dir.path(), "sda", "0", "not-a-number", "1");
+        assert!(scan_sysfs(dir.path()).is_err());
     }
 
     #[test]
@@ -852,7 +1034,7 @@ mod tests {
             node: "sda",
             wwid: None,
             model: Some("HDD 8TB"),
-            serial: Some("9XYZ"),
+            serial: Some("9XYZ001"),
             cap: Some(8_000_000),
         };
         let s = assign_ids(&[serial_only]);
@@ -897,12 +1079,10 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let root = dir.path();
 
-        // Physical disks: nvme0n1, sda, sdb.
         make_block(root, "nvme0n1", "0", "1000", "0");
         make_block(root, "sda", "0", "1000", "1");
         make_block(root, "sdb", "0", "1000", "1");
 
-        // Partition nvme0n1p1 -> nvme0n1.
         write_f(&root.join("sys/block/nvme0n1/nvme0n1p1/partition"), b"1\n");
         fs::create_dir_all(root.join("sys/dev/block")).unwrap();
         symlink(
@@ -911,7 +1091,6 @@ mod tests {
         )
         .unwrap();
 
-        // md0 -> slaves sda1, sdb1; dm-0 -> slave md0.
         write_f(&root.join("sys/block/sda/sda1/partition"), b"1\n");
         write_f(&root.join("sys/block/sdb/sdb1/partition"), b"1\n");
         fs::create_dir_all(root.join("sys/block/md0/slaves")).unwrap();
@@ -1018,6 +1197,31 @@ mod tests {
         assert_eq!(read_hwmon_temp(root, "nvme0n1", Kind::Ssd), Some(44.9));
         assert_eq!(read_hwmon_temp(root, "sda", Kind::Hdd), None);
         assert_eq!(read_hwmon_temp(root, "sda", Kind::Unknown), None);
+
+        // Non-rotational SMART Ok missing temp falls back to hwmon; HDD and Asleep do not.
+        let mut ssd_m = Some(Metrics {
+            pass: Some(true),
+            ..Metrics::default()
+        });
+        fill_ssd_hwmon_temp(root, "nvme0n1", Kind::Ssd, DriveState::Ok, &mut ssd_m);
+        assert_eq!(ssd_m.as_ref().unwrap().temp, Some(44.9));
+
+        let mut asleep_m = None;
+        fill_ssd_hwmon_temp(
+            root,
+            "nvme0n1",
+            Kind::Ssd,
+            DriveState::Asleep,
+            &mut asleep_m,
+        );
+        assert!(asleep_m.is_none());
+
+        let mut hdd_m = Some(Metrics {
+            pass: Some(true),
+            ..Metrics::default()
+        });
+        fill_ssd_hwmon_temp(root, "sda", Kind::Hdd, DriveState::Ok, &mut hdd_m);
+        assert_eq!(hdd_m.as_ref().unwrap().temp, None);
     }
 
     #[cfg(unix)]
@@ -1028,13 +1232,13 @@ mod tests {
             include_bytes!("../../tests/fixtures/drive_health/smartctl_nvme_ok.json");
 
         let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
         let file = dir.path().join("nvme0n1.json");
         fs::write(&file, NVME_OK).unwrap();
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
         let my_uid = fs::metadata(&file).unwrap().uid();
         let now = SystemTime::now();
 
-        // Non-root owner rejected when expected_uid = 0 (unless running as root).
         if my_uid != 0 {
             assert_eq!(
                 read_export_file(
@@ -1048,7 +1252,6 @@ mod tests {
             );
         }
 
-        // Valid owner, permissions, freshness, and identity accepted.
         let ok = read_export_file(
             &file,
             now,
@@ -1061,7 +1264,6 @@ mod tests {
         assert_eq!(ok.0.state, DriveState::Ok);
         assert!(ok.1 <= 5);
 
-        // Group/world-writable rejected.
         fs::set_permissions(&file, fs::Permissions::from_mode(0o664)).unwrap();
         assert_eq!(
             read_export_file(&file, now, my_uid, Some("Example SSD 1TB"), None),
@@ -1069,18 +1271,13 @@ mod tests {
         );
         fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
 
-        // Stale (> 900 s) rejected as ExportStale.
         let future_now = now + Duration::from_secs(901);
         assert_eq!(
             read_export_file(&file, future_now, my_uid, Some("Example SSD 1TB"), None),
             Some(Err(Reason::ExportStale))
         );
 
-        // Model / serial mismatch rejected as ExportMismatch.
-        assert_eq!(
-            read_export_file(&file, now, my_uid, Some("Wrong Model"), None),
-            Some(Err(Reason::ExportMismatch))
-        );
+        // Replacement drive with different serial is ALWAYS rejected even when model matches.
         assert_eq!(
             read_export_file(
                 &file,
@@ -1091,14 +1288,75 @@ mod tests {
             ),
             Some(Err(Reason::ExportMismatch))
         );
+        // Without serial, an unrelated model is rejected.
+        assert_eq!(
+            read_export_file(&file, now, my_uid, Some("Wrong Model"), None),
+            Some(Err(Reason::ExportMismatch))
+        );
 
-        // Symlink rejected as Invalid.
         let link = dir.path().join("link.json");
         symlink(&file, &link).unwrap();
         assert_eq!(
             read_export_file(&link, now, my_uid, Some("Example SSD 1TB"), None),
             Some(Err(Reason::Invalid))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_accepts_sata_16byte_truncated_and_sas_vendor_prefixed_models() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = TempDir::new().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Failing SATA drive with 18-char ATA model truncated to 16 bytes in sysfs.
+        let sata_fail = br#"{"smartctl":{"exit_status":24},"model_name":"ST8000VN004-2M2101","serial_number":"WSD01234","smart_status":{"passed":false}}"#;
+        let sata_path = dir.path().join("sda.json");
+        fs::write(&sata_path, sata_fail).unwrap();
+        fs::set_permissions(&sata_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let my_uid = fs::metadata(&sata_path).unwrap().uid();
+        let now = SystemTime::now();
+
+        // Matching serial decides directly even with truncated sysfs model.
+        let res_serial = read_export_file(
+            &sata_path,
+            now,
+            my_uid,
+            Some("ST8000VN004-2M21"),
+            Some("WSD01234"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(res_serial.0.state, DriveState::Ok);
+        assert_eq!(res_serial.0.metrics.unwrap().pass, Some(false));
+
+        // Without sysfs serial, 16-byte prefix truncation fallback still accepts it.
+        let res_prefix = read_export_file(&sata_path, now, my_uid, Some("ST8000VN004-2M21"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res_prefix.0.metrics.unwrap().pass, Some(false));
+
+        // Replacement drive with different serial is still rejected!
+        assert_eq!(
+            read_export_file(
+                &sata_path,
+                now,
+                my_uid,
+                Some("ST8000VN004-2M21"),
+                Some("WSD99999")
+            ),
+            Some(Err(Reason::ExportMismatch))
+        );
+
+        // SAS drive where smartctl reports "VENDOR PRODUCT" and sysfs reports "PRODUCT".
+        let sas_ok = br#"{"smartctl":{"exit_status":0},"model_name":"SEAGATE ST8000NM0075","serial_number":"ZA100001","smart_status":{"passed":true}}"#;
+        let sas_path = dir.path().join("sdb.json");
+        fs::write(&sas_path, sas_ok).unwrap();
+        fs::set_permissions(&sas_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let res_sas = read_export_file(&sas_path, now, my_uid, Some("ST8000NM0075"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res_sas.0.metrics.unwrap().pass, Some(true));
     }
 
     proptest! {
@@ -1112,6 +1370,8 @@ mod tests {
         fn prop_ids_are_stable_under_reorder_and_rename(
             wwid1 in "[a-z0-9.]{6,20}",
             wwid2 in "[a-z0-9.]{6,20}",
+            model1 in "[A-Za-z0-9 ]{3,16}",
+            serial1 in "[A-Za-z0-9]{5,16}",
             node1 in "[a-z]{3}[0-9]",
             node2 in "[a-z]{3}[0-9]",
         ) {
@@ -1125,9 +1385,9 @@ mod tests {
             };
             let b = IdentityInput {
                 node: &node2,
-                wwid: Some(&wwid2),
-                model: Some("M2"),
-                serial: Some("S2"),
+                wwid: None,
+                model: Some(&model1),
+                serial: Some(&serial1),
                 cap: Some(2000),
             };
             let forward = assign_ids(&[a, b]);
