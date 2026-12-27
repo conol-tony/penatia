@@ -1,6 +1,10 @@
 #![allow(unsafe_code)] // generated WIT bindings
 
 use super::conol::{self, ConolReportV1, Counts, HARNESSES, SLOTS};
+use super::drive::{
+    self, CapType, CapValue, DRIVE_SCAN_CAP, STORAGE_ENDPOINT, SUFFIXES, TimerAction, Tracker,
+    TrackerOutput,
+};
 use super::{KINDS, Report};
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
@@ -13,6 +17,7 @@ use penatia::plugin::{emit, serial, timer};
 const DEVICE: &str = "host";
 const WATCHDOG: u32 = 1;
 const CONOL_WATCHDOG: u32 = 2;
+const DRIVE_WATCHDOG: u32 = 3;
 /// Each record type is stale after this long without a valid one.
 const EXPIRY_MS: u32 = 25_000;
 const STORAGE: u16 = 4;
@@ -23,6 +28,7 @@ thread_local! {
     static PORT: Cell<Option<u32>> = const { Cell::new(None) };
     /// Conol values were reported since they were last cleared.
     static CONOL_SET: Cell<bool> = const { Cell::new(false) };
+    static DRIVES: RefCell<Tracker> = RefCell::new(Tracker::new());
 }
 
 struct Metric {
@@ -294,12 +300,76 @@ fn observe_conol(report: Option<&ConolReportV1>) -> Vec<Effect> {
         .collect()
 }
 
+fn drive_scan_decl() -> CapabilityDecl {
+    CapabilityDecl {
+        id: CapabilityId::Extension(DRIVE_SCAN_CAP.into()),
+        value_type: ValueType::Text,
+        access: Access::READABLE | Access::REPORTABLE | Access::NULLABLE,
+        unit: None,
+        min: None,
+        max: None,
+        fidelity: Fidelity::Reported,
+    }
+}
+
+fn drive_decls(drive_id: &str) -> Vec<CapabilityDecl> {
+    SUFFIXES
+        .iter()
+        .map(|spec| CapabilityDecl {
+            id: CapabilityId::Extension(drive::capability_id(drive_id, spec.suffix)),
+            value_type: match spec.value_type {
+                CapType::Text => ValueType::Text,
+                CapType::Bool => ValueType::Boolean,
+                CapType::Int => ValueType::Integer,
+                CapType::Float => ValueType::Number,
+            },
+            access: Access::READABLE | Access::REPORTABLE | Access::NULLABLE,
+            unit: spec.unit.map(str::to_owned),
+            min: spec.min,
+            max: spec.max,
+            fidelity: Fidelity::Reported,
+        })
+        .collect()
+}
+
+fn apply_drive(out: TrackerOutput) -> Vec<Effect> {
+    for id in &out.extend_ids {
+        emit::extend(DEVICE, STORAGE_ENDPOINT, &drive_decls(id));
+    }
+    match out.timer {
+        Some(TimerAction::Set(ms)) => timer::set(DRIVE_WATCHDOG, ms, false),
+        Some(TimerAction::Cancel) => timer::cancel(DRIVE_WATCHDOG),
+        None => {}
+    }
+    out.observations
+        .into_iter()
+        .map(|obs| {
+            let value = match obs.value {
+                CapValue::Null => Value::Null,
+                CapValue::Bool(b) => Value::Boolean(b),
+                CapValue::Int(i) => Value::Integer(i),
+                CapValue::Float(f) => Value::Number(f),
+                CapValue::Text(s) => Value::Text(s),
+            };
+            Effect::Observe(Observation {
+                device: DEVICE.into(),
+                endpoint: STORAGE_ENDPOINT,
+                capability: CapabilityId::Extension(obs.capability),
+                value,
+                at_unix_ms: None,
+            })
+        })
+        .collect()
+}
+
 /// The computer is gone, and the session counts with it.
 fn offline() -> Vec<Effect> {
     let mut effects = vec![availability(false)];
     if CONOL_SET.get() {
         effects.extend(observe_conol(None));
     }
+    let drive_out = DRIVES.with(|t| t.borrow_mut().on_offline());
+    effects.extend(apply_drive(drive_out));
     effects
 }
 
@@ -328,11 +398,16 @@ impl Guest for Host {
                 if number == AGENTS_ENDPOINT {
                     metrics.extend(conol_metrics(None));
                 }
+                let mut capabilities: Vec<CapabilityDecl> =
+                    metrics.iter().map(Metric::declare).collect();
+                if number == STORAGE_ENDPOINT {
+                    capabilities.push(drive_scan_decl());
+                }
                 EndpointDecl {
                     number,
                     label: label.into(),
                     device_type: None,
-                    capabilities: metrics.iter().map(Metric::declare).collect(),
+                    capabilities,
                 }
             })
             .collect();
@@ -351,6 +426,13 @@ impl Guest for Host {
         // The P1 backend delivers one authenticated, length-bounded line per event.
         match event {
             Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => {
+                if drive::is_envelope(&rx.data) {
+                    let Some(frame) = drive::envelope(&rx.data) else {
+                        return Ok(vec![]);
+                    };
+                    let out = DRIVES.with(|t| t.borrow_mut().on_frame(&frame));
+                    return Ok(apply_drive(out));
+                }
                 if let Some(record) = conol::envelope(&rx.data) {
                     let report = ConolReportV1::decode(&record);
                     if report.is_some() {
@@ -363,6 +445,7 @@ impl Guest for Host {
                 let Some(report) = Report::parse(&rx.data) else {
                     return Ok(vec![]);
                 };
+                DRIVES.with(|t| t.borrow_mut().on_host_report());
                 timer::set(WATCHDOG, EXPIRY_MS, false);
                 let mut effects = vec![availability(true)];
                 for (endpoint, _, metrics) in groups(&report) {
@@ -378,6 +461,10 @@ impl Guest for Host {
             }
             Event::Timer(WATCHDOG) => Ok(offline()),
             Event::Timer(CONOL_WATCHDOG) => Ok(observe_conol(None)),
+            Event::Timer(DRIVE_WATCHDOG) => {
+                let out = DRIVES.with(|t| t.borrow_mut().on_watchdog());
+                Ok(apply_drive(out))
+            }
             _ => Ok(vec![]),
         }
     }
@@ -389,6 +476,7 @@ impl Guest for Host {
     fn teardown() -> Result<(), Error> {
         timer::cancel(WATCHDOG);
         timer::cancel(CONOL_WATCHDOG);
+        timer::cancel(DRIVE_WATCHDOG);
         if let Some(handle) = PORT.take() {
             serial::close(handle);
         }

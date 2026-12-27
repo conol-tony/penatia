@@ -2,7 +2,8 @@
 // to say it. Thresholds, coverage rules and hysteresis live here and nowhere else.
 
 import type { Capability, Device, Point } from "./api";
-import { bytes, percent } from "./format";
+import { DRIVE_CAP, driveSignals } from "./driveHealth.ts";
+import { bytes, percent } from "./format.ts";
 
 export const HOST = {
   cpu: "x.host.cpu-percent",
@@ -69,7 +70,7 @@ export const THRESHOLDS: Record<"disk" | "memory" | "swap" | "load" | "cpu", Thr
   cpu: { warn: 80, warnClear: 77, crit: 95, critClear: 92 },
 };
 
-export type SignalKey = keyof typeof THRESHOLDS | `disk-${string}`;
+export type SignalKey = keyof typeof THRESHOLDS | `disk-${string}` | `drive-${string}`;
 
 export const LEVEL_WORD: Record<Level, string> = { ok: "Normal", warn: "High", crit: "Critical" };
 
@@ -147,7 +148,16 @@ export function cores(caps: Map<string, Capability>): number | null {
 export function consumed(caps: Map<string, Capability>): Set<string> {
   const ids = new Set<string>(Object.values(HOST));
   for (const id of caps.keys()) {
-    if (VOLUME_METRIC.test(id) || id.startsWith("x.conol.") || id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
+    if (
+      VOLUME_METRIC.test(id) ||
+      id.startsWith("x.conol.") ||
+      id.startsWith(AGENT_PREFIX) ||
+      DRIVE_CAP.test(id) ||
+      CORES.test(id) ||
+      CPU_MODEL.test(id) ||
+      OS_VERSION.test(id) ||
+      UPTIME.test(id)
+    ) {
       ids.add(id);
     }
   }
@@ -315,6 +325,7 @@ export function signals(
   caps: Map<string, Capability>,
   cpuMean: number | null = null,
   previous?: HysteresisMemory,
+  now = Date.now(),
 ): Signal[] {
   const out: Signal[] = [];
   const volumes = hostVolumes(caps);
@@ -324,6 +335,9 @@ export function signals(
       level: levelWithHysteresis(percentUsed, THRESHOLDS.disk, previous?.[key]),
       phrase: `Disk ${volumes.length > 1 || mount !== "/" ? mount + " " : ""}${percent(percentUsed)} full`,
     });
+  }
+  for (const ds of driveSignals(caps, previous, now)) {
+    out.push(ds);
   }
   const memory = reading(caps, HOST.memory);
   if (memory !== null) {
@@ -370,8 +384,12 @@ export function evaluateHostHealth(
   now: number,
 ): { health: HostHealth; nextLevels: HysteresisMemory } {
   const readyCpuMean = cpu.status === "ready" ? cpu.mean : null;
-  const list = signals(caps, readyCpuMean, previous);
+  const list = signals(caps, readyCpuMean, previous, now);
+  // Retain fixed-signal hysteresis memory; drop volume and drive keys when absent, stale or replaced.
   const nextLevels: HysteresisMemory = {};
+  for (const k of ["disk", "memory", "swap", "load", "cpu"] as const) {
+    if (previous?.[k] !== undefined) nextLevels[k] = previous[k];
+  }
   for (const s of list) nextLevels[s.key] = s.level;
   const hasCpuCap = caps.has(HOST.cpu);
   const canClaimHealthy = (!hasCpuCap || cpu.status === "ready") && offenders(list).length === 0;
@@ -382,9 +400,16 @@ export function evaluateHostHealth(
 }
 
 const RANK: Record<Level, number> = { crit: 0, warn: 1, ok: 2 };
-/** Within one level: running out of space first, then memory, then compute. */
-const ORDER: SignalKey[] = ["disk", "memory", "swap", "load", "cpu"];
-const priority = (key: SignalKey) => key.startsWith("disk-") ? 0 : ORDER.indexOf(key);
+/** Within one level: volume fullness, then drive health, then memory, then compute. */
+function signalOrder(key: SignalKey): number {
+  if (key === "disk" || key.startsWith("disk-")) return 0;
+  if (key.startsWith("drive-")) return 1;
+  if (key === "memory") return 2;
+  if (key === "swap") return 3;
+  if (key === "load") return 4;
+  if (key === "cpu") return 5;
+  return 6;
+}
 
 export function worst(list: Signal[]): Level {
   return list.reduce<Level>((w, s) => (RANK[s.level] < RANK[w] ? s.level : w), "ok");
@@ -394,7 +419,12 @@ export function worst(list: Signal[]): Level {
 export function offenders(list: Signal[]): Signal[] {
   return list
     .filter((s) => s.level !== "ok")
-    .sort((a, b) => RANK[a.level] - RANK[b.level] || priority(a.key) - priority(b.key));
+    .sort(
+      (a, b) =>
+        RANK[a.level] - RANK[b.level] ||
+        signalOrder(a.key) - signalOrder(b.key) ||
+        a.key.localeCompare(b.key),
+    );
 }
 
 export function signal(list: Signal[], key: SignalKey): Signal | undefined {

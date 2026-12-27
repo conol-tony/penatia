@@ -1,0 +1,12 @@
+[Unit]
+Description=Export read-only SMART JSON for Penatia agent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/penatia-smart-export
+RuntimeDirectory=penatia-smart
+RuntimeDirectoryPreserve=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateNetwork=yes
+PrivateTmp=yes

@@ -10,6 +10,7 @@
 //! | 3 | open a serial port the manifest does not grant |
 //! | 4 | write and read back a `host.kv` key |
 //! | 5 | emit an observation through `host.emit`, then trap |
+//! | 6 | call `host.emit.extend` with mixed valid/invalid capabilities and observe |
 //! | _ | return one observation as an effect |
 
 #[cfg(target_arch = "wasm32")]
@@ -110,6 +111,54 @@ mod guest {
                 5 => {
                     emit::observations(&[observation(Value::Boolean(true))]);
                     panic!("trap after emit");
+                }
+                6 => {
+                    let cap = |id, access| CapabilityDecl {
+                        id,
+                        value_type: ValueType::Integer,
+                        access,
+                        unit: None,
+                        min: Some(0.0),
+                        max: None,
+                        fidelity: Fidelity::Reported,
+                    };
+                    let ro = Access::READABLE | Access::REPORTABLE | Access::NULLABLE;
+                    let rw = ro | Access::WRITABLE;
+                    let allowed = CapabilityId::Extension("x.fixture.ok".to_owned());
+                    emit::extend(
+                        DEVICE,
+                        1,
+                        &[
+                            cap(allowed.clone(), ro),
+                            cap(CapabilityId::Extension("x.fixture.writable".to_owned()), rw),
+                            cap(CapabilityId::Extension("x.other.denied".to_owned()), ro),
+                            cap(CapabilityId::Matter(ON_OFF), ro),
+                        ],
+                    );
+                    emit::extend(
+                        DEVICE,
+                        99,
+                        &[cap(
+                            CapabilityId::Extension("x.fixture.bad-ep".to_owned()),
+                            ro,
+                        )],
+                    );
+                    emit::extend(
+                        "other",
+                        1,
+                        &[cap(
+                            CapabilityId::Extension("x.fixture.bad-dev".to_owned()),
+                            ro,
+                        )],
+                    );
+                    emit::observations(&[Observation {
+                        device: DEVICE.to_owned(),
+                        endpoint: 1,
+                        capability: allowed,
+                        value: Value::Integer(7),
+                        at_unix_ms: None,
+                    }]);
+                    Ok(Vec::new())
                 }
                 _ => Ok(vec![Effect::Observe(observation(Value::Boolean(true)))]),
             }

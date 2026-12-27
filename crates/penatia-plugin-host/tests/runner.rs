@@ -405,6 +405,80 @@ fn an_endpoint_that_is_neither_a_path_nor_tcp_is_refused() {
     );
 }
 
+#[test]
+fn extend_adds_only_manifest_permitted_read_only_capabilities() {
+    let runtime = Arc::new(PluginRuntime::new().unwrap());
+    let built = common::build(&xtask::TEST_FIXTURE);
+    let component = common::compile(&runtime, &built);
+    let mut manifest = built.manifest;
+    manifest.provides.extensions = vec!["x.fixture.*".to_owned()];
+
+    let mut core = Core::in_memory();
+    core.grants_mut()
+        .grant(OWNER, Scope::All, Privilege::Admin, None);
+    let core = Arc::new(Mutex::new(core));
+
+    let handle = runner::spawn(
+        runtime,
+        component,
+        RunnerConfig {
+            instance: "fixture-extend".to_owned(),
+            manifest,
+            settings: vec![("arm".to_owned(), "6".to_owned())],
+            serial: Box::new(|| Box::new(SystemSerial)),
+            kv: runner::memory_kv(),
+            restart: RestartPolicy::default(),
+        },
+        Box::new(CoreSink::new(core.clone(), "fixture-extend", true)),
+    )
+    .unwrap();
+
+    let allowed = CapabilityId::extension("x.fixture.ok").unwrap();
+    let value = wait_for("extended capability observation", || {
+        let core = core.lock().unwrap();
+        let device = core.registry().devices().next()?.id;
+        let target = CapabilityRef {
+            device,
+            endpoint: 1,
+            capability: allowed.clone(),
+        };
+        core.read(&OWNER, &target, unix_now())
+            .ok()?
+            .effective()
+            .cloned()
+    });
+    assert_eq!(value, Value::Int(7));
+
+    {
+        let core = core.lock().unwrap();
+        let device = core.registry().devices().next().unwrap();
+        assert_eq!(device.endpoints.len(), 1);
+        let ids: Vec<&CapabilityId> = device.endpoints[0]
+            .capabilities
+            .iter()
+            .map(|c| &c.schema.id)
+            .collect();
+        assert!(ids.contains(&&allowed));
+        for forbidden in [
+            "x.fixture.writable",
+            "x.other.denied",
+            "x.fixture.bad-ep",
+            "x.fixture.bad-dev",
+        ] {
+            let cap = CapabilityId::extension(forbidden).unwrap();
+            assert!(!ids.contains(&&cap), "unexpected capability {forbidden}");
+        }
+        let ok_cap = device.endpoints[0]
+            .capabilities
+            .iter()
+            .find(|c| c.schema.id == allowed)
+            .unwrap();
+        assert!(!ok_cap.schema.access.writable);
+    }
+
+    handle.shutdown();
+}
+
 /// The real board. Skipped unless PENATIA_TEST_SERIAL names its port, e.g.
 /// `PENATIA_TEST_SERIAL=/dev/cu.usbmodemXXXX cargo test -p penatia-plugin-host
 /// --test runner real_board`. Read-only: it polls and never transmits IR.

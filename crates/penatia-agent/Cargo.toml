@@ -17,6 +17,7 @@ penatia-plugin-host-monitor = { path = "../../plugins/host" }
 rand.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 sysinfo = { version = "0.39", default-features = false, features = ["system", "network"] }
 uuid = { version = "1", default-features = false }
 
@@ -30,6 +31,7 @@ rustix = { workspace = true, features = ["process"] }
 sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
 tempfile = "3"
 
 [lints]

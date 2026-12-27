@@ -29,6 +29,7 @@ deadline_ms = 200
 "x.host.disk-free" = { label = "Disk free" }
 "x.host.disk-used" = { label = "Disk used" }
 "x.host.disk-total" = { label = "Disk total" }
+"x.host.drive-scan" = { label = "Disk health scan" }
 "x.host.network-rx" = { label = "Network receive" }
 "x.host.network-tx" = { label = "Network send" }
 "x.host.disk-read" = { label = "Disk read" }

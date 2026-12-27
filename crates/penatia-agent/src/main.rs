@@ -3,6 +3,7 @@ mod agents;
 mod collect;
 #[cfg(unix)]
 mod conol;
+mod drive_health;
 mod protocol;
 #[cfg(windows)]
 mod windows;
@@ -90,17 +91,28 @@ fn sample(
 }
 
 // Success means the authenticated controller explicitly ended the pairing.
-fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Result<()> {
+fn run(
+    gateway: &Gateway,
+    delay: &mut u64,
+    readers: &mut Option<Readers>,
+    drives: &drive_health::Monitor,
+) -> Result<()> {
     let mut session = gateway.connect()?;
     if matches!(session.hello()?, Reply::Removed) {
         return Ok(());
     }
+    let mut outbox = drives.outbox();
     let mut collector = Collector::new();
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
     loop {
         let start = Instant::now();
         let (host, conol) = sample(&mut collector, readers)?;
         if matches!(session.report(&host, conol.as_deref())?, Reply::Removed) {
+            return Ok(());
+        }
+        if let Some(line) = outbox.next_line()
+            && matches!(session.extra(&line)?, Reply::Removed)
+        {
             return Ok(());
         }
         *delay = 1;
@@ -110,7 +122,7 @@ fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Res
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
+    let usage = "Usage: penatia-agent [--sample | --sample-drives | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
         Some("--setup-conol") => {
             #[cfg(windows)]
@@ -129,6 +141,12 @@ fn main() -> Result<()> {
             println!("{host}");
             if let Some(record) = conol {
                 println!("{record}");
+            }
+            return Ok(());
+        }
+        Some("--sample-drives") if args.next().is_none() => {
+            for line in drive_health::sample_drives() {
+                println!("{line}");
             }
             return Ok(());
         }
@@ -167,12 +185,14 @@ fn main() -> Result<()> {
         .context("Cannot lock agent directory (another agent may be running)")?;
     let path = dir.join("gateway.json");
     let mut readers = readers();
+    let mut drives: Option<drive_health::Monitor> = None;
     eprintln!("Penatia agent started · {}", std::env::consts::OS);
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
+        let monitor = drives.get_or_insert_with(drive_health::Monitor::spawn);
         let mut delay = 1;
-        while let Err(e) = run(&gateway, &mut delay, &mut readers) {
+        while let Err(e) = run(&gateway, &mut delay, &mut readers, monitor) {
             eprintln!("{e}. Retrying in {delay}s");
             sleep(Duration::from_secs(delay));
             delay = (delay * 2).min(60);

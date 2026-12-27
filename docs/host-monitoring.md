@@ -278,10 +278,13 @@ judged when the agent reports that count; the dashboard never guesses it.
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Storage | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
 | 4 Additional volumes | `disk-<id>-mount`, `disk-<id>-free`, `disk-<id>-used`, `disk-<id>-total` | Mount path and the same byte counts per filesystem |
+| 4 Drive health | `drive-scan`, `drive-<id>-*` | Drive scan state and per-drive SMART health |
 | 5 Coding agent processes | `agents`, `agents-<kind>` | Top-level coding CLI processes, total and by kind |
 
 Endpoint 5 also declares the `x.conol.*` readings described under
-[Conol sessions](#conol-sessions).
+[Conol sessions](#conol-sessions). Endpoint 4 also exposes per-drive SMART
+health (`x.host.drive-scan` and dynamic `x.host.drive-<id>-*` capabilities)
+described in [hard drive health monitoring](disk-health.md).
 
 The agent always samples `/`. The dashboard keeps the root history chart
 and applies the 85% and 95% used thresholds to each mount independently.
@@ -399,6 +402,10 @@ sessions carry telemetry. The LAN can see the values in plaintext.
 
 Each report is one JSON line under the 1024-byte P1 limit. The agent and
 Wasm plugin share the Rust [report type](../plugins/host/src/lib.rs).
+After the host (and optional Conol) line is acknowledged, the agent paces at
+most one [drive health](disk-health.md) line (`{"drive":…}` or `{"drives":…}`)
+per 6-second tick on the same session. Older gateways acknowledge and ignore
+drive lines; older agents declare no per-drive capabilities.
 The positive integer `cpu_count` maps to the unitless `x.host.cpu-count`
 (Logical CPUs) on endpoint 1. The optional strings `cpu_model` and
 `os_version` map to `x.host.cpu-model` and `x.host.os-version`.

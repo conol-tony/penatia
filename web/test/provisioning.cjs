@@ -1,5 +1,5 @@
 // From repository root with a fresh disposable PostgreSQL cluster, Playwright,
-// built web/dist, cargo build -p penatia and cargo xtask plugins. No LAN access.
+// built web/dist, cargo build -p penatia -p penatia-agent and cargo xtask plugins. No LAN access.
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const { randomBytes, createHmac, createECDH, hkdfSync } = require("node:crypto");
@@ -262,16 +262,17 @@ async function test() {
   const machine = await until(async () => (await devices()).find((d) => d.name === "Build server" && d.availability === "available"));
   assert.equal(machine.plugin, "dev.conol.host@" + computer.id);
   const caps = machine.endpoints.flatMap((e) => e.capabilities);
-  assert.equal(caps.length, 55);
+  assert.equal(caps.length, 56);
   assert(caps.filter((c) => c.id.startsWith("x.conol.")).every((c) => c.nullable && c.value === null));
   assert(caps.every((c) => c.label && !c.writable));
   assert.equal(caps.find((c) => c.id === "x.host.agents").value, 4);
+  assert.equal(caps.find((c) => c.id === "x.host.drive-scan").label, "Disk health scan");
   const processor = machine.endpoints.find((e) => e.number === 1);
   const count = processor.capabilities.find((c) => c.id === "x.host.cpu-count");
   assert.deepEqual([count.label, count.type, count.unit, count.value], ["Logical CPUs", "int", null, 8]);
   assert.equal(caps.find((c) => c.id === "x.host.cpu-model").value, metrics.cpu_model);
   assert.equal(caps.find((c) => c.id === "x.host.os-version").value, metrics.os_version);
-  console.log("Restored host template, labels and 55 read-only capabilities including logical CPUs");
+  console.log("Restored host template, labels and 56 read-only capabilities including logical CPUs and drive-scan");
   const remote = await connect(first.id, first.key);
   const device = await until(async () =>
     (await devices()).find((d) => d.name === "Study" && d.availability === "available"),
@@ -458,6 +459,290 @@ async function test() {
   await connect(tcp.id, tcp.key, false, metrics);
   await until(async () => (await devices()).find((d) => d.name === "Tunnel" && d.availability === "available"));
   console.log("TCP claim, duplicate rejection, same-socket offer, retry and P1 telemetry passed");
+
+  // Penatia #12 E2E: real penatia-agent binary + PENATIA_SMARTCTL fixture script -> P1 ->
+  // runner/packaged host guest -> PostgreSQL -> browser: pass -> fail -> permission denied ->
+  // disconnect -> gateway restart (unchanged SeriesIds), plus connected drive removal &
+  // independent replacement history on a live host session.
+  const agentBin = "target/debug/penatia-agent";
+  assert(
+    fs.existsSync(agentBin),
+    "Build target/debug/penatia-agent first: cargo build -p penatia -p penatia-agent",
+  );
+  const queryDriveSeries = (devId, pattern) =>
+    execFileSync(
+      psqlBin,
+      [
+        db,
+        "-At",
+        "-c",
+        `SELECT extension, id FROM app.capabilities WHERE device_id = ${devId} AND endpoint = 4 AND extension LIKE '${pattern}' ORDER BY extension;`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+
+  {
+    const agentHome = fs.mkdtempSync(dir + "/agent-home-");
+    const modeFile = dir + "/smartctl-mode";
+    const fakeSmartctl = dir + "/fake-smartctl";
+    fs.writeFileSync(modeFile, "pass");
+    fs.writeFileSync(
+      fakeSmartctl,
+      `#!/bin/sh
+mode=$(cat "${modeFile}" 2>/dev/null || echo pass)
+case "$mode" in
+  pass)
+    printf '%s\n' '{"smartctl":{"exit_status":0,"messages":[]},"smart_status":{"passed":true},"temperature":{"current":41},"power_on_time":{"hours":1200},"nvme_smart_health_information_log":{"percentage_used":5,"media_errors":0,"critical_warning":0,"data_units_written":1953125}}'
+    exit 0
+    ;;
+  fail)
+    printf '%s\n' '{"smartctl":{"exit_status":24,"messages":[{"string":"SMART overall-health self-assessment test result: FAILED!"}]},"smart_status":{"passed":false},"temperature":{"current":59},"power_on_time":{"hours":1201}}'
+    exit 24
+    ;;
+  perm)
+    printf '%s\n' '{"smartctl":{"exit_status":2,"messages":[{"string":"Smartctl open device: failed: Permission denied"}]}}'
+    exit 2
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+
+    const startAgent = () =>
+      spawn(agentBin, ["--gateway", "127.0.0.1:14636"], {
+        stdio: "inherit",
+        env: {
+          PATH: process.env.PATH,
+          HOME: agentHome,
+          PENATIA_SMARTCTL: fakeSmartctl,
+          PENATIA_SMART_DIR: dir + "/no-export",
+        },
+      });
+
+    let agentProc = startAgent();
+    const stopAgent = async () => {
+      if (agentProc && agentProc.exitCode === null && !agentProc.signalCode) {
+        const exited = once(agentProc, "exit");
+        agentProc.kill();
+        await exited;
+      }
+    };
+    try {
+      const pendingAgent = await until(
+        async () => (await api("provisioning")).discovered.find((d) => d.source === "tcp"),
+        120,
+      );
+      await page.goto(base.split("/api/")[0] + "/#/");
+      await page.getByText(pendingAgent.id.slice(0, 8), { exact: true }).waitFor();
+      const form = page.locator("form.enrollment").filter({ hasText: pendingAgent.id.slice(0, 8) });
+      await form.getByLabel("Device name").fill("Drive E2E host");
+      await form.getByRole("button", { name: "Adopt", exact: true }).click();
+
+      // Phase 1: pass -> drive capabilities declared via runner emit::extend and visible in UI.
+      const hostDev = await until(async () => {
+        const d = (await devices()).find((x) => x.name === "Drive E2E host" && x.availability === "available");
+        if (!d) return null;
+        const ep4 = d.endpoints.find((e) => e.number === 4);
+        const infoCap = ep4?.capabilities.find((c) => /^x\.host\.drive-[0-9a-f]{12}-info$/.test(c.id) && c.value);
+        return infoCap ? d : null;
+      }, 240);
+      const ep4Pass = hostDev.endpoints.find((e) => e.number === 4);
+      const infoCap = ep4Pass.capabilities.find((c) => /^x\.host\.drive-[0-9a-f]{12}-info$/.test(c.id) && c.value);
+      const driveId = infoCap.id.match(/^x\.host\.drive-([0-9a-f]{12})-info$/)[1];
+      const healthCap = ep4Pass.capabilities.find((c) => c.id === `x.host.drive-${driveId}-health`);
+      assert.equal(healthCap.value, true, "expected SMART passed on phase 1");
+
+      const seriesBefore = queryDriveSeries(hostDev.id, `x.host.drive-${driveId}-%`);
+      const beforeRows = seriesBefore.split("\n").filter(Boolean);
+      assert.equal(beforeRows.length, 11, `expected 11 dynamic drive capabilities, got: ${seriesBefore}`);
+      assert(
+        beforeRows.some((r) => r.startsWith(`${healthCap.id}|`)),
+        `expected selected dynamic health extension ${healthCap.id} in app.capabilities: ${seriesBefore}`,
+      );
+
+      // Phase 2: fail -> restart agent so sweep runs immediately with failing SMART fixture ->
+      // Overview shows Drive E2E host's SMART failure specifically (never satisfied by stale alerts).
+      await stopAgent();
+      fs.writeFileSync(modeFile, "fail");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return ep4?.capabilities.find((c) => c.id === healthCap.id)?.value === false;
+      }, 240);
+      await page.goto(base.split("/api/")[0] + "/#/");
+      await page
+        .locator(".attention li", { hasText: "Drive E2E host" })
+        .filter({ hasText: "failed SMART" })
+        .waitFor({ timeout: 20000 });
+
+      // Phase 3: permission denied -> degrades to partial/permission with live info still populated.
+      await stopAgent();
+      fs.writeFileSync(modeFile, "perm");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        const info = ep4?.capabilities.find((c) => c.id === infoCap.id)?.value;
+        return typeof info === "string" && info.includes('"permission"');
+      }, 240);
+
+      // Phase 4: stop agent -> host goes unavailable and previously live info + scan clear to null;
+      // then restart gateway, reconnect, and confirm the same drive's 11 SeriesIds are unchanged.
+      await stopAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id);
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return (
+          d?.availability === "unavailable" &&
+          ep4?.capabilities.find((c) => c.id === infoCap.id)?.value === null &&
+          ep4?.capabilities.find((c) => c.id === "x.host.drive-scan")?.value === null
+        );
+      }, 120);
+      await stop();
+      await start();
+      fs.writeFileSync(modeFile, "pass");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return ep4?.capabilities.find((c) => c.id === healthCap.id)?.value === true;
+      }, 240);
+      const seriesAfter = queryDriveSeries(hostDev.id, `x.host.drive-${driveId}-%`);
+      assert.equal(seriesAfter, seriesBefore, "drive SeriesIds must be unchanged after gateway restart");
+      console.log("Drive health E2E (pass -> fail -> permission -> disconnect -> restart -> unchanged SeriesIds) passed");
+    } finally {
+      await stopAgent();
+    }
+  }
+
+  // Phase 5: Connected drive removal and replacement history on a live host P1 session.
+  {
+    const repl = await connect(computer.id, computer.key, false, metrics);
+    repl.socket.setTimeout(60000, () => repl.socket.destroy());
+    try {
+      const buildDev = await until(async () =>
+        (await devices()).find((x) => x.name === "Build server" && x.availability === "available"),
+      );
+      const oldId = "111111111111";
+      const newId = "222222222222";
+      const oldTempCap = `x.host.drive-${oldId}-temperature`;
+      const newTempCap = `x.host.drive-${newId}-temperature`;
+      const windowFrom = Date.now() - 60_000;
+
+      // Sweep 1: attach drive A while connected.
+      repl.send(
+        JSON.stringify({
+          drive: {
+            v: 1,
+            g: 1,
+            id: oldId,
+            node: "sda",
+            model: "Old Drive 2TB",
+            sn: "AAAA",
+            bus: "sata",
+            kind: "ssd",
+            state: "ok",
+            src: "smartctl",
+            age: 1,
+            mounts: [],
+            m: { pass: true, temp: 41 },
+          },
+        }),
+      );
+      assert.equal(await repl.read(), ".");
+      repl.send(JSON.stringify({ drives: { v: 1, g: 1, n: 1, more: false, state: "ok" } }));
+      assert.equal(await repl.read(), ".");
+
+      // Verify drive A is live via API before polling its persisted history.
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === buildDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return (
+          typeof ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-info`)?.value === "string" &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-health`)?.value === true &&
+          ep4?.capabilities.find((c) => c.id === oldTempCap)?.value === 41
+        );
+      }, 120);
+
+      await until(async () => {
+        const res = await api(
+          `devices/${buildDev.id}/telemetry?capabilities=${encodeURIComponent(oldTempCap)}&from=${windowFrom}&to=${Date.now() + 5_000}&buckets=12`,
+        );
+        return res.series.some((s) => s.capability === oldTempCap && s.points.length > 0);
+      }, 120);
+
+      // Refresh host liveness and run Sweep 2 on the SAME live session: remove drive A and attach replacement drive B.
+      repl.send(JSON.stringify(metrics));
+      assert.equal(await repl.read(), ".");
+      repl.send(
+        JSON.stringify({
+          drive: {
+            v: 1,
+            g: 2,
+            id: newId,
+            node: "sda",
+            model: "New Drive 2TB",
+            sn: "BBBB",
+            bus: "sata",
+            kind: "ssd",
+            state: "ok",
+            src: "smartctl",
+            age: 1,
+            mounts: [],
+            m: { pass: true, temp: 37 },
+          },
+        }),
+      );
+      assert.equal(await repl.read(), ".");
+      repl.send(JSON.stringify({ drives: { v: 1, g: 2, n: 1, more: false, state: "ok" } }));
+      assert.equal(await repl.read(), ".");
+
+      // Host stays connected; old drive's live values retire to null while replacement drive is live.
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === buildDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return (
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-info`)?.value === null &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-health`)?.value === null &&
+          ep4?.capabilities.find((c) => c.id === oldTempCap)?.value === null &&
+          typeof ep4?.capabilities.find((c) => c.id === `x.host.drive-${newId}-info`)?.value === "string" &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${newId}-health`)?.value === true &&
+          ep4?.capabilities.find((c) => c.id === newTempCap)?.value === 37
+        );
+      }, 120);
+
+      // Wait until replacement drive's temperature reading is also flushed to PostgreSQL.
+      await until(async () => {
+        const res = await api(
+          `devices/${buildDev.id}/telemetry?capabilities=${encodeURIComponent(newTempCap)}&from=${windowFrom}&to=${Date.now() + 5_000}&buckets=12`,
+        );
+        return res.series.some((s) => s.capability === newTempCap && s.points.length > 0);
+      }, 120);
+
+      const oldSeriesRow = queryDriveSeries(buildDev.id, oldTempCap);
+      const newSeriesRow = queryDriveSeries(buildDev.id, newTempCap);
+      const oldSeriesId = oldSeriesRow.split("|")[1];
+      const newSeriesId = newSeriesRow.split("|")[1];
+      assert(oldSeriesId && newSeriesId && oldSeriesId !== newSeriesId, `expected distinct SeriesIds: ${oldSeriesRow} vs ${newSeriesRow}`);
+
+      const windowTo = Date.now() + 5_000;
+      const oldHistory = await api(
+        `devices/${buildDev.id}/telemetry?capabilities=${encodeURIComponent(oldTempCap)}&from=${windowFrom}&to=${windowTo}&buckets=12`,
+      );
+      const newHistory = await api(
+        `devices/${buildDev.id}/telemetry?capabilities=${encodeURIComponent(newTempCap)}&from=${windowFrom}&to=${windowTo}&buckets=12`,
+      );
+      assert(oldHistory.series[0]?.points.length > 0, "old drive history must be retained after connected removal");
+      assert.equal(oldHistory.series[0].points[0].v, 41);
+      assert(newHistory.series[0]?.points.length > 0, "replacement drive must record independent history");
+      assert.equal(newHistory.series[0].points[0].v, 37);
+      console.log("Connected drive removal and independent replacement history E2E passed");
+    } finally {
+      repl.socket.destroy();
+    }
+  }
+
   assert.deepEqual(errors, []);
   console.log("Re-adopted with fresh identity and session key. Chrome captures in", dir);
 }

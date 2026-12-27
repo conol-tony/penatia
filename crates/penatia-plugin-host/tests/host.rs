@@ -324,7 +324,8 @@ fn paired_host_adds_mounts_without_replacing_root_or_reusing_history() {
     );
     let storage = &core.registry().device(id).unwrap().endpoints[3];
     assert_eq!(storage.capabilities[0].series, root);
-    assert_eq!(storage.capabilities.len(), 11);
+    // Three root readings, the drive scan and four readings for each mount.
+    assert_eq!(storage.capabilities.len(), 12);
     assert_eq!(
         bridge::apply_effects(&mut core, PLUGIN, &call.value, 1000),
         0

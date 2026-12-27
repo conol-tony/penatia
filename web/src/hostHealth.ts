@@ -6,6 +6,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api, type Device, type Point } from "./api";
+import { driveSignature } from "./driveHealth";
 import {
   CPU_BUCKETS,
   CPU_BUCKET_MS,
@@ -245,6 +246,7 @@ export function useHostHealth(
         cpuState.status,
         cpuState.mean,
         expiredFlag,
+        driveSignature(caps, evalNow),
       ]);
 
       const prevSig = lastObservation.current.get(d.id);

@@ -65,6 +65,7 @@ PENATIA_TEST_DATABASE_URL=postgres://postgres:test@127.0.0.1:15433/penatia \
     cargo test -p penatia-store
 
 cargo xtask plugins         # package the plugins into target/plugins/
+(cd web && npm run build && node --test test/driveHealth.test.mjs test/telemetry.test.mjs)
 ```
 
 The plugin-host tests compile `plugins/host`, `plugins/daikin-remote` and `plugins/test-fixture`
@@ -103,7 +104,8 @@ The tile shows CPU, memory, free disk space and top-level coding CLI processes.
 The count includes idle CLIs and Conol agent backends. It excludes nested
 workers and known helpers. See [counting rules](docs/host-monitoring.md#what-agent-clis-counts).
 Open it for six-second readings and history including load averages, swap,
-root volume capacity, network and disk rates, and counts by agent kind.
+root volume capacity, network and disk rates, per-drive [SMART disk health](docs/disk-health.md)
+(inspect locally with `penatia-agent --sample-drives`), and counts by agent kind.
 To report working, waiting and idle **Conol sessions**, run
 `target/release/penatia-agent --setup-conol` to list local profiles, then
 [choose up to three slots](docs/host-monitoring.md#optional-conol-session-counts).
