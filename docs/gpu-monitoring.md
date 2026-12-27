@@ -75,17 +75,19 @@ Each GPU ID is the first 12 lowercase hex characters of
 - `pci`: `<dddd:bb:dd.f>\0<vvvv>:<dddd>` (lowercase) — PCI GPUs on Linux.
 - `of`: `<device name>\0<first compatible>` — SoC GPUs (for example `fde60000.gpu\0arm,mali-bifrost`).
 - `apple`: `<model>\0<IOAccelerator service ordinal>` — Apple Silicon.
-- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal sorted by LUID>` — all Windows DXGI adapters (including NVIDIA cards, so identity never changes when `nvidia-smi` fails, times out, or returns a reduced/partial query).
+- `win`: `<vvvv>:<dddd>:<subsys>:<rev>\0<ordinal sorted by LUID>` — all Windows DXGI adapters. Windows intentionally uses DXGI `win` identities for NVIDIA cards as well (rather than `pci`) because `DXGI_ADAPTER_DESC1` does not expose PCI bus/device/function without `nvidia-smi`, ensuring identity never changes when `nvidia-smi` fails, times out, or returns a reduced/partial query.
 
 Identity never depends on DRM card numbering or whether a sensor or CLI succeeded.
-On Windows, `nvidia-smi` readings are merged onto a DXGI adapter only when the
-hardware match is unambiguous (a single NVIDIA adapter, a unique `vendor:device`
-pair, a cached PCI-to-LUID link learned from a prior full query, or a unique
-exact model description); ambiguous multi-card matches retain their exact
-per-LUID DXGI/PDH metrics rather than guessing across adapters. Moving a card to
-a different PCI slot starts a new series; installing an identical card in the
-same slot continues the existing series; two identical Windows adapters may swap
-histories across boots because LUIDs are assigned per boot.
+On Windows, `nvidia-smi` readings are merged onto a DXGI adapter only when a
+verified hardware association exists: a unique full-query `vendor:device` match
+(which caches `pci_addr -> (LUID, vendor, device)`), or a reduced query matching
+an already verified, still-present cache entry. Reduced queries never populate
+the cache and never match by cardinality or model name; contradictory or
+ambiguous multi-card matches retain their per-LUID DXGI/PDH metrics rather than
+guessing across adapters. Moving a card to a different PCI slot starts a new
+series; installing an identical card in the same slot continues the existing
+series; two identical Windows adapters may swap histories across boots because
+LUIDs are assigned per boot.
 
 ## Wire protocol, 958-byte budget, cadence, and storage cost
 
@@ -120,10 +122,14 @@ the host report (and optional Conol record) is accepted:
   mixed host with one active and one suspended NVIDIA card, `nvidia-smi` still
   runs for the active card. Discrete `amdgpu` cards skip hwmon reads when
   `suspended`. Command-backed providers (`ioreg`, `nvidia-smi`, Windows PDH) run
-  on a single background worker thread with a hard 1.5 s process-group deadline
-  (no console window on Windows), orphaned-pipe cleanup on early exit, start-time
-  freshness and superseded-generation checks, PDH failure/budget backoff, and a
-  bounded shutdown wait, so they never block host reports.
+  off the host sampling loop on a background worker with a 1.5 s deadline: Unix
+  commands poll pipes non-blockingly on the worker thread (zero detached reader
+  threads even if a `setsid` descendant holds pipes open) and `SIGKILL` the
+  process group on timeout; Windows runs with `CREATE_NO_WINDOW` and isolates
+  PDH open/collect on a dedicated single-flight helper with a 1.5 s budget and
+  backoff so a stalled PDH call cannot starve `nvidia-smi`; worker shutdown is
+  bounded (300 ms) after provider teardown, and stale or superseded samples are
+  discarded by start timestamp, so GPU collection never blocks host reports.
 
 ## Alerts
 
