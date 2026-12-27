@@ -535,15 +535,19 @@ impl IsolatedDb {
     }
 
     async fn drop_db(self) {
-        if let Ok((client, conn)) = tokio_postgres::connect(&self.admin_url, NoTls).await {
-            tokio::spawn(conn);
-            let _ = client
-                .batch_execute(&format!(
-                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid(); DROP DATABASE IF EXISTS \"{}\";",
-                    self.db_name, self.db_name
-                ))
-                .await;
-        }
+        let (client, conn) = tokio_postgres::connect(&self.admin_url, NoTls)
+            .await
+            .expect("connect to admin DB for cleanup");
+        tokio::spawn(conn);
+        // Execute DROP DATABASE WITH (FORCE) as a standalone statement (never inside a
+        // multi-statement simple query transaction block) and surface any failure.
+        client
+            .execute(
+                &format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", self.db_name),
+                &[],
+            )
+            .await
+            .expect("drop isolated test database");
     }
 }
 
@@ -572,7 +576,6 @@ async fn dynamic_drive_series_survive_reload_with_the_same_ids() {
     store.save_device(&dev).await.unwrap();
 
     let loaded = store.load_devices().await.unwrap();
-    assert_eq!(loaded, vec![dev.clone()]);
 
     // Restore into a fresh Core and verify re-declaring keeps identical SeriesIds.
     let mut restored = penatia_core::Core::in_memory();
@@ -580,10 +583,12 @@ async fn dynamic_drive_series_survive_reload_with_the_same_ids() {
     restored
         .declare(host_spec(plugin, drive_schemas("76d4f8102b90")))
         .unwrap();
-    assert_eq!(restored.registry().device(id).unwrap(), &dev);
 
     drop(store);
     db.drop_db().await;
+
+    assert_eq!(loaded, vec![dev.clone()]);
+    assert_eq!(restored.registry().device(id).unwrap(), &dev);
 }
 
 #[tokio::test]
@@ -634,10 +639,8 @@ async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null
         core.ingest(plugin, "host", 4, &cap_id, val, now).unwrap();
     }
     let samples = core.telemetry_mut().drain(100);
-    // Exactly 3 numeric readings (health bool -> 1.0, temperature -> 42.5, wear -> 7.0);
-    // zero for text (`info`) and null (`reallocated`).
-    assert_eq!(samples.len(), 3);
-    assert_eq!(store.write_samples(&samples).await.unwrap(), 3);
+    let sample_count = samples.len();
+    let written = store.write_samples(&samples).await.unwrap();
 
     let ep4 = dev.endpoints.iter().find(|e| e.number == 4).unwrap();
     let series_of = |suffix: &str| {
@@ -667,6 +670,14 @@ async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null
         )
         .await
         .unwrap();
+
+    drop(store);
+    db.drop_db().await;
+
+    // Exactly 3 numeric readings (health bool -> 1.0, temperature -> 42.5, wear -> 7.0);
+    // zero for text (`info`) and null (`reallocated`).
+    assert_eq!(sample_count, 3);
+    assert_eq!(written, 3);
     assert_eq!(rows.len(), 3);
     for (s, buckets) in &rows {
         assert_ne!(*s, series_of("info"));
@@ -674,13 +685,11 @@ async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null
         assert_eq!(buckets.len(), 1);
         assert_eq!(buckets[0].samples, 1);
     }
-
-    drop(store);
-    db.drop_db().await;
 }
 
 #[tokio::test]
 async fn replacement_drive_gets_independent_series() {
+    use penatia_core::model::Value as CoreValue;
     let Some(db) = IsolatedDb::create("replace").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
@@ -691,6 +700,7 @@ async fn replacement_drive_gets_independent_series() {
         .upsert_plugin(plugin, "0.1.0", &"33".repeat(32), r#"{"plugin":{}}"#)
         .await
         .unwrap();
+    store.ensure_partitions().await.unwrap();
 
     // Registry allocates series dynamically for drive 1, then replacement drive 2.
     let mut core = penatia_core::Core::in_memory();
@@ -703,6 +713,26 @@ async fn replacement_drive_gets_independent_series() {
         .await
         .unwrap();
 
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let cap1 = CapabilityId::extension("x.host.drive-111111111111-temperature").unwrap();
+    core.ingest(
+        plugin,
+        "host",
+        4,
+        &cap1,
+        CoreValue::Float(41.0),
+        now - 5_000,
+    )
+    .unwrap();
+    let samples1 = core.telemetry_mut().drain(100);
+    assert_eq!(store.write_samples(&samples1).await.unwrap(), 1);
+
     let id_after = core
         .declare(host_spec(plugin, drive_schemas("222222222222")))
         .unwrap();
@@ -712,26 +742,45 @@ async fn replacement_drive_gets_independent_series() {
         .await
         .unwrap();
 
+    let cap2 = CapabilityId::extension("x.host.drive-222222222222-temperature").unwrap();
+    core.ingest(plugin, "host", 4, &cap2, CoreValue::Float(37.0), now)
+        .unwrap();
+    let samples2 = core.telemetry_mut().drain(100);
+    assert_eq!(store.write_samples(&samples2).await.unwrap(), 1);
+
     let loaded = store.load_devices().await.unwrap().pop().unwrap();
     let ep4 = loaded.endpoints.iter().find(|e| e.number == 4).unwrap();
     let old_temp = ep4
         .capabilities
         .iter()
-        .find(|c| {
-            c.schema.id == CapabilityId::extension("x.host.drive-111111111111-temperature").unwrap()
-        })
+        .find(|c| c.schema.id == cap1)
         .unwrap();
     let new_temp = ep4
         .capabilities
         .iter()
-        .find(|c| {
-            c.schema.id == CapabilityId::extension("x.host.drive-222222222222-temperature").unwrap()
-        })
+        .find(|c| c.schema.id == cap2)
         .unwrap();
-    assert_ne!(old_temp.series, new_temp.series);
+    let old_series = old_temp.series;
+    let new_series = new_temp.series;
+    let read_old = store
+        .read_series(dev_id, &[old_series], now - 60_000, now + 60_000, 6)
+        .await
+        .unwrap();
+    let read_new = store
+        .read_series(dev_id, &[new_series], now - 60_000, now + 60_000, 6)
+        .await
+        .unwrap();
 
     drop(store);
     db.drop_db().await;
+
+    assert_ne!(old_series, new_series);
+    assert_eq!(read_old.len(), 1);
+    assert_eq!(read_old[0].0, old_series);
+    assert!((read_old[0].1[0].avg - 41.0).abs() < 1e-9);
+    assert_eq!(read_new.len(), 1);
+    assert_eq!(read_new[0].0, new_series);
+    assert!((read_new[0].1[0].avg - 37.0).abs() < 1e-9);
 }
 
 #[tokio::test]
@@ -760,11 +809,13 @@ async fn saving_sixteen_drives_stays_under_budget() {
     let started = std::time::Instant::now();
     store.save_device(&dev).await.unwrap();
     let elapsed = started.elapsed();
+
+    // Always clean up the temporary database before asserting timing!
+    drop(store);
+    db.drop_db().await;
+
     assert!(
         elapsed < std::time::Duration::from_millis(250),
         "saving host + 16 drives took {elapsed:?} (budget 250 ms)"
     );
-
-    drop(store);
-    db.drop_db().await;
 }
