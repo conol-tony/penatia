@@ -65,17 +65,34 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> (Vec<u8>, bool) {
     (out, truncated)
 }
 
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if let Ok(raw) = i32::try_from(pid)
+        && let Some(pgid) = rustix::process::Pid::from_raw(raw)
+    {
+        let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
+    }
+}
+
 fn kill_and_reap(child: &mut std::process::Child) {
     #[cfg(unix)]
-    {
-        if let Ok(raw) = i32::try_from(child.id())
-            && let Some(pgid) = rustix::process::Pid::from_raw(raw)
-        {
-            let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
-        }
-    }
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+fn finish_reader<T>(
+    rx: &mpsc::Receiver<T>,
+    handle: thread::JoinHandle<()>,
+    grace: Duration,
+) -> Option<T> {
+    match rx.recv_timeout(grace) {
+        Ok(val) => {
+            let _ = handle.join();
+            Some(val)
+        }
+        Err(_) => None,
+    }
 }
 
 /// Run `program` directly (no shell) with `stdin` null, minimal environment,
@@ -117,20 +134,21 @@ pub fn run(
         }
     })?;
 
+    let child_pid = child.id();
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
 
     let (out_tx, out_rx) = mpsc::channel();
     let (err_tx, err_rx) = mpsc::channel();
 
-    thread::spawn(move || {
+    let out_handle = thread::spawn(move || {
         let res = match stdout_pipe {
             Some(p) => read_bounded(p, max_stdout),
             None => (Vec::new(), false),
         };
         let _ = out_tx.send(res);
     });
-    thread::spawn(move || {
+    let err_handle = thread::spawn(move || {
         let res = match stderr_pipe {
             Some(p) => read_bounded(p, MAX_STDERR_BYTES).0,
             None => Vec::new(),
@@ -155,12 +173,49 @@ pub fn run(
                 break Err(RunError::Io(e));
             }
         }
-    }?;
+    };
+
+    let status = match status {
+        Ok(status) => status,
+        Err(err) => {
+            // Process group was killed; drain and join reader threads cleanly.
+            let _ = finish_reader(&out_rx, out_handle, PIPE_DRAIN_GRACE);
+            let _ = finish_reader(&err_rx, err_handle, PIPE_DRAIN_GRACE);
+            return Err(err);
+        }
+    };
 
     // Bound pipe draining so an orphaned grandchild holding stdout/stderr cannot stall us.
-    let (stdout, truncated) = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
-    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    // If either pipe stays open past PIPE_DRAIN_GRACE after the parent exits, kill the
+    // process group to clean up descendants and reader threads, and fail the command
+    // rather than returning silently truncated or empty stdout.
+    let (stdout, truncated) = match out_rx.recv_timeout(PIPE_DRAIN_GRACE) {
+        Ok(res) => {
+            let _ = out_handle.join();
+            res
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            kill_process_group(child_pid);
+            let _ = finish_reader(&out_rx, out_handle, PIPE_DRAIN_GRACE);
+            let _ = finish_reader(&err_rx, err_handle, PIPE_DRAIN_GRACE);
+            return Err(RunError::Timeout);
+        }
+    };
+    let stderr = match err_rx.recv_timeout(PIPE_DRAIN_GRACE) {
+        Ok(res) => {
+            let _ = err_handle.join();
+            res
+        }
+        Err(_) => {
+            #[cfg(unix)]
+            kill_process_group(child_pid);
+            let _ = finish_reader(&err_rx, err_handle, PIPE_DRAIN_GRACE);
+            return Err(RunError::Timeout);
+        }
+    };
 
+    let _ = child_pid;
     Ok(Output {
         status,
         stdout,
@@ -199,5 +254,25 @@ mod tests {
         .unwrap();
         assert!(ok.status.success());
         assert_eq!(ok.stdout, b"ok");
+    }
+
+    #[test]
+    fn early_exit_with_open_pipe_kills_descendant_and_errors() {
+        let start = Instant::now();
+        let res = run(
+            Path::new("/bin/sh"),
+            &["-c", "printf useful; sleep 3 & exit 0"],
+            Duration::from_secs(2),
+            4096,
+        );
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(res, Err(RunError::Timeout)),
+            "open descendant pipe must fail, not return empty stdout: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "pipe drain cleanup took too long: {elapsed:?}"
+        );
     }
 }

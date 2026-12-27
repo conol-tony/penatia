@@ -26,10 +26,19 @@ fn read_bounded(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+fn read_optional_trimmed(path: &Path) -> io::Result<Option<String>> {
+    match read_bounded(path) {
+        Ok(s) => {
+            let t = s.trim();
+            Ok((!t.is_empty()).then(|| t.to_owned()))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn read_trimmed(path: &Path) -> Option<String> {
-    let s = read_bounded(path).ok()?;
-    let t = s.trim();
-    (!t.is_empty()).then(|| t.to_owned())
+    read_optional_trimmed(path).ok().flatten()
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
@@ -184,13 +193,20 @@ fn is_positive_vram_vendor(raw: Option<&str>) -> bool {
         .is_some_and(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown"))
 }
 
-fn read_driver_name(device_dir: &Path, uevent: &HashMap<String, String>) -> Option<String> {
-    if let Ok(target) = fs::read_link(device_dir.join("driver"))
-        && let Some(name) = target.file_name().and_then(|s| s.to_str())
-    {
-        return Some(name.to_owned());
+fn read_driver_name(
+    device_dir: &Path,
+    uevent: &HashMap<String, String>,
+) -> io::Result<Option<String>> {
+    match fs::read_link(device_dir.join("driver")) {
+        Ok(target) => {
+            if let Some(name) = target.file_name().and_then(|s| s.to_str()) {
+                return Ok(Some(name.to_owned()));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    uevent.get("DRIVER").cloned()
+    Ok(uevent.get("DRIVER").cloned())
 }
 
 fn parse_hex_id(raw: &str) -> Option<String> {
@@ -212,24 +228,21 @@ fn vendor_from_pci(vendor_hex: &str) -> (Vendor, &'static str) {
     }
 }
 
-fn read_compatible(path: &Path) -> Vec<String> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
+fn read_compatible_checked(path: &Path) -> io::Result<Vec<String>> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
     };
     let mut buf = Vec::new();
-    if file
-        .take(MAX_SYSFS_READ as u64)
-        .read_to_end(&mut buf)
-        .is_err()
-    {
-        return Vec::new();
-    }
-    buf.split(|&b| b == 0 || b == b'\n' || b == b'\r')
+    file.take(MAX_SYSFS_READ as u64).read_to_end(&mut buf)?;
+    Ok(buf
+        .split(|&b| b == 0 || b == b'\n' || b == b'\r')
         .filter_map(|part| {
             let s = String::from_utf8_lossy(part).trim().to_owned();
             (!s.is_empty()).then_some(s)
         })
-        .collect()
+        .collect())
 }
 
 fn is_numeric_card(name: &str) -> bool {
@@ -237,16 +250,24 @@ fn is_numeric_card(name: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
-fn read_pci_addr(device_dir: &Path, uevent: &HashMap<String, String>) -> Option<String> {
-    if let Ok(canon) = fs::canonicalize(device_dir)
-        && let Some(name) = canon.file_name().and_then(|s| s.to_str())
-        && let Some(norm) = nvidia::normalize_pci_addr(name)
-    {
-        return Some(norm);
+fn read_pci_addr(
+    device_dir: &Path,
+    uevent: &HashMap<String, String>,
+) -> io::Result<Option<String>> {
+    match fs::canonicalize(device_dir) {
+        Ok(canon) => {
+            if let Some(name) = canon.file_name().and_then(|s| s.to_str())
+                && let Some(norm) = nvidia::normalize_pci_addr(name)
+            {
+                return Ok(Some(norm));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
-    uevent
+    Ok(uevent
         .get("PCI_SLOT_NAME")
-        .and_then(|s| nvidia::normalize_pci_addr(s))
+        .and_then(|s| nvidia::normalize_pci_addr(s)))
 }
 
 fn runtime_suspended(root: &Path, device_dir: &Path, pci_addr: &str) -> bool {
@@ -390,19 +411,19 @@ impl LinuxCollector {
                         continue;
                     }
                     let uevent = parse_uevent(&device_dir)?;
-                    let Some(driver) = read_driver_name(&device_dir, &uevent) else {
+                    let Some(driver) = read_driver_name(&device_dir, &uevent)? else {
                         continue;
                     };
                     if !ALLOWED_DRM_DRIVERS.contains(&driver.as_str()) {
                         continue;
                     }
-                    let Some(pci_addr) = read_pci_addr(&device_dir, &uevent) else {
+                    let Some(pci_addr) = read_pci_addr(&device_dir, &uevent)? else {
                         continue;
                     };
                     if !seen_pci.insert(pci_addr.clone()) {
                         continue;
                     }
-                    let vendor_hex = read_trimmed(&device_dir.join("vendor"))
+                    let vendor_hex = read_optional_trimmed(&device_dir.join("vendor"))?
                         .and_then(|s| parse_hex_id(&s))
                         .or_else(|| {
                             uevent
@@ -410,7 +431,7 @@ impl LinuxCollector {
                                 .and_then(|s| s.split_once(':'))
                                 .and_then(|(v, _)| parse_hex_id(v))
                         });
-                    let device_hex = read_trimmed(&device_dir.join("device"))
+                    let device_hex = read_optional_trimmed(&device_dir.join("device"))?
                         .and_then(|s| parse_hex_id(&s))
                         .or_else(|| {
                             uevent
@@ -443,7 +464,7 @@ impl LinuxCollector {
                             // Positive discrete classification: kernels <= 6.7 print `unknown`
                             // for APUs, so only a non-`unknown` vendor string marks dedicated VRAM.
                             let vram_vendor =
-                                read_trimmed(&device_dir.join("mem_info_vram_vendor"));
+                                read_optional_trimmed(&device_dir.join("mem_info_vram_vendor"))?;
                             if is_positive_vram_vendor(vram_vendor.as_deref()) {
                                 (GpuKind::Discrete, MemKind::Dedicated)
                             } else {
@@ -491,8 +512,8 @@ impl LinuxCollector {
                         continue;
                     }
                     let uevent = parse_uevent(&device_dir)?;
-                    let driver = read_driver_name(&device_dir, &uevent);
-                    let compats = read_compatible(&device_dir.join("of_node/compatible"));
+                    let driver = read_driver_name(&device_dir, &uevent)?;
+                    let compats = read_compatible_checked(&device_dir.join("of_node/compatible"))?;
                     let is_mali_compat = compats.iter().any(|c| c.starts_with("arm,mali-"));
                     let is_mali_driver = matches!(driver.as_deref(), Some("mali" | "panfrost"));
                     if !is_mali_compat && !is_mali_driver {
@@ -523,9 +544,9 @@ impl LinuxCollector {
 
         // 3. NVIDIA Jetson (fixture-only) — requires Tegra/NVIDIA device-tree evidence.
         let dt_compats = {
-            let p1 = read_compatible(&self.root.join("proc/device-tree/compatible"));
+            let p1 = read_compatible_checked(&self.root.join("proc/device-tree/compatible"))?;
             if p1.is_empty() {
-                read_compatible(&self.root.join("sys/firmware/devicetree/base/compatible"))
+                read_compatible_checked(&self.root.join("sys/firmware/devicetree/base/compatible"))?
             } else {
                 p1
             }
@@ -534,12 +555,21 @@ impl LinuxCollector {
             .iter()
             .any(|c| c.contains("tegra") || c.starts_with("nvidia,p"));
         if has_tegra_dt {
-            let load_path = [
+            let mut load_path = None;
+            for candidate in [
                 self.root.join("sys/devices/gpu.0/load"),
                 self.root.join("sys/devices/platform/gpu.0/load"),
-            ]
-            .into_iter()
-            .find(|p| p.is_file());
+            ] {
+                match fs::metadata(&candidate) {
+                    Ok(meta) if meta.is_file() => {
+                        load_path = Some(candidate);
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
             if let Some(load_path) = load_path {
                 let compat = dt_compats
                     .first()
@@ -1130,6 +1160,32 @@ mod tests {
             std::os::unix::fs::symlink(card.join("device"), card.join("device")).unwrap();
             let mut c3 = LinuxCollector::new(eloop_dir.path().to_path_buf());
             assert!(c3.sample_at(1_000, None).is_err());
+
+            // Unreadable required identity file (`device/vendor` ELOOP without PCI_ID)
+            // must also propagate an error rather than dropping the card to an empty scan.
+            let vendor_eloop = tempfile::tempdir().unwrap();
+            let vdev = vendor_eloop.path().join("sys/class/drm/card0/device");
+            fs::create_dir_all(&vdev).unwrap();
+            fs::write(
+                vdev.join("uevent"),
+                "DRIVER=i915\nPCI_SLOT_NAME=0000:00:02.0\n",
+            )
+            .unwrap();
+            fs::write(vdev.join("device"), "0xa7a8\n").unwrap();
+            std::os::unix::fs::symlink(vdev.join("vendor"), vdev.join("vendor")).unwrap();
+            let mut c4 = LinuxCollector::new(vendor_eloop.path().to_path_buf());
+            assert!(c4.sample_at(1_000, None).is_err());
+
+            // Unreadable `of_node/compatible` ELOOP on a devfreq node must propagate an error.
+            let of_eloop = tempfile::tempdir().unwrap();
+            let of_dir = of_eloop
+                .path()
+                .join("sys/class/devfreq/fde60000.gpu/device/of_node");
+            fs::create_dir_all(&of_dir).unwrap();
+            std::os::unix::fs::symlink(of_dir.join("compatible"), of_dir.join("compatible"))
+                .unwrap();
+            let mut c5 = LinuxCollector::new(of_eloop.path().to_path_buf());
+            assert!(c5.sample_at(1_000, None).is_err());
         }
     }
 

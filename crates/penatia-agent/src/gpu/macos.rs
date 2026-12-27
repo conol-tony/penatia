@@ -42,19 +42,20 @@ fn extract_dict_f64(line: &str, key: &str) -> Option<f64> {
     token.parse::<f64>().ok().filter(|v| v.is_finite())
 }
 
-/// Parse `/usr/sbin/ioreg -r -c IOAccelerator -d 1 -l -w0` output.
-///
-/// Emits one reading per service node that has a `"PerformanceStatistics"` dictionary,
-/// recording its true ordinal among all `IOAccelerator` service nodes so losing
-/// statistics on an earlier node never shifts a later GPU's identity.
-/// Only reads `"model"`, class name, `"Device Utilization %"`, and `"In use system memory"`.
-pub fn parse(ioreg: &str) -> Vec<Reading> {
+/// Parse `/usr/sbin/ioreg -r -c IOAccelerator -d 1 -l -w0` output, distinguishing
+/// confirmed absence (`""` -> `Ok(vec![])`) from malformed text or incomplete
+/// output where visible `IOAccelerator` service nodes lost `"PerformanceStatistics"`.
+pub fn parse_checked(ioreg: &str) -> Result<Vec<Reading>, &'static str> {
+    if ioreg.trim().is_empty() {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     let mut current_class: Option<String> = None;
     let mut current_model: Option<String> = None;
     let mut current_stats: Option<(Option<f64>, Option<u64>)> = None;
     let mut in_node = false;
     let mut service_index = 0usize;
+    let mut service_nodes = 0usize;
 
     let flush = |out: &mut Vec<Reading>,
                  index: usize,
@@ -88,6 +89,7 @@ pub fn parse(ioreg: &str) -> Vec<Reading> {
                 service_index += 1;
             }
             in_node = true;
+            service_nodes += 1;
             current_class = rest
                 .split(',')
                 .next()
@@ -124,7 +126,18 @@ pub fn parse(ioreg: &str) -> Vec<Reading> {
         );
     }
 
-    out
+    if service_nodes == 0 {
+        return Err("unrecognized ioreg output");
+    }
+    if out.is_empty() {
+        return Err("IOAccelerator nodes missing PerformanceStatistics");
+    }
+    Ok(out)
+}
+
+/// Lenient wrapper returning the parsed readings (or empty on unrecognized/incomplete output).
+pub fn parse(ioreg: &str) -> Vec<Reading> {
+    parse_checked(ioreg).unwrap_or_default()
 }
 
 #[cfg(target_os = "macos")]
@@ -143,7 +156,8 @@ pub fn sample_ioreg() -> Result<Vec<Reading>, RunError> {
             "ioreg output truncated",
         )));
     }
-    Ok(parse(&String::from_utf8_lossy(&out.stdout)))
+    parse_checked(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|msg| RunError::Io(std::io::Error::other(msg)))
 }
 
 #[cfg(test)]
@@ -213,5 +227,10 @@ mod tests {
         let readings = parse(two_nodes);
         assert_eq!(readings.len(), 1);
         assert_eq!(readings[0].index, 1);
+
+        // parse_checked distinguishes confirmed empty from unrecognized text and missing stats.
+        assert_eq!(parse_checked("  \n").unwrap(), vec![]);
+        assert!(parse_checked("unexpected error message").is_err());
+        assert!(parse_checked(no_stats_node).is_err());
     }
 }

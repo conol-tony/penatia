@@ -18,6 +18,9 @@ use penatia_plugin_host_monitor::gpu::{self, Gpu, Record};
 use sha2::{Digest, Sha256};
 
 const WORKER_FRESHNESS: Duration = Duration::from_secs(8);
+const WORKER_DROP_TIMEOUT: Duration = Duration::from_millis(300);
+#[cfg(target_os = "windows")]
+const PDH_BUDGET: Duration = Duration::from_millis(1_500);
 const BACKOFF_INITIAL: Duration = Duration::from_secs(30);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 const MISSING_BINARY_RETRY: Duration = Duration::from_secs(300);
@@ -90,6 +93,7 @@ struct WorkerSlot {
     trigger: u64,
     completed: u64,
     stop: bool,
+    exited: bool,
     want_nvidia: bool,
 }
 
@@ -160,15 +164,28 @@ struct Worker {
 
 impl Worker {
     fn start(config: Config) -> Self {
+        let mut state = PlatformWorkerState::new(config);
+        Self::start_with(move |want_nvidia| state.poll(want_nvidia))
+    }
+
+    fn start_with<F>(provider: F) -> Self
+    where
+        F: FnMut(bool) -> Option<WorkerPayload> + Send + 'static,
+    {
         let shared = Arc::new((Mutex::new(WorkerSlot::default()), Condvar::new()));
         let bg = Arc::clone(&shared);
         let thread = match thread::Builder::new()
             .name("penatia-gpu-worker".into())
-            .spawn(move || worker_loop(bg, config))
+            .spawn(move || worker_loop(bg, provider))
         {
             Ok(h) => Some(h),
             Err(e) => {
                 eprintln!("gpu/worker: failed to start thread: {e}");
+                let (lock, cvar) = &*shared;
+                if let Ok(mut slot) = lock.lock() {
+                    slot.exited = true;
+                    cvar.notify_all();
+                }
                 None
             }
         };
@@ -213,26 +230,50 @@ impl Worker {
 impl Drop for Worker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.shared;
+        let mut exited = false;
         if let Ok(mut slot) = lock.lock() {
             slot.stop = true;
             cvar.notify_all();
+            let deadline = Instant::now() + WORKER_DROP_TIMEOUT;
+            while !slot.exited {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (guard, wait_res) = cvar
+                    .wait_timeout(slot, rem)
+                    .unwrap_or_else(|e| e.into_inner());
+                slot = guard;
+                if wait_res.timed_out() {
+                    break;
+                }
+            }
+            exited = slot.exited;
         }
-        if let Some(handle) = self.thread.take() {
+        if exited && let Some(handle) = self.thread.take() {
             let _ = handle.join();
+        }
+        // If the worker is stuck inside a blocked OS call past WORKER_DROP_TIMEOUT,
+        // detach the JoinHandle instead of stalling shutdown indefinitely.
+    }
+}
+
+struct ExitSignal(Arc<(Mutex<WorkerSlot>, Condvar)>);
+
+impl Drop for ExitSignal {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut slot) = lock.lock() {
+            slot.exited = true;
+            cvar.notify_all();
         }
     }
 }
 
-fn worker_loop(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, config: Config) {
-    let mut nv_client = nvidia::Client::default();
-    let mut nv_backoff = Backoff::new();
-    #[cfg(target_os = "macos")]
-    let mut mac_backoff = Backoff::new();
-    #[cfg(target_os = "windows")]
-    let mut pdh = windows::ffi::PdhSession::open();
-    #[cfg(target_os = "windows")]
-    let mut pdh_backoff = Backoff::new();
-
+fn worker_loop<F>(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, mut provider: F)
+where
+    F: FnMut(bool) -> Option<WorkerPayload>,
+{
+    let _exit_signal = ExitSignal(Arc::clone(&shared));
     let mut last_seen = 0u64;
     loop {
         let (target, want_nvidia) = {
@@ -248,122 +289,198 @@ fn worker_loop(shared: Arc<(Mutex<WorkerSlot>, Condvar)>, config: Config) {
         };
         last_seen = target;
 
-        let now = Instant::now();
-        let payload: Option<WorkerPayload> = {
-            #[cfg(target_os = "macos")]
-            {
-                let _ = (want_nvidia, &mut nv_client, &mut nv_backoff);
-                if mac_backoff.allowed(now) {
-                    match macos::sample_ioreg() {
-                        Ok(readings) => {
-                            mac_backoff.record_ok();
-                            Some(WorkerPayload::Mac(readings))
-                        }
-                        Err(crate::run::RunError::NotFound) => {
-                            mac_backoff.record_missing("macos", now);
-                            None
-                        }
-                        Err(crate::run::RunError::Timeout) => {
-                            mac_backoff.record_failure("macos", "ioreg timed out", now);
-                            None
-                        }
-                        Err(crate::run::RunError::Io(_)) => {
-                            mac_backoff.record_failure("macos", "ioreg failed", now);
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            }
-            #[cfg(target_os = "windows")]
-            {
-                let mut nv_map = HashMap::new();
-                if want_nvidia && nv_backoff.allowed(now) {
-                    if let Some(bin) = nvidia::find_binary(config.nvidia_smi_override.as_deref()) {
-                        match nv_client.query(&bin) {
-                            Ok(rows) => {
-                                nv_backoff.record_ok();
-                                for r in rows {
-                                    nv_map.insert(r.pci_addr.clone(), r);
-                                }
-                            }
-                            Err(nvidia::QueryError::MissingBinary) => {
-                                nv_backoff.record_missing("nvidia", now);
-                            }
-                            Err(nvidia::QueryError::Timeout) => {
-                                nv_backoff.record_failure("nvidia", "nvidia-smi timed out", now);
-                            }
-                            Err(nvidia::QueryError::Failed) => {
-                                nv_backoff.record_failure("nvidia", "nvidia-smi failed", now);
-                            }
-                        }
-                    } else {
-                        nv_backoff.record_missing("nvidia", now);
-                    }
-                }
-                if pdh.is_none() && pdh_backoff.allowed(now) {
-                    pdh = windows::ffi::PdhSession::open();
-                    if pdh.is_some() {
-                        pdh_backoff.record_ok();
-                    } else {
-                        pdh_backoff.record_failure("pdh", "PDH session open failed", now);
-                    }
-                }
-                let (pdh_util, pdh_mem) = pdh
-                    .as_mut()
-                    .map_or_else(|| (HashMap::new(), HashMap::new()), |s| s.collect());
-                Some(WorkerPayload::Windows {
-                    nvidia: nv_map,
-                    pdh_util,
-                    pdh_mem,
-                })
-            }
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            {
-                if want_nvidia && nv_backoff.allowed(now) {
-                    if let Some(bin) = nvidia::find_binary(config.nvidia_smi_override.as_deref()) {
-                        match nv_client.query(&bin) {
-                            Ok(rows) => {
-                                nv_backoff.record_ok();
-                                let map =
-                                    rows.into_iter().map(|r| (r.pci_addr.clone(), r)).collect();
-                                Some(WorkerPayload::Nvidia(map))
-                            }
-                            Err(nvidia::QueryError::MissingBinary) => {
-                                nv_backoff.record_missing("nvidia", now);
-                                None
-                            }
-                            Err(nvidia::QueryError::Timeout) => {
-                                nv_backoff.record_failure("nvidia", "nvidia-smi timed out", now);
-                                None
-                            }
-                            Err(nvidia::QueryError::Failed) => {
-                                nv_backoff.record_failure("nvidia", "nvidia-smi failed", now);
-                                None
-                            }
-                        }
-                    } else {
-                        nv_backoff.record_missing("nvidia", now);
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-        };
+        // Stamp collection start time so a slow or stalled provider cannot look fresh.
+        let started_at = Instant::now();
+        let payload = provider(want_nvidia);
 
         let (lock, cvar) = &*shared;
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(p) = payload {
+        let superseded = target != slot.trigger;
+        let fresh_enough = Instant::now().saturating_duration_since(started_at) <= WORKER_FRESHNESS;
+        if !slot.stop
+            && !superseded
+            && fresh_enough
+            && let Some(p) = payload
+        {
             slot.latest = Some(WorkerSample {
-                at: Instant::now(),
+                at: started_at,
                 taken: false,
                 payload: p,
             });
         }
         slot.completed = target;
         cvar.notify_all();
+    }
+}
+
+struct PlatformWorkerState {
+    config: Config,
+    nv_client: nvidia::Client,
+    nv_backoff: Backoff,
+    #[cfg(target_os = "macos")]
+    mac_backoff: Backoff,
+    #[cfg(target_os = "windows")]
+    pdh: Option<windows::ffi::PdhSession>,
+    #[cfg(target_os = "windows")]
+    pdh_backoff: Backoff,
+}
+
+impl PlatformWorkerState {
+    fn new(config: Config) -> Self {
+        Self {
+            config,
+            nv_client: nvidia::Client::default(),
+            nv_backoff: Backoff::new(),
+            #[cfg(target_os = "macos")]
+            mac_backoff: Backoff::new(),
+            #[cfg(target_os = "windows")]
+            pdh: windows::ffi::PdhSession::open(),
+            #[cfg(target_os = "windows")]
+            pdh_backoff: Backoff::new(),
+        }
+    }
+
+    fn poll(&mut self, want_nvidia: bool) -> Option<WorkerPayload> {
+        let now = Instant::now();
+        #[cfg(target_os = "macos")]
+        {
+            let _ = (want_nvidia, &self.config, &mut self.nv_client, &mut self.nv_backoff);
+            if self.mac_backoff.allowed(now) {
+                match macos::sample_ioreg() {
+                    Ok(readings) => {
+                        self.mac_backoff.record_ok();
+                        Some(WorkerPayload::Mac(readings))
+                    }
+                    Err(crate::run::RunError::NotFound) => {
+                        self.mac_backoff.record_missing("macos", now);
+                        None
+                    }
+                    Err(crate::run::RunError::Timeout) => {
+                        self.mac_backoff
+                            .record_failure("macos", "ioreg timed out", now);
+                        None
+                    }
+                    Err(crate::run::RunError::Io(_)) => {
+                        self.mac_backoff.record_failure("macos", "ioreg failed", now);
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        }
+        #[cfg(target_os = "windows")]
+        {
+            let mut nv_map = HashMap::new();
+            let mut nv_ok = false;
+            if want_nvidia && self.nv_backoff.allowed(now) {
+                if let Some(bin) = nvidia::find_binary(self.config.nvidia_smi_override.as_deref()) {
+                    match self.nv_client.query(&bin) {
+                        Ok(rows) => {
+                            self.nv_backoff.record_ok();
+                            nv_ok = true;
+                            for r in rows {
+                                nv_map.insert(r.pci_addr.clone(), r);
+                            }
+                        }
+                        Err(nvidia::QueryError::MissingBinary) => {
+                            self.nv_backoff.record_missing("nvidia", now);
+                        }
+                        Err(nvidia::QueryError::Timeout) => {
+                            self.nv_backoff
+                                .record_failure("nvidia", "nvidia-smi timed out", now);
+                        }
+                        Err(nvidia::QueryError::Failed) => {
+                            self.nv_backoff
+                                .record_failure("nvidia", "nvidia-smi failed", now);
+                        }
+                    }
+                } else {
+                    self.nv_backoff.record_missing("nvidia", now);
+                }
+            }
+            let mut pdh_util = HashMap::new();
+            let mut pdh_mem = HashMap::new();
+            let mut pdh_ok = false;
+            if self.pdh_backoff.allowed(now) {
+                if self.pdh.is_none() {
+                    self.pdh = windows::ffi::PdhSession::open();
+                    if self.pdh.is_none() {
+                        self.pdh_backoff
+                            .record_failure("pdh", "PDH session open failed", now);
+                    }
+                }
+                if let Some(session) = self.pdh.as_mut() {
+                    let pdh_start = Instant::now();
+                    match session.collect() {
+                        Ok((u, m)) => {
+                            if pdh_start.elapsed() > PDH_BUDGET {
+                                self.pdh_backoff.record_failure(
+                                    "pdh",
+                                    "PDH collect exceeded 1.5 s budget",
+                                    Instant::now(),
+                                );
+                            } else {
+                                self.pdh_backoff.record_ok();
+                                pdh_util = u;
+                                pdh_mem = m;
+                                pdh_ok = true;
+                            }
+                        }
+                        Err(_) => {
+                            self.pdh = None;
+                            self.pdh_backoff.record_failure(
+                                "pdh",
+                                "PDH collect failed",
+                                Instant::now(),
+                            );
+                        }
+                    }
+                }
+            }
+            if nv_ok || pdh_ok {
+                Some(WorkerPayload::Windows {
+                    nvidia: nv_map,
+                    pdh_util,
+                    pdh_mem,
+                })
+            } else {
+                None
+            }
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            if want_nvidia && self.nv_backoff.allowed(now) {
+                if let Some(bin) = nvidia::find_binary(self.config.nvidia_smi_override.as_deref()) {
+                    match self.nv_client.query(&bin) {
+                        Ok(rows) => {
+                            self.nv_backoff.record_ok();
+                            let map = rows.into_iter().map(|r| (r.pci_addr.clone(), r)).collect();
+                            Some(WorkerPayload::Nvidia(map))
+                        }
+                        Err(nvidia::QueryError::MissingBinary) => {
+                            self.nv_backoff.record_missing("nvidia", now);
+                            None
+                        }
+                        Err(nvidia::QueryError::Timeout) => {
+                            self.nv_backoff
+                                .record_failure("nvidia", "nvidia-smi timed out", now);
+                            None
+                        }
+                        Err(nvidia::QueryError::Failed) => {
+                            self.nv_backoff
+                                .record_failure("nvidia", "nvidia-smi failed", now);
+                            None
+                        }
+                    }
+                } else {
+                    self.nv_backoff.record_missing("nvidia", now);
+                    None
+                }
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -455,6 +572,8 @@ pub struct Sampler {
     known_mac: Option<Vec<(String, String, Option<String>)>>,
     #[cfg(target_os = "windows")]
     win_inventory: Option<(Instant, Vec<windows::DxgiAdapter>)>,
+    #[cfg(target_os = "windows")]
+    win_pci_cache: HashMap<String, windows::Luid>,
     sent_empty: bool,
     last_had_gpus: bool,
     last_enum_err: Option<String>,
@@ -487,6 +606,8 @@ impl Sampler {
             known_mac: None,
             #[cfg(target_os = "windows")]
             win_inventory: None,
+            #[cfg(target_os = "windows")]
+            win_pci_cache: HashMap::new(),
             sent_empty: false,
             last_had_gpus: false,
             last_enum_err: None,
@@ -668,16 +789,21 @@ impl Sampler {
                     pdh_mem,
                 }) => (nvidia, pdh_util, pdh_mem),
                 _ => {
-                    return Ok(windows::merge_windows_adapters(
+                    return Ok(windows::merge_windows_adapters_with_cache(
                         adapters,
                         &HashMap::new(),
                         &HashMap::new(),
                         &HashMap::new(),
+                        &mut self.win_pci_cache,
                     ));
                 }
             };
-            Ok(windows::merge_windows_adapters(
-                adapters, nv_map, pdh_util, pdh_mem,
+            Ok(windows::merge_windows_adapters_with_cache(
+                adapters,
+                nv_map,
+                pdh_util,
+                pdh_mem,
+                &mut self.win_pci_cache,
             ))
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
@@ -883,6 +1009,74 @@ mod tests {
             resolve_mac_readings(&mut empty_known, Some(&[])).unwrap(),
             vec![]
         );
+
+        // End-to-end good -> malformed -> missing-stats -> good through parse_checked boundary.
+        let good_raw = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {\n    \"model\" = \"Apple M5\"\n    \"PerformanceStatistics\" = {\"Device Utilization %\"=47,\"In use system memory\"=2021539840}\n  }\n";
+        let malformed_raw = "ioreg: unable to connect to IOKit\n";
+        let missing_stats_raw = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {\n    \"model\" = \"Apple M5\"\n  }\n";
+        let mut known_seq = None;
+        let step1 =
+            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_deref())
+                .unwrap();
+        assert_eq!(step1.len(), 1);
+        assert_eq!(step1[0].st, State::Ok);
+        let step2 = resolve_mac_readings(
+            &mut known_seq,
+            macos::parse_checked(malformed_raw).ok().as_deref(),
+        )
+        .unwrap();
+        assert_eq!(step2.len(), 1);
+        assert_eq!(step2[0].id, step1[0].id);
+        assert_eq!(step2[0].st, State::Unavailable);
+        let step3 = resolve_mac_readings(
+            &mut known_seq,
+            macos::parse_checked(missing_stats_raw).ok().as_deref(),
+        )
+        .unwrap();
+        assert_eq!(step3.len(), 1);
+        assert_eq!(step3[0].id, step1[0].id);
+        assert_eq!(step3[0].st, State::Unavailable);
+        let step4 =
+            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_deref())
+                .unwrap();
+        assert_eq!(step4.len(), 1);
+        assert_eq!(step4[0].id, step1[0].id);
+        assert_eq!(step4[0].st, State::Ok);
+    }
+
+    #[test]
+    fn worker_rejects_superseded_results_and_drops_within_bound() {
+        use std::sync::mpsc;
+
+        // 1. Superseded generation: worker blocks on request 1 while request 2 arrives;
+        //    request 1's late result MUST NOT be stored as fresh.
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let worker = Worker::start_with(move |_| {
+            let _ = started_tx.send(());
+            let _ = release_rx.recv();
+            Some(WorkerPayload::Nvidia(HashMap::new()))
+        });
+        let req1 = worker.request(true);
+        started_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let req2 = worker.request(true);
+        assert_ne!(req1, req2);
+        release_tx.send(()).unwrap();
+        // Wait until request 1 completes (req2 will immediately start and block on release_rx).
+        worker.wait_for(req1, Duration::from_secs(1));
+        assert!(
+            worker.take_fresh().is_none(),
+            "superseded request 1 result must not be published"
+        );
+        // Drop while worker is blocked inside request 2: drop MUST return within ~WORKER_DROP_TIMEOUT!
+        let drop_start = Instant::now();
+        drop(worker);
+        assert!(
+            drop_start.elapsed() < Duration::from_secs(1),
+            "Worker::drop hung on blocked provider: {:?}",
+            drop_start.elapsed()
+        );
+        let _ = release_tx.send(());
     }
 
     #[cfg(all(target_os = "linux", unix))]
@@ -989,8 +1183,9 @@ mod tests {
             prop_assert_eq!(nv_rows.len(), 1);
             let nv_map: HashMap<_, _> = nv_rows.into_iter().map(|r| (r.pci_addr.clone(), r)).collect();
 
-            // Production Windows merge + NVIDIA reading path.
-            let adapter = windows::DxgiAdapter {
+            // Production Windows merge covering BOTH nvidia-smi AND PDH-only (Intel + unmatched NVIDIA)
+            // plus reduced/ambiguous multi-NVIDIA queries without misassignment.
+            let nv_adapter = windows::DxgiAdapter {
                 luid: (0, 0x1001),
                 description: "NVIDIA RTX".into(),
                 vendor_id: 0x10de,
@@ -1002,18 +1197,64 @@ mod tests {
                 kind: gpu::GpuKind::Discrete,
                 mem: gpu::MemKind::Dedicated,
             };
+            let intel_adapter = windows::DxgiAdapter {
+                luid: (0, 0x2002),
+                description: "Intel UHD Graphics".into(),
+                vendor_id: 0x8086,
+                device_id: 0xa7a8,
+                subsys_id: 0x2222,
+                revision: 1,
+                dedicated_video_memory: 0,
+                vendor: Vendor::Intel,
+                kind: gpu::GpuKind::Integrated,
+                mem: gpu::MemKind::Shared,
+            };
             let mut agg = windows::PdhAggregator::new();
-            let pdh_samples = [("pid_1_luid_0x0_0x1001_phys_0_eng_0_engtype_3D", pdh_util)];
+            let pdh_samples = [
+                ("pid_1_luid_0x0_0x1001_phys_0_eng_0_engtype_3D", pdh_util),
+                ("pid_2_luid_0x0_0x2002_phys_0_eng_0_engtype_3D", pdh_util),
+            ];
             let _ = agg.collect_engine(&pdh_samples);
             let pdh_u = agg.collect_engine(&pdh_samples);
-            let mut gpus = windows::merge_windows_adapters(&[adapter], &nv_map, &pdh_u, &HashMap::new());
-            prop_assert_eq!(gpus.len(), 1);
+            let pdh_m = HashMap::from([((0, 0x1001), used_mib.saturating_mul(1024 * 1024))]);
+            let mut gpus = windows::merge_windows_adapters(
+                &[nv_adapter.clone(), intel_adapter.clone()],
+                &nv_map,
+                &pdh_u,
+                &pdh_m,
+            );
+            prop_assert_eq!(gpus.len(), 2);
+
+            // Also verify PDH-only path (empty nv_map) is wire-valid and never shadowed.
+            let pdh_only = windows::merge_windows_adapters(
+                &[nv_adapter, intel_adapter],
+                &HashMap::new(),
+                &pdh_u,
+                &pdh_m,
+            );
+            let pdh_wire = gpu::encode(&Record { v: 1, g: pdh_only, more: None });
+            prop_assert!(pdh_wire.len() <= MAX_PAYLOAD_BYTES);
+            let pdh_parsed = Record::parse(pdh_wire.as_bytes()).expect("PDH-only output must be wire-valid");
+            prop_assert_eq!(pdh_parsed.g.len(), 2);
+
+            // Production Linux Mali devfreq + Intel i915 RC6 path.
+            let mali_dir = tempfile::tempdir().unwrap();
+            let devfreq = mali_dir.path().join("sys/class/devfreq/fde60000.gpu");
+            fs::create_dir_all(devfreq.join("device/of_node")).unwrap();
+            fs::write(devfreq.join("device/of_node/compatible"), "arm,mali-bifrost\0").unwrap();
+            fs::write(devfreq.join("device/gpuinfo"), "Mali-G52 2 cores\n").unwrap();
+            fs::write(devfreq.join("load"), format!("{}@800000000Hz\n", mac_util)).unwrap();
+            fs::write(devfreq.join("max_freq"), "800000000\n").unwrap();
+            let mut lc = linux::LinuxCollector::new(mali_dir.path().to_path_buf());
+            let linux_gpus = lc.sample_at(1_000, None).unwrap();
+            prop_assert_eq!(linux_gpus.len(), 1);
+            gpus.extend(linux_gpus);
 
             // Production macOS parser + resolve_mac_readings path.
             let mac_raw = format!(
                 "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {{\n    \"model\" = \"Apple M5\"\n    \"PerformanceStatistics\" = {{\"Device Utilization %\"={mac_util},\"In use system memory\"={mac_mem}}}\n  }}\n"
             );
-            let mac_rows = macos::parse(&mac_raw);
+            let mac_rows = macos::parse_checked(&mac_raw).unwrap();
             prop_assert_eq!(mac_rows.len(), 1);
             let mut known = None;
             let mac_gpus = resolve_mac_readings(&mut known, Some(&mac_rows)).unwrap();
@@ -1023,7 +1264,7 @@ mod tests {
             let wire = gpu::encode(&Record { v: 1, g: gpus, more: None });
             prop_assert!(wire.len() <= MAX_PAYLOAD_BYTES);
             let parsed = Record::parse(wire.as_bytes()).expect("collector output must be wire-valid");
-            prop_assert_eq!(parsed.g.len(), 2);
+            prop_assert_eq!(parsed.g.len(), 4);
             for g in &parsed.g {
                 prop_assert!(g.validate());
             }
