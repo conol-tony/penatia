@@ -234,13 +234,17 @@ async function test() {
   );
   await start(false);
   assert.deepEqual(await devices(), []);
-  assert.deepEqual(await api("provisioning"), { discovered: [], paired: [] });
+  assert.deepEqual(await api("provisioning"), { discovered: [], paired: [], agent_updates: true });
   await stop();
   console.log("Fresh install starts with no legacy key or placeholder device");
   await start();
   await connect("legacy", legacy);
   await until(async () => (await devices()).some((d) => d.id === 1 && d.availability === "available"));
-  browser = await chromium.launch({ channel: "chrome", headless: true });
+  try {
+    browser = await chromium.launch({ channel: "chrome", headless: true });
+  } catch {
+    browser = await chromium.launch({ headless: true });
+  }
   const page = await browser.newPage();
   page.setDefaultTimeout(12000);
   const errors = [];
@@ -262,8 +266,11 @@ async function test() {
   const machine = await until(async () => (await devices()).find((d) => d.name === "Build server" && d.availability === "available"));
   assert.equal(machine.plugin, "dev.conol.host@" + computer.id);
   const caps = machine.endpoints.flatMap((e) => e.capabilities);
-  assert.equal(caps.length, 55);
+  assert.equal(caps.length, 62);
   assert(caps.filter((c) => c.id.startsWith("x.conol.")).every((c) => c.nullable && c.value === null));
+  const agentCaps = caps.filter((c) => c.id.startsWith("x.host.agent-"));
+  assert.equal(agentCaps.length, 7);
+  assert(agentCaps.every((c) => c.nullable && c.value === null && c.type === "text" && c.label && !c.writable));
   assert(caps.every((c) => c.label && !c.writable));
   assert.equal(caps.find((c) => c.id === "x.host.agents").value, 4);
   const processor = machine.endpoints.find((e) => e.number === 1);
@@ -271,7 +278,7 @@ async function test() {
   assert.deepEqual([count.label, count.type, count.unit, count.value], ["Logical CPUs", "int", null, 8]);
   assert.equal(caps.find((c) => c.id === "x.host.cpu-model").value, metrics.cpu_model);
   assert.equal(caps.find((c) => c.id === "x.host.os-version").value, metrics.os_version);
-  console.log("Restored host template, labels and 55 read-only capabilities including logical CPUs");
+  console.log("Restored host template, labels and 62 read-only capabilities including agent update fields");
   const remote = await connect(first.id, first.key);
   const device = await until(async () =>
     (await devices()).find((d) => d.name === "Study" && d.availability === "available"),

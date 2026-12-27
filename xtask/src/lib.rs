@@ -117,3 +117,153 @@ pub fn build_plugin(plugin: &Plugin) -> Result<Packaged> {
     fs::write(&packaged.manifest, toml::to_string(&manifest)?)?;
     Ok(packaged)
 }
+
+pub struct AgentFixtures {
+    pub dir: PathBuf,
+    pub public_key: String,
+    pub key_id: String,
+}
+
+/// Build disposable native `penatia-agent` fixture binaries (`9.0.0`, `9.1.0`,
+/// `9.2.0` crashing in probation, `9.3.0`, and `9.4.0`), signed with a fresh
+/// throwaway Ed25519 key via the real `penatia agent-release` CLI.
+pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = workspace_root();
+    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+    let target_dir = root.join("target/agent-fixtures-build");
+    let penatia_bin = root.join("target/debug/penatia");
+    if !penatia_bin.is_file() {
+        let st = Command::new(&cargo)
+            .current_dir(&root)
+            .args(["build", "--locked", "-p", "penatia"])
+            .status()
+            .context("building penatia CLI")?;
+        ensure!(st.success(), "building penatia failed");
+    }
+
+    if out_dir.exists() {
+        fs::remove_dir_all(out_dir)?;
+    }
+    fs::create_dir_all(out_dir)?;
+    let key_dir = out_dir.join("keys");
+    fs::create_dir_all(&key_dir)?;
+    fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700))?;
+    let seed_path = key_dir.join("fixture.seed");
+
+    let keygen = Command::new(&penatia_bin)
+        .args(["agent-release", "keygen", "--out"])
+        .arg(&seed_path)
+        .output()
+        .context("running penatia agent-release keygen")?;
+    ensure!(
+        keygen.status.success(),
+        "keygen failed: {}",
+        String::from_utf8_lossy(&keygen.stderr)
+    );
+    let stdout = String::from_utf8(keygen.stdout)?;
+    let field = |name: &str| -> Result<String> {
+        stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(name).map(|rest| rest.trim().to_owned()))
+            .with_context(|| format!("missing {name} in keygen output"))
+    };
+    let public_key = field("public_key")?;
+    let key_id = field("key_id")?;
+
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+
+    let specs = [
+        ("9.0.0", false),
+        ("9.1.0", false),
+        ("9.2.0", true), // crashes after durable probation boot counting, before confirm
+        ("9.3.0", false),
+        ("9.4.0", false),
+    ];
+
+    for (ver, crash) in specs {
+        let status = Command::new(&cargo)
+            .current_dir(&root)
+            .args([
+                "build",
+                "--locked",
+                "-p",
+                "penatia-agent",
+                "--features",
+                "test-fixtures",
+                "--target-dir",
+            ])
+            .arg(&target_dir)
+            .env("CARGO_PROFILE_DEV_DEBUG", "0")
+            .env("CARGO_PROFILE_DEV_STRIP", "debuginfo")
+            .env(
+                "PENATIA_AGENT_BUILD",
+                format!("f{:0>11}", ver.replace('.', "")),
+            )
+            .env("PENATIA_FIXTURE_VERSION", ver)
+            .env("PENATIA_FIXTURE_TRUSTED_KEYS", &public_key)
+            .env(
+                "PENATIA_FIXTURE_CRASH_PROBATION",
+                if crash { "1" } else { "0" },
+            )
+            .env("PENATIA_FIXTURE_POLL_SECS", "2")
+            .env("PENATIA_FIXTURE_PROBATION_SECS", "15")
+            .status()
+            .with_context(|| format!("building agent fixture {ver}"))?;
+        ensure!(status.success(), "building agent fixture {ver} failed");
+
+        let built = target_dir.join("debug/penatia-agent");
+        let dest = out_dir.join(format!("penatia-agent-{ver}-{os}-{arch}"));
+        fs::copy(&built, &dest)?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+
+        let sign = Command::new(&penatia_bin)
+            .args([
+                "agent-release",
+                "sign",
+                "--key",
+                seed_path.to_str().unwrap(),
+                "--version",
+                ver,
+                "--os",
+                os,
+                "--arch",
+                arch,
+            ])
+            .arg(&dest)
+            .output()
+            .with_context(|| format!("signing fixture {ver}"))?;
+        ensure!(
+            sign.status.success(),
+            "signing fixture {ver} failed: {}",
+            String::from_utf8_lossy(&sign.stderr)
+        );
+        let sidecar = out_dir.join(format!("penatia-agent-{ver}-{os}-{arch}.release"));
+        let verify = Command::new(&penatia_bin)
+            .args(["agent-release", "verify", "--key", &public_key])
+            .arg(&dest)
+            .arg(&sidecar)
+            .output()
+            .with_context(|| format!("verifying fixture {ver}"))?;
+        ensure!(
+            verify.status.success(),
+            "verifying fixture {ver} failed: {}",
+            String::from_utf8_lossy(&verify.stderr)
+        );
+    }
+
+    fs::write(
+        out_dir.join("manifest.json"),
+        format!(
+            "{{\"public_key\":\"{public_key}\",\"key_id\":\"{key_id}\",\"os\":\"{os}\",\"arch\":\"{arch}\"}}\n"
+        ),
+    )?;
+
+    Ok(AgentFixtures {
+        dir: out_dir.to_path_buf(),
+        public_key,
+        key_id,
+    })
+}

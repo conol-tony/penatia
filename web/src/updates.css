@@ -1,0 +1,189 @@
+/* Scoped styles for the Agent Updates admin view and device update status. */
+
+.updates-page {
+  display: grid;
+  gap: 1.25rem;
+}
+
+.updates-page .panel {
+  padding: 1.15rem 1.25rem;
+}
+
+.updates-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0.75rem;
+}
+
+.updates-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem 1rem;
+  font-size: 0.88rem;
+}
+
+.updates-upload-form {
+  display: grid;
+  gap: 0.85rem;
+  max-width: 44rem;
+}
+
+.updates-upload-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: 0.75rem;
+}
+
+.updates-upload-form label {
+  display: grid;
+  gap: 0.35rem;
+  font-size: 0.9rem;
+  font-weight: 500;
+}
+
+.updates-preview {
+  padding: 0.75rem 0.9rem;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.25));
+  background: var(--surface-2, rgba(128, 128, 128, 0.06));
+  font-size: 0.86rem;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.updates-digest {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.82rem;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.updates-version-group {
+  display: grid;
+  gap: 0.65rem;
+  padding-top: 0.85rem;
+  border-top: 1px solid var(--line, rgba(128, 128, 128, 0.2));
+}
+
+.updates-version-group:first-of-type {
+  border-top: none;
+  padding-top: 0;
+}
+
+.updates-version-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.85rem;
+}
+
+.updates-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.updates-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.updates-table th,
+.updates-table td {
+  text-align: left;
+  padding: 0.55rem 0.6rem;
+  border-bottom: 1px solid var(--line, rgba(128, 128, 128, 0.16));
+  vertical-align: top;
+}
+
+.updates-table th {
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.updates-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding: 0.15rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  border: 1px solid currentColor;
+  white-space: nowrap;
+}
+
+.updates-badge-draft {
+  color: var(--muted, #64748b);
+}
+
+.updates-badge-canary {
+  color: #b45309;
+}
+
+.updates-badge-active {
+  color: #15803d;
+}
+
+.updates-badge-withdrawn {
+  color: #b91c1c;
+}
+
+.updates-badge-warn {
+  color: #b45309;
+}
+
+.updates-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+.updates-confirm {
+  margin-top: 0.5rem;
+  padding: 0.65rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid var(--line, rgba(128, 128, 128, 0.3));
+  background: var(--surface-2, rgba(128, 128, 128, 0.08));
+  display: grid;
+  gap: 0.45rem;
+  font-size: 0.85rem;
+}
+
+.updates-notes-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.35rem;
+}
+
+.updates-notes-form input {
+  flex: 1 1 12rem;
+  min-width: 0;
+}
+
+.updates-policy-select {
+  min-width: 9.5rem;
+}
+
+.host-agent-line {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.65rem;
+  align-items: center;
+  font-size: 0.84rem;
+}
+
+@media (max-width: 640px) {
+  .updates-page .panel {
+    padding: 0.9rem;
+  }
+  .updates-table th,
+  .updates-table td {
+    padding: 0.45rem 0.4rem;
+    font-size: 0.83rem;
+  }
+}

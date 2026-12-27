@@ -46,3 +46,21 @@ and never replay it on reconnect. The session driver waits up to seven
 seconds for the result to allow for the ESP-AT receive poll and IR send.
 A timeout can mean the reply was lost after transmission. Check the send
 counter before considering a new command.
+
+## Signed agent update controls (`au1`)
+
+Enrolled `dev.conol.host@<id>` routes register a per-connection in-band control
+handler on the host side of the P1 session. Authenticated lines beginning with
+`au1 ` share the same P1 sequence counters and HMAC authentication, refresh the
+35-second idle timer, and bypass the Wasm guest entirely:
+
+* `au1 check <version> <os> <arch> <key_ids> <mode> <state> <subject> <code>` →
+  `au1 none`, `au1 offer PAR1 … <signature>`, or `au1 busy`.
+* `au1 get <sha256> <offset>` → `au1 data <offset> <base64>`, `au1 gone`, or
+  `au1 busy`.
+
+Revocation is checked before and after control work, so `leave` always wins.
+Routes without a control handler (SF32 remotes, legacy slots, or older
+gateways) forward frames normally and acknowledge with `.`, allowing newer
+agents to fall back cleanly while keeping telemetry active. See
+[agent updates](agent-updates.md).

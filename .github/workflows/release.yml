@@ -1,7 +1,9 @@
 name: Release
 
-# Tag vX.Y.Z → an aarch64 Linux binary, the plugin components, and a container
-# image. Nothing here deploys anywhere.
+# Tag vX.Y.Z → static musl Linux (x86_64, aarch64) and native macOS (aarch64)
+# standalone `penatia-agent` assets, the aarch64 GNU gateway tarball (bundling
+# the identical static aarch64 agent binary), checksums, and container image.
+# CI never signs with the release key; signing runs offline on the publisher.
 
 on:
   push:
@@ -15,9 +17,43 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  agent-assets:
+    name: build agent (${{ matrix.triple }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-musl
+            platform: linux-x86_64
+            musl: true
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+            platform: linux-aarch64
+            musl: true
+          - os: macos-15
+            triple: aarch64-apple-darwin
+            platform: macos-aarch64
+            musl: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.triple }}
+      - if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
+      - uses: Swatinem/rust-cache@v2
+      - name: package agent
+        run: deploy/build-agent.sh ${{ matrix.triple }} dist/agents
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-${{ matrix.platform }}
+          path: dist/agents
+          if-no-files-found: error
+
   release:
-    # A native arm64 runner: the target is a Raspberry Pi, and building
-    # natively avoids a cross toolchain. glibc, not musl (DR-0003).
+    needs: [agent-assets]
+    # Native arm64 runner for the glibc gateway bundle (DR-0003).
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
@@ -26,20 +62,43 @@ jobs:
 
       - name: test
         run: cargo test --workspace --locked
-      - name: build
-        run: cargo build --release --locked -p penatia -p penatia-agent
+      - name: build gateway
+        run: cargo build --release --locked -p penatia
       - name: build plugins
         run: cargo xtask plugins
 
-      - name: package
+      - name: download standalone agent assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: agent-*
+          merge-multiple: true
+          path: dist/agents
+
+      - name: verify assets and package gateway bundle
         run: |
           set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
           name="penatia-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu"
           mkdir -p "dist/${name}"
-          cp target/release/penatia target/release/penatia-agent deploy/penatia-agent.service LICENSE README.md "dist/${name}/"
+
+          for platform in linux-x86_64 linux-aarch64 macos-aarch64; do
+            asset="penatia-agent-${version}-${platform}"
+            test -f "dist/agents/${asset}"
+            test -f "dist/agents/${asset}.sha256"
+            chmod 0755 "dist/agents/${asset}"
+            (cd dist/agents && sha256sum -c "${asset}.sha256")
+            cp "dist/agents/${asset}" "dist/${asset}"
+            cp "dist/agents/${asset}.sha256" "dist/${asset}.sha256"
+          done
+
+          # Put the identical static aarch64 agent artifact inside the GNU gateway bundle.
+          cp target/release/penatia deploy/penatia-agent.service LICENSE README.md "dist/${name}/"
+          cp "dist/penatia-agent-${version}-linux-aarch64" "dist/${name}/penatia-agent"
+          chmod 0755 "dist/${name}/penatia-agent"
+          test "$(sha256sum "dist/${name}/penatia-agent" | cut -d' ' -f1)" = \
+               "$(sha256sum "dist/penatia-agent-${version}-linux-aarch64" | cut -d' ' -f1)"
+
           cp -r migrations "dist/${name}/migrations"
-          # Portable, unsigned .wasm components. Signing is the publisher's
-          # step and is not automated here: there is no key in CI.
           cp -r target/plugins "dist/${name}/plugins"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
@@ -47,7 +106,19 @@ jobs:
       - name: publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/*.sha256 --generate-notes --verify-tag
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "${GITHUB_REF_NAME}" \
+            "dist/penatia-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz" \
+            "dist/penatia-${GITHUB_REF_NAME}-aarch64-unknown-linux-gnu.tar.gz.sha256" \
+            "dist/penatia-agent-${version}-linux-x86_64" \
+            "dist/penatia-agent-${version}-linux-x86_64.sha256" \
+            "dist/penatia-agent-${version}-linux-aarch64" \
+            "dist/penatia-agent-${version}-linux-aarch64.sha256" \
+            "dist/penatia-agent-${version}-macos-aarch64" \
+            "dist/penatia-agent-${version}-macos-aarch64.sha256" \
+            --generate-notes --verify-tag
 
       - uses: docker/login-action@v3
         with:

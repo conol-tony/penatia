@@ -1,4 +1,6 @@
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
+import { UpdatesPage } from "./Updates";
+import { describeAgentUpdate } from "./agentUpdates";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Battery } from "./Battery";
 import { AcPanel } from "./AcPanel";
@@ -121,6 +123,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   }, [registry.error, onUnauthorized]);
 
   const devices = registry.data;
+  const isUpdatesRoute = hash === "#/updates";
+  const [updatesDenied, setUpdatesDenied] = useState(false);
+  const canShowUpdates = provisioning.data?.agent_updates === true && !updatesDenied;
   const id = /^#\/devices\/(\d+)$/.exec(hash)?.[1];
   const selected = devices?.find((d) => String(d.id) === id);
   const failed = registry.error !== undefined;
@@ -130,11 +135,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
     isHost(d) ? (hostHealth[d.id] ?? fallbackHealth(d, now)) : undefined;
 
   useEffect(() => {
-    document.title = `${selected?.name ?? "Overview"} · Penatia`;
-  }, [selected?.name]);
+    document.title = isUpdatesRoute ? "Updates · Penatia" : `${selected?.name ?? "Overview"} · Penatia`;
+  }, [isUpdatesRoute, selected?.name]);
   useEffect(() => {
     document.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [id, selected?.id]);
+  }, [id, isUpdatesRoute, selected?.id]);
 
   const [menu, setMenu] = useState(false);
   const [switcher, setSwitcher] = useState(false);
@@ -194,7 +199,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       </header>
       <div className="workspace">
         <nav className="rail" aria-label="Devices">
-          <a href="#/" aria-current={!id ? "page" : undefined}>
+          <a href="#/" aria-current={!id && !isUpdatesRoute ? "page" : undefined}>
             <svg
               width="16"
               height="16"
@@ -208,6 +213,22 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             </svg>
             Overview
           </a>
+          {canShowUpdates && (
+            <a href="#/updates" aria-current={isUpdatesRoute ? "page" : undefined}>
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.4"
+                aria-hidden="true"
+              >
+                <path d="M8 2v8m0-8-3 3m3-3 3 3M2 12v2h12v-2" />
+              </svg>
+              Updates
+            </a>
+          )}
           <div className="rail-label">
             Devices <span>{devices?.length}</span>
           </div>
@@ -223,9 +244,14 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           })}
         </nav>
         <div className="switcher-row">
-          <a href="#/" className="switcher-home" aria-current={!id ? "page" : undefined}>
+          <a href="#/" className="switcher-home" aria-current={!id && !isUpdatesRoute ? "page" : undefined}>
             Overview
           </a>
+          {canShowUpdates && (
+            <a href="#/updates" className="switcher-home" aria-current={isUpdatesRoute ? "page" : undefined}>
+              Updates
+            </a>
+          )}
           {devices && devices.length > 0 && (
             <details className="switcher" ref={switcherRef} open={switcher} onToggle={(e) => setSwitcher(e.currentTarget.open)}>
               <summary aria-label="Choose a device">
@@ -265,7 +291,14 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               {registry.at && ` Showing results from ${ago(registry.at, now)}.`}
             </p>
           )}
-          {!devices ? (
+          {isUpdatesRoute ? (
+            <UpdatesPage
+              token={token}
+              now={now}
+              onUnauthorized={onUnauthorized}
+              onUnavailable={() => setUpdatesDenied(true)}
+            />
+          ) : !devices ? (
             !failed && <p className="quiet">Loading devices…</p>
           ) : !devices.length ? (
             <section className="empty panel">
@@ -309,7 +342,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <a href="#/">Return to overview</a>
             </section>
           )}
-          {devices && !id && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
+          {!isUpdatesRoute && devices && !id && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
             <Provisioning
               state={provisioning}
               token={token}
@@ -556,6 +589,21 @@ function HostTile({
   const kinds = agentKinds(caps)
     .filter((c) => typeof c.value === "number" && c.value > 0)
     .sort((a, b) => (b.value as number) - (a.value as number) || agentKindLabel(a).localeCompare(agentKindLabel(b)));
+  const strCap = (id: string) => {
+    const v = caps.get(id)?.value;
+    return typeof v === "string" && v.length > 0 ? v : null;
+  };
+  const agentUpdate = describeAgentUpdate({
+    version: strCap(HOST.agentVersion),
+    mode: strCap(HOST.agentUpdateMode),
+    state: strCap(HOST.agentUpdate),
+    subject: strCap(HOST.agentUpdateVersion),
+    code: strCap(HOST.agentUpdateCode),
+  });
+  const showUpdateNote =
+    !agentUpdate.isUnknown &&
+    strCap(HOST.agentUpdate) !== "idle" &&
+    strCap(HOST.agentUpdate) !== "applied";
   return (
     <TileFrame device={device} now={now} connected={connected} stale={!live} footer={<span>{identity(caps)}</span>}>
       {live ? (
@@ -563,6 +611,12 @@ function HostTile({
       ) : (
         <p className="quiet tile-note">
           {device.availability === "unavailable" ? "Offline. Last known values below." : "Values may be out of date."}
+        </p>
+      )}
+      {showUpdateNote && (
+        <p className={agentUpdate.isWarning ? "alert-text tile-note" : "quiet tile-note"}>
+          {agentUpdate.headline}
+          {agentUpdate.detail ? ` (${agentUpdate.detail})` : ""}
         </p>
       )}
       <dl className={`host-cells${conol ? " host-cells-conol" : ""}`}>

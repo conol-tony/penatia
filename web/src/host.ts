@@ -25,6 +25,13 @@ export const HOST = {
   read: "x.host.disk-read",
   write: "x.host.disk-write",
   agents: "x.host.agents",
+  agentVersion: "x.host.agent-version",
+  agentPlatform: "x.host.agent-platform",
+  agentBuild: "x.host.agent-build",
+  agentUpdateMode: "x.host.agent-update-mode",
+  agentUpdate: "x.host.agent-update",
+  agentUpdateVersion: "x.host.agent-update-version",
+  agentUpdateCode: "x.host.agent-update-code",
 } as const;
 
 export const AGENT_PREFIX = "x.host.agents-";
@@ -398,5 +405,7 @@ export function identity(caps: Map<string, Capability>): string {
   if (disk) parts.push(`${bytes(disk)} disk`);
   const os = osVersion(caps);
   if (os) parts.push(os.replace(/^(\S+)\s+(\d)/, "$1\u00a0$2"));
+  const agentVer = text(caps.get(HOST.agentVersion));
+  if (agentVer) parts.push(`agent\u00a0${agentVer}`);
   return parts.join(" · ");
 }

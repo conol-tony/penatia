@@ -107,8 +107,11 @@ systemctl --user enable --now penatia-agent.service
 journalctl --user -u penatia-agent.service -n 20
 ```
 
-Use `systemctl --user restart penatia-agent` after a binary update or
+Use `systemctl --user restart penatia-agent` after a manual binary update or
 `systemctl --user disable --now penatia-agent` to stop and disable it.
+Automatic updates on `~/.local/bin/penatia-agent` replace the binary atomically
+and `exec` in place without invoking `systemctl`; see
+[agent updates](agent-updates.md).
 
 ## Optional Conol session counts
 
@@ -239,7 +242,7 @@ judged when the agent reports that count; the dashboard never guesses it.
 
 | Endpoint | Metrics | Meaning |
 | --- | --- | --- |
-| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version` | Aggregate CPU usage, raw load averages, logical CPU count and optional CPU and OS descriptions |
+| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version`, `agent-version`, `agent-platform`, `agent-build`, `agent-update-mode`, `agent-update`, `agent-update-version`, `agent-update-code` | Aggregate CPU usage, raw load averages, logical CPU count, optional CPU/OS descriptions, and agent identity/update lifecycle status |
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |

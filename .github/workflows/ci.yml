@@ -81,6 +81,85 @@ jobs:
       - run: npm ci --no-audit --no-fund
       # Type-checks, then bundles.
       - run: npm run build
+      - name: web unit tests
+        run: |
+          node test/agent-updates.test.mjs
+          node test/telemetry.test.mjs
+
+  agent-matrix:
+    name: agent smoke (${{ matrix.triple }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-musl
+            musl: true
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-musl
+            musl: true
+          - os: macos-15
+            triple: aarch64-apple-darwin
+            musl: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - run: rustup target add ${{ matrix.triple }}
+      - if: matrix.musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
+      - uses: Swatinem/rust-cache@v2
+      - name: wire & agent tests
+        run: cargo test --locked -p penatia-wire -p penatia-agent
+      - name: build & smoke standalone agent asset
+        run: deploy/build-agent.sh ${{ matrix.triple }} dist/agents
+
+  e2e-browser:
+    name: provisioning & agent-updates e2e
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: penatia
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            . -> target/guests
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: cargo build --locked -p penatia
+      - run: cargo xtask plugins
+      - run: cargo xtask agent-fixtures
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: npm --prefix web run build
+      - run: npm install --prefix web --no-save --package-lock=false playwright@1.63.0
+      - name: provisioning browser gate
+        run: |
+          psql -d postgres -c "CREATE DATABASE penatia_prov;"
+          PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_prov" \
+            NODE_PATH="$PWD/web/node_modules" node web/test/provisioning.cjs
+      - name: agent-updates browser gate
+        run: |
+          psql -d postgres -c "CREATE DATABASE penatia_au;"
+          PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_au" \
+            NODE_PATH="$PWD/web/node_modules" node web/test/agent-updates.cjs
 
   licenses:
     name: dependency licences
