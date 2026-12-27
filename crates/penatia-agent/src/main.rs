@@ -135,7 +135,7 @@ fn run(
     }
     let mut outbox = drives.outbox();
     gpu_sampler.reset_connection();
-    let mut collector = Collector::new();
+    let mut collector = Collector::new()?;
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
     loop {
         let start = Instant::now();
@@ -177,7 +177,7 @@ fn run(
 }
 
 fn self_test() -> Result<()> {
-    let mut collector = Collector::new();
+    let mut collector = Collector::new()?;
     sleep(Duration::from_secs(1));
     // The exact line a session would send, with volumes trimmed to fit.
     let json = collector.host_json()?;
@@ -274,7 +274,7 @@ fn main() -> Result<()> {
         }
         Some("--sample") if args.next().is_none() => {
             let mut readers = readers();
-            let mut collector = Collector::new();
+            let mut collector = Collector::new()?;
             sleep(Duration::from_secs(1));
             let (host, conol) = sample(&mut collector, &mut readers)?;
             println!("{host}");
