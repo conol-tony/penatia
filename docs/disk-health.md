@@ -11,7 +11,7 @@ re-adoption and no database migration.
 | --- | --- | --- |
 | **Linux** | `/sys/block/*` (physical non-removable disks; excludes `loop`, `ram`, `zram`, `sr`, `dm-`, `md`), `/proc/self/mountinfo` resolved through partitions, `dm-*`/`md*` `slaves/`, and `/sys/fs/btrfs/*/devices/` | 1. Root-exported `smartctl` JSON under `/run/penatia-smart/<node>.json`<br>2. Direct `smartctl --json=c` (`-n standby` for non-NVMe)<br>3. sysfs fallback (inventory, mapping, and `hwmon` temperature for non-rotational drives only) |
 | **macOS** | `/usr/sbin/system_profiler -json SPNVMeDataType SPSerialATADataType` and `diskutil info -plist` (`APFSPhysicalStores` / `ParentWholeDisk`) | 1. `smartctl --json=c -x <bsd_name>` (if installed and accessible)<br>2. OS SMART verdict (`Verified` / `Failing`) from `system_profiler` |
-| **Windows** | `Get-PhysicalDisk`, `Get-Partition`, `Get-Disk` via PowerShell (`-NoProfile -NonInteractive`, `CREATE_NO_WINDOW`) | OS `HealthStatus` (`Healthy` / `Warning` / `Unhealthy`) plus `Get-StorageReliabilityCounter` (`Temperature`, `Wear`, `PowerOnHours`) when accessible |
+| **Windows** | `Get-PhysicalDisk`, `Get-Partition`, `Get-Disk` via PowerShell (`-NoProfile -NonInteractive`, `CREATE_NO_WINDOW`; live execution awaits the Windows agent merge) | OS `HealthStatus` (`Healthy` / `Warning` / `Unhealthy`) plus `Get-StorageReliabilityCounter` (`Temperature`, `Wear`, `PowerOnHours`) when accessible |
 
 ### Agent controls and inspection
 
@@ -71,7 +71,7 @@ coverage note instead.
 | SMART overall | — | `health === false`, or exit bit 3 or 4 | Fresh contrary reading |
 | OS verdict | `warning` | `failing` or `unhealthy` | Fresh contrary reading |
 | NVMe critical warning | Bit 1 only (temperature) | Any of bits 0, 2, 3, 4 | Reads `0` |
-| Temperature — HDD | ≥ 50 °C | ≥ 60 °C | < 47 °C / < 57 °C |
+| Temperature — HDD / unknown | ≥ 50 °C | ≥ 60 °C | < 47 °C / < 57 °C |
 | Temperature — SATA/other SSD | ≥ 60 °C | ≥ 70 °C | < 57 °C / < 67 °C |
 | Temperature — NVMe | ≥ 70 °C | ≥ 80 °C | < 67 °C / < 77 °C |
 | Reallocated, pending, uncorrectable, media errors | > 0 | — | Reads `0` |
@@ -97,9 +97,11 @@ unit.**
 
 Keep `penatia-agent` completely unprivileged and install the root-owned systemd
 timer that exports `smartctl --json=c` snapshots into `/run/penatia-smart/`.
-The agent validates that each export file is a regular file (not a symlink),
-owned by `uid 0`, not group- or world-writable, at most 1 MiB, at most 15
-minutes old, and matching sysfs model/serial.
+The agent validates that each export file is a regular file (opened with
+`O_NOFOLLOW`, verified via `fstat`), owned by `uid 0` inside a root-owned
+directory, not group- or world-writable, at most 1 MiB, at most 15 minutes old,
+and matching sysfs identity (by serial number when both sides have one, or by
+model equality / libata 16-byte prefix / SAS product suffix otherwise).
 
 **Install** (requires `smartmontools` installed):
 
@@ -147,12 +149,15 @@ Drives show "SMART unavailable" while healthy measured signals keep the host's
 
 ## Standby behaviour
 
-Non-NVMe probes always pass `-n standby` to `smartctl`. When a drive is spun
-down, `smartctl` exits with bit 1 set and a `STANDBY`/`SLEEP` message; the
-agent reports `state: "asleep"` with no metrics, and the guest preserves the
-last measured metrics and their original timestamps rather than overwriting
-them or waking the drive. Rotational drives never read `drivetemp` `hwmon`
-attributes because doing so can reset the kernel spin-down timer.
+Non-NVMe probes on Linux and macOS pass `-n standby` to `smartctl`. When a
+drive is spun down, `smartctl` exits with bit 1 set and a `STANDBY`/`SLEEP`
+message; the agent reports `state: "asleep"` with no metrics, and the guest
+preserves the last measured metrics and their original timestamps rather than
+overwriting them or waking the drive. On sleeping drives, the dashboard expires
+transient temperature alerts once the temperature metric's own timestamp is
+older than 45 minutes while retaining persistent hardware faults. Rotational
+drives never read `drivetemp` `hwmon` attributes because doing so can reset the
+kernel spin-down timer.
 
 ## Privacy
 
@@ -160,21 +165,25 @@ attributes because doing so can reset the kernel spin-down timer.
   `SHA-256("penatia-drive-v1\0" + kind + "\0" + value)` using WWID, else
   `model\0serial`, else weak `model\0cap\0node` (`weak: true`).
 * Only the last 4 alphanumeric characters of the serial number (`sn`) and the
-  trimmed model name leave the machine so you can locate the physical bay. Full
-  serial numbers and WWNs never appear on the wire, in API responses, or in
-  logs.
-* Like all P1 telemetry, drive lines are authenticated with HMAC-SHA256 but
-  carried in plaintext. Deploy on a trusted LAN or VPN. Export files under
-  `/run/penatia-smart` are mode `0644` and contain full `smartctl` JSON, which
-  matches the serial visibility `/sys/block` already grants local users.
+  trimmed model name leave the machine so you can locate the physical bay.
+  Serials with 4 or fewer alphanumeric characters are omitted completely so a
+  full serial number is never disclosed. Full serial numbers and WWNs never
+  appear on the wire, in API responses, or in logs.
+* Like all P1 telemetry, drive lines (including mount paths) are authenticated
+  with HMAC-SHA256 but carried in plaintext. Deploy on a trusted LAN or VPN.
+  Export files under `/run/penatia-smart` are mode `0644` and contain full
+  `smartctl` JSON, which matches the serial visibility `/sys/block` already
+  grants local users.
 
 ## Storage and retention
 
 Drive telemetry uses the existing `app.capabilities` and `telemetry.telemetry`
 day-partitioned tables with no schema migration. Each drive writes at most 10
-numeric series × 144 sweeps = **1,440 rows/day** (under 2% of a host's 6-second
-metrics). Text (`info`, `drive-scan`) and `null` values produce no telemetry
-rows.
+numeric series × 144 sweeps = **1,440 rows/day** in steady state (under 2% of a
+host's 6-second metrics; reconnect replays add one extra set each). Text
+(`info`, `drive-scan`) and `null` values produce no telemetry rows. The guest
+bounds dynamic declarations to 32 drive IDs per guest instance; historical
+series for replaced drives remain queryable in PostgreSQL.
 
 Penatia currently has no automated retention or rollup job; drive rows live as
 long as host telemetry rows. The 31-day API query limit is a query span, not a
@@ -188,7 +197,7 @@ retention limit.
 | `tool-incompatible` | `smartctl` output was not valid JSON (likely smartmontools < 7.0). Upgrade `smartmontools`. |
 | `permission` | Direct `smartctl` lacked privileges, or export file had wrong owner/mode. Install Option A and verify `/run/penatia-smart/*.json` is owned by `root` and mode `0644`. |
 | `export-stale` | Export file is older than 15 minutes. Check `systemctl status penatia-smart-export.timer`. |
-| `export-mismatch` | Export file `model_name`/`serial_number` disagreed with sysfs (drive moved or replaced). Wait for the next timer run or run `systemctl start penatia-smart-export`. |
+| `export-mismatch` | Export file serial (or fallback model prefix/suffix) disagreed with sysfs (drive moved or replaced). Wait for the next timer run or run `systemctl start penatia-smart-export`. |
 | `unsupported` | Device or bridge does not expose SMART (common on virtual disks and some USB bridges). |
 | `timeout` | Probe exceeded 20 s or the 90 s sweep budget. Check `dmesg` for I/O errors. |
 | `invalid` | Export file was a symlink, exceeded 1 MiB, or failed validation. |
