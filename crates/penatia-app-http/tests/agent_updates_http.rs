@@ -655,35 +655,29 @@ async fn chunked_upload_caps_permit_prebuffer_and_stream_errors() {
         let _ = axum::serve(listener, srv_router).await;
     });
 
-    // 3. Truncated chunked stream (client disconnects / malformed chunk) -> 400 upload_aborted (NOT 413!).
+    // 3. Malformed chunked stream -> deterministically returns 400 upload_aborted (NOT 413!).
     {
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
         let hdr = format!(
             "POST /api/v1/agent-releases HTTP/1.1\r\n\
              Host: localhost\r\n\
+             Connection: close\r\n\
              Authorization: Bearer admin\r\n\
              Content-Type: application/octet-stream\r\n\
              Transfer-Encoding: chunked\r\n\
              X-Penatia-Manifest: {manifest_str}\r\n\
              X-Penatia-Signature: {sig_hex}\r\n\
              \r\n\
-             10\r\nhello"
+             ZZZ\r\nhello\r\n"
         );
         s.write_all(hdr.as_bytes()).await.unwrap();
-        s.shutdown().await.unwrap();
+        s.flush().await.unwrap();
         let mut resp = String::new();
         let _ = s.read_to_string(&mut resp).await;
-        // Handler either receives stream error and responds 400 upload_aborted (never 413!).
         assert!(
-            !resp.contains("413"),
-            "aborted stream must not be 413: {resp}"
+            resp.contains("400") && resp.contains("upload_aborted"),
+            "expected deterministic 400 upload_aborted on malformed chunked stream, got: {resp}"
         );
-        if !resp.is_empty() {
-            assert!(
-                resp.contains("400") && resp.contains("upload_aborted"),
-                "{resp}"
-            );
-        }
     }
 
     // 4. Chunked stream (no Content-Length) exceeding 32 MiB returns 413 payload_too_large.
@@ -763,6 +757,49 @@ async fn chunked_upload_caps_permit_prebuffer_and_stream_errors() {
         assert!(
             resp.contains("201") && resp.contains("\"version\":\"0.2.2\""),
             "expected 201 Created for exact 32 MiB chunked upload, got: {resp}"
+        );
+    }
+
+    // 6. Revoking admin grant mid-upload MUST reject with 403 forbidden after
+    //    body read and NEVER publish the release (N4)!
+    {
+        let mut revoke_bin = elf_x86_64(256);
+        revoke_bin[80] = 0x77;
+        let revoke_digest: [u8; 32] = Sha256::digest(&revoke_bin).into();
+        let revoke_manifest = Manifest::new(
+            Version(0, 2, 3),
+            Target::LinuxX86_64,
+            revoke_bin.len() as u32,
+            revoke_digest,
+        )
+        .unwrap();
+        let revoke_signed = SignedRelease::sign(&signing, revoke_manifest.clone());
+
+        let core_handle = Arc::clone(&app.core);
+        let revoking_body = Body::new(Full::new(Bytes::from(revoke_bin)).map_frame(move |frame| {
+            core_handle
+                .lock()
+                .unwrap()
+                .grants_mut()
+                .revoke(penatia_core::grants::GrantId(1));
+            frame
+        }));
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v1/agent-releases")
+            .header(header::AUTHORIZATION, "Bearer admin")
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Penatia-Manifest", revoke_manifest.encode())
+            .header("X-Penatia-Signature", hex::encode(revoke_signed.signature))
+            .body(revoking_body)
+            .unwrap();
+        let (status, _, body) = send(&app, req).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(body["code"], "forbidden");
+        let listed = svc.releases().await.unwrap();
+        assert!(
+            listed.releases.iter().all(|r| r.version != "0.2.3"),
+            "revoked mid-upload release must NOT be published"
         );
     }
 

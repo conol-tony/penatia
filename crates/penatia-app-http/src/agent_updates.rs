@@ -974,3 +974,48 @@ pub(crate) async fn get_audit(State(app): State<App>, headers: HeaderMap, uri: U
 pub fn supported_targets() -> Vec<String> {
     Target::ALL.iter().map(ToString::to_string).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn read_bounded_body_enforces_timeout() {
+        let (tx, rx) = tokio::sync::oneshot::channel::<bool>();
+        let tx = Arc::new(std::sync::Mutex::new(Some(tx)));
+        let tx_h = Arc::clone(&tx);
+        let app = axum::Router::new().route(
+            "/slow",
+            axum::routing::post(move |body: Body| {
+                let tx_h = Arc::clone(&tx_h);
+                async move {
+                    let res = read_bounded_body(body, 1024, Duration::from_millis(50)).await;
+                    if let Some(sender) = tx_h.lock().unwrap().take() {
+                        let _ = sender.send(matches!(res, Err(BodyReadError::TimedOut)));
+                    }
+                    StatusCode::REQUEST_TIMEOUT
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(
+                b"POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 64\r\n\r\npartial",
+            )
+            .await
+            .unwrap();
+        let timed_out = tokio::time::timeout(Duration::from_secs(2), rx)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(timed_out, "read_bounded_body must return TimedOut");
+        srv.abort();
+    }
+}

@@ -97,6 +97,12 @@ struct SessionState {
     transfers: HashMap<i64, TransferTracker>,
 }
 
+enum SliceFetch {
+    Bytes(Vec<u8>),
+    Gone,
+    Busy,
+}
+
 impl SessionState {
     fn new() -> Self {
         Self {
@@ -106,6 +112,164 @@ impl SessionState {
             transfers: HashMap::new(),
         }
     }
+
+    /// Production per-session `au1 get` state machine: rate limit, grant
+    /// verification, sequential offset check, 3x byte-budget + 60 s cooldown,
+    /// cooldown-preserving transfer eviction (N3), and generation-checked 2 s
+    /// block caching. Shared directly between `Updates::handle_get` and unit tests!
+    fn serve_chunk<F>(
+        &mut self,
+        generation: &AtomicU64,
+        sha256: [u8; 32],
+        offset: u32,
+        now: Instant,
+        fetch_slice: F,
+    ) -> ControlResponse
+    where
+        F: FnOnce(i64, Target, KeyId, u32) -> SliceFetch,
+    {
+        if !self.get_bucket.take(now) {
+            self.grant = None;
+            return ControlResponse::Busy;
+        }
+        let Some(grant) = self.grant.as_mut() else {
+            return ControlResponse::Gone;
+        };
+        if grant.sha256 != sha256 || offset >= grant.size {
+            self.grant = None;
+            return ControlResponse::Gone;
+        }
+        if let Some(expected) = grant.expected_next_offset
+            && offset != expected
+        {
+            self.grant = None;
+            return ControlResponse::Gone;
+        }
+        let chunk_len = (grant.size - offset).min(CHUNK_SIZE as u32);
+        let budget = u64::from(grant.size).saturating_mul(3);
+        // Bound per-session transfer history while ALWAYS preferring to keep
+        // unexpired cooldown entries (N3).
+        if self.transfers.len() >= MAX_SESSION_TRANSFERS && !self.transfers.contains_key(&grant.id)
+        {
+            self.transfers
+                .retain(|_, t| t.cooldown_until.is_some_and(|u| now < u));
+            if self.transfers.len() >= MAX_SESSION_TRANSFERS
+                && let Some(&evict_id) = self
+                    .transfers
+                    .iter()
+                    .min_by_key(|(_, t)| t.cooldown_until.unwrap_or(now))
+                    .map(|(id, _)| id)
+            {
+                self.transfers.remove(&evict_id);
+            }
+        }
+        let tracker = self.transfers.entry(grant.id).or_insert(TransferTracker {
+            bytes_served: 0,
+            cooldown_until: None,
+        });
+        if let Some(until) = tracker.cooldown_until {
+            if now < until {
+                self.grant = None;
+                return ControlResponse::Gone;
+            }
+            tracker.bytes_served = 0;
+            tracker.cooldown_until = None;
+        }
+        if tracker.bytes_served.saturating_add(u64::from(chunk_len)) > budget {
+            tracker.cooldown_until = Some(now + BUDGET_COOLDOWN);
+            self.grant = None;
+            return ControlResponse::Gone;
+        }
+
+        let current_gen = generation.load(Ordering::Acquire);
+        if grant.generation != current_gen {
+            grant.block = None;
+        }
+
+        let need_fetch = !matches!(
+            &grant.block,
+            Some(block)
+                if now.saturating_duration_since(block.loaded_at) < BLOCK_CACHE_TTL
+                    && offset >= block.offset
+                    && u64::from(offset) + u64::from(chunk_len)
+                        <= u64::from(block.offset) + block.bytes.len() as u64
+        );
+
+        if need_fetch {
+            match fetch_slice(grant.id, grant.target, grant.key_id, offset) {
+                SliceFetch::Bytes(bytes) if bytes.len() >= chunk_len as usize => {
+                    grant.generation = current_gen;
+                    grant.block = Some(CachedBlock {
+                        offset,
+                        bytes,
+                        loaded_at: now,
+                    });
+                }
+                SliceFetch::Bytes(_) | SliceFetch::Gone => {
+                    self.grant = None;
+                    return ControlResponse::Gone;
+                }
+                SliceFetch::Busy => {
+                    self.grant = None;
+                    return ControlResponse::Busy;
+                }
+            }
+        }
+
+        let block = grant.block.as_ref().expect("block populated above");
+        let start = (offset - block.offset) as usize;
+        let end = start + chunk_len as usize;
+        let chunk = block.bytes[start..end].to_vec();
+        grant.expected_next_offset = offset.checked_add(chunk_len);
+        tracker.bytes_served = tracker.bytes_served.saturating_add(u64::from(chunk_len));
+        ControlResponse::Data {
+            offset,
+            bytes: chunk,
+        }
+    }
+}
+
+/// RAII cache-invalidation guard: bumps `generation` on drop unless explicitly
+/// disarmed for a guaranteed pre-commit error (`Missing`/`Conflict`/`Invalid`).
+/// Used on BOTH the outer future and the spawned inner DB task so dropping or
+/// timing out an HTTP mutation mid-`COMMIT` still invalidates active sessions
+/// immediately AND upon commit completion (R2-12).
+struct InvalidateGuard {
+    generation: Arc<AtomicU64>,
+    armed: bool,
+}
+
+impl InvalidateGuard {
+    fn new(generation: Arc<AtomicU64>) -> Self {
+        Self {
+            generation,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn fire_now(&mut self) {
+        if self.armed {
+            self.armed = false;
+            self.generation.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for InvalidateGuard {
+    fn drop(&mut self) {
+        self.fire_now();
+    }
+}
+
+fn is_guaranteed_pre_commit_error(err: &UpdateStoreError) -> bool {
+    matches!(
+        err,
+        UpdateStoreError::Missing(_) | UpdateStoreError::Conflict(_) | UpdateStoreError::Invalid(_)
+    )
 }
 
 pub struct Updates {
@@ -239,6 +403,41 @@ impl Updates {
         Ok(encoded.into_bytes())
     }
 
+    /// Run a store mutation with cancellation-safe cache invalidation (R2-12):
+    /// spawns the DB call so an outer timeout/cancel cannot orphan an in-flight
+    /// `COMMIT` without bumping `generation`, and arms RAII drop guards on both
+    /// inner task and outer future.
+    async fn run_invalidating<T, F>(&self, op: F) -> Result<T, UpdateServiceError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<T, UpdateStoreError>> + Send + 'static,
+    {
+        let mut outer_guard = InvalidateGuard::new(Arc::clone(&self.generation));
+        let inner_gen = Arc::clone(&self.generation);
+        let join = self.handle.spawn(async move {
+            let mut inner_guard = InvalidateGuard::new(inner_gen);
+            let res = op.await;
+            match &res {
+                Err(err) if is_guaranteed_pre_commit_error(err) => inner_guard.disarm(),
+                _ => inner_guard.fire_now(),
+            }
+            res
+        });
+        match join.await {
+            Ok(res) => {
+                // Inner task already fired (or disarmed on clean pre-commit error).
+                outer_guard.disarm();
+                res.map_err(map_store_error)
+            }
+            Err(err) => {
+                // Inner task panicked/cancelled -> fire outer guard to stay safe!
+                outer_guard.fire_now();
+                tracing::warn!(%err, "agent update mutation task failed");
+                Err(UpdateServiceError::Unavailable)
+            }
+        }
+    }
+
     fn handle_get(
         &self,
         enrollment: &str,
@@ -247,126 +446,42 @@ impl Updates {
         offset: u32,
         now: Instant,
     ) -> ControlResponse {
-        if !state.get_bucket.take(now) {
-            state.grant = None;
-            return ControlResponse::Busy;
-        }
-        let Some(grant) = state.grant.as_mut() else {
-            return ControlResponse::Gone;
-        };
-        if grant.sha256 != sha256 || offset >= grant.size {
-            state.grant = None;
-            return ControlResponse::Gone;
-        }
-        if let Some(expected) = grant.expected_next_offset
-            && offset != expected
-        {
-            state.grant = None;
-            return ControlResponse::Gone;
-        }
-        let chunk_len = (grant.size - offset).min(CHUNK_SIZE as u32);
-        let budget = u64::from(grant.size).saturating_mul(3);
-        // Bound per-session transfer history memory.
-        if state.transfers.len() >= MAX_SESSION_TRANSFERS
-            && !state.transfers.contains_key(&grant.id)
-        {
-            state
-                .transfers
-                .retain(|_, t| t.cooldown_until.is_some_and(|u| now < u));
-            if state.transfers.len() >= MAX_SESSION_TRANSFERS
-                && let Some(&evict_id) = state.transfers.keys().next()
-            {
-                state.transfers.remove(&evict_id);
-            }
-        }
-        let tracker = state.transfers.entry(grant.id).or_insert(TransferTracker {
-            bytes_served: 0,
-            cooldown_until: None,
-        });
-        if let Some(until) = tracker.cooldown_until {
-            if now < until {
-                state.grant = None;
-                return ControlResponse::Gone;
-            }
-            tracker.bytes_served = 0;
-            tracker.cooldown_until = None;
-        }
-        if tracker.bytes_served.saturating_add(u64::from(chunk_len)) > budget {
-            tracker.cooldown_until = Some(now + BUDGET_COOLDOWN);
-            state.grant = None;
-            return ControlResponse::Gone;
-        }
-
-        let current_gen = self.generation.load(Ordering::Acquire);
-        if grant.generation != current_gen {
-            grant.block = None;
-        }
-
-        let need_fetch = !matches!(
-            &grant.block,
-            Some(block)
-                if now.saturating_duration_since(block.loaded_at) < BLOCK_CACHE_TTL
-                    && offset >= block.offset
-                    && u64::from(offset) + u64::from(chunk_len)
-                        <= u64::from(block.offset) + block.bytes.len() as u64
-        );
-
-        if need_fetch {
-            let release_id = grant.id;
-            let expected_target = grant.target;
-            let expected_key_id = grant.key_id;
-            let res = self.handle.block_on(async {
-                tokio::time::timeout(
-                    CONTROL_DB_TIMEOUT,
-                    self.store.artifact_slice(
-                        enrollment,
-                        release_id,
-                        expected_target,
-                        expected_key_id,
-                        &sha256,
-                        offset,
-                        MAX_ARTIFACT_SLICE,
-                        &self.keys,
-                    ),
-                )
-                .await
-            });
-            match res {
-                Ok(Ok(Some(bytes))) if bytes.len() >= chunk_len as usize => {
-                    grant.generation = current_gen;
-                    grant.block = Some(CachedBlock {
-                        offset,
-                        bytes,
-                        loaded_at: now,
-                    });
-                }
-                Ok(Ok(_)) => {
-                    state.grant = None;
-                    return ControlResponse::Gone;
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(%err, "agent artifact slice storage error");
-                    state.grant = None;
-                    return ControlResponse::Busy;
-                }
-                Err(_) => {
-                    tracing::warn!("agent artifact slice timed out");
-                    state.grant = None;
-                    return ControlResponse::Busy;
-                }
-            }
-        }
-
-        let block = grant.block.as_ref().expect("block populated above");
-        let start = (offset - block.offset) as usize;
-        let end = start + chunk_len as usize;
-        let chunk = block.bytes[start..end].to_vec();
-        grant.expected_next_offset = offset.checked_add(chunk_len);
-        tracker.bytes_served = tracker.bytes_served.saturating_add(u64::from(chunk_len));
-        ControlResponse::Data {
+        state.serve_chunk(
+            &self.generation,
+            sha256,
             offset,
-            bytes: chunk,
-        }
+            now,
+            |release_id, expected_target, expected_key_id, off| {
+                let res = self.handle.block_on(async {
+                    tokio::time::timeout(
+                        CONTROL_DB_TIMEOUT,
+                        self.store.artifact_slice(
+                            enrollment,
+                            release_id,
+                            expected_target,
+                            expected_key_id,
+                            &sha256,
+                            off,
+                            MAX_ARTIFACT_SLICE,
+                            &self.keys,
+                        ),
+                    )
+                    .await
+                });
+                match res {
+                    Ok(Ok(Some(bytes))) => SliceFetch::Bytes(bytes),
+                    Ok(Ok(None)) => SliceFetch::Gone,
+                    Ok(Err(err)) => {
+                        tracing::warn!(%err, "agent artifact slice storage error");
+                        SliceFetch::Busy
+                    }
+                    Err(_) => {
+                        tracing::warn!("agent artifact slice timed out");
+                        SliceFetch::Busy
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -500,14 +615,20 @@ impl AgentUpdatesService for Updates {
     ) -> Pin<Box<dyn Future<Output = Result<ReleaseDto, UpdateServiceError>> + Send + '_>> {
         Box::pin(async move {
             let actor = principal_label(&actor);
-            let res = self
-                .store
-                .patch_agent_release(id, expected_state, new_state, new_notes.as_deref(), &actor)
-                .await;
-            if res.is_ok() || matches!(res, Err(UpdateStoreError::Store(_))) {
-                self.notify_change();
-            }
-            let row = res.map_err(map_store_error)?;
+            let store = self.store.clone();
+            let row = self
+                .run_invalidating(async move {
+                    store
+                        .patch_agent_release(
+                            id,
+                            expected_state,
+                            new_state,
+                            new_notes.as_deref(),
+                            &actor,
+                        )
+                        .await
+                })
+                .await?;
             Ok(release_dto(row))
         })
     }
@@ -519,11 +640,11 @@ impl AgentUpdatesService for Updates {
     ) -> Pin<Box<dyn Future<Output = Result<(), UpdateServiceError>> + Send + '_>> {
         Box::pin(async move {
             let actor = principal_label(&actor);
-            let res = self.store.delete_agent_release_artifact(id, &actor).await;
-            if res.is_ok() || matches!(res, Err(UpdateStoreError::Store(_))) {
-                self.notify_change();
-            }
-            res.map_err(map_store_error)?;
+            let store = self.store.clone();
+            self.run_invalidating(
+                async move { store.delete_agent_release_artifact(id, &actor).await },
+            )
+            .await?;
             Ok(())
         })
     }
@@ -552,20 +673,21 @@ impl AgentUpdatesService for Updates {
     {
         Box::pin(async move {
             let actor = principal_label(&actor);
-            let res = self
-                .store
-                .set_agent_update_policy(
-                    &enrollment,
-                    expected_policy,
-                    new_policy,
-                    &actor,
-                    &self.keys,
-                )
-                .await;
-            if res.is_ok() || matches!(res, Err(UpdateStoreError::Store(_))) {
-                self.notify_change();
-            }
-            let row = res.map_err(map_store_error)?;
+            let store = self.store.clone();
+            let keys = self.keys.clone();
+            let row = self
+                .run_invalidating(async move {
+                    store
+                        .set_agent_update_policy(
+                            &enrollment,
+                            expected_policy,
+                            new_policy,
+                            &actor,
+                            &keys,
+                        )
+                        .await
+                })
+                .await?;
             Ok(computer_dto(row))
         })
     }
@@ -620,94 +742,62 @@ mod tests {
     use ed25519_dalek::SigningKey;
     use penatia_wire::release::{Check, Manifest, UpdateState, Version};
     use sha2::{Digest, Sha256};
+    use tokio_postgres::NoTls;
 
-    /// Pure grant/budget/cache/invalidation state helper exercising the exact
-    /// same `handle_get` logic without requiring PostgreSQL.
-    fn serve_from_session(
-        generation: &AtomicU64,
-        state: &mut SessionState,
-        sha256: [u8; 32],
-        offset: u32,
-        now: Instant,
-        mut fetch_block: impl FnMut(u32) -> Result<Option<Vec<u8>>, &'static str>,
-    ) -> ControlResponse {
-        if !state.get_bucket.take(now) {
-            state.grant = None;
-            return ControlResponse::Busy;
-        }
-        let Some(grant) = state.grant.as_mut() else {
-            return ControlResponse::Gone;
+    fn replace_db_name(url: &str, new_db: &str) -> String {
+        let (without_query, query) = match url.split_once('?') {
+            Some((a, b)) => (a, Some(b)),
+            None => (url, None),
         };
-        if grant.sha256 != sha256 || offset >= grant.size {
-            state.grant = None;
-            return ControlResponse::Gone;
+        let slash = without_query.rfind('/').expect("postgres URL has /dbname");
+        let base = &without_query[..=slash];
+        match query {
+            Some(q) => format!("{base}{new_db}?{q}"),
+            None => format!("{base}{new_db}"),
         }
-        if let Some(expected) = grant.expected_next_offset
-            && offset != expected
-        {
-            state.grant = None;
-            return ControlResponse::Gone;
+    }
+
+    struct ServiceTestDb {
+        admin_url: String,
+        db_name: String,
+        owner_url: String,
+    }
+
+    impl ServiceTestDb {
+        async fn create() -> Option<Self> {
+            let base_url = std::env::var("PENATIA_TEST_DATABASE_URL").ok()?;
+            let mut raw = [0u8; 4];
+            getrandom::fill(&mut raw).unwrap();
+            let suffix = u32::from_le_bytes(raw);
+            let db_name = format!("penatia_svc_upd_{}_{suffix:08x}", std::process::id());
+            let (client, conn) = tokio_postgres::connect(&base_url, NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+                .batch_execute(&format!("CREATE DATABASE \"{db_name}\""))
+                .await
+                .unwrap();
+            let owner_url = replace_db_name(&base_url, &db_name);
+            Some(Self {
+                admin_url: base_url,
+                db_name,
+                owner_url,
+            })
         }
-        let chunk_len = (grant.size - offset).min(CHUNK_SIZE as u32);
-        let budget = u64::from(grant.size).saturating_mul(3);
-        let tracker = state.transfers.entry(grant.id).or_insert(TransferTracker {
-            bytes_served: 0,
-            cooldown_until: None,
-        });
-        if let Some(until) = tracker.cooldown_until {
-            if now < until {
-                state.grant = None;
-                return ControlResponse::Gone;
-            }
-            tracker.bytes_served = 0;
-            tracker.cooldown_until = None;
-        }
-        if tracker.bytes_served.saturating_add(u64::from(chunk_len)) > budget {
-            tracker.cooldown_until = Some(now + BUDGET_COOLDOWN);
-            state.grant = None;
-            return ControlResponse::Gone;
-        }
-        let current_gen = generation.load(Ordering::Acquire);
-        if grant.generation != current_gen {
-            grant.block = None;
-        }
-        let need_fetch = !matches!(
-            &grant.block,
-            Some(block)
-                if now.saturating_duration_since(block.loaded_at) < BLOCK_CACHE_TTL
-                    && offset >= block.offset
-                    && u64::from(offset) + u64::from(chunk_len)
-                        <= u64::from(block.offset) + block.bytes.len() as u64
-        );
-        if need_fetch {
-            match fetch_block(offset) {
-                Ok(Some(bytes)) if bytes.len() >= chunk_len as usize => {
-                    grant.generation = current_gen;
-                    grant.block = Some(CachedBlock {
-                        offset,
-                        bytes,
-                        loaded_at: now,
-                    });
-                }
-                Ok(_) => {
-                    state.grant = None;
-                    return ControlResponse::Gone;
-                }
-                Err(_) => {
-                    state.grant = None;
-                    return ControlResponse::Busy;
-                }
-            }
-        }
-        let block = grant.block.as_ref().unwrap();
-        let start = (offset - block.offset) as usize;
-        let end = start + chunk_len as usize;
-        let chunk = block.bytes[start..end].to_vec();
-        grant.expected_next_offset = offset.checked_add(chunk_len);
-        tracker.bytes_served = tracker.bytes_served.saturating_add(u64::from(chunk_len));
-        ControlResponse::Data {
-            offset,
-            bytes: chunk,
+
+        async fn drop_db(self) {
+            let (client, conn) = tokio_postgres::connect(&self.admin_url, NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(conn);
+            let _ = client
+                .execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1",
+                    &[&self.db_name],
+                )
+                .await;
+            let _ = client
+                .batch_execute(&format!("DROP DATABASE IF EXISTS \"{}\"", self.db_name))
+                .await;
         }
     }
 
@@ -726,7 +816,7 @@ mod tests {
     }
 
     #[test]
-    fn session_grant_enforces_digest_sequence_budget_cooldown_and_invalidation() {
+    fn session_serve_chunk_enforces_digest_sequence_budget_cooldown_eviction_and_invalidation() {
         let generation = AtomicU64::new(1);
         let payload = vec![0x5au8; CHUNK_SIZE * 3 + 100];
         let sha: [u8; 32] = Sha256::digest(&payload).into();
@@ -734,8 +824,8 @@ mod tests {
         let key_id = KeyId::from_verifying_key(&SigningKey::from_bytes(&[1u8; 32]).verifying_key());
         let start = Instant::now();
 
-        let make_grant = |generation_num: u64| Grant {
-            id: 7,
+        let make_grant = |id: i64, generation_num: u64| Grant {
+            id,
             target: Target::LinuxX86_64,
             key_id,
             sha256: sha,
@@ -745,56 +835,69 @@ mod tests {
             block: None,
         };
 
-        // 1. No-grant reconnect -> Gone.
+        // 1. No-grant reconnect -> Gone (calling PRODUCTION SessionState::serve_chunk!).
         let mut state = SessionState::new();
         assert_eq!(
-            serve_from_session(&generation, &mut state, sha, 0, start, |_| Ok(Some(
-                payload.clone()
-            ))),
+            state.serve_chunk(&generation, sha, 0, start, |_, _, _, _| {
+                SliceFetch::Bytes(payload.clone())
+            }),
             ControlResponse::Gone
         );
 
         // 2. Wrong digest revokes grant -> Gone.
-        state.grant = Some(make_grant(1));
+        state.grant = Some(make_grant(7, 1));
         assert_eq!(
-            serve_from_session(&generation, &mut state, wrong_sha, 0, start, |_| Ok(Some(
-                payload.clone()
-            ))),
+            state.serve_chunk(&generation, wrong_sha, 0, start, |_, _, _, _| {
+                SliceFetch::Bytes(payload.clone())
+            }),
             ControlResponse::Gone
         );
         assert!(state.grant.is_none());
 
-        // 3. Random initial resume offset succeeds, then non-sequential offset revokes grant.
-        state.grant = Some(make_grant(1));
+        // 3. Random initial resume offset succeeds, sequential hits cache, non-sequential revokes grant.
+        state.grant = Some(make_grant(7, 1));
         let mut fetches = 0usize;
-        let resp = serve_from_session(&generation, &mut state, sha, 100, start, |off| {
+        let resp = state.serve_chunk(&generation, sha, 100, start, |_, _, _, off| {
             fetches += 1;
-            Ok(Some(payload[off as usize..].to_vec()))
+            SliceFetch::Bytes(payload[off as usize..].to_vec())
         });
         assert!(matches!(resp, ControlResponse::Data { offset: 100, .. }));
         assert_eq!(fetches, 1);
-        // Sequential next chunk hits 2s block cache (no DB fetch).
+
         let next_off = 100 + CHUNK_SIZE as u32;
-        let resp2 = serve_from_session(&generation, &mut state, sha, next_off, start, |_| {
+        let resp2 = state.serve_chunk(&generation, sha, next_off, start, |_, _, _, _| {
             fetches += 1;
-            Ok(Some(vec![]))
+            SliceFetch::Bytes(vec![])
         });
         assert!(matches!(resp2, ControlResponse::Data { offset, .. } if offset == next_off));
         assert_eq!(fetches, 1);
+
+        // Non-sequential offset revokes grant immediately!
+        let bad_seq = state.serve_chunk(&generation, sha, 0, start, |_, _, _, _| {
+            SliceFetch::Bytes(payload.clone())
+        });
+        assert_eq!(bad_seq, ControlResponse::Gone);
+        assert!(state.grant.is_none());
+
         // Generation bump (hold/withdraw) invalidates cache and forces DB re-check -> Gone!
-        generation.fetch_add(1, Ordering::Release);
-        let tail_off = next_off + CHUNK_SIZE as u32;
-        let resp3 = serve_from_session(&generation, &mut state, sha, tail_off, start, |_| {
+        state.grant = Some(make_grant(7, 1));
+        let _ = state.serve_chunk(&generation, sha, 0, start, |_, _, _, off| {
             fetches += 1;
-            Ok(None) // withdrawn or held!
+            SliceFetch::Bytes(payload[off as usize..].to_vec())
         });
         assert_eq!(fetches, 2);
+        generation.fetch_add(1, Ordering::Release);
+        let resp3 = state.serve_chunk(&generation, sha, CHUNK_SIZE as u32, start, |_, _, _, _| {
+            fetches += 1;
+            SliceFetch::Gone
+        });
+        assert_eq!(fetches, 3);
         assert_eq!(resp3, ControlResponse::Gone);
         assert!(state.grant.is_none());
 
         // 4. DB error returns Busy and clears grant (forcing fresh check).
-        state.grant = Some(make_grant(2));
-        let busy = serve_from_session(&generation, &mut state, sha, 0, start, |_| Err("timeout"));
+        state.grant = Some(make_grant(7, 2));
+        let busy = state.serve_chunk(&generation, sha, 0, start, |_, _, _, _| SliceFetch::Busy);
         assert_eq!(busy, ControlResponse::Busy);
         assert!(state.grant.is_none());
 
@@ -802,11 +905,11 @@ mod tests {
         let mut state_b = SessionState::new();
         let mut t = start;
         for _ in 0..3 {
-            state_b.grant = Some(make_grant(2));
+            state_b.grant = Some(make_grant(7, 2));
             let mut off = 0u32;
             while off < payload.len() as u32 {
-                let r = serve_from_session(&generation, &mut state_b, sha, off, t, |o| {
-                    Ok(Some(payload[o as usize..].to_vec()))
+                let r = state_b.serve_chunk(&generation, sha, off, t, |_, _, _, o| {
+                    SliceFetch::Bytes(payload[o as usize..].to_vec())
                 });
                 match r {
                     ControlResponse::Data { bytes, .. } => off += bytes.len() as u32,
@@ -815,42 +918,131 @@ mod tests {
             }
         }
         // 4th pass exceeds 3x budget -> Gone + 60s cooldown.
-        state_b.grant = Some(make_grant(2));
+        state_b.grant = Some(make_grant(7, 2));
         assert_eq!(
-            serve_from_session(&generation, &mut state_b, sha, 0, t, |_| Ok(Some(
-                payload.clone()
-            ))),
+            state_b.serve_chunk(&generation, sha, 0, t, |_, _, _, _| {
+                SliceFetch::Bytes(payload.clone())
+            }),
             ControlResponse::Gone
         );
         // During cooldown -> still Gone.
-        state_b.grant = Some(make_grant(2));
+        state_b.grant = Some(make_grant(7, 2));
         assert_eq!(
-            serve_from_session(
+            state_b.serve_chunk(
                 &generation,
-                &mut state_b,
                 sha,
                 0,
                 t + Duration::from_secs(30),
-                |_| Ok(Some(payload.clone()))
+                |_, _, _, _| SliceFetch::Bytes(payload.clone())
             ),
             ControlResponse::Gone
         );
+        // N3: Transfer table eviction preserves unexpired cooldown entries while
+        // evicting idle entries!
+        for id in 100..100 + MAX_SESSION_TRANSFERS as i64 {
+            state_b.transfers.insert(
+                id,
+                TransferTracker {
+                    bytes_served: 690,
+                    cooldown_until: None,
+                },
+            );
+        }
+        state_b.grant = Some(make_grant(999, 2));
+        assert!(matches!(
+            state_b.serve_chunk(
+                &generation,
+                sha,
+                0,
+                t + Duration::from_secs(31),
+                |_, _, _, _| SliceFetch::Bytes(payload.clone())
+            ),
+            ControlResponse::Data { offset: 0, .. }
+        ));
+        assert!(
+            state_b.transfers.contains_key(&7),
+            "unexpired cooldown entry MUST be preserved across eviction"
+        );
+        assert!(
+            !state_b.transfers.contains_key(&100),
+            "idle entries must be evicted before unexpired cooldown entries"
+        );
+
         // After 60s cooldown -> succeeds again.
         t += BUDGET_COOLDOWN + Duration::from_secs(1);
-        state_b.grant = Some(make_grant(2));
+        state_b.grant = Some(make_grant(7, 2));
         assert!(matches!(
-            serve_from_session(&generation, &mut state_b, sha, 0, t, |_| Ok(Some(
-                payload.clone()
-            ))),
+            state_b.serve_chunk(&generation, sha, 0, t, |_, _, _, _| {
+                SliceFetch::Bytes(payload.clone())
+            }),
             ControlResponse::Data { offset: 0, .. }
         ));
     }
 
     #[tokio::test]
+    async fn dropped_mutation_future_still_invalidates_generation() {
+        // R2-12: dropping/cancelling an invalidating mutation future before
+        // completion MUST still bump generation immediately AND upon inner
+        // commit completion, while guaranteed pre-commit errors do NOT bump!
+        let generation = Arc::new(AtomicU64::new(1));
+
+        // 1. Pre-commit error disarms cleanly (no generation bump).
+        {
+            let mut g = InvalidateGuard::new(Arc::clone(&generation));
+            let err = UpdateStoreError::Conflict("stale".into());
+            if is_guaranteed_pre_commit_error(&err) {
+                g.disarm();
+            }
+        }
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+
+        // 2. Dropping an in-flight mutation future fires outer guard immediately
+        //    AND inner spawned task fires inner guard when COMMIT finishes!
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let gen_outer = Arc::clone(&generation);
+        let gen_inner = Arc::clone(&generation);
+        let handle = tokio::runtime::Handle::current();
+
+        let fut = async move {
+            let mut outer = InvalidateGuard::new(gen_outer);
+            let join = handle.spawn(async move {
+                let mut inner = InvalidateGuard::new(gen_inner);
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                inner.fire_now();
+            });
+            let _ = join.await;
+            outer.disarm();
+        };
+        let mut pinned = Box::pin(fut);
+        // Poll once until the inner task starts, then DROP the outer future!
+        tokio::select! {
+            _ = &mut pinned => unreachable!(),
+            _ = started_rx => {}
+        }
+        drop(pinned);
+        assert!(
+            generation.load(Ordering::Acquire) >= 2,
+            "dropping outer future must bump generation immediately"
+        );
+        // Now let the inner spawned task finish its COMMIT!
+        let _ = release_tx.send(());
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            generation.load(Ordering::Acquire) >= 3,
+            "spawned inner task must also bump generation after COMMIT completes"
+        );
+    }
+
+    #[tokio::test]
     async fn control_service_enforces_enrollment_hold_withdraw_and_invalidation() {
-        let Ok(url) = std::env::var("PENATIA_TEST_DATABASE_URL") else {
+        // R2-9 / Fable R2-4: ALWAYS use a private temporary database so we NEVER
+        // migrate the shared empty DB expected by `penatia-store/tests/postgres.rs`!
+        let Some(test_db) = ServiceTestDb::create().await else {
             return;
         };
+
         let mut raw = [0u8; 4];
         getrandom::fill(&mut raw).unwrap();
         let suffix = u32::from_le_bytes(raw);
@@ -858,7 +1050,7 @@ mod tests {
         let wrong_enr = format!("{:032x}", suffix.wrapping_add(1));
 
         let (store, _) = Store::connect(&penatia_store::DbConfig {
-            owner_url: url,
+            owner_url: test_db.owner_url.clone(),
             app_password: "penatia_test_app_pass".into(),
             telemetry_password: "penatia_test_tel_pass".into(),
         })
@@ -876,7 +1068,7 @@ mod tests {
 
         let signing = SigningKey::from_bytes(&[11u8; 32]);
         let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
-        let mut payload = vec![0u8; CHUNK_SIZE + 50];
+        let mut payload = vec![0u8; CHUNK_SIZE * 2 + 50];
         payload[0..4].copy_from_slice(b"\x7fELF");
         payload[4] = 2;
         payload[5] = 1;
@@ -944,6 +1136,13 @@ mod tests {
         .encode()
         .unwrap()
         .into_bytes();
+        let get2 = ControlRequest::Get {
+            sha256: sha,
+            offset: (CHUNK_SIZE * 2) as u32,
+        }
+        .encode()
+        .unwrap()
+        .into_bytes();
 
         // Run blocking control calls on a dedicated thread (just like Listener::serve).
         let svc_c = Arc::clone(&svc);
@@ -952,48 +1151,70 @@ mod tests {
         let cb1 = check_bytes.clone();
         let g0 = get0.clone();
         let g1 = get1.clone();
+        let g2 = get2.clone();
         let signed_c = signed.clone();
         tokio::task::spawn_blocking(move || {
-            // Unenrolled host gets `au1 none`.
+            // 1. Unenrolled host gets `au1 none`.
             let mut wrong_ctl = (svc_c.control_for(wrong_c))();
             let r = ControlResponse::decode(&wrong_ctl(&cb1).unwrap()).unwrap();
             assert_eq!(r, ControlResponse::None);
 
-            // Enrolled host gets Offer, fetches chunk 0 (populating cache).
+            // 2. Enrolled host gets Offer, fetches chunk 0 (populating 2s block cache).
             let mut ctl = (svc_c.control_for(enr_c.clone()))();
             let offer = ControlResponse::decode(&ctl(&cb1).unwrap()).unwrap();
-            assert_eq!(offer, ControlResponse::Offer(signed_c));
+            assert_eq!(offer, ControlResponse::Offer(signed_c.clone()));
             let c0 = ControlResponse::decode(&ctl(&g0).unwrap()).unwrap();
             assert!(matches!(c0, ControlResponse::Data { offset: 0, .. }));
 
-            // Separate session without check gets Gone (no cross-session grant).
-            let mut ctl2 = (svc_c.control_for(enr_c))();
+            // 3. Separate session without check gets Gone (no cross-session grant).
+            let mut ctl2 = (svc_c.control_for(enr_c.clone()))();
             let no_grant = ControlResponse::decode(&ctl2(&g0).unwrap()).unwrap();
             assert_eq!(no_grant, ControlResponse::Gone);
 
-            // Hold policy invalidates cache immediately -> chunk 1 returns Gone!
+            // 4. Hold policy invalidates cache immediately -> chunk 1 returns Gone!
             svc_c
                 .handle
-                .block_on(svc_c.policy(enr, Policy::Auto, Policy::Hold, Principal::User(1)))
+                .block_on(svc_c.policy(
+                    enr_c.clone(),
+                    Policy::Auto,
+                    Policy::Hold,
+                    Principal::User(1),
+                ))
                 .unwrap();
             let after_hold = ControlResponse::decode(&ctl(&g1).unwrap()).unwrap();
             assert_eq!(after_hold, ControlResponse::Gone);
+
+            // 5. Return policy to Auto, re-authorize, fetch chunk 0, then WITHDRAW
+            //    release mid-transfer -> cached block invalidated -> chunk 1 returns Gone!
+            svc_c
+                .handle
+                .block_on(svc_c.policy(enr_c, Policy::Hold, Policy::Auto, Principal::User(1)))
+                .unwrap();
+            let offer2 = ControlResponse::decode(&ctl(&cb1).unwrap()).unwrap();
+            assert_eq!(offer2, ControlResponse::Offer(signed_c));
+            let c0_again = ControlResponse::decode(&ctl(&g0).unwrap()).unwrap();
+            assert!(matches!(c0_again, ControlResponse::Data { offset: 0, .. }));
+            svc_c
+                .handle
+                .block_on(svc_c.patch(
+                    rel_id,
+                    Stage::Active,
+                    Some(Stage::Withdrawn),
+                    None,
+                    Principal::User(1),
+                ))
+                .unwrap();
+            let after_withdraw = ControlResponse::decode(&ctl(&g1).unwrap()).unwrap();
+            assert_eq!(after_withdraw, ControlResponse::Gone);
+            // Subsequent get2 also returns Gone (grant cleared!).
+            let after_clear = ControlResponse::decode(&ctl(&g2).unwrap()).unwrap();
+            assert_eq!(after_clear, ControlResponse::Gone);
         })
         .await
         .unwrap();
 
-        // Clean up test release and pairing.
-        let _ = svc
-            .patch(
-                rel_id,
-                Stage::Active,
-                Some(Stage::Withdrawn),
-                None,
-                Principal::User(1),
-            )
-            .await;
-        let _ = store
-            .retire(&pairing, &"f".repeat(64), &Principal::User(1))
-            .await;
+        drop(svc);
+        drop(store);
+        test_db.drop_db().await;
     }
 }
