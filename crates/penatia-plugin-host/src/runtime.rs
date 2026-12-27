@@ -12,7 +12,8 @@ use wasmtime::{Config, Engine, Store, StoreLimitsBuilder, Trap};
 use crate::artifact::{self, ArtifactError};
 use crate::host::bindings::DevicePlugin;
 use crate::host::bindings::penatia::plugin::types::{
-    Command, Effect, Error as PluginError, Event, InitResult, Observation, Outcome, PluginConfig,
+    CapabilityDecl, Command, Effect, Error as PluginError, Event, InitResult, Observation, Outcome,
+    PluginConfig,
 };
 use crate::host::{HostState, Inbox, Pending};
 use crate::io::{KvStore, MemoryKv, NoSerial, SerialBackend};
@@ -184,6 +185,7 @@ pub struct Applied<T> {
     pub value: T,
     /// From `host.emit`.
     pub observations: Vec<Observation>,
+    pub extensions: Vec<(String, u16, Vec<CapabilityDecl>)>,
     pub timers: Vec<TimerRequest>,
 }
 
@@ -267,6 +269,7 @@ impl PluginInstance {
             Ok(Ok(value)) => Ok(Applied {
                 value,
                 observations: pending.observations,
+                extensions: pending.extensions,
                 timers: pending.timers,
             }),
             Ok(Err(error)) => Err(CallError::Plugin(error)),
