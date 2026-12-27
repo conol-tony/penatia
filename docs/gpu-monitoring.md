@@ -84,10 +84,11 @@ verified hardware association exists: a unique full-query `vendor:device` match
 an already verified, still-present cache entry. Reduced queries never populate
 the cache and never match by cardinality or model name; contradictory or
 ambiguous multi-card matches retain their per-LUID DXGI/PDH metrics rather than
-guessing across adapters. Moving a card to a different PCI slot starts a new
-series; installing an identical card in the same slot continues the existing
-series; two identical Windows adapters may swap histories across boots because
-LUIDs are assigned per boot.
+guessing across adapters. For Linux PCI-derived IDs, moving a card to a different
+PCI slot starts a new series while installing an identical card in the same slot
+continues the existing series; Windows `win` IDs do not encode PCI slot location,
+and two identical Windows adapters may swap histories across boots because LUIDs
+are assigned per boot.
 
 ## Wire protocol, 958-byte budget, cadence, and storage cost
 
@@ -122,14 +123,18 @@ the host report (and optional Conol record) is accepted:
   mixed host with one active and one suspended NVIDIA card, `nvidia-smi` still
   runs for the active card. Discrete `amdgpu` cards skip hwmon reads when
   `suspended`. Command-backed providers (`ioreg`, `nvidia-smi`, Windows PDH) run
-  off the host sampling loop on a background worker with a 1.5 s deadline: Unix
-  commands poll pipes non-blockingly on the worker thread (zero detached reader
-  threads even if a `setsid` descendant holds pipes open) and `SIGKILL` the
-  process group on timeout; Windows runs with `CREATE_NO_WINDOW` and isolates
-  PDH open/collect on a dedicated single-flight helper with a 1.5 s budget and
-  backoff so a stalled PDH call cannot starve `nvidia-smi`; worker shutdown is
-  bounded (300 ms) after provider teardown, and stale or superseded samples are
-  discarded by start timestamp, so GPU collection never blocks host reports.
+  on a background worker with a 1.5 s deadline: Unix commands poll pipes
+  non-blockingly (`O_NONBLOCK` + `poll`) in bounded drain passes on the worker
+  thread (zero detached reader threads even if a `setsid` descendant holds pipes
+  open, and continuous stdout/stderr cannot bypass the deadline) and `SIGKILL`
+  the process group on timeout; Windows runs with `CREATE_NO_WINDOW`, assigns
+  the child to a Job Object (`KILL_ON_JOB_CLOSE` + `TerminateJobObject`), polls
+  anonymous pipes non-blockingly via `PeekNamedPipe` (zero reader threads), and
+  isolates PDH open/collect on a dedicated single-flight helper with a 1.5 s
+  budget and backoff so a stalled PDH call cannot starve `nvidia-smi`; worker
+  shutdown is bounded (300 ms) after provider teardown, and stale or superseded
+  samples are discarded by start timestamp, so GPU collection never blocks host
+  reports.
 
 ## Alerts
 
