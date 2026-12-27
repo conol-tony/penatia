@@ -131,11 +131,15 @@ export function cores(caps: Map<string, Capability>): number | null {
   return n !== null && n >= 1 ? Math.round(n) : null;
 }
 
+// Reserve dynamic storage ids even when their readings have been cleared.
+// Otherwise the generic endpoint renderer also requests their history.
+export const VOLUME_METRIC = /^x\.host\.(disk-[a-z0-9_-]+)-(mount|free|used|total)$/;
+
 /** Ids the host view draws. Anything else stays in the generic panels. */
 export function consumed(caps: Map<string, Capability>): Set<string> {
   const ids = new Set<string>(Object.values(HOST));
   for (const id of caps.keys()) {
-    if (id.startsWith("x.conol.") || id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
+    if (VOLUME_METRIC.test(id) || id.startsWith("x.conol.") || id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
       ids.add(id);
     }
   }
@@ -248,6 +252,7 @@ export function cpuCoverageLabel(cpu: CpuWindowState): string | null {
 interface Volume {
   key: "disk" | `disk-${string}`;
   mount: string;
+  label: string;
   free: number;
   total: number;
   used: number;
@@ -256,24 +261,30 @@ interface Volume {
 
 export function hostVolumes(caps: Map<string, Capability>): Volume[] {
   const volumes: Volume[] = [];
+  const windows = /windows/i.test(osVersion(caps) ?? "");
+  const rootTime = caps.get(HOST.diskFree)?.reported_at;
   const add = (key: Volume["key"], mount: string) => {
     const free = reading(caps, `x.host.${key}-free`);
     const total = reading(caps, `x.host.${key}-total`);
     if (free === null || !total || free < 0 || free > total) return;
     const used = total - free;
-    volumes.push({ key, mount, free, total, used, percentUsed: (used / total) * 100 });
+    const label = key === "disk" ? (windows ? "System drive" : "Root volume · /") : `Volume ${mount}`;
+    volumes.push({ key, mount, label, free, total, used, percentUsed: (used / total) * 100 });
   };
   add("disk", "/");
   for (const [id, cap] of caps) {
-    const slug = /^x\.host\.disk-([a-z0-9_-]+)-mount$/.exec(id)?.[1];
-    if (!slug || typeof cap.value !== "string" || !cap.value.startsWith("/")) continue;
-    // All observations from a host report have the same timestamp. Ignore
-    // historical mounts left behind across a gateway restart.
-    const rootTime = caps.get(HOST.diskFree)?.reported_at;
-    if (rootTime != null && (cap.reported_at ?? 0) < rootTime) continue;
-    add(`disk-${slug}`, cap.value);
+    const match = VOLUME_METRIC.exec(id);
+    if (!match || match[2] !== "mount" || typeof cap.value !== "string") continue;
+    if (!(cap.value.startsWith("/") || /^[A-Z]:\\$/.test(cap.value))) continue;
+    // Ingest timestamps the entire batch together. Keep offline devices'
+    // last complete sample but discard mixed or retired mount readings.
+    const time = cap.reported_at;
+    if (time == null || (rootTime != null && time !== rootTime)) continue;
+    const key = match[1] as `disk-${string}`;
+    if (["free", "total"].some((suffix) => caps.get(`x.host.${key}-${suffix}`)?.reported_at !== time)) continue;
+    add(key, cap.value);
   }
-  return volumes.sort((a, b) => (a.mount < b.mount ? -1 : a.mount > b.mount ? 1 : 0));
+  return volumes.sort((a, b) => (a.key === "disk" ? -1 : b.key === "disk" ? 1 : a.mount < b.mount ? -1 : a.mount > b.mount ? 1 : 0));
 }
 
 export function swapPercent(caps: Map<string, Capability>): number | null {

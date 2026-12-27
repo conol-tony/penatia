@@ -11,6 +11,7 @@ import {
   type Level,
   type Signal,
   THRESHOLDS,
+  VOLUME_METRIC,
   agentKindLabel,
   agentKinds,
   agentTone,
@@ -692,7 +693,7 @@ export function HostView({
         </section>,
       );
     }
-    if (caps.has(HOST.diskFree)) {
+    if (caps.has(HOST.diskFree) || volumes.length) {
       const freePoints = p(HOST.diskFree);
       const diskAxis = byteAxis(peak(freePoints) * 1.25, "B");
       const diskSummary = stats(freePoints) ? (
@@ -705,7 +706,7 @@ export function HostView({
         <section className="panel chart-panel chart-panel-wide" id="chart-disk" key="disk">
           <header className="panel-head">
             <div>
-              <h2>{volumes.length > 1 ? "Disk space" : "Disk space · /"}</h2>
+              <h2>Disk space</h2>
               <p className="quiet">
                 {isMacOs(caps)
                   ? "On APFS, free space is shared across volumes, and used includes reserved space."
@@ -713,22 +714,22 @@ export function HostView({
               </p>
             </div>
           </header>
-          {volumes.map(({ key, mount, used, total, free, percentUsed }) => (
-            <div key={key} className={`capacity level-${status(key) ?? "ok"}`}>
-              <div className="capacity-bar" role="img" aria-label={`${mount} · ${percent(percentUsed, 1)} of ${bytes(total)} used`}>
+          {volumes.map(({ key, label, used, total, free, percentUsed }) => (
+            <section key={key} className={`capacity level-${status(key) ?? "ok"}`} aria-label={label}>
+              <div className="volume-heading">
+                <h3>{label}</h3>
+                <span className="figures">{percent(percentUsed, 1)} used <Mark level={status(key)} /></span>
+              </div>
+              <div className="capacity-bar" role="img" aria-label={`${percent(percentUsed, 1)} used`}>
                 <span style={{ width: `${percentUsed}%` }} />
               </div>
               <div className="capacity-legend figures">
-                <span>
-                  <b>{mount}</b> · {bytes(used)} / {bytes(total)} · {bytes(free)} available
-                </span>
-                <span>
-                  {percent(percentUsed, 1)} used <Mark level={status(key)} />
-                </span>
+                <span><b>{bytes(used)}</b> used of {bytes(total)}</span>
+                <span>{bytes(free)} available</span>
               </div>
-            </div>
+            </section>
           ))}
-          {volumes.length > 1 && <h3>Available space · /</h3>}
+          {volumes.length > 1 && <h3>Available space · {volumes.find(v => v.key === "disk")?.label ?? "/"}</h3>}
           <TimeChart
             {...common}
             id="disk"
@@ -1118,11 +1119,11 @@ export function HostView({
             onOpen={() => scroll("chart-memory")}
           />
         )}
-        {volumes.map(({ key, mount, used, total, free, percentUsed }) => (
+        {volumes.map(({ key, label, used, total, free, percentUsed }) => (
           <Tile
             key={key}
             id={key}
-            title={`Disk ${mount}`}
+            title={label}
             borderLevel={status(key)}
             headLevel={status(key)}
             valueLevel={status(key)}
@@ -1221,10 +1222,21 @@ export function HostView({
 
 /** Every reading, with its id and age, for when the summary is not enough. */
 export function AllReadings({ device, now, live }: { device: Device; now: number; live: boolean }) {
-  const configured = live ? environments(hostCapabilities(device)) : [];
+  const caps = hostCapabilities(device);
+  const configured = live ? environments(caps) : [];
+  const volumeNames = new Map<string, string>();
+  for (const { key, label } of hostVolumes(caps)) {
+    if (key === "disk") continue;
+    for (const suffix of ["mount", "free", "used", "total"]) {
+      volumeNames.set(`x.host.${key}-${suffix}`, `${label} · ${suffix}`);
+    }
+  }
   const conol = configured.length > 0;
   const raw = device.endpoints.flatMap((e) =>
-    e.capabilities.filter((c) => conol || !c.id.startsWith("x.conol.")).map((c) => ({ e, c })),
+    e.capabilities
+      .filter((c) => conol || !c.id.startsWith("x.conol."))
+      .filter((c) => !VOLUME_METRIC.test(c.id) || (volumeNames.has(c.id) && c.value !== null))
+      .map((c) => ({ e, c })),
   );
   // undefined: not an environment reading; null: a slot nothing is bound to.
   const envOf = (id: string) => {
@@ -1233,6 +1245,8 @@ export function AllReadings({ device, now, live }: { device: Device; now: number
   };
   const all = raw.filter(({ c }) => envOf(c.id) !== null);
   const name = (c: Capability) => {
+    const volume = volumeNames.get(c.id);
+    if (volume) return volume;
     const env = envOf(c.id);
     return env ? label(c).replace(/^Environment \d+/, env.role) : label(c);
   };
