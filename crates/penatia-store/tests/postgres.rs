@@ -80,9 +80,31 @@ async fn the_store_round_trips_everything_it_persists() {
     };
 
     // Migrations apply once; a second start applies nothing.
-    let (_, applied) = Store::connect(&config).await.unwrap();
+    // Serialize cluster-wide role setup against isolated drive tests in this binary.
+    let (_, applied) = {
+        let _guard = DRIVE_CONNECT_LOCK.lock().await;
+        let mut res = None;
+        for attempt in 0..8 {
+            match Store::connect(&config).await {
+                Ok(ok) => {
+                    res = Some(ok);
+                    break;
+                }
+                Err(err)
+                    if attempt < 7 && format!("{err:?}").contains("tuple concurrently updated") =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
+                }
+                Err(err) => panic!("Store::connect failed: {err:?}"),
+            }
+        }
+        res.unwrap()
+    };
     assert_eq!(applied.len(), MIGRATIONS.len());
-    let (store, applied) = Store::connect(&config).await.unwrap();
+    let (store, applied) = {
+        let _guard = DRIVE_CONNECT_LOCK.lock().await;
+        Store::connect(&config).await.unwrap()
+    };
     assert!(applied.is_empty());
 
     // Registry: the device comes back identical, ids included.
@@ -287,7 +309,7 @@ async fn the_store_round_trips_everything_it_persists() {
     );
 }
 
-fn drive_caps(drive_id: &str, base_series: i64) -> Vec<Capability> {
+fn drive_schemas(drive_id: &str) -> Vec<CapabilitySchema> {
     let spec = [
         ("info", ValueType::Text, None, None, None),
         ("health", ValueType::Bool, None, None, None),
@@ -314,95 +336,279 @@ fn drive_caps(drive_id: &str, base_series: i64) -> Vec<Capability> {
         ("written", ValueType::Float, Some("B"), Some(0.0), None),
     ];
     spec.into_iter()
-        .enumerate()
-        .map(|(i, (suffix, value_type, unit, min, max))| Capability {
-            series: SeriesId(base_series + i as i64),
-            schema: CapabilitySchema {
-                id: CapabilityId::extension(&format!("x.host.drive-{drive_id}-{suffix}")).unwrap(),
-                value_type,
-                access: Access {
-                    readable: true,
-                    writable: false,
-                    reportable: true,
-                    nullable: true,
-                },
-                unit: unit.map(str::to_owned),
-                min,
-                max,
-                fidelity: Fidelity::Reported,
+        .map(|(suffix, value_type, unit, min, max)| CapabilitySchema {
+            id: CapabilityId::extension(&format!("x.host.drive-{drive_id}-{suffix}")).unwrap(),
+            value_type,
+            access: Access {
+                readable: true,
+                writable: false,
+                reportable: true,
+                nullable: true,
             },
+            unit: unit.map(str::to_owned),
+            min,
+            max,
+            fidelity: Fidelity::Reported,
         })
         .collect()
 }
 
-fn host_device_with_drives(device_id: i64, plugin: &str, caps: Vec<Capability>) -> Device {
-    Device {
-        id: DeviceId(device_id),
+fn host_spec(plugin: &str, ep4_extra: Vec<CapabilitySchema>) -> penatia_core::registry::DeviceSpec {
+    use penatia_core::registry::{DeviceSpec, EndpointSpec};
+    let ro = |id: &str, value_type, unit: Option<&str>| CapabilitySchema {
+        id: CapabilityId::extension(id).unwrap(),
+        value_type,
+        access: Access {
+            readable: true,
+            writable: false,
+            reportable: true,
+            nullable: true,
+        },
+        unit: unit.map(str::to_owned),
+        min: None,
+        max: None,
+        fidelity: Fidelity::Reported,
+    };
+    let mut ep4 = vec![
+        ro("x.host.disk-free", ValueType::Float, Some("B")),
+        ro("x.host.disk-used", ValueType::Float, Some("B")),
+        ro("x.host.disk-total", ValueType::Float, Some("B")),
+        ro("x.host.drive-scan", ValueType::Text, None),
+    ];
+    ep4.extend(ep4_extra);
+    // Include representative existing host + Conol endpoints (~56 capabilities) for realistic save timing.
+    let mut ep5 = vec![ro("x.host.agents", ValueType::Int, None)];
+    for k in [
+        "claude",
+        "codex",
+        "cursor-agent",
+        "grok",
+        "opencode",
+        "agy",
+        "gemini",
+        "aider",
+    ] {
+        ep5.push(ro(&format!("x.host.agents-{k}"), ValueType::Int, None));
+    }
+    for c in [
+        "working",
+        "waiting",
+        "idle",
+        "working-claude",
+        "working-codex",
+        "working-cursor",
+        "working-opencode",
+        "working-agy",
+        "working-other",
+    ] {
+        ep5.push(ro(&format!("x.conol.{c}"), ValueType::Int, None));
+    }
+    for i in 0..3 {
+        for f in ["working", "waiting", "idle"] {
+            ep5.push(ro(&format!("x.conol.env{i}-{f}"), ValueType::Int, None));
+        }
+        for f in ["role", "state", "by-agent"] {
+            ep5.push(ro(&format!("x.conol.env{i}-{f}"), ValueType::Text, None));
+        }
+    }
+    DeviceSpec {
         plugin: plugin.to_owned(),
         key: "host".to_owned(),
         name: "Computer".to_owned(),
         vendor: None,
         model: Some("Penatia Agent".to_owned()),
-        lifecycle: Lifecycle::Ready,
-        endpoints: vec![Endpoint {
-            number: 4,
-            device_type: None,
-            label: "Root volume · /".to_owned(),
-            capabilities: caps,
-        }],
+        endpoints: vec![
+            EndpointSpec {
+                number: 1,
+                device_type: None,
+                label: "Processor".to_owned(),
+                capabilities: vec![
+                    ro("x.host.cpu-percent", ValueType::Float, Some("%")),
+                    ro("x.host.load-1", ValueType::Float, None),
+                    ro("x.host.load-5", ValueType::Float, None),
+                    ro("x.host.load-15", ValueType::Float, None),
+                    ro("x.host.cpu-count", ValueType::Int, None),
+                    ro("x.host.cpu-model", ValueType::Text, None),
+                    ro("x.host.os-version", ValueType::Text, None),
+                ],
+            },
+            EndpointSpec {
+                number: 2,
+                device_type: None,
+                label: "Memory and swap".to_owned(),
+                capabilities: vec![
+                    ro("x.host.memory-percent", ValueType::Float, Some("%")),
+                    ro("x.host.memory-used", ValueType::Float, Some("B")),
+                    ro("x.host.memory-total", ValueType::Float, Some("B")),
+                    ro("x.host.swap-used", ValueType::Float, Some("B")),
+                    ro("x.host.swap-total", ValueType::Float, Some("B")),
+                ],
+            },
+            EndpointSpec {
+                number: 3,
+                device_type: None,
+                label: "Network and disk I/O".to_owned(),
+                capabilities: vec![
+                    ro("x.host.network-rx", ValueType::Float, Some("B/s")),
+                    ro("x.host.network-tx", ValueType::Float, Some("B/s")),
+                    ro("x.host.disk-read", ValueType::Float, Some("B/s")),
+                    ro("x.host.disk-write", ValueType::Float, Some("B/s")),
+                ],
+            },
+            EndpointSpec {
+                number: 4,
+                device_type: None,
+                label: "Root volume · /".to_owned(),
+                capabilities: ep4,
+            },
+            EndpointSpec {
+                number: 5,
+                device_type: None,
+                label: "Coding agent processes".to_owned(),
+                capabilities: ep5,
+            },
+        ],
     }
 }
 
-async fn connect_test_store() -> Option<Store> {
-    let owner_url = std::env::var("PENATIA_TEST_DATABASE_URL").ok()?;
-    let config = DbConfig {
-        owner_url,
-        app_password: "app' password".to_owned(),
-        telemetry_password: "telemetry-password".to_owned(),
+static DRIVE_DB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static DRIVE_CONNECT_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn replace_db_name(url: &str, new_db: &str) -> String {
+    let (base, query) = match url.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (url, None),
     };
-    let (store, _) = Store::connect(&config).await.unwrap();
-    Some(store)
+    let (prefix, _) = base
+        .rsplit_once('/')
+        .expect("database URL must include database name");
+    match query {
+        Some(q) => format!("{prefix}/{new_db}?{q}"),
+        None => format!("{prefix}/{new_db}"),
+    }
+}
+
+struct IsolatedDb {
+    admin_url: String,
+    db_name: String,
+    owner_url: String,
+}
+
+impl IsolatedDb {
+    async fn create(tag: &str) -> Option<Self> {
+        let base_url = std::env::var("PENATIA_TEST_DATABASE_URL").ok()?;
+        let seq = DRIVE_DB_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let db_name = format!("penatia_drv_{tag}_{}_{seq}", std::process::id());
+        let (client, conn) = tokio_postgres::connect(&base_url, NoTls).await.unwrap();
+        tokio::spawn(conn);
+        client
+            .batch_execute(&format!("CREATE DATABASE \"{db_name}\""))
+            .await
+            .unwrap();
+        let owner_url = replace_db_name(&base_url, &db_name);
+        Some(Self {
+            admin_url: base_url,
+            db_name,
+            owner_url,
+        })
+    }
+
+    async fn connect_store(&self) -> Store {
+        let _guard = DRIVE_CONNECT_LOCK.lock().await;
+        let config = DbConfig {
+            owner_url: self.owner_url.clone(),
+            app_password: "app' password".to_owned(),
+            telemetry_password: "telemetry-password".to_owned(),
+        };
+        for attempt in 0..8 {
+            match Store::connect(&config).await {
+                Ok((store, _)) => return store,
+                Err(err)
+                    if attempt < 7 && format!("{err:?}").contains("tuple concurrently updated") =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
+                }
+                Err(err) => panic!("Store::connect failed: {err:?}"),
+            }
+        }
+        unreachable!()
+    }
+
+    async fn drop_db(self) {
+        if let Ok((client, conn)) = tokio_postgres::connect(&self.admin_url, NoTls).await {
+            tokio::spawn(conn);
+            let _ = client
+                .batch_execute(&format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{}' AND pid <> pg_backend_pid(); DROP DATABASE IF EXISTS \"{}\";",
+                    self.db_name, self.db_name
+                ))
+                .await;
+        }
+    }
 }
 
 #[tokio::test]
 async fn dynamic_drive_series_survive_reload_with_the_same_ids() {
-    let Some(store) = connect_test_store().await else {
+    let Some(db) = IsolatedDb::create("reload").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let plugin = "drive-test-reload";
+    let store = db.connect_store().await;
+    let plugin = "dev.conol.host@reload";
     store
         .upsert_plugin(plugin, "0.1.0", &"11".repeat(32), r#"{"plugin":{}}"#)
         .await
         .unwrap();
-    let dev = host_device_with_drives(101, plugin, drive_caps("76d4f8102b90", 1100));
-    store.save_device(&dev).await.unwrap();
-    let loaded = store
-        .load_devices()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|d| d.id == DeviceId(101))
+
+    let mut core = penatia_core::Core::in_memory();
+    let id = core.declare(host_spec(plugin, vec![])).unwrap();
+    core.adopt(id).unwrap();
+    // Dynamically extend endpoint 4 with drive capabilities via registry discovery.
+    let ext_id = core
+        .declare(host_spec(plugin, drive_schemas("76d4f8102b90")))
         .unwrap();
-    assert_eq!(loaded, dev);
+    assert_eq!(ext_id, id);
+    let dev = core.registry().device(id).unwrap().clone();
+    store.save_device(&dev).await.unwrap();
+
+    let loaded = store.load_devices().await.unwrap();
+    assert_eq!(loaded, vec![dev.clone()]);
+
+    // Restore into a fresh Core and verify re-declaring keeps identical SeriesIds.
+    let mut restored = penatia_core::Core::in_memory();
+    restored.restore_device(loaded[0].clone()).unwrap();
+    restored
+        .declare(host_spec(plugin, drive_schemas("76d4f8102b90")))
+        .unwrap();
+    assert_eq!(restored.registry().device(id).unwrap(), &dev);
+
+    drop(store);
+    db.drop_db().await;
 }
 
 #[tokio::test]
 async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null() {
-    let Some(store) = connect_test_store().await else {
+    use penatia_core::model::Value as CoreValue;
+    let Some(db) = IsolatedDb::create("history").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let plugin = "drive-test-history";
+    let store = db.connect_store().await;
+    let plugin = "dev.conol.host@history";
     store
         .upsert_plugin(plugin, "0.1.0", &"22".repeat(32), r#"{"plugin":{}}"#)
         .await
         .unwrap();
-    let dev = host_device_with_drives(102, plugin, drive_caps("aaaaaaaaaaaa", 1200));
+
+    let mut core = penatia_core::Core::in_memory();
+    let dev_id = core
+        .declare(host_spec(plugin, drive_schemas("aaaaaaaaaaaa")))
+        .unwrap();
+    core.adopt(dev_id).unwrap();
+    let dev = core.registry().device(dev_id).unwrap().clone();
     store.save_device(&dev).await.unwrap();
     store.ensure_partitions().await.unwrap();
 
-    // Only bool/int/float produce telemetry rows; text (`info`, series 1200) and nulls do not.
     let now = i64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -410,71 +616,112 @@ async fn drive_history_has_one_row_per_numeric_reading_and_none_for_text_or_null
             .as_millis(),
     )
     .unwrap();
-    let numeric_samples = vec![
-        Sample {
-            at: now,
-            device: DeviceId(102),
-            series: SeriesId(1201),
-            value: 1.0,
-        }, // health
-        Sample {
-            at: now,
-            device: DeviceId(102),
-            series: SeriesId(1202),
-            value: 42.5,
-        }, // temp
-    ];
-    assert_eq!(store.write_samples(&numeric_samples).await.unwrap(), 2);
 
+    // Observe through Core: Text, Bool, Float, Int, and Null.
+    let obs = [
+        (
+            "info",
+            CoreValue::Text(r#"{"v":1,"node":"nvme0n1"}"#.into()),
+        ),
+        ("health", CoreValue::Bool(true)),
+        ("temperature", CoreValue::Float(42.5)),
+        ("wear", CoreValue::Int(7)),
+        ("reallocated", CoreValue::Null),
+    ];
+    for (suffix, val) in obs {
+        let cap_id =
+            CapabilityId::extension(&format!("x.host.drive-aaaaaaaaaaaa-{suffix}")).unwrap();
+        core.ingest(plugin, "host", 4, &cap_id, val, now).unwrap();
+    }
+    let samples = core.telemetry_mut().drain(100);
+    // Exactly 3 numeric readings (health bool -> 1.0, temperature -> 42.5, wear -> 7.0);
+    // zero for text (`info`) and null (`reallocated`).
+    assert_eq!(samples.len(), 3);
+    assert_eq!(store.write_samples(&samples).await.unwrap(), 3);
+
+    let ep4 = dev.endpoints.iter().find(|e| e.number == 4).unwrap();
+    let series_of = |suffix: &str| {
+        ep4.capabilities
+            .iter()
+            .find(|c| {
+                c.schema.id
+                    == CapabilityId::extension(&format!("x.host.drive-aaaaaaaaaaaa-{suffix}"))
+                        .unwrap()
+            })
+            .unwrap()
+            .series
+    };
     let rows = store
         .read_series(
-            DeviceId(102),
-            &[SeriesId(1200), SeriesId(1201), SeriesId(1202)],
+            dev_id,
+            &[
+                series_of("info"),
+                series_of("health"),
+                series_of("temperature"),
+                series_of("wear"),
+                series_of("reallocated"),
+            ],
             now - 60_000,
             now + 60_000,
             6,
         )
         .await
         .unwrap();
-    assert_eq!(rows.len(), 2);
-    assert!(rows.iter().all(|(s, _)| *s != SeriesId(1200)));
+    assert_eq!(rows.len(), 3);
+    for (s, buckets) in &rows {
+        assert_ne!(*s, series_of("info"));
+        assert_ne!(*s, series_of("reallocated"));
+        assert_eq!(buckets.len(), 1);
+        assert_eq!(buckets[0].samples, 1);
+    }
+
+    drop(store);
+    db.drop_db().await;
 }
 
 #[tokio::test]
 async fn replacement_drive_gets_independent_series() {
-    let Some(store) = connect_test_store().await else {
+    let Some(db) = IsolatedDb::create("replace").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let plugin = "drive-test-replace";
+    let store = db.connect_store().await;
+    let plugin = "dev.conol.host@replace";
     store
         .upsert_plugin(plugin, "0.1.0", &"33".repeat(32), r#"{"plugin":{}}"#)
         .await
         .unwrap();
-    let mut caps = drive_caps("111111111111", 1300);
-    let dev1 = host_device_with_drives(103, plugin, caps.clone());
-    store.save_device(&dev1).await.unwrap();
 
-    caps.extend(drive_caps("222222222222", 1320));
-    let dev2 = host_device_with_drives(103, plugin, caps);
-    store.save_device(&dev2).await.unwrap();
-
-    let loaded = store
-        .load_devices()
-        .await
-        .unwrap()
-        .into_iter()
-        .find(|d| d.id == DeviceId(103))
+    // Registry allocates series dynamically for drive 1, then replacement drive 2.
+    let mut core = penatia_core::Core::in_memory();
+    let dev_id = core
+        .declare(host_spec(plugin, drive_schemas("111111111111")))
         .unwrap();
-    assert_eq!(loaded.endpoints[0].capabilities.len(), 22);
-    let old_temp = loaded.endpoints[0]
+    core.adopt(dev_id).unwrap();
+    store
+        .save_device(core.registry().device(dev_id).unwrap())
+        .await
+        .unwrap();
+
+    let id_after = core
+        .declare(host_spec(plugin, drive_schemas("222222222222")))
+        .unwrap();
+    assert_eq!(id_after, dev_id);
+    store
+        .save_device(core.registry().device(dev_id).unwrap())
+        .await
+        .unwrap();
+
+    let loaded = store.load_devices().await.unwrap().pop().unwrap();
+    let ep4 = loaded.endpoints.iter().find(|e| e.number == 4).unwrap();
+    let old_temp = ep4
         .capabilities
         .iter()
         .find(|c| {
             c.schema.id == CapabilityId::extension("x.host.drive-111111111111-temperature").unwrap()
         })
         .unwrap();
-    let new_temp = loaded.endpoints[0]
+    let new_temp = ep4
         .capabilities
         .iter()
         .find(|c| {
@@ -482,29 +729,42 @@ async fn replacement_drive_gets_independent_series() {
         })
         .unwrap();
     assert_ne!(old_temp.series, new_temp.series);
+
+    drop(store);
+    db.drop_db().await;
 }
 
 #[tokio::test]
 async fn saving_sixteen_drives_stays_under_budget() {
-    let Some(store) = connect_test_store().await else {
+    let Some(db) = IsolatedDb::create("sixteen").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
-    let plugin = "drive-test-sixteen";
+    let store = db.connect_store().await;
+    let plugin = "dev.conol.host@sixteen";
     store
         .upsert_plugin(plugin, "0.1.0", &"44".repeat(32), r#"{"plugin":{}}"#)
         .await
         .unwrap();
-    let mut caps = Vec::new();
-    for i in 0..16i64 {
-        caps.extend(drive_caps(&format!("{i:012x}"), 2000 + i * 20));
+
+    let mut core = penatia_core::Core::in_memory();
+    let mut extra = Vec::new();
+    for i in 0..16u8 {
+        extra.extend(drive_schemas(&format!("{i:012x}")));
     }
-    let dev = host_device_with_drives(104, plugin, caps);
+    let dev_id = core.declare(host_spec(plugin, extra)).unwrap();
+    core.adopt(dev_id).unwrap();
+    let dev = core.registry().device(dev_id).unwrap().clone();
+    // Warm connection pool once, then measure the 16-drive + full host save against the 250 ms budget.
+    store.save_device(&dev).await.unwrap();
     let started = std::time::Instant::now();
     store.save_device(&dev).await.unwrap();
     let elapsed = started.elapsed();
     assert!(
-        elapsed < std::time::Duration::from_millis(500),
-        "saving 16 drives took {elapsed:?}"
+        elapsed < std::time::Duration::from_millis(250),
+        "saving host + 16 drives took {elapsed:?} (budget 250 ms)"
     );
+
+    drop(store);
+    db.drop_db().await;
 }

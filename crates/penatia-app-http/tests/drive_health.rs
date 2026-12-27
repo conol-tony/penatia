@@ -130,7 +130,9 @@ fn drive_app(buckets_by_series: HashMap<SeriesId, Vec<HistoryBucket>>) -> App {
         tokens: Arc::new(tokens),
         provision: None,
         catalog: Arc::default(),
-        dispatch: None,
+        dispatch: Some(Arc::new(|ticket| {
+            panic!("dispatch must never be called for read-only drive capability: {ticket:?}");
+        })),
         history: Some(history),
         locations: None,
         web: None,
@@ -274,18 +276,28 @@ async fn ungranted_drive_capabilities_are_hidden() {
 #[tokio::test]
 async fn writes_to_drive_capabilities_are_rejected() {
     let app = drive_app(HashMap::new());
-    let path =
-        format!("/api/v1/devices/1/endpoints/4/capabilities/x.host.drive-{DRIVE_ID}-temperature");
-    let (status, _) = req_json(
+    let payload = serde_json::json!({
+        "device": 1,
+        "endpoint": 4,
+        "capability": format!("x.host.drive-{DRIVE_ID}-temperature"),
+        "value": 30.0
+    });
+    let (status, body) = req_json(
         &app,
         Method::POST,
-        &path,
+        "/api/v1/commands",
         "owner",
-        Some(r#"{"value":30.0}"#.into()),
+        Some(payload.to_string()),
     )
     .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 422 rejecting write to read-only drive capability, got {status}: {body}"
+    );
+    let err_msg = body["error"].as_str().unwrap_or("").to_ascii_lowercase();
     assert!(
-        status.is_client_error(),
-        "expected 4xx rejecting write to read-only drive capability, got {status}"
+        err_msg.contains("read-only") || err_msg.contains("not writable"),
+        "expected read-only refusal message, got {body}"
     );
 }
