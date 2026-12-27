@@ -254,6 +254,10 @@ impl<'a> Session<'a> {
         }
     }
 
+    pub fn extra(&mut self, line: &str) -> Result<Reply> {
+        self.exchange(line)
+    }
+
     fn exchange(&mut self, data: &str) -> Result<Reply> {
         ensure!(
             data.len() + 66 <= wire::MAX_LINE && !data.contains('\n'),
@@ -455,5 +459,78 @@ mod tests {
             }
             server.join().unwrap();
         }
+    }
+
+    fn run_extra_session(
+        expect_records: &'static [&'static str],
+        leave_on_seq: Option<u32>,
+    ) -> (Gateway, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let gateway = Gateway {
+            key: "a".repeat(64),
+            id: "b".repeat(32),
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+        };
+        let server = thread::spawn(move || {
+            let mut r = BufReader::new(listener.accept().unwrap().0);
+            r.get_ref().set_read_timeout(Some(TIMEOUT)).unwrap();
+            let challenge = nonce();
+            writeln!(r.get_mut(), "{challenge}").unwrap();
+            let nonces = challenge + &line(&mut r).unwrap();
+            let key = "a".repeat(64);
+            let sign = |dir: char, seq: u32, body: &str| {
+                let tag = wire::tag(&key, &format!("P1{dir}{nonces}{seq:08x}{body}"));
+                format!("{tag} {body}")
+            };
+            let id = "b".repeat(32);
+            assert_eq!(line(&mut r).unwrap(), sign('D', 0, &format!("hello {id}")));
+            writeln!(r.get_mut(), "{}", sign('G', 0, "ready")).unwrap();
+            for (idx, expected) in expect_records.iter().enumerate() {
+                let seq = u32::try_from(idx + 1).unwrap();
+                assert_eq!(line(&mut r).unwrap(), sign('D', seq, expected));
+                let body = if leave_on_seq == Some(seq) {
+                    "leave"
+                } else {
+                    "."
+                };
+                writeln!(r.get_mut(), "{}", sign('G', seq, body)).unwrap();
+            }
+        });
+        (gateway, server)
+    }
+
+    #[test]
+    fn gpu_line_follows_host_and_conol() {
+        const CONOL: &str = r#"{"conol":{"v":1,"e":[null,null,null]}}"#;
+        const GPU: &str = r#"{"gpu":{"v":1,"g":[]}}"#;
+        let (gateway, server) = run_extra_session(&["{}", CONOL, GPU], None);
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        assert!(matches!(s.report("{}", Some(CONOL)), Ok(Reply::Accepted)));
+        assert!(matches!(s.extra(GPU), Ok(Reply::Accepted)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn removal_during_the_gpu_line_ends_the_pairing() {
+        const GPU: &str = r#"{"gpu":{"v":1,"g":[]}}"#;
+        let (gateway, server) = run_extra_session(&["{}", GPU], Some(2));
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        assert!(matches!(s.report("{}", None), Ok(Reply::Accepted)));
+        assert!(matches!(s.extra(GPU), Ok(Reply::Removed)));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn oversized_extra_is_rejected_locally() {
+        let (gateway, server) = run_extra_session(&[], None);
+        let mut s = gateway.connect().unwrap();
+        assert!(matches!(s.hello(), Ok(Reply::Accepted)));
+        let oversized = "x".repeat(wire::MAX_LINE - 65);
+        assert!(s.extra(&oversized).is_err());
+        drop(s);
+        server.join().unwrap();
     }
 }

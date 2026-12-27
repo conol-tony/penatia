@@ -2,7 +2,9 @@
 mod agents;
 mod collect;
 mod conol;
+mod gpu;
 mod protocol;
+mod run;
 
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
@@ -62,17 +64,28 @@ fn sample(
 }
 
 // Success means the authenticated controller explicitly ended the pairing.
-fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Result<()> {
+fn run(
+    gateway: &Gateway,
+    delay: &mut u64,
+    readers: &mut Option<Readers>,
+    gpu_sampler: &mut gpu::Sampler,
+) -> Result<()> {
     let mut session = gateway.connect()?;
     if matches!(session.hello()?, Reply::Removed) {
         return Ok(());
     }
+    gpu_sampler.reset_connection();
     let mut collector = Collector::new();
     sleep(Duration::from_secs(1)); // two snapshots for CPU and counter deltas
     loop {
         let start = Instant::now();
         let (host, conol) = sample(&mut collector, readers)?;
         if matches!(session.report(&host, conol.as_deref())?, Reply::Removed) {
+            return Ok(());
+        }
+        if let Some(gpu_line) = gpu_sampler.next_wire_line()
+            && matches!(session.extra(&gpu_line)?, Reply::Removed)
+        {
             return Ok(());
         }
         *delay = 1;
@@ -82,7 +95,7 @@ fn run(gateway: &Gateway, delay: &mut u64, readers: &mut Option<Readers>) -> Res
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let usage = "Usage: penatia-agent [--sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
+    let usage = "Usage: penatia-agent [--sample | --sample-gpu | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
     let gateway = match args.next().as_deref() {
         Some("--setup-conol") => {
             return conol::setup(
@@ -98,6 +111,13 @@ fn main() -> Result<()> {
             println!("{host}");
             if let Some(record) = conol {
                 println!("{record}");
+            }
+            return Ok(());
+        }
+        Some("--sample-gpu") if args.next().is_none() => {
+            let mut gpu_sampler = gpu::Sampler::new();
+            if let Some(line) = gpu_sampler.sample_blocking() {
+                println!("{line}");
             }
             return Ok(());
         }
@@ -127,11 +147,12 @@ fn main() -> Result<()> {
     lock.try_lock().context("Another agent is running")?;
     let path = dir.join("gateway.json");
     let mut readers = Readers::load(&home);
+    let mut gpu_sampler = gpu::Sampler::new();
     loop {
         let gateway = enroll(&path, target.as_ref())?;
         eprintln!("Enrolled · {}", &gateway.id[..8]);
         let mut delay = 1;
-        while let Err(e) = run(&gateway, &mut delay, &mut readers) {
+        while let Err(e) = run(&gateway, &mut delay, &mut readers, &mut gpu_sampler) {
             eprintln!("{e}. Retrying in {delay}s");
             sleep(Duration::from_secs(delay));
             delay = (delay * 2).min(60);

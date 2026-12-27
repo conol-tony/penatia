@@ -1,0 +1,2 @@
+DRIVER=RKNPU
+OF_COMPATIBLE_0=rockchip,rk3568-rknpu
