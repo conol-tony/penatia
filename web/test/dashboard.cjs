@@ -1913,6 +1913,58 @@ async function runMountedByteBudget(browser) {
     const baseHostAgents = ep5.capabilities.filter((c) => c.id.startsWith("x.host."));
     const conolCaps = withConol ? ep5.capabilities.filter((c) => c.id.startsWith("x.conol.")) : [];
     ep5.capabilities = [...baseHostAgents, ...extraAgents, ...conolCaps];
+    // Include 16 drives (176 dynamic caps + static drive-scan) on endpoint 4 to verify
+    // collapsed drive rows add zero automatic telemetry requests and stay within the 30-min budget.
+    const ep4 = dev.endpoints[3];
+    const nowMs = Date.now();
+    const mkDriveCap = (id, type, value, unit = null) => ({
+      ...fixture.endpoints[0].capabilities[0],
+      id,
+      label: null,
+      type,
+      unit,
+      writable: false,
+      nullable: true,
+      can_set: false,
+      value,
+      reported: value,
+      reported_at: nowMs,
+    });
+    ep4.capabilities.push(
+      mkDriveCap("x.host.drive-scan", "text", JSON.stringify({ v: 1, state: "ok", n: 16, more: false })),
+    );
+    for (let i = 0; i < 16; i++) {
+      const id = i.toString(16).padStart(12, "0");
+      ep4.capabilities.push(
+        mkDriveCap(
+          `x.host.drive-${id}-info`,
+          "text",
+          JSON.stringify({
+            v: 1,
+            node: `sd${String.fromCharCode(97 + i)}`,
+            model: `Storage HDD ${i}`,
+            sn: `D0${i.toString(16).padStart(2, "0")}`,
+            bus: "sata",
+            kind: "hdd",
+            cap: 8_001_563_222_016,
+            state: "ok",
+            src: "export",
+            age: 3,
+            mounts: [`/mnt/d${i}`],
+          }),
+        ),
+        mkDriveCap(`x.host.drive-${id}-health`, "bool", true),
+        mkDriveCap(`x.host.drive-${id}-temperature`, "float", 36 + (i % 6), "°C"),
+        mkDriveCap(`x.host.drive-${id}-wear`, "int", i, "%"),
+        mkDriveCap(`x.host.drive-${id}-reallocated`, "int", 0),
+        mkDriveCap(`x.host.drive-${id}-pending`, "int", 0),
+        mkDriveCap(`x.host.drive-${id}-uncorrectable`, "int", 0),
+        mkDriveCap(`x.host.drive-${id}-media-errors`, "int", 0),
+        mkDriveCap(`x.host.drive-${id}-critical-warning`, "int", 0),
+        mkDriveCap(`x.host.drive-${id}-power-on-hours`, "int", 5000 + i * 100, "h"),
+        mkDriveCap(`x.host.drive-${id}-written`, "float", 1_000_000_000_000, "B"),
+      );
+    }
     return dev;
   };
   const host7 = structuredClone(hotCpuHost);
@@ -2150,6 +2202,7 @@ async function runMountedByteBudget(browser) {
 }
 
 async function runDrives(browser) {
+  const baseUrl = process.env.PENATIA_FIXTURE_URL || "http://127.0.0.1:18080/";
   const now = Date.now();
   const mkCap = (id, type, value, unit = null) => ({
     id,
@@ -2170,13 +2223,34 @@ async function runDrives(browser) {
     desired: null,
   });
 
-  const driveHost = structuredClone(computer);
-  driveHost.id = 99020;
-  driveHost.name = "NAS storage host";
+  // Build a QUIET host (low CPU, RAM, swap, disk) so the drive alone raises Critical.
+  const quietHost = (id, name) => {
+    const dev = structuredClone(computer);
+    dev.id = id;
+    dev.name = name;
+    for (const e of dev.endpoints) {
+      for (const c of e.capabilities) {
+        if (c.id === "x.host.cpu-percent") c.value = 12;
+        if (c.id === "x.host.load-1" || c.id === "x.host.load-5" || c.id === "x.host.load-15") c.value = 1.0;
+        if (c.id === "x.host.memory-percent") c.value = 32;
+        if (c.id === "x.host.memory-used") c.value = 10e9;
+        if (c.id === "x.host.swap-used") c.value = 0;
+        if (c.id === "x.host.disk-free") c.value = 600e9;
+        if (c.id === "x.host.disk-used") c.value = 400e9;
+        if (c.id === "x.host.disk-total") c.value = 1000e9;
+        c.reported = c.value;
+        c.reported_at = now;
+      }
+    }
+    return dev;
+  };
+
+  const longMount = "/mnt/legacy/" + "a".repeat(110);
+  const driveHost = quietHost(99020, "NAS storage host");
   const ep4 = driveHost.endpoints.find((e) => e.number === 4);
   ep4.capabilities.push(
     mkCap("x.host.drive-scan", "text", JSON.stringify({ v: 1, state: "ok", n: 3, more: false })),
-    // 1. Healthy NVMe
+    // 1. Healthy NVMe (also used to test wear hysteresis 100 -> 99)
     mkCap(
       "x.host.drive-76d4f8102b90-info",
       "text",
@@ -2198,7 +2272,7 @@ async function runDrives(browser) {
     mkCap("x.host.drive-76d4f8102b90-health", "bool", true),
     mkCap("x.host.drive-76d4f8102b90-temperature", "float", 42, "°C"),
     mkCap("x.host.drive-76d4f8102b90-wear", "int", 7, "%"),
-    // 2. Failing HDD
+    // 2. Failing HDD with 128-byte mount path & temp 60 °C
     mkCap(
       "x.host.drive-0a1b2c3d4e5f-info",
       "text",
@@ -2214,11 +2288,11 @@ async function runDrives(browser) {
         src: "smartctl",
         flags: 24,
         age: 2,
-        mounts: ["/mnt/legacy"],
+        mounts: [longMount],
       }),
     ),
     mkCap("x.host.drive-0a1b2c3d4e5f-health", "bool", false),
-    mkCap("x.host.drive-0a1b2c3d4e5f-temperature", "float", 58, "°C"),
+    mkCap("x.host.drive-0a1b2c3d4e5f-temperature", "float", 60, "°C"),
     mkCap("x.host.drive-0a1b2c3d4e5f-reallocated", "int", 142),
     // 3. Permission-denied drive
     mkCap(
@@ -2241,9 +2315,9 @@ async function runDrives(browser) {
     ),
   );
 
-  const oldAgentHost = structuredClone(computer);
-  oldAgentHost.id = 99021;
-  oldAgentHost.name = "Legacy host";
+  const oldAgentHost = quietHost(99021, "Legacy host");
+  let currentDevices = [driveHost, oldAgentHost];
+  const driveTelemRequests = [];
 
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await ctx.newPage();
@@ -2253,10 +2327,13 @@ async function runDrives(browser) {
   await page.route("**/api/**", async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === "/api/v1/devices") {
-      return route.fulfill({ status: 200, json: [driveHost, oldAgentHost] });
+      return route.fulfill({ status: 200, json: { devices: currentDevices } });
     }
     if (url.pathname === "/api/v1/provisioning") {
-      return route.fulfill({ status: 200, json: { devices: [] } });
+      return route.fulfill({ status: 200, json: { discovered: [], paired: [] } });
+    }
+    if (url.pathname === "/api/v1/audit") {
+      return route.fulfill({ status: 200, json: { audit: [] } });
     }
     if (url.pathname.endsWith("/telemetry")) {
       const from = Number(url.searchParams.get("from"));
@@ -2264,6 +2341,11 @@ async function runDrives(browser) {
       const buckets = Number(url.searchParams.get("buckets")) || 60;
       const bucket_ms = (to - from) / buckets;
       const caps = (url.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+      for (const c of caps) {
+        if (c.startsWith("x.host.drive-")) {
+          driveTelemRequests.push({ cap: c, buckets, bucket_ms });
+        }
+      }
       const compact = url.searchParams.get("format") === "compact-v1";
       const series = caps.map((c) => ({
         endpoint: c.startsWith("x.host.drive-") ? 4 : 1,
@@ -2272,8 +2354,8 @@ async function runDrives(browser) {
         fidelity: "reported",
         points: compact
           ? [
-              [0, 41, 40, 42, 1],
-              [Math.max(1, buckets - 1), 42, 42, 42, 1],
+              [0, c === "x.host.cpu-percent" ? 12 : 41, 10, 42, 1],
+              [Math.max(1, buckets - 1), c === "x.host.cpu-percent" ? 12 : 58, 12, 58, 1],
             ]
           : [{ t: from + bucket_ms / 2, v: 42, min: 42, max: 42, n: 1 }],
       }));
@@ -2289,35 +2371,106 @@ async function runDrives(browser) {
         },
       });
     }
-    return route.fulfill({ status: 200, json: [] });
+    return route.fulfill({ status: 200, json: {} });
   });
 
-  // 1. Overview shows critical drive first.
+  // 1. Overview shows critical drive ALONE on a quiet host.
   await page.goto(`${baseUrl}#/`);
   await page.locator(".attention").waitFor();
   const attentionText = await page.locator(".attention").innerText();
   assert.match(attentionText, /Drive …7BAD failed SMART/);
+  assert.ok(!attentionText.includes("Disk 9"), "quiet host must not have disk-full alert");
 
-  // 2. Device page renders Disk health with 3 rows (critical first), keyboard expand/collapse works, no generic drive panel.
+  // 2. Device page renders Disk health with 3 rows (crit, unavailable, ok), zero generic panels,
+  // and ZERO automatic drive telemetry requests while collapsed.
   await page.goto(`${baseUrl}#/devices/${driveHost.id}`);
   await page.locator(".drive-health").waitFor();
   const rows = page.locator(".drive-row");
   assert.equal(await rows.count(), 3);
-  assert.equal(await rows.nth(0).getAttribute("data-drive-id"), "0a1b2c3d4e5f");
+  assert.deepEqual(
+    [
+      await rows.nth(0).getAttribute("data-drive-id"),
+      await rows.nth(1).getAttribute("data-drive-id"),
+      await rows.nth(2).getAttribute("data-drive-id"),
+    ],
+    ["0a1b2c3d4e5f", "112233445566", "76d4f8102b90"],
+  );
+  assert.equal(await page.locator("section.endpoint").count(), 0);
+  assert.equal(driveTelemRequests.length, 0, "collapsed rows must not fetch drive history");
+
+  // 3. Keyboard Enter on Trend toggle fires 168-bucket hourly request and draws SVG points.
   const firstToggle = rows.nth(0).locator(".drive-row-toggle");
   await firstToggle.focus();
   await page.keyboard.press("Enter");
   assert.equal(await firstToggle.getAttribute("aria-expanded"), "true");
-  await page.locator(".drive-trend").waitFor();
+  await page.locator(".drive-trend-svg circle").first().waitFor();
+  assert.ok(
+    driveTelemRequests.some(
+      (r) => r.cap === "x.host.drive-0a1b2c3d4e5f-temperature" && r.buckets === 168 && r.bucket_ms === 3_600_000,
+    ),
+    `expected 168-bucket hourly trend request, got ${JSON.stringify(driveTelemRequests)}`,
+  );
+  await firstToggle.focus();
   await page.keyboard.press("Enter");
   assert.equal(await firstToggle.getAttribute("aria-expanded"), "false");
-  assert.equal(await page.locator("section.endpoint").count(), 0);
 
-  // 3. Mobile width stacks cleanly.
+  // 4. Mounted hysteresis (temp 60->58 stays crit, wear 100->99 stays crit) and offline badge.
+  const stepA = structuredClone(driveHost);
+  const ep4A = stepA.endpoints.find((e) => e.number === 4);
+  ep4A.capabilities.find((c) => c.id === "x.host.drive-0a1b2c3d4e5f-health").value = true;
+  ep4A.capabilities.find((c) => c.id === "x.host.drive-0a1b2c3d4e5f-info").value = JSON.stringify({
+    v: 1,
+    node: "sdb",
+    model: "Example HDD 4TB",
+    sn: "7BAD",
+    bus: "sata",
+    kind: "hdd",
+    cap: 4_000_787_030_016,
+    state: "ok",
+    src: "smartctl",
+    age: 2,
+    mounts: [longMount],
+  });
+  ep4A.capabilities.find((c) => c.id === "x.host.drive-0a1b2c3d4e5f-temperature").value = 60;
+  ep4A.capabilities.find((c) => c.id === "x.host.drive-76d4f8102b90-wear").value = 100;
+  currentDevices = [stepA, oldAgentHost];
+  await page.waitForTimeout(4500);
+
+  const stepB = structuredClone(stepA);
+  const ep4B = stepB.endpoints.find((e) => e.number === 4);
+  ep4B.capabilities.find((c) => c.id === "x.host.drive-0a1b2c3d4e5f-temperature").value = 58;
+  ep4B.capabilities.find((c) => c.id === "x.host.drive-76d4f8102b90-wear").value = 99;
+  currentDevices = [stepB, oldAgentHost];
+  await page.waitForTimeout(4500);
+  assert.equal(
+    await page.locator('[data-drive-id="0a1b2c3d4e5f"]').getAttribute("data-drive-status"),
+    "crit",
+    "HDD 60->58 C must stay crit via shared hysteresis",
+  );
+  assert.equal(
+    await page.locator('[data-drive-id="76d4f8102b90"]').getAttribute("data-drive-status"),
+    "crit",
+    "wear 100->99% must stay crit via shared hysteresis",
+  );
+
+  // Offline host switches row badges to offline (never Healthy).
+  const stepOff = structuredClone(driveHost);
+  stepOff.availability = "unavailable";
+  currentDevices = [stepOff, oldAgentHost];
+  await page.waitForTimeout(4500);
+  assert.equal(
+    await page.locator('[data-drive-id="0a1b2c3d4e5f"]').getAttribute("data-drive-status"),
+    "offline",
+  );
+
+  // 5. Mobile width (390px) stacks cleanly with zero horizontal overflow even with 128-byte mount.
+  currentDevices = [driveHost, oldAgentHost];
   await page.setViewportSize({ width: 390, height: 844 });
-  assert.equal(await rows.count(), 3);
+  await page.waitForTimeout(200);
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
+  assert.ok(overflow <= 0, `mobile layout overflowed by ${overflow}px`);
 
-  // 4. Old-agent fixture shows no Disk health section.
+  // 6. Old-agent fixture shows no Disk health section.
   await page.goto(`${baseUrl}#/devices/${oldAgentHost.id}`);
   await page.locator("#chart-cpu").waitFor();
   assert.equal(await page.locator(".drive-health").count(), 0);

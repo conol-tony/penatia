@@ -262,16 +262,17 @@ async function test() {
   const machine = await until(async () => (await devices()).find((d) => d.name === "Build server" && d.availability === "available"));
   assert.equal(machine.plugin, "dev.conol.host@" + computer.id);
   const caps = machine.endpoints.flatMap((e) => e.capabilities);
-  assert.equal(caps.length, 55);
+  assert.equal(caps.length, 56);
   assert(caps.filter((c) => c.id.startsWith("x.conol.")).every((c) => c.nullable && c.value === null));
   assert(caps.every((c) => c.label && !c.writable));
   assert.equal(caps.find((c) => c.id === "x.host.agents").value, 4);
+  assert.equal(caps.find((c) => c.id === "x.host.drive-scan").label, "Disk health scan");
   const processor = machine.endpoints.find((e) => e.number === 1);
   const count = processor.capabilities.find((c) => c.id === "x.host.cpu-count");
   assert.deepEqual([count.label, count.type, count.unit, count.value], ["Logical CPUs", "int", null, 8]);
   assert.equal(caps.find((c) => c.id === "x.host.cpu-model").value, metrics.cpu_model);
   assert.equal(caps.find((c) => c.id === "x.host.os-version").value, metrics.os_version);
-  console.log("Restored host template, labels and 55 read-only capabilities including logical CPUs");
+  console.log("Restored host template, labels and 56 read-only capabilities including logical CPUs and drive-scan");
   const remote = await connect(first.id, first.key);
   const device = await until(async () =>
     (await devices()).find((d) => d.name === "Study" && d.availability === "available"),
@@ -458,6 +459,151 @@ async function test() {
   await connect(tcp.id, tcp.key, false, metrics);
   await until(async () => (await devices()).find((d) => d.name === "Tunnel" && d.availability === "available"));
   console.log("TCP claim, duplicate rejection, same-socket offer, retry and P1 telemetry passed");
+
+  // Penatia #12 E2E: real penatia-agent binary + PENATIA_SMARTCTL fixture script -> P1 ->
+  // runner/packaged host guest -> PostgreSQL -> browser: pass -> fail -> permission denied ->
+  // removed, plus gateway restart verifying unchanged series IDs.
+  const agentBin = "target/debug/penatia-agent";
+  if (fs.existsSync(agentBin)) {
+    const agentHome = fs.mkdtempSync(dir + "/agent-home-");
+    const modeFile = dir + "/smartctl-mode";
+    const fakeSmartctl = dir + "/fake-smartctl";
+    fs.writeFileSync(modeFile, "pass");
+    fs.writeFileSync(
+      fakeSmartctl,
+      `#!/bin/sh
+mode=$(cat "${modeFile}" 2>/dev/null || echo pass)
+case "$mode" in
+  pass)
+    printf '%s\n' '{"smartctl":{"exit_status":0,"messages":[]},"smart_status":{"passed":true},"temperature":{"current":41},"power_on_time":{"hours":1200},"nvme_smart_health_information_log":{"percentage_used":5,"media_errors":0,"critical_warning":0,"data_units_written":1953125}}'
+    exit 0
+    ;;
+  fail)
+    printf '%s\n' '{"smartctl":{"exit_status":24,"messages":[{"string":"SMART overall-health self-assessment test result: FAILED!"}]},"smart_status":{"passed":false},"temperature":{"current":59},"power_on_time":{"hours":1201}}'
+    exit 24
+    ;;
+  perm)
+    printf '%s\n' '{"smartctl":{"exit_status":2,"messages":[{"string":"Smartctl open device: failed: Permission denied"}]}}'
+    exit 2
+    ;;
+esac
+`,
+      { mode: 0o755 },
+    );
+
+    const startAgent = () =>
+      spawn(agentBin, ["--gateway", "127.0.0.1:14636"], {
+        stdio: "inherit",
+        env: {
+          PATH: process.env.PATH,
+          HOME: agentHome,
+          PENATIA_SMARTCTL: fakeSmartctl,
+          PENATIA_SMART_DIR: dir + "/no-export",
+        },
+      });
+
+    let agentProc = startAgent();
+    const stopAgent = async () => {
+      if (agentProc && agentProc.exitCode === null && !agentProc.signalCode) {
+        const exited = once(agentProc, "exit");
+        agentProc.kill();
+        await exited;
+      }
+    };
+    try {
+      const pendingAgent = await until(
+        async () => (await api("provisioning")).discovered.find((d) => d.source === "tcp"),
+        120,
+      );
+      await page.goto(base.split("/api/")[0] + "/#/");
+      await page.getByText(pendingAgent.id.slice(0, 8), { exact: true }).waitFor();
+      const form = page.locator("form.enrollment").filter({ hasText: pendingAgent.id.slice(0, 8) });
+      await form.getByLabel("Device name").fill("Drive E2E host");
+      await form.getByRole("button", { name: "Adopt", exact: true }).click();
+
+      // Phase 1: pass -> drive capabilities declared via runner emit::extend and visible in UI.
+      const hostDev = await until(async () => {
+        const d = (await devices()).find((x) => x.name === "Drive E2E host" && x.availability === "available");
+        if (!d) return null;
+        const ep4 = d.endpoints.find((e) => e.number === 4);
+        const infoCap = ep4?.capabilities.find((c) => /^x\.host\.drive-[0-9a-f]{12}-info$/.test(c.id) && c.value);
+        return infoCap ? d : null;
+      }, 240);
+      const ep4Pass = hostDev.endpoints.find((e) => e.number === 4);
+      const healthCap = ep4Pass.capabilities.find((c) => /^x\.host\.drive-[0-9a-f]{12}-health$/.test(c.id));
+      assert.equal(healthCap.value, true, "expected SMART passed on phase 1");
+
+      const seriesBefore = execFileSync(
+        psqlBin,
+        [
+          db,
+          "-At",
+          "-c",
+          `SELECT capability_id, series_id FROM app.capabilities WHERE device_id = ${hostDev.id} AND capability_id LIKE 'x.host.drive-%' ORDER BY capability_id;`,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      assert(seriesBefore.length > 0, "expected persisted drive series in PostgreSQL");
+
+      // Phase 2: fail -> restart agent so sweep runs immediately with failing SMART fixture -> Overview shows critical.
+      await stopAgent();
+      fs.writeFileSync(modeFile, "fail");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return ep4?.capabilities.find((c) => c.id === healthCap.id)?.value === false;
+      }, 240);
+      await page.goto(base.split("/api/")[0] + "/#/");
+      await page.locator(".attention").waitFor();
+      assert.match(await page.locator(".attention").innerText(), /failed SMART/);
+
+      // Phase 3: permission denied -> degrades to partial/permission without failing SMART.
+      await stopAgent();
+      fs.writeFileSync(modeFile, "perm");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        const info = ep4?.capabilities.find((c) => /^x\.host\.drive-[0-9a-f]{12}-info$/.test(c.id))?.value;
+        return typeof info === "string" && info.includes('"permission"');
+      }, 240);
+
+      // Phase 4: stop agent (disconnect clears drives), restart gateway, reconnect, confirm unchanged SeriesIds!
+      await stopAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id);
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return ep4?.capabilities.find((c) => c.id === healthCap.id)?.value === null;
+      }, 120);
+      await stop();
+      await start();
+      fs.writeFileSync(modeFile, "pass");
+      agentProc = startAgent();
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === hostDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return ep4?.capabilities.find((c) => c.id === healthCap.id)?.value === true;
+      }, 240);
+      const seriesAfter = execFileSync(
+        psqlBin,
+        [
+          db,
+          "-At",
+          "-c",
+          `SELECT capability_id, series_id FROM app.capabilities WHERE device_id = ${hostDev.id} AND capability_id LIKE 'x.host.drive-%' ORDER BY capability_id;`,
+        ],
+        { encoding: "utf8" },
+      ).trim();
+      assert.equal(seriesAfter, seriesBefore, "drive SeriesIds must be unchanged after gateway restart");
+      console.log("Drive health E2E (pass -> fail -> permission -> disconnect -> restart -> unchanged SeriesIds) passed");
+    } finally {
+      await stopAgent();
+    }
+  } else {
+    console.log("Skipped real-agent drive E2E: build target/debug/penatia-agent first");
+  }
+
   assert.deepEqual(errors, []);
   console.log("Re-adopted with fresh identity and session key. Chrome captures in", dir);
 }

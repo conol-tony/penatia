@@ -7,6 +7,8 @@ export const DRIVE_CAP =
 
 export const DRIVE_SCAN_CAP = "x.host.drive-scan";
 export const DRIVE_STALE_MS = 45 * 60_000;
+export const MAX_INFO_BYTES = 700;
+export const MAX_MOUNT_BYTES = 128;
 
 export type DriveLevel = "ok" | "warn" | "crit";
 
@@ -99,6 +101,16 @@ export interface DriveSignal {
   phrase: string;
 }
 
+export type DriveRowBadgeStatus =
+  | "crit"
+  | "warn"
+  | "unavailable"
+  | "asleep"
+  | "expired"
+  | "unmeasured"
+  | "offline"
+  | "ok";
+
 const VALID_BUS = new Set<string>(["nvme", "sata", "sas", "usb", "mmc", "virtual", "other"]);
 const VALID_KIND = new Set<string>(["ssd", "hdd", "unknown"]);
 const VALID_STATE = new Set<string>(["ok", "partial", "asleep", "unavailable"]);
@@ -116,6 +128,27 @@ const VALID_SRC = new Set<string>(["smartctl", "export", "sysfs", "diskutil", "w
 const VALID_OS = new Set<string>(["verified", "failing", "healthy", "warning", "unhealthy"]);
 const VALID_SCAN_STATE = new Set<string>(["ok", "error", "disabled"]);
 
+const INFO_KEYS = new Set<string>([
+  "v",
+  "node",
+  "model",
+  "sn",
+  "bus",
+  "kind",
+  "cap",
+  "state",
+  "reason",
+  "src",
+  "os",
+  "flags",
+  "weak",
+  "age",
+  "root",
+  "mounts",
+  "more",
+]);
+const SCAN_KEYS = new Set<string>(["v", "state", "n", "more", "reason"]);
+
 const SUFFIX_LABELS: Record<string, string> = {
   info: "Drive info",
   health: "SMART health",
@@ -130,19 +163,37 @@ const SUFFIX_LABELS: Record<string, string> = {
   written: "Data written",
 };
 
+const UTF8 = new TextEncoder();
+const utf8Len = (s: string) => UTF8.encode(s).length;
+
 export function driveLabel(id: string): string | null {
   if (id === DRIVE_SCAN_CAP) return "Disk health scan";
   const m = DRIVE_CAP.exec(id);
-  if (!m || !m[2]) return null;
-  return SUFFIX_LABELS[m[2]] ?? null;
+  if (!m || !m[1] || !m[2]) return null;
+  const base = SUFFIX_LABELS[m[2]];
+  return base ? `Drive ${m[1].slice(0, 6)} · ${base}` : null;
 }
 
 function isObject(v: unknown): v is Record<string, unknown> {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+function hasControlChar(s: string): boolean {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return true;
+  }
+  return false;
+}
+
+function isValidMount(s: string): boolean {
+  if (s.length === 0 || utf8Len(s) > MAX_MOUNT_BYTES || hasControlChar(s)) return false;
+  if (s.startsWith("/")) return s !== "/";
+  return /^[A-Za-z]:\\$/.test(s);
+}
+
 function parseScan(cap: Capability | undefined): DriveScan | null {
-  if (!cap || typeof cap.value !== "string") return null;
+  if (!cap || typeof cap.value !== "string" || utf8Len(cap.value) > 256) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(cap.value);
@@ -150,6 +201,9 @@ function parseScan(cap: Capability | undefined): DriveScan | null {
     return null;
   }
   if (!isObject(parsed)) return null;
+  for (const key of Object.keys(parsed)) {
+    if (!SCAN_KEYS.has(key)) return null;
+  }
   if (parsed.v !== 1) return null;
   if (typeof parsed.state !== "string" || !VALID_SCAN_STATE.has(parsed.state)) return null;
   if (typeof parsed.n !== "number" || !Number.isInteger(parsed.n) || parsed.n < 0 || parsed.n > 16) return null;
@@ -159,6 +213,9 @@ function parseScan(cap: Capability | undefined): DriveScan | null {
     if (typeof parsed.reason !== "string" || !VALID_REASON.has(parsed.reason)) return null;
     reason = parsed.reason as DriveReason;
   }
+  if (parsed.state === "ok" && reason !== undefined) return null;
+  if (parsed.state === "error" && reason === undefined) return null;
+  if (parsed.state === "disabled" && (parsed.n !== 0 || reason !== undefined)) return null;
   return {
     v: 1,
     state: parsed.state as ScanState,
@@ -170,7 +227,7 @@ function parseScan(cap: Capability | undefined): DriveScan | null {
 }
 
 function parseInfo(raw: unknown): DriveInfo | null {
-  if (typeof raw !== "string") return null;
+  if (typeof raw !== "string" || utf8Len(raw) > MAX_INFO_BYTES) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -178,6 +235,9 @@ function parseInfo(raw: unknown): DriveInfo | null {
     return null;
   }
   if (!isObject(parsed)) return null;
+  for (const key of Object.keys(parsed)) {
+    if (!INFO_KEYS.has(key)) return null;
+  }
   if (parsed.v !== 1) return null;
   if (typeof parsed.node !== "string" || !/^[A-Za-z0-9._-]{1,16}$/.test(parsed.node)) return null;
   if (typeof parsed.bus !== "string" || !VALID_BUS.has(parsed.bus)) return null;
@@ -195,7 +255,7 @@ function parseInfo(raw: unknown): DriveInfo | null {
 
   let model: string | undefined;
   if (parsed.model !== undefined) {
-    if (typeof parsed.model !== "string" || parsed.model.length === 0 || parsed.model.length > 40) return null;
+    if (typeof parsed.model !== "string" || !/^[\x20-\x7e]{1,40}$/.test(parsed.model)) return null;
     model = parsed.model;
   }
   let sn: string | undefined;
@@ -205,7 +265,14 @@ function parseInfo(raw: unknown): DriveInfo | null {
   }
   let cap: number | undefined;
   if (parsed.cap !== undefined) {
-    if (typeof parsed.cap !== "number" || !Number.isInteger(parsed.cap) || parsed.cap < 1) return null;
+    if (
+      typeof parsed.cap !== "number" ||
+      !Number.isInteger(parsed.cap) ||
+      parsed.cap < 1 ||
+      parsed.cap > Number.MAX_SAFE_INTEGER
+    ) {
+      return null;
+    }
     cap = parsed.cap;
   }
   let reason: DriveReason | undefined;
@@ -213,6 +280,10 @@ function parseInfo(raw: unknown): DriveInfo | null {
     if (typeof parsed.reason !== "string" || !VALID_REASON.has(parsed.reason)) return null;
     reason = parsed.reason as DriveReason;
   }
+  const state = parsed.state as DriveState;
+  if ((state === "ok" || state === "asleep") && reason !== undefined) return null;
+  if ((state === "partial" || state === "unavailable") && reason === undefined) return null;
+
   let os: DriveOsVerdict | undefined;
   if (parsed.os !== undefined) {
     if (typeof parsed.os !== "string" || !VALID_OS.has(parsed.os)) return null;
@@ -244,8 +315,10 @@ function parseInfo(raw: unknown): DriveInfo | null {
   const mounts: string[] = [];
   if (parsed.mounts !== undefined) {
     if (!Array.isArray(parsed.mounts) || parsed.mounts.length > 8) return null;
+    const seen = new Set<string>();
     for (const item of parsed.mounts) {
-      if (typeof item !== "string" || item.length === 0 || item.length > 128) return null;
+      if (typeof item !== "string" || !isValidMount(item) || seen.has(item)) return null;
+      seen.add(item);
       mounts.push(item);
     }
   }
@@ -263,7 +336,7 @@ function parseInfo(raw: unknown): DriveInfo | null {
     bus: parsed.bus as DriveBus,
     kind: parsed.kind as DriveKind,
     cap,
-    state: parsed.state as DriveState,
+    state,
     reason,
     src: parsed.src as DriveSource,
     os,
@@ -290,6 +363,10 @@ function boolMetric(cap: Capability | undefined): DriveMetric<boolean> {
   return { value: cap.value, reportedAt: cap.reported_at };
 }
 
+export function isMetricStale(metric: { reportedAt: number | null }, now: number): boolean {
+  return metric.reportedAt === null || now - metric.reportedAt > DRIVE_STALE_MS;
+}
+
 /** Parse and strictly validate `drive-scan` and all live drives from capability map. */
 export function readDrives(
   caps: Map<string, Capability>,
@@ -311,7 +388,8 @@ export function readDrives(
     if (!info) continue;
     const infoReportedAt = infoCap.reported_at;
     const checkedAt = infoReportedAt !== null ? infoReportedAt - info.age * 1000 : null;
-    const stale = checkedAt !== null && now - checkedAt > DRIVE_STALE_MS;
+    // A missing timestamp can never be treated as current evidence.
+    const stale = checkedAt === null || now - checkedAt > DRIVE_STALE_MS;
 
     drives.push({
       id,
@@ -337,8 +415,9 @@ export function readDrives(
 
 export function temperatureThreshold(info: Pick<DriveInfo, "bus" | "kind">): DriveThreshold {
   if (info.bus === "nvme") return DRIVE_THRESHOLDS.tempNvme;
-  if (info.kind === "hdd") return DRIVE_THRESHOLDS.tempHdd;
-  return DRIVE_THRESHOLDS.tempSsd;
+  if (info.kind === "ssd") return DRIVE_THRESHOLDS.tempSsd;
+  // HDD and unknown drive classes use the safer HDD threshold.
+  return DRIVE_THRESHOLDS.tempHdd;
 }
 
 export function driveLevelWithHysteresis(
@@ -391,8 +470,9 @@ export function driveSignals(
     const tag = driveTag(d.info);
     const src = sourceWord(d.info.src);
     const flags = d.info.flags ?? 0;
+    const isAsleep = d.info.state === "asleep";
 
-    // 1. SMART overall (health === false or exit bits 3 or 4).
+    // 1. SMART overall (health === false or exit bits 3 or 4). Persistent across sleep.
     const smartBitFail = (flags & 0x08) !== 0;
     const smartBitPrefail = (flags & 0x10) !== 0;
     if (d.health.value === false || smartBitFail) {
@@ -417,7 +497,8 @@ export function driveSignals(
 
     // 2. OS verdict.
     if (d.info.os) {
-      const osOrigin = d.info.src === "diskutil" ? "macOS" : d.info.src === "windows" ? "Windows" : "OS";
+      const osOrigin =
+        d.info.src === "diskutil" ? "macOS" : d.info.src === "windows" ? "Windows" : "OS";
       if (d.info.os === "failing") {
         out.push({
           key: `drive-${d.id}-os`,
@@ -445,24 +526,25 @@ export function driveSignals(
       }
     }
 
-    // 3. NVMe critical warning (bit 1 only = warn; any of bits 0, 2, 3, 4 = crit).
+    // 3. NVMe critical warning (bit 1 temperature expires on asleep drives; bits 0,2,3,4 are persistent).
     if (d.criticalWarning.value !== null) {
       const cw = Math.trunc(d.criticalWarning.value);
       const critBits = cw & 0x1d;
       const tempBit = cw & 0x02;
+      const cwTempExpired = isAsleep && isMetricStale(d.criticalWarning, now);
       if (critBits !== 0) {
         out.push({
           key: `drive-${d.id}-crit`,
           level: "crit",
           phrase: `${tag} NVMe critical warning 0x${cw.toString(16)} (${src})`,
         });
-      } else if (tempBit !== 0) {
+      } else if (tempBit !== 0 && !cwTempExpired) {
         out.push({
           key: `drive-${d.id}-crit`,
           level: "warn",
           phrase: `${tag} NVMe temperature warning (${src})`,
         });
-      } else {
+      } else if (!cwTempExpired) {
         out.push({
           key: `drive-${d.id}-crit`,
           level: "ok",
@@ -471,8 +553,8 @@ export function driveSignals(
       }
     }
 
-    // 4. Temperature (per drive class with hysteresis).
-    if (d.temperature.value !== null) {
+    // 4. Temperature (per drive class with hysteresis; skip expired retained readings on asleep drives).
+    if (d.temperature.value !== null && (!isAsleep || !isMetricStale(d.temperature, now))) {
       const key: `drive-${string}` = `drive-${d.id}-temp`;
       const temp = d.temperature.value;
       const level = driveLevelWithHysteresis(temp, temperatureThreshold(d.info), previous?.[key]);
@@ -483,7 +565,7 @@ export function driveSignals(
       });
     }
 
-    // 5. Sector and media error counts (> 0 warns).
+    // 5. Sector and media error counts (> 0 warns; persistent hardware faults).
     const countRules: [string, number | null, string][] = [
       ["reallocated", d.reallocated.value, "reallocated sectors"],
       ["pending", d.pending.value, "pending sectors"],
@@ -501,7 +583,7 @@ export function driveSignals(
       }
     }
 
-    // 6. Wear used (>= 90% warn, >= 100% crit, with hysteresis).
+    // 6. Wear used (>= 90% warn, >= 100% crit, with hysteresis; persistent).
     if (d.wear.value !== null) {
       const key: `drive-${string}` = `drive-${d.id}-wear`;
       const wear = d.wear.value;
@@ -525,35 +607,59 @@ export function drivesForRoot(drives: Drive[]): Drive[] {
   return drives.filter((d) => d.info.root === true);
 }
 
+/** Whether a drive currently holds a measured overall health result. */
+export function hasMeasuredHealth(d: Drive): boolean {
+  return d.health.value !== null || d.info.os !== undefined;
+}
+
 /** Neutral coverage summary for Overview tile secondary text and section header. */
 export function driveCoverageNote(scan: DriveScan | null, drives: Drive[]): string | null {
   if (scan?.state === "disabled") return "Disk health disabled";
+  // Prioritize scan error even when retained drive rows are still present.
+  if (scan?.state === "error") return "Disk health scan failed";
   if (drives.length > 0) {
     const missingSmart = drives.filter(
-      (d) => d.info.state === "partial" || d.info.state === "unavailable",
+      (d) => !d.stale && (d.info.state === "partial" || d.info.state === "unavailable"),
     ).length;
     if (missingSmart > 0) {
       return `SMART unavailable on ${missingSmart} ${missingSmart === 1 ? "drive" : "drives"}`;
     }
-    return `Disk health · ${drives.length} checked`;
+    const expired = drives.filter((d) => d.stale).length;
+    if (expired === drives.length) {
+      return "Disk health check expired";
+    }
+    const checked = drives.filter(
+      (d) => !d.stale && d.info.state === "ok" && hasMeasuredHealth(d),
+    ).length;
+    if (checked > 0) {
+      return `Disk health · ${checked} checked`;
+    }
+    const asleep = drives.filter((d) => !d.stale && d.info.state === "asleep").length;
+    if (asleep > 0) {
+      return `Disk health · ${asleep} asleep`;
+    }
+    return `SMART unavailable on ${drives.length} ${drives.length === 1 ? "drive" : "drives"}`;
   }
-  if (scan?.state === "error") return "Disk health scan failed";
   return null;
 }
 
-/** Stable signature for `useHostHealth` caching (scan, info, reported_at, alerting values, staleness). */
+/** Stable signature for `useHostHealth` caching (scan, info, timestamps, metric expiry, alerting values). */
 export function driveSignature(caps: Map<string, Capability>, now: number): string {
   const scanCap = caps.get(DRIVE_SCAN_CAP);
   const { drives } = readDrives(caps, now);
   const parts: string[] = [`scan:${scanCap?.value ?? "null"}`];
   for (const d of drives) {
     const infoRaw = caps.get(`x.host.drive-${d.id}-info`)?.value ?? "";
+    const tempStale = d.info.state === "asleep" && isMetricStale(d.temperature, now) ? "tExp" : "tFresh";
+    const critStale = d.info.state === "asleep" && isMetricStale(d.criticalWarning, now) ? "cExp" : "cFresh";
     parts.push(
       [
         d.id,
         infoRaw,
         d.infoReportedAt ?? "null",
         d.stale ? "stale" : "fresh",
+        tempStale,
+        critStale,
         d.health.value ?? "null",
         d.temperature.value ?? "null",
         d.wear.value ?? "null",
@@ -568,12 +674,14 @@ export function driveSignature(caps: Map<string, Capability>, now: number): stri
   return parts.join(";");
 }
 
-/** Worst level for a single drive, used for row ordering and badge display. */
+/** Worst level for a single drive, reusing evaluated host signals (with hysteresis). */
 export function driveRowStatus(
   drive: Drive,
-  signals: DriveSignal[],
-): "crit" | "warn" | "unavailable" | "ok" {
-  if (drive.stale) return "unavailable";
+  signals: readonly { key: string; level: DriveLevel }[],
+  live = true,
+): DriveRowBadgeStatus {
+  if (!live) return "offline";
+  if (drive.stale) return "expired";
   const prefix = `drive-${drive.id}-`;
   let level: DriveLevel = "ok";
   for (const s of signals) {
@@ -582,23 +690,35 @@ export function driveRowStatus(
     if (s.level === "warn") level = "warn";
   }
   if (level === "warn") return "warn";
+  if (drive.info.state === "asleep") return "asleep";
   if (drive.info.state === "unavailable" || drive.info.state === "partial") {
     return "unavailable";
   }
-  return "ok";
+  if (drive.health.value === true || drive.info.os === "verified" || drive.info.os === "healthy") {
+    return "ok";
+  }
+  return "unmeasured";
 }
 
-const ROW_ORDER: Record<"crit" | "warn" | "unavailable" | "ok", number> = {
+const ROW_ORDER: Record<DriveRowBadgeStatus, number> = {
   crit: 0,
   warn: 1,
   unavailable: 2,
-  ok: 3,
+  expired: 2,
+  unmeasured: 2,
+  asleep: 3,
+  offline: 3,
+  ok: 4,
 };
 
-export function sortDrives(drives: Drive[], signals: DriveSignal[]): Drive[] {
+export function sortDrives(
+  drives: Drive[],
+  signals: readonly { key: string; level: DriveLevel }[],
+  live = true,
+): Drive[] {
   return [...drives].sort(
     (a, b) =>
-      ROW_ORDER[driveRowStatus(a, signals)] - ROW_ORDER[driveRowStatus(b, signals)] ||
+      ROW_ORDER[driveRowStatus(a, signals, live)] - ROW_ORDER[driveRowStatus(b, signals, live)] ||
       a.info.node.localeCompare(b.info.node),
   );
 }

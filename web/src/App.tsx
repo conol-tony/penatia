@@ -1100,7 +1100,7 @@ function DevicePage(props: {
             live={live}
             health={health}
           />
-          <DriveHealthSection device={device} token={token} now={now} live={live} />
+          <DriveHealthSection device={device} token={token} now={now} live={live} signals={health.signals} />
         </>
       ) : (
         ids.length > 0 && (

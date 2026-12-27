@@ -104,7 +104,7 @@ export function verifyDisposableProfileClean(userDataDir, rootPid, childEnv = pr
   let lsofChecked = false;
   let debuggingListenerDetected = false;
   if (Number.isInteger(rootPid) && rootPid > 0) {
-    const res = spawnSync("lsof", ["-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
+    const res = spawnSync("lsof", ["-w", "-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
       encoding: "utf8",
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],

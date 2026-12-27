@@ -11,6 +11,7 @@ import {
   driveCoverageNote,
   driveLabel,
   driveLevelWithHysteresis,
+  driveRowStatus,
   driveSignals,
   driveSignature,
   drivesForMount,
@@ -50,12 +51,12 @@ function cap(id, value, reported_at = NOW) {
   };
 }
 
-function makeDriveCaps(id, info, metrics = {}, reportedAt = NOW) {
+function makeDriveCaps(id, info, metrics = {}, reportedAt = NOW, metricReportedAt = reportedAt) {
   const m = new Map();
   m.set(`x.host.drive-${id}-info`, cap(`x.host.drive-${id}-info`, JSON.stringify(info), reportedAt));
   for (const [suffix, val] of Object.entries(metrics)) {
     const cid = `x.host.drive-${id}-${suffix}`;
-    m.set(cid, cap(cid, val, reportedAt));
+    m.set(cid, cap(cid, val, metricReportedAt));
   }
   return m;
 }
@@ -112,8 +113,60 @@ test("parses_valid_info_and_rejects_malformed", () => {
   assert.equal(drives[0].temperature.value, 42);
   assert.equal(drives[0].checkedAt, NOW - 5_000);
   assert.equal(drives[0].stale, false);
-  assert.equal(driveLabel("x.host.drive-76d4f8102b90-temperature"), "Drive temperature");
+  assert.equal(driveLabel("x.host.drive-76d4f8102b90-temperature"), "Drive 76d4f8 · Drive temperature");
   assert.equal(driveLabel(DRIVE_SCAN_CAP), "Disk health scan");
+});
+
+test("rejects_malformed_metadata_even_with_alarming_metrics", () => {
+  const base = {
+    v: 1,
+    node: "sda",
+    bus: "sata",
+    kind: "hdd",
+    state: "ok",
+    src: "smartctl",
+    age: 1,
+    mounts: [],
+  };
+  const malformedInfos = [
+    // Extra unknown key
+    { ...base, extra: 1 },
+    // Partial without required reason
+    { ...base, state: "partial" },
+    // Ok with forbidden reason
+    { ...base, reason: "permission" },
+    // Invalid mounts ("/", relative, duplicate, control char)
+    { ...base, mounts: ["/"] },
+    { ...base, mounts: ["bad"] },
+    { ...base, mounts: ["/boot", "/boot"] },
+    { ...base, mounts: ["/mnt/\u0085bad"] },
+    // Non-ASCII printable model
+    { ...base, model: "Bad\x07Model" },
+    // Unsafe capacity (> MAX_SAFE_INTEGER)
+    { ...base, cap: Number.MAX_SAFE_INTEGER + 2 },
+  ];
+  for (let i = 0; i < malformedInfos.length; i++) {
+    const id = `00000000000${i}`;
+    const caps = makeDriveCaps(id, malformedInfos[i], { health: false, temperature: 85 });
+    assert.equal(readDrives(caps, NOW).drives.length, 0, `case ${i} must be rejected`);
+    assert.deepEqual(driveSignals(caps, undefined, NOW), [], `case ${i} must emit no signals`);
+  }
+
+  // >700-byte info JSON rejected.
+  const huge = {
+    ...base,
+    mounts: Array.from({ length: 8 }, (_, i) => `/mnt/v${i}/${"a".repeat(90)}`),
+  };
+  const hugeCaps = makeDriveCaps("111111111111", huge, { health: false });
+  assert.equal(readDrives(hugeCaps, NOW).drives.length, 0);
+  assert.deepEqual(driveSignals(hugeCaps, undefined, NOW), []);
+
+  // Null info reported_at is treated as stale and produces NO signals.
+  const nullStamp = makeDriveCaps("222222222222", base, { health: false, temperature: 75 }, null);
+  const res = readDrives(nullStamp, NOW);
+  assert.equal(res.drives.length, 1);
+  assert.equal(res.drives[0].stale, true);
+  assert.deepEqual(driveSignals(nullStamp, undefined, NOW), []);
 });
 
 test("stale_drives_produce_no_signals", () => {
@@ -136,6 +189,57 @@ test("stale_drives_produce_no_signals", () => {
   assert.deepEqual(driveSignals(caps, undefined, NOW), []);
 });
 
+test("asleep_drive_does_not_alert_on_old_temperature", () => {
+  const info = {
+    v: 1,
+    node: "sda",
+    sn: "9XYZ",
+    bus: "sata",
+    kind: "hdd",
+    state: "asleep",
+    src: "smartctl",
+    age: 2,
+    mounts: [],
+  };
+  // Fresh info (just polled as asleep), but metrics were last read 2 hours ago!
+  const twoHoursAgo = NOW - 2 * 3_600_000;
+  const capsOldTemp = makeDriveCaps(
+    "aaaaaaaaaaaa",
+    info,
+    { health: true, temperature: 65, critical_warning: 2, reallocated: 3 },
+    NOW,
+    twoHoursAgo,
+  );
+  // Set critical-warning explicitly with hyphenated suffix (bit 1 = temp only).
+  capsOldTemp.set(
+    "x.host.drive-aaaaaaaaaaaa-critical-warning",
+    cap("x.host.drive-aaaaaaaaaaaa-critical-warning", 2, twoHoursAgo),
+  );
+  const sigs = driveSignals(capsOldTemp, undefined, NOW);
+  // Old temperature and NVMe temp bit are skipped; persistent reallocated sectors stay!
+  assert.ok(!sigs.some((s) => s.key === "drive-aaaaaaaaaaaa-temp"), "old temp must not alert");
+  assert.ok(!sigs.some((s) => s.key === "drive-aaaaaaaaaaaa-crit"), "old NVMe temp bit must not alert");
+  assert.ok(
+    sigs.some((s) => s.key === "drive-aaaaaaaaaaaa-reallocated" && s.level === "warn"),
+    "persistent sector count must remain active",
+  );
+
+  // Signature changes when the sleeping drive's temperature metric crosses DRIVE_STALE_MS!
+  const beforeExpiry = twoHoursAgo + DRIVE_STALE_MS - 1_000;
+  const afterExpiry = twoHoursAgo + DRIVE_STALE_MS + 1_000;
+  const capsRecentPoll = makeDriveCaps(
+    "aaaaaaaaaaaa",
+    info,
+    { temperature: 55 },
+    afterExpiry,
+    twoHoursAgo,
+  );
+  assert.notEqual(
+    driveSignature(capsRecentPoll, beforeExpiry),
+    driveSignature(capsRecentPoll, afterExpiry),
+  );
+});
+
 test("per_class_temperature_thresholds_and_hysteresis", () => {
   const mk = (bus, kind, temp) =>
     makeDriveCaps(
@@ -144,44 +248,89 @@ test("per_class_temperature_thresholds_and_hysteresis", () => {
       { temperature: temp },
     );
 
-  // HDD: warn 50, crit 60, clear 47 / 57
+  // HDD & unknown: warn 50, crit 60, clear 47 / 57
   assert.equal(driveSignals(mk("sata", "hdd", 49), undefined, NOW)[0].level, "ok");
   assert.equal(driveSignals(mk("sata", "hdd", 50), undefined, NOW)[0].level, "warn");
   assert.equal(driveSignals(mk("sata", "hdd", 60), undefined, NOW)[0].level, "crit");
-  assert.equal(
-    driveSignals(mk("sata", "hdd", 57), { "drive-111111111111-temp": "crit" }, NOW)[0].level,
-    "crit",
-  );
-  assert.equal(
-    driveSignals(mk("sata", "hdd", 56.9), { "drive-111111111111-temp": "crit" }, NOW)[0].level,
-    "warn",
-  );
-  assert.equal(
-    driveSignals(mk("sata", "hdd", 47), { "drive-111111111111-temp": "warn" }, NOW)[0].level,
-    "warn",
-  );
-  assert.equal(
-    driveSignals(mk("sata", "hdd", 46.9), { "drive-111111111111-temp": "warn" }, NOW)[0].level,
-    "ok",
-  );
+  assert.equal(driveSignals(mk("usb", "unknown", 50), undefined, NOW)[0].level, "warn");
+
+  // Hysteresis sequences: 50->49 stays warn; 60->58 stays crit; wear 100->99 stays crit.
+  const h1 = evaluateHostHealth(mk("sata", "hdd", 50), readyCpu(), undefined, NOW);
+  assert.equal(offenders(h1.health.signals)[0].level, "warn");
+  const h2 = evaluateHostHealth(mk("sata", "hdd", 49), readyCpu(), h1.nextLevels, NOW + 6000);
+  assert.equal(offenders(h2.health.signals)[0].level, "warn");
+  // Row status reuses evaluated signals and matches Overview (warn, not Healthy)!
+  const d49 = readDrives(mk("sata", "hdd", 49), NOW + 6000).drives[0];
+  assert.equal(driveRowStatus(d49, h2.health.signals, true), "warn");
+
+  const c1 = evaluateHostHealth(mk("sata", "hdd", 60), readyCpu(), undefined, NOW);
+  assert.equal(offenders(c1.health.signals)[0].level, "crit");
+  const c2 = evaluateHostHealth(mk("sata", "hdd", 58), readyCpu(), c1.nextLevels, NOW + 6000);
+  assert.equal(offenders(c2.health.signals)[0].level, "crit");
+
+  const mkWear = (w) =>
+    makeDriveCaps(
+      "111111111111",
+      { v: 1, node: "nvme0n1", sn: "1111", bus: "nvme", kind: "ssd", state: "ok", src: "smartctl", age: 0, mounts: [] },
+      { wear: w },
+    );
+  const w1 = evaluateHostHealth(mkWear(100), readyCpu(), undefined, NOW);
+  assert.equal(offenders(w1.health.signals)[0].level, "crit");
+  const w2 = evaluateHostHealth(mkWear(99), readyCpu(), w1.nextLevels, NOW + 6000);
+  assert.equal(offenders(w2.health.signals)[0].level, "crit");
 
   // SATA SSD: warn 60, crit 70
   assert.equal(driveSignals(mk("sata", "ssd", 59), undefined, NOW)[0].level, "ok");
   assert.equal(driveSignals(mk("sata", "ssd", 60), undefined, NOW)[0].level, "warn");
   assert.equal(driveSignals(mk("sata", "ssd", 70), undefined, NOW)[0].level, "crit");
 
-  // NVMe: warn 70, crit 80 (44.9 °C idle must be ok!)
+  // NVMe: warn 70, crit 80 (44.9 °C idle must be ok)
   assert.equal(driveSignals(mk("nvme", "ssd", 44.9), undefined, NOW)[0].level, "ok");
   assert.equal(driveSignals(mk("nvme", "ssd", 69.9), undefined, NOW)[0].level, "ok");
   assert.equal(driveSignals(mk("nvme", "ssd", 70), undefined, NOW)[0].level, "warn");
   assert.equal(driveSignals(mk("nvme", "ssd", 80), undefined, NOW)[0].level, "crit");
 
-  // Hysteresis memory is dropped when drive becomes absent or stale.
-  const hot = mk("sata", "hdd", 52);
-  const step1 = evaluateHostHealth(hot, readyCpu(), undefined, NOW);
-  assert.equal(step1.nextLevels["drive-111111111111-temp"], "warn");
-  const step2 = evaluateHostHealth(new Map(), readyCpu(), step1.nextLevels, NOW + 6000);
-  assert.equal(step2.nextLevels["drive-111111111111-temp"], undefined);
+  // Hysteresis memory is dropped on absent -> present transition.
+  const stepAbsent = evaluateHostHealth(new Map(), readyCpu(), h2.nextLevels, NOW + 12000);
+  assert.equal(stepAbsent.nextLevels["drive-111111111111-temp"], undefined);
+  const stepBack = evaluateHostHealth(mk("sata", "hdd", 49), readyCpu(), stepAbsent.nextLevels, NOW + 18000);
+  assert.equal(offenders(stepBack.health.signals).length, 0);
+});
+
+test("row_status_never_claims_healthy_when_offline_asleep_or_unmeasured", () => {
+  const mkDrive = (info, metrics = {}) =>
+    readDrives(makeDriveCaps("aaaaaaaaaaaa", info, metrics), NOW).drives[0];
+
+  // Offline failed drive must NOT show Healthy.
+  const failed = mkDrive(
+    { v: 1, node: "sda", bus: "sata", kind: "hdd", state: "ok", src: "smartctl", age: 1, mounts: [] },
+    { health: false },
+  );
+  assert.equal(driveRowStatus(failed, [], false), "offline");
+
+  // Never-measured asleep drive is asleep, not Healthy, and not counted as "checked".
+  const asleep = mkDrive(
+    { v: 1, node: "sdb", bus: "sata", kind: "hdd", state: "asleep", src: "smartctl", age: 1, mounts: [] },
+    {},
+  );
+  assert.equal(driveRowStatus(asleep, [], true), "asleep");
+  assert.equal(
+    driveCoverageNote({ v: 1, state: "ok", n: 1, more: false, reportedAt: NOW }, [asleep]),
+    "Disk health · 1 asleep",
+  );
+
+  // Ok state with no health bool and no OS verdict is unmeasured, not Healthy.
+  const noVerdict = mkDrive(
+    { v: 1, node: "sdc", bus: "sata", kind: "hdd", state: "ok", src: "smartctl", age: 1, mounts: [] },
+    { temperature: 34 },
+  );
+  assert.equal(driveRowStatus(noVerdict, [], true), "unmeasured");
+
+  // Failed scan note takes precedence even when retained rows exist.
+  assert.equal(
+    driveCoverageNote({ v: 1, state: "error", n: 0, more: false, reason: "timeout", reportedAt: NOW }, [failed]),
+    "Disk health scan failed",
+  );
 });
 
 test("failed_smart_is_critical_even_with_partial_coverage", () => {
@@ -372,7 +521,6 @@ test("joins_drives_to_root_and_mounts", () => {
 });
 
 test("seeded_property_thresholds_monotone_and_permutation_invariant", () => {
-  // Deterministic xorshift64* PRNG (no external dependency).
   let state = 0x50454e4154494112n;
   const nextU32 = () => {
     state ^= state >> 12n;
@@ -382,7 +530,6 @@ test("seeded_property_thresholds_monotone_and_permutation_invariant", () => {
   };
   const rank = { ok: 0, warn: 1, crit: 2 };
 
-  // 1. Boundary inclusivity, clear bands, and monotonicity for every threshold table.
   for (const t of Object.values(DRIVE_THRESHOLDS)) {
     assert.equal(driveLevelWithHysteresis(t.warn, t, "ok"), "warn");
     assert.equal(driveLevelWithHysteresis(t.crit, t, "ok"), "crit");
@@ -402,8 +549,6 @@ test("seeded_property_thresholds_monotone_and_permutation_invariant", () => {
     }
   }
 
-  // 2. Maximum severity is invariant under drive permutation, and sort priority places
-  // drive signals after disk fullness and before memory.
   const buses = ["nvme", "sata", "sas"];
   const kinds = ["ssd", "hdd"];
   for (let trial = 0; trial < 50; trial++) {
@@ -430,17 +575,16 @@ test("seeded_property_thresholds_monotone_and_permutation_invariant", () => {
     assert.equal(w1, w2);
   }
 
-  // Ordering check within same severity: disk -> drive-* -> memory.
   const orderedCaps = mergeCaps(
     new Map([
       [HOST.diskFree, cap(HOST.diskFree, 10)],
-      [HOST.diskTotal, cap(HOST.diskTotal, 100)], // 90% -> warn
-      [HOST.memory, cap(HOST.memory, 85)], // 85% -> warn
+      [HOST.diskTotal, cap(HOST.diskTotal, 100)],
+      [HOST.memory, cap(HOST.memory, 85)],
     ]),
     makeDriveCaps(
       "aaaaaaaaaaaa",
       { v: 1, node: "sda", sn: "1234", bus: "sata", kind: "hdd", state: "ok", src: "smartctl", age: 1, mounts: [] },
-      { temperature: 52 }, // warn
+      { temperature: 52 },
     ),
   );
   const badKeys = offenders(signals(orderedCaps, null, undefined, NOW)).map((s) => s.key);

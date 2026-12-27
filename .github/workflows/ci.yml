@@ -82,7 +82,7 @@ jobs:
       # Type-checks, then bundles.
       - run: npm run build
       - name: unit tests
-        run: node --test test/driveHealth.test.mjs test/telemetry.test.mjs
+        run: node --test test/*.test.mjs
 
   licenses:
     name: dependency licences
