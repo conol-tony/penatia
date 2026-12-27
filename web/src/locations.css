@@ -1,0 +1,54 @@
+.location-path { color: var(--muted); font-size: var(--fs-13); overflow-wrap: anywhere; }
+.tile .location-path { margin: 0 0 6px; }
+.device-location, .location-actions, .location-row, .location-notice {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+  min-width: 0;
+  max-width: 100%;
+}
+.device-location { margin-top: 6px; font-size: var(--fs-13); }
+.device-location .button { padding: 3px 9px; }
+.location-row, .location-notice { justify-content: space-between; }
+.location-row { padding: 14px 0; border-top: 1px solid var(--line-soft); }
+.location-row:last-child { padding-bottom: 0; }
+.location-row > div:first-child, .location-site .panel-head > div:first-child { flex: 1 1 160px; min-width: 0; }
+.location-row strong { font-weight: 550; }
+.location-row a { text-decoration: none; font-weight: 550; }
+.location-row a:hover { text-decoration: underline; }
+.location-site > button { margin-top: 6px; }
+.location-site .panel-head { margin-bottom: 10px; }
+.location-group + .location-group, .provisioning + .location-group { margin-top: 24px; }
+.location-group > h2 { display: flex; align-items: baseline; gap: 10px; margin-bottom: 12px; }
+.location-actions .button[aria-pressed=true] { color: var(--accent); background: var(--accent-wash); border-color: var(--accent); }
+.location-actions .location-remove { color: var(--danger); }
+.location-dialog {
+  color: var(--text);
+  width: min(420px, calc(100vw - 28px));
+  overflow-wrap: anywhere;
+  border-color: var(--line);
+}
+.location-dialog::backdrop { background: rgb(0 0 0 / 55%); }
+.location-dialog form { display: grid; gap: 18px; grid-template-columns: minmax(0, 1fr); }
+.location-dialog label { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; color: var(--muted); }
+.location-dialog input, .location-dialog select, .location-filter {
+  color: var(--text);
+  background: var(--raised);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font: inherit;
+  min-width: 0;
+  padding: 9px 12px;
+}
+.location-filter { max-width: min(300px, 100%); text-overflow: ellipsis; }
+.location-dialog .location-actions { justify-content: flex-end; }
+.location-dialog .location-delete { background: var(--danger-wash); color: var(--danger); border-color: var(--danger); }
+@media (max-width: 600px) {
+  .location-actions select, .location-dialog input, .location-dialog select { min-height: 44px; font-size: 16px; }
+  .switcher-row .switcher-home { font-size: var(--fs-13); padding-inline: 8px; }
+  .switcher-row .switcher { position: static; }
+  .switcher-row { position: relative; }
+  .switcher-row .switcher-list { left: 0; right: 0; }
+  .location-row .location-actions { flex-wrap: nowrap; }
+}

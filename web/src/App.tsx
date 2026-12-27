@@ -1,3 +1,5 @@
+import { DeviceLocation, LocationProvider, LocationsPage, useLocations } from "./LocationsPage";
+import { groupDevices } from "./locations";
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { Battery } from "./Battery";
@@ -122,6 +124,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
 
   const devices = registry.data;
   const id = /^#\/devices\/(\d+)$/.exec(hash)?.[1];
+  const locationsPage = hash === "#/locations";
   const selected = devices?.find((d) => String(d.id) === id);
   const failed = registry.error !== undefined;
   const link = failed ? "offline" : devices ? "live" : "connecting";
@@ -130,11 +133,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
     isHost(d) ? (hostHealth[d.id] ?? fallbackHealth(d, now)) : undefined;
 
   useEffect(() => {
-    document.title = `${selected?.name ?? "Overview"} · Penatia`;
-  }, [selected?.name]);
+    document.title = `${locationsPage ? "Locations" : selected?.name ?? "Overview"} · Penatia`;
+  }, [locationsPage, selected?.name]);
   useEffect(() => {
     document.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [id, selected?.id]);
+  }, [id, selected?.id, locationsPage]);
 
   const [menu, setMenu] = useState(false);
   const [switcher, setSwitcher] = useState(false);
@@ -194,7 +197,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       </header>
       <div className="workspace">
         <nav className="rail" aria-label="Devices">
-          <a href="#/" aria-current={!id ? "page" : undefined}>
+          <a href="#/" aria-current={!id && !locationsPage ? "page" : undefined}>
             <svg
               width="16"
               height="16"
@@ -207,6 +210,13 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <path d="M1 1h5v5H1zM10 1h5v5h-5zM1 10h5v5H1zM10 10h5v5h-5z" />
             </svg>
             Overview
+          </a>
+          <a href="#/locations" aria-current={locationsPage ? "page" : undefined}>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
+              <path d="M13.3 6.4C13.3 10 8 15 8 15S2.7 10 2.7 6.4a5.3 5.3 0 1 1 10.6 0Z" />
+              <circle cx="8" cy="6.4" r="1.8" />
+            </svg>
+            Locations
           </a>
           <div className="rail-label">
             Devices <span>{devices?.length}</span>
@@ -223,9 +233,10 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           })}
         </nav>
         <div className="switcher-row">
-          <a href="#/" className="switcher-home" aria-current={!id ? "page" : undefined}>
+          <a href="#/" className="switcher-home" aria-current={!id && !locationsPage ? "page" : undefined}>
             Overview
           </a>
+          <a href="#/locations" className="switcher-home" aria-current={locationsPage ? "page" : undefined}>Locations</a>
           {devices && devices.length > 0 && (
             <details className="switcher" ref={switcherRef} open={switcher} onToggle={(e) => setSwitcher(e.currentTarget.open)}>
               <summary aria-label="Choose a device">
@@ -259,65 +270,69 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           )}
         </div>
         <main>
-          {failed && (
-            <p className="notice notice-problem" role="alert">
-              The gateway is unreachable. Retrying automatically.
-              {registry.at && ` Showing results from ${ago(registry.at, now)}.`}
-            </p>
-          )}
-          {!devices ? (
-            !failed && <p className="quiet">Loading devices…</p>
-          ) : !devices.length ? (
-            <section className="empty panel">
-              <h1>No devices yet</h1>
-              <p className="quiet">Devices appear here when a plugin registers them and your token has access.</p>
-            </section>
-          ) : !id ? (
-            <Overview
-              devices={devices}
-              now={now}
-              connected={!failed}
-              token={token}
-              healthOf={healthOf}
-              discovery={
-                discoveryActive(provisioning, devices, !failed) && (
-                  <Provisioning
-                    state={provisioning}
-                    token={token}
-                    devices={devices}
-                    reload={registry.reload}
-                    connected={!failed}
-                  />
-                )
-              }
-            />
-          ) : selected ? (
-            <DevicePage
-              key={selected.id}
-              device={selected}
-              token={token}
-              now={now}
-              connected={!failed}
-              health={healthOf(selected)}
-              reload={registry.reload}
-              onUnauthorized={onUnauthorized}
-              settings={<DeviceSettings state={provisioning} device={selected} token={token} reload={registry.reload} />}
-            />
-          ) : (
-            <section className="empty panel">
-              <h1>Device no longer visible</h1>
-              <a href="#/">Return to overview</a>
-            </section>
-          )}
-          {devices && !id && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
-            <Provisioning
-              state={provisioning}
-              token={token}
-              devices={devices}
-              reload={registry.reload}
-              connected={!failed}
-            />
-          )}
+          <LocationProvider token={token} devices={devices} onUnauthorized={onUnauthorized}>
+            {failed && (
+              <p className="notice notice-problem" role="alert">
+                The gateway is unreachable. Retrying automatically.
+                {registry.at && ` Showing results from ${ago(registry.at, now)}.`}
+              </p>
+            )}
+            {!devices ? (
+              !failed && <p className="quiet">Loading devices…</p>
+            ) : locationsPage ? (
+              <LocationsPage token={token} devices={devices} onUnauthorized={onUnauthorized} />
+            ) : !devices.length ? (
+              <section className="empty panel">
+                <h1>No devices yet</h1>
+                <p className="quiet">Devices appear here when a plugin registers them and your token has access.</p>
+              </section>
+            ) : !id ? (
+              <Overview
+                devices={devices}
+                now={now}
+                connected={!failed}
+                token={token}
+                healthOf={healthOf}
+                discovery={
+                  discoveryActive(provisioning, devices, !failed) && (
+                    <Provisioning
+                      state={provisioning}
+                      token={token}
+                      devices={devices}
+                      reload={registry.reload}
+                      connected={!failed}
+                    />
+                  )
+                }
+              />
+            ) : selected ? (
+              <DevicePage
+                key={selected.id}
+                device={selected}
+                token={token}
+                now={now}
+                connected={!failed}
+                health={healthOf(selected)}
+                reload={registry.reload}
+                onUnauthorized={onUnauthorized}
+                settings={<DeviceSettings state={provisioning} device={selected} token={token} reload={registry.reload} />}
+              />
+            ) : (
+              <section className="empty panel">
+                <h1>Device no longer visible</h1>
+                <a href="#/">Return to overview</a>
+              </section>
+            )}
+            {devices && !id && !locationsPage && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
+              <Provisioning
+                state={provisioning}
+                token={token}
+                devices={devices}
+                reload={registry.reload}
+                connected={!failed}
+              />
+            )}
+          </LocationProvider>
         </main>
       </div>
     </div>
@@ -416,7 +431,16 @@ function Overview(props: {
   healthOf: (d: Device) => HostHealth | undefined;
   discovery: ReactNode;
 }) {
-  const { devices, now, connected, healthOf } = props;
+  const { now, connected, healthOf } = props;
+  const { catalog, index } = useLocations();
+  const [filter, setFilter] = useState("");
+  const [grouped, setGrouped] = useState(false);
+  const active = catalog?.sites.length && (filter === "unassigned" ||
+    catalog.sites.some(s => filter === `site-${s.id}`) || catalog.rooms.some(r => filter === `room-${r.id}`)) ? filter : "";
+  const devices = active ? props.devices.filter(d => {
+    const location = index.get(d.id);
+    return location?.siteKey === active || location?.key === active;
+  }) : props.devices;
   const sorted = [...devices].sort(
     (a, b) =>
       severityRank(a, connected, healthOf(a)) - severityRank(b, connected, healthOf(b)) ||
@@ -439,7 +463,7 @@ function Overview(props: {
   const allHealthy =
     connected &&
     reasons.length === 0 &&
-    devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
+    devices.length > 0 && devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
 
   return (
     <>
@@ -456,7 +480,25 @@ function Overview(props: {
                   : "")}
           </p>
         </div>
+        {!!catalog?.sites.length && (
+          <div className="location-actions">
+            <select className="location-filter" value={active} aria-label="Filter by location" onChange={e => setFilter(e.target.value)}>
+              <option value="">All locations</option>
+              <option value="unassigned">Unassigned</option>
+              {catalog.sites.map(site => (
+                <optgroup key={site.id} label={site.name}>
+                  <option value={`site-${site.id}`}>{site.name} · Entire site</option>
+                  {catalog.rooms.filter(r => r.site_id === site.id).map(r => (
+                    <option key={r.id} value={`room-${r.id}`}>{site.name} / {r.name}</option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+            <button className="button" aria-pressed={grouped} onClick={() => setGrouped(!grouped)}>Group by location</button>
+          </div>
+        )}
       </header>
+      {!devices.length && <p className="notice">No devices in this location. <button className="button button-quiet" onClick={() => setFilter("")}>Clear filter</button></p>}
       {connected && reasons.length > 0 && (
         <ul className="attention">
           {reasons.map(({ d, why, sev }) => (
@@ -467,22 +509,27 @@ function Overview(props: {
         </ul>
       )}
       {props.discovery}
-      <div className="tiles">
-        {sorted.map((device) =>
-          isHost(device) ? (
-            <HostTile
-              key={device.id}
-              device={device}
-              now={now}
-              connected={connected}
-              token={props.token}
-              health={healthOf(device)!}
-            />
-          ) : (
-            <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
-          ),
-        )}
-      </div>
+      {groupDevices(sorted, index, grouped && !!catalog?.sites.length).map(group => (
+        <div key={group.key} className="location-group">
+          {group.label && <h2>{group.label} <span className="quiet small">{group.devices.length}</span></h2>}
+          <div className="tiles">
+            {group.devices.map((device) =>
+              isHost(device) ? (
+                <HostTile
+                  key={device.id}
+                  device={device}
+                  now={now}
+                  connected={connected}
+                  token={props.token}
+                  health={healthOf(device)!}
+                />
+              ) : (
+                <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
+              ),
+            )}
+          </div>
+        </div>
+      ))}
     </>
   );
 }
@@ -494,6 +541,7 @@ function TileFrame(props: { device: Device; now: number; connected: boolean; chi
       <header>
         <div>
           <h2>{device.name}</h2>
+          <DeviceLocation device={device} compact />
           <Status device={device} now={props.now} connected={props.connected} />
         </div>
         <svg width="20" height="20" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.7" aria-hidden="true">
@@ -1062,6 +1110,7 @@ function DevicePage(props: {
               </>
             }
           />
+          <DeviceLocation device={device} />
           {ident && <p className="quiet small">{ident}</p>}
           {!host && live && <Alerts device={device} />}
         </div>
