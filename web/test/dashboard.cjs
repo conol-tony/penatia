@@ -2182,19 +2182,38 @@ async function runGpu(browser) {
     makeCap(`x.host.gpu-${id}-power`, nums.power ?? null, at),
     makeCap(`x.host.gpu-${id}-clock`, nums.clock ?? null, at),
   ];
+  // Neutralize competing host alerts (CPU/RAM/swap/disk/load) so GPU temperature alerts
+  // can be verified cleanly on both the host verdict banner and the GPU card badge.
+  const healthyEndpoints = computer.endpoints.map((ep) => ({
+    ...ep,
+    capabilities: ep.capabilities.map((c) => {
+      if (c.id === "x.host.cpu-percent") return { ...c, value: 12 };
+      if (c.id === "x.host.load-1m" || c.id === "x.host.load-5m" || c.id === "x.host.load-15m") return { ...c, value: 0.4 };
+      if (c.id === "x.host.memory-percent") return { ...c, value: 35 };
+      if (c.id === "x.host.memory-used") return { ...c, value: 12e9 };
+      if (c.id === "x.host.swap-used") return { ...c, value: 0 };
+      if (c.id === "x.host.disk-used") return { ...c, value: 450e9 };
+      if (c.id === "x.host.disk-free") return { ...c, value: 544.6e9 };
+      return { ...c };
+    }),
+  }));
   const makeHost = (id, name, gpuCaps, availability = "available") => ({
     ...computer,
     id,
     name,
     availability,
-    endpoints: computer.endpoints.map((ep) =>
+    endpoints: healthyEndpoints.map((ep) =>
       ep.number === 1
         ? { ...ep, capabilities: [...ep.capabilities, ...gpuCaps] }
-        : ep,
+        : { ...ep, capabilities: ep.capabilities.map((c) => ({ ...c })) },
     ),
   });
 
   let discreteTemp = 100.0;
+  let pdhDriver = "dxgi";
+  let pdhState = "ok";
+  let pdhSrc = "pdh-engine";
+  let pdhUtil = 64;
   const buildHosts = (at) => [
     makeHost(99101, "Discrete GPU host", [
       makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
@@ -2352,13 +2371,13 @@ async function runGpu(browser) {
         {
           model: "Intel Iris Xe Graphics",
           vendor: "intel",
-          driver: "dxgi",
+          ...(pdhDriver ? { driver: pdhDriver } : {}),
           kind: "integrated",
           mem: "shared",
-          state: "ok",
-          src: "pdh-engine",
+          state: pdhState,
+          src: pdhSrc,
         },
-        { util: 64 },
+        { util: pdhUtil },
         at,
       ),
     ]),
@@ -2386,6 +2405,17 @@ async function runGpu(browser) {
     ]),
   ];
 
+  // Wait for rendered GPU charts robustly even when a series is flat (zero-height SVG path).
+  const assertGpuChartsRendered = async (page, expectedCount) => {
+    await page.locator(".gpu-charts .chart").nth(expectedCount - 1).waitFor({ state: "visible" });
+    await page.locator(".gpu-charts .line").nth(expectedCount - 1).waitFor({ state: "attached" });
+    const paths = await page
+      .locator(".gpu-charts .line")
+      .evaluateAll((els) => els.map((el) => el.getAttribute("d") || ""));
+    assert(paths.length >= expectedCount, `expected >= ${expectedCount} rendered chart lines, got ${paths.length}`);
+    assert(paths.every((d) => d.startsWith("M") && d.length > 2), `empty chart path data: ${JSON.stringify(paths)}`);
+  };
+
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
   const page = await ctx.newPage();
   const errors = [];
@@ -2412,12 +2442,25 @@ async function runGpu(browser) {
       const compact = url.searchParams.get("format") === "compact-v1";
       telemetryRequests.push({ device: Number(tm[1]), caps, compact, buckets });
       const series = caps.map((c) => {
-        const val = c.endsWith("-vram-used") ? 5 * 1024 ** 3 : c.endsWith("-temperature") ? 65 : 42;
+        const base = c.endsWith("-vram-used")
+          ? 5 * 1024 ** 3
+          : c.endsWith("-temperature")
+            ? 65
+            : c === "x.host.cpu-percent"
+              ? 12
+              : 42;
+        const delta = c.endsWith("-vram-used") ? 256 * 1024 ** 2 : 3;
+        const mid = Math.max(1, Math.floor(buckets / 2));
         const pts = compact
-          ? [[0, val, val, val, 2], [buckets - 1, val, val, val, 2]]
+          ? [
+              [0, base - delta, base - delta, base, 2],
+              [mid, base + delta, base, base + delta, 2],
+              [buckets - 1, base, base - delta, base + delta, 2],
+            ]
           : [
-              { t: Math.round(from + 0.5 * bucketMs), v: val, min: val, max: val, n: 2 },
-              { t: Math.round(from + (buckets - 0.5) * bucketMs), v: val, min: val, max: val, n: 2 },
+              { t: Math.round(from + 0.5 * bucketMs), v: base - delta, min: base - delta, max: base, n: 2 },
+              { t: Math.round(from + (mid + 0.5) * bucketMs), v: base + delta, min: base, max: base + delta, n: 2 },
+              { t: Math.round(from + (buckets - 0.5) * bucketMs), v: base, min: base - delta, max: base + delta, n: 2 },
             ];
         return { endpoint: 1, capability: c, unit: null, fidelity: "reported", points: pts };
       });
@@ -2443,32 +2486,34 @@ async function runGpu(browser) {
   // Discrete host: meters with aria-label, rendered charts, no duplicate generic panel, hysteresis 100->98 & 90->88 °C.
   await page.goto(`${baseUrl}#/devices/99101`);
   await page.locator(".gpu-card").first().waitFor();
-  await page.locator(".gpu-charts .line").first().waitFor();
+  await assertGpuChartsRendered(page, 3);
   assert.equal(await page.locator('.gpu-card [role="meter"]').count(), 2);
   const meterLabel = await page.locator('.gpu-card [role="meter"]').first().getAttribute("aria-label");
   assert.match(meterLabel || "", /utilization is 47%/);
   assert.equal(await page.locator(".endpoint").count(), 0, "no duplicate generic endpoint panel");
-  assert.equal(await page.locator(".gpu-charts .line").count() >= 3, true, "all 3 discrete GPU charts render series");
   assert.equal(await page.locator(".gpu-card .mark-crit").count(), 1, "100 °C is Critical on card");
-  // Cool to 98 °C -> wait until 98.0 °C is displayed, then assert Critical holds on BOTH banner and card (clear is < 97 °C).
+  const tempMetric = page.locator(".gpu-card .gpu-metrics div").filter({ hasText: "Temperature" }).locator("dd");
+  // Cool to 98 °C -> wait until Temperature metric cell shows 98.0 °C, then assert Critical holds on BOTH GPU verdict entry and card.
   discreteTemp = 98.0;
   batchTs += 4000;
-  await page.locator(".gpu-card").getByText(/98\.0\s*°C/).waitFor({ timeout: 9000 });
+  await tempMetric.filter({ hasText: /98\.0\s*°C/ }).waitFor({ timeout: 9000 });
+  assert.match(await page.locator(".verdict").innerText(), /NVIDIA GeForce RTX 4090 98\s*°C\s*\(Critical\)/);
   assert.equal(await page.locator(".verdict-crit").count(), 1);
   assert.equal(await page.locator(".gpu-card .mark-crit").count(), 1);
-  // Step down to 85 °C (clears), then 90 °C (warn), then 88 °C -> High holds on BOTH banner and card (clear is < 87 °C).
+  // Step down to 85 °C (clears), then 90 °C (warn), then 88 °C -> High holds on BOTH GPU verdict entry and card.
   discreteTemp = 85.0;
   batchTs += 4000;
-  await page.locator(".gpu-card").getByText(/85\.0\s*°C/).waitFor({ timeout: 9000 });
+  await tempMetric.filter({ hasText: /85\.0\s*°C/ }).waitFor({ timeout: 9000 });
   assert.equal(await page.locator(".gpu-card .mark-crit").count(), 0);
   assert.equal(await page.locator(".gpu-card .mark-warn").count(), 0);
   discreteTemp = 90.0;
   batchTs += 4000;
-  await page.locator(".gpu-card").getByText(/90\.0\s*°C/).waitFor({ timeout: 9000 });
+  await tempMetric.filter({ hasText: /90\.0\s*°C/ }).waitFor({ timeout: 9000 });
   assert.equal(await page.locator(".gpu-card .mark-warn").count(), 1);
   discreteTemp = 88.0;
   batchTs += 4000;
-  await page.locator(".gpu-card").getByText(/88\.0\s*°C/).waitFor({ timeout: 9000 });
+  await tempMetric.filter({ hasText: /88\.0\s*°C/ }).waitFor({ timeout: 9000 });
+  assert.match(await page.locator(".verdict").innerText(), /NVIDIA GeForce RTX 4090 88\s*°C\s*\(High\)/);
   assert.equal(await page.locator(".verdict-warn").count(), 1);
   assert.equal(await page.locator(".gpu-card .mark-warn").count(), 1);
   // Keyboard reachability: Tab from help link lands inside .gpu-charts and ArrowLeft activates chart inspection.
@@ -2501,20 +2546,32 @@ async function runGpu(browser) {
       assert.match(await page.locator(".gpu-section").innerText(), pattern, `host ${id}`);
     }
   }
-  // Verify Intel Windows PDH requested `-utilization` (NEVER `-awake`) and did not render "Powered up".
+  // Verify Intel Windows PDH keeps `-utilization` even through a degraded driverless unavailable gap!
+  await page.goto(`${baseUrl}#/devices/99110`);
+  await page.locator(".gpu-card").first().waitFor();
+  pdhDriver = null;
+  pdhState = "unavailable";
+  pdhSrc = "none";
+  pdhUtil = null;
+  batchTs += 4000;
+  await page.locator(".gpu-state-note").getByText("Readings unavailable").waitFor({ timeout: 9000 });
   const pdhGpuReqs = telemetryRequests.filter(
     (r) => r.device === 99110 && r.caps.some((c) => c.startsWith("x.host.gpu-")),
   );
   assert(pdhGpuReqs.length > 0, "Intel Windows PDH host must request GPU telemetry");
   assert(
-    pdhGpuReqs.every((r) => r.caps.includes("x.host.gpu-998877665544-utilization") && !r.caps.includes("x.host.gpu-998877665544-awake")),
-    `Intel PDH must request -utilization, not -awake: ${JSON.stringify(pdhGpuReqs)}`,
+    pdhGpuReqs.every(
+      (r) =>
+        r.caps.includes("x.host.gpu-998877665544-utilization") &&
+        !r.caps.includes("x.host.gpu-998877665544-awake"),
+    ),
+    `Intel PDH must stay on -utilization across degraded gaps: ${JSON.stringify(pdhGpuReqs)}`,
   );
 
   // Quad-GPU host: 4 cards, 12 rendered charts, single compact-v1 12-series GPU stream, zero overflow.
   await page.goto(`${baseUrl}#/devices/99111`);
   await page.locator(".gpu-card").nth(3).waitFor();
-  await page.locator(".gpu-charts .line").nth(11).waitFor();
+  await assertGpuChartsRendered(page, 12);
   assert.equal(await page.locator(".gpu-card").count(), 4);
   assert.equal(await page.locator(".gpu-charts .chart").count(), 12);
   const quadGpuReqs = telemetryRequests.filter(
@@ -2536,10 +2593,113 @@ async function runGpu(browser) {
     assert.equal(overflow, false, `360 px viewport must not overflow horizontally on host ${id}`);
   }
   await page.screenshot({ path: `${gpuOut}/quad-360px.png`, fullPage: true });
-
   assert.deepEqual(errors, [], `GPU dashboard page errors: ${errors.join("; ")}`);
   await ctx.close();
-  console.log("GPU browser fixture suite (11 hosts, PDH, 4-GPU 12-chart, hysteresis, a11y, 360px): PASS");
+
+  // Measured 30-visible-minute 4-GPU mounted-UI byte, request-count, and real JS heap gate.
+  {
+    const soakStart = 1_800_000_000_000;
+    const soakHost = buildHosts(soakStart).find((h) => h.id === 99111);
+    const soakCtx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const soakPage = await soakCtx.newPage();
+    soakPage.setDefaultTimeout(30000);
+    const soakErrors = [];
+    soakPage.on("pageerror", (e) => soakErrors.push(e.message));
+    await soakPage.addInitScript(() => {
+      localStorage.setItem("penatia.token", "gpu-soak-token");
+      localStorage.setItem("penatia.range.99111", "1h");
+    });
+    await soakPage.clock.install({ time: soakStart });
+    const cdp = await soakCtx.newCDPSession(soakPage);
+    await cdp.send("Performance.enable");
+    const sampleJsHeapMiB = async () => {
+      await cdp.send("HeapProfiler.collectGarbage");
+      const { metrics } = await cdp.send("Performance.getMetrics");
+      const used = metrics.find((m) => m.name === "JSHeapUsedSize")?.value ?? 0;
+      return used / (1024 * 1024);
+    };
+
+    const soakRecs = [];
+    await soakPage.route("**/api/v1/**", async (route) => {
+      const u = new URL(route.request().url());
+      if (u.pathname === "/api/v1/provisioning") return route.fulfill({ json: { discovered: [], paired: [] } });
+      if (u.pathname === "/api/v1/devices") return route.fulfill({ json: { devices: [soakHost] } });
+      if (u.pathname === "/api/v1/audit") return route.fulfill({ json: { audit: [] } });
+      if (u.pathname === "/api/v1/devices/99111/telemetry") {
+        const caps = (u.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+        const from = Number(u.searchParams.get("from"));
+        const to = Number(u.searchParams.get("to"));
+        const buckets = Number(u.searchParams.get("buckets"));
+        const format = u.searchParams.get("format");
+        const bucketMs = (to - from) / buckets;
+        const series = caps.map((c, sIdx) => {
+          const points = [];
+          for (let i = 0; i < buckets; i++) {
+            const v = c.endsWith("-vram-used")
+              ? 6 * 1024 ** 3 + ((i + sIdx) % 7) * 128 * 1024 ** 2
+              : 30 + ((i + sIdx) % 35);
+            points.push(format === "compact-v1" ? [i, v, v - 1, v + 1, 2] : { t: Math.round(from + (i + 0.5) * bucketMs), v, min: v - 1, max: v + 1, n: 2 });
+          }
+          return { endpoint: 1, capability: c, unit: null, fidelity: "reported", points };
+        });
+        const body = JSON.stringify({
+          ...(format === "compact-v1" ? { format: "compact-v1" } : {}),
+          device: 99111,
+          from,
+          to,
+          bucket_ms: bucketMs,
+          series,
+        });
+        soakRecs.push({
+          caps,
+          buckets,
+          bucketMs,
+          from,
+          to,
+          format,
+          bytes: Buffer.byteLength(body, "utf8"),
+        });
+        return route.fulfill({ status: 200, contentType: "application/json", body });
+      }
+      return route.fulfill({ status: 404, json: { error: "not found" } });
+    });
+
+    await soakPage.goto(`${baseUrl}#/devices/99111`);
+    await soakPage.locator(".gpu-card").nth(3).waitFor();
+    await assertGpuChartsRendered(soakPage, 12);
+    const heapSamples = [await sampleJsHeapMiB()];
+    for (let i = 0; i < 179; i++) {
+      await soakPage.clock.runFor(10_000);
+      if (i === 59 || i === 119 || i === 178) {
+        heapSamples.push(await sampleJsHeapMiB());
+      }
+    }
+    assert.deepEqual(soakErrors, [], `4-GPU soak page errors: ${soakErrors.join("; ")}`);
+
+    let gpuFull = 0, gpuTail = 0, mainFull = 0, mainTail = 0, totalBytes = 0;
+    for (const r of soakRecs) {
+      totalBytes += r.bytes;
+      assert.equal(r.format, "compact-v1");
+      if (r.caps.every((c) => c.startsWith("x.host.gpu-"))) {
+        assert.equal(r.caps.length, 12);
+        if (r.buckets === 120) gpuFull++;
+        else if (r.buckets === 2) gpuTail++;
+      } else if (r.bucketMs === 30_000 && r.caps.length >= 15) {
+        if (r.buckets === 120) mainFull++;
+        else if (r.buckets === 2) mainTail++;
+      }
+    }
+    assert.deepEqual({ mainFull, mainTail, gpuFull, gpuTail }, { mainFull: 6, mainTail: 174, gpuFull: 6, gpuTail: 174 });
+    assert(totalBytes <= 4_500_000, `4-GPU 30m bytes exceeded budget: ${totalBytes}`);
+    const heapGrowthMiB = heapSamples[heapSamples.length - 1] - heapSamples[0];
+    assert(heapGrowthMiB <= 15, `4-GPU JS heap grew too much over 30 simulated min: ${heapSamples.map((n) => n.toFixed(2)).join(" -> ")} MiB`);
+    console.log(
+      `  4-GPU 30m mounted soak: total=${totalBytes.toLocaleString()} B | gpuReqs=${gpuFull} full + ${gpuTail} tail | JSHeap=${heapSamples.map((n) => n.toFixed(2)).join(" -> ")} MiB`,
+    );
+    await soakCtx.close();
+  }
+
+  console.log("GPU browser fixture suite (11 hosts, PDH degraded gap, 4-GPU 12-chart soak, hysteresis, a11y, 360px): PASS");
 }
 
 (async () => {

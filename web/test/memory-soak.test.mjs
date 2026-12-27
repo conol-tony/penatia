@@ -12,6 +12,7 @@ import {
   buildEvaluationInput,
   buildSanitizedChildEnv,
   selectEligibleRenderers,
+  startFourGpuFixtureServer,
   startGetOnlyForwarder,
   verifyDisposableProfileClean,
 } from "./memory-soak.mjs";
@@ -538,38 +539,79 @@ await (async () => {
   console.log("soak credential isolation & 4-GPU stream classification: PASS");
 })();
 
-// 9. Evaluator & traffic-gate unit check: 4-GPU compact-v1 stream alongside main/mini/CPU streams
-//    passes request-count and byte-budget gates (real browser 4-GPU rendering is checked in dashboard.cjs
-//    and live browser heap stability is measured by running memory-soak.mjs against a live target).
-{
-  const fourGpuTraffic = makeForwarderTraffic(60);
-  for (let i = 0; i < 60; i++) {
-    const t = BASE_TS + i * 60_000;
-    fourGpuTraffic.push({
-      ts: t,
-      status: 200,
-      wireBytes: 2400,
-      decodedBytes: 6000,
-      contentEncoding: "gzip",
-      pathname: "/api/v1/devices/5/telemetry",
-      device: 5,
-      from: t - 360_000 * 2,
-      to: t,
-      buckets: 2,
-      bucketMs: 360_000,
-      capCount: 12,
-      hasCpu: false,
-      hasMemoryPct: false,
-      isCpuStream: false,
-      isMiniStream: false,
-      isGpuStream: true,
-      isMainStream: false,
-      format: "compact-v1",
-    });
+// 9. End-to-end 4-GPU fixture upstream wired through startGetOnlyForwarder:
+//    verifies gzipped compact-v1 12-series GPU payloads, stream classification, and byte/request gates.
+await (async () => {
+  const distDir = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist");
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-4gpu-fixture-"));
+  const fixture = await startFourGpuFixtureServer(distDir, 5);
+  const fwd = await startGetOnlyForwarder(
+    fixture.url,
+    path.join(tmpDir, "forwarder.jsonl"),
+    path.join(tmpDir, "validity.jsonl"),
+    {
+      realOwnerToken: "fixture-4gpu-token",
+      bootstrapConfig: { hash: "#/devices/5", rangeStorageKey: "penatia.range.5", rangeKey: "1h" },
+      expectedHash: "#/devices/5",
+      scrollTarget: "chart-cpu",
+    },
+  );
+  try {
+    const boot = await (await fetch(`http://127.0.0.1:${fwd.port}/__soak_bootstrap`)).json();
+    const devs = await (
+      await fetch(`http://127.0.0.1:${fwd.port}/api/v1/devices`, {
+        headers: { Authorization: `Bearer ${boot.token}` },
+      })
+    ).json();
+    assert.equal(devs.devices.length, 1);
+    const gpuCaps = devs.devices[0].endpoints[0].capabilities
+      .map((c) => c.id)
+      .filter((id) => id.endsWith("-utilization") || id.endsWith("-vram-used") || id.endsWith("-temperature"));
+    assert.equal(gpuCaps.length, 12, "4-GPU fixture must expose 12 GPU history series");
+
+    const now = Date.now();
+    await fetch(
+      `http://127.0.0.1:${fwd.port}/api/v1/devices/5/telemetry?capabilities=${encodeURIComponent(gpuCaps.join(","))}&from=${now - 3600_000}&to=${now}&buckets=120&format=compact-v1`,
+      { headers: { Authorization: `Bearer ${boot.token}`, "Accept-Encoding": "gzip" } },
+    );
+    const fullEntry = fwd.entries.at(-1);
+    assert.equal(fullEntry.status, 200);
+    assert.equal(fullEntry.capCount, 12);
+    assert.equal(fullEntry.isGpuStream, true);
+    assert.equal(fullEntry.isMainStream, false);
+    assert(fullEntry.wireBytes > 0 && fullEntry.wireBytes < 65536, `unexpected 12-series full size: ${fullEntry.wireBytes}`);
+
+    // Also measure tail (2-bucket) size from the live 4-GPU fixture server through the forwarder.
+    await fetch(
+      `http://127.0.0.1:${fwd.port}/api/v1/devices/5/telemetry?capabilities=${encodeURIComponent(gpuCaps.join(","))}&from=${now - 60_000}&to=${now}&buckets=2&format=compact-v1`,
+      { headers: { Authorization: `Bearer ${boot.token}` } },
+    );
+    const tailEntry = fwd.entries.at(-1);
+    assert.equal(tailEntry.status, 200);
+    assert.equal(tailEntry.capCount, 12);
+    assert.equal(tailEntry.isGpuStream, true);
+    assert(tailEntry.wireBytes > 0 && tailEntry.wireBytes < 8192, `unexpected 12-series tail size: ${tailEntry.wireBytes}`);
+
+    // Evaluator unit check using measured wire/decoded bytes from the live 4-GPU fixture server.
+    const fourGpuTraffic = makeForwarderTraffic(60);
+    for (let i = 0; i < 60; i++) {
+      const t = BASE_TS + i * 60_000;
+      fourGpuTraffic.push({
+        ...tailEntry,
+        ts: t,
+        from: t - 360_000 * 2,
+        to: t,
+        buckets: 2,
+        bucketMs: 360_000,
+      });
+    }
+    const res4Gpu = evaluateSoakRun(baseRun(60, makeSamples(60, () => 82), { forwarderEntries: fourGpuTraffic }));
+    assert.equal(res4Gpu.pass, true, `4-GPU soak gate must pass: ${res4Gpu.failures.join("; ")}`);
+  } finally {
+    fwd.server.close();
+    fixture.server.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  const run4Gpu = baseRun(60, makeSamples(60, () => 82), { forwarderEntries: fourGpuTraffic });
-  const res4Gpu = evaluateSoakRun(run4Gpu);
-  assert.equal(res4Gpu.pass, true, `4-GPU soak gate must pass: ${res4Gpu.failures.join("; ")}`);
-}
+})();
 
 console.log("memory-soak-assert & harness unit tests: ALL CASES PASS");

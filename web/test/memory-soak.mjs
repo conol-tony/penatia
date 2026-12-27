@@ -43,6 +43,8 @@ export function parseArgs(argv) {
     pid: null,
     autoTokenEnv: null,
     scrollTarget: null,
+    fixture4Gpu: false,
+    distDir: path.resolve(path.dirname(new URL(import.meta.url).pathname), "../dist"),
     chrome: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
   };
   for (let i = 2; i < argv.length; i++) {
@@ -59,6 +61,8 @@ export function parseArgs(argv) {
     else if (k === "--pid") args.pid = Number(argv[++i]);
     else if (k === "--auto-token-env") args.autoTokenEnv = argv[++i];
     else if (k === "--scroll-target") args.scrollTarget = argv[++i];
+    else if (k === "--fixture-4gpu") args.fixture4Gpu = true;
+    else if (k === "--dist-dir") args.distDir = path.resolve(argv[++i]);
     else if (k === "--chrome") args.chrome = argv[++i];
     else throw new Error(`Unknown option: ${k}`);
   }
@@ -566,6 +570,218 @@ export function buildEvaluationInput({
   };
 }
 
+/**
+ * Self-contained loopback upstream serving built `web/dist` and a large host
+ * fixture with 4 full discrete GPUs (12 GPU history series) for live browser
+ * memory-soak runs (`--fixture-4gpu`).
+ */
+export function startFourGpuFixtureServer(distDir, deviceId = 5) {
+  const mime = (p) =>
+    p.endsWith(".html")
+      ? "text/html; charset=utf-8"
+      : p.endsWith(".js")
+        ? "application/javascript; charset=utf-8"
+        : p.endsWith(".css")
+          ? "text/css; charset=utf-8"
+          : p.endsWith(".svg")
+            ? "image/svg+xml"
+            : "application/octet-stream";
+
+  const makeCap = (id, value, at, unit = null) => ({
+    id,
+    label: id,
+    type: typeof value === "string" ? "text" : "float",
+    unit,
+    min: null,
+    max: null,
+    readable: true,
+    writable: false,
+    reportable: true,
+    nullable: true,
+    can_set: false,
+    fidelity: "reported",
+    choices: [],
+    value,
+    reported_at: at,
+    pending: false,
+  });
+
+  const buildDevice = (at) => {
+    const gpuCaps = [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 4, more: 0 }), at),
+      ...[1, 2, 3, 4].flatMap((n) => {
+        const gid = `f0000000000${n}`;
+        const info = JSON.stringify({
+          v: 1,
+          model: `NVIDIA RTX 4090 #${n}`,
+          vendor: "nvidia",
+          driver: "nvidia 560.35.03",
+          kind: "discrete",
+          mem: "dedicated",
+          state: "ok",
+          src: "nvidia-smi",
+          vram_total: 24 * 1024 ** 3,
+          power_limit: 450,
+          clock_max: 2520,
+        });
+        return [
+          makeCap(`x.host.gpu-${gid}-info`, info, at),
+          makeCap(`x.host.gpu-${gid}-utilization`, 25 + n * 12, at, "%"),
+          makeCap(`x.host.gpu-${gid}-awake`, null, at, "%"),
+          makeCap(`x.host.gpu-${gid}-vram-used`, n * 3 * 1024 ** 3, at, "B"),
+          makeCap(`x.host.gpu-${gid}-shared-used`, null, at, "B"),
+          makeCap(`x.host.gpu-${gid}-temperature`, 58 + n * 4, at, "°C"),
+          makeCap(`x.host.gpu-${gid}-power`, 160 + n * 35, at, "W"),
+          makeCap(`x.host.gpu-${gid}-clock`, 2100 + n * 60, at, "MHz"),
+        ];
+      }),
+    ];
+    return {
+      id: deviceId,
+      plugin: "dev.conol.host@soak-4gpu",
+      key: "host",
+      name: "Quad GPU Soak Host",
+      vendor: null,
+      model: "Penatia Agent",
+      lifecycle: "ready",
+      availability: "available",
+      endpoints: [
+        {
+          number: 1,
+          device_type: null,
+          label: "Processor",
+          capabilities: [
+            makeCap("x.host.cpu-percent", 22, at, "%"),
+            makeCap("x.host.cpu-count", 16, at),
+            makeCap("x.host.load-1m", 1.2, at),
+            makeCap("x.host.load-5m", 1.1, at),
+            makeCap("x.host.load-15m", 0.9, at),
+            ...gpuCaps,
+          ],
+        },
+        {
+          number: 2,
+          device_type: null,
+          label: "Memory",
+          capabilities: [
+            makeCap("x.host.memory-percent", 42, at, "%"),
+            makeCap("x.host.memory-used", 26e9, at, "B"),
+            makeCap("x.host.memory-total", 64e9, at, "B"),
+            makeCap("x.host.swap-used", 0, at, "B"),
+            makeCap("x.host.swap-total", 8e9, at, "B"),
+          ],
+        },
+        {
+          number: 3,
+          device_type: null,
+          label: "Network",
+          capabilities: [
+            makeCap("x.host.network-rx-bps", 420_000, at, "B/s"),
+            makeCap("x.host.network-tx-bps", 180_000, at, "B/s"),
+          ],
+        },
+        {
+          number: 4,
+          device_type: null,
+          label: "Storage",
+          capabilities: [
+            makeCap("x.host.disk-used", 400e9, at, "B"),
+            makeCap("x.host.disk-free", 600e9, at, "B"),
+            makeCap("x.host.disk-read-bps", 120_000, at, "B/s"),
+            makeCap("x.host.disk-write-bps", 90_000, at, "B/s"),
+          ],
+        },
+        {
+          number: 5,
+          device_type: null,
+          label: "Agents",
+          capabilities: [makeCap("x.host.agents", 2, at)],
+        },
+      ],
+    };
+  };
+
+  const sendJson = (req, res, payload) => {
+    const raw = Buffer.from(JSON.stringify(payload), "utf8");
+    if (String(req.headers["accept-encoding"] || "").includes("gzip")) {
+      const gz = zlib.gzipSync(raw);
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-encoding": "gzip",
+        "content-length": String(gz.length),
+      });
+      res.end(gz);
+    } else {
+      res.writeHead(200, {
+        "content-type": "application/json",
+        "content-length": String(raw.length),
+      });
+      res.end(raw);
+    }
+  };
+
+  const server = http.createServer((req, res) => {
+    const u = new URL(req.url || "/", "http://127.0.0.1");
+    const at = Date.now();
+    if (u.pathname === "/api/v1/devices") {
+      return sendJson(req, res, { devices: [buildDevice(at)] });
+    }
+    if (u.pathname === "/api/v1/provisioning") {
+      return sendJson(req, res, { discovered: [], paired: [] });
+    }
+    if (u.pathname === "/api/v1/audit") {
+      return sendJson(req, res, { audit: [] });
+    }
+    if (u.pathname === `/api/v1/devices/${deviceId}/telemetry`) {
+      const caps = (u.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+      const from = Number(u.searchParams.get("from")) || at - 86_400_000;
+      const to = Number(u.searchParams.get("to")) || at;
+      const buckets = Math.max(1, Number(u.searchParams.get("buckets")) || 120);
+      const format = u.searchParams.get("format");
+      const bucketMs = (to - from) / buckets;
+      const series = caps.map((c, sIdx) => {
+        const points = [];
+        for (let i = 0; i < buckets; i++) {
+          const v = c.endsWith("-vram-used")
+            ? 6 * 1024 ** 3 + ((i + sIdx) % 7) * 128 * 1024 ** 2
+            : 30 + ((i + sIdx) % 30);
+          points.push(
+            format === "compact-v1"
+              ? [i, v, v - 1, v + 1, 2]
+              : { t: Math.round(from + (i + 0.5) * bucketMs), v, min: v - 1, max: v + 1, n: 2 },
+          );
+        }
+        return { endpoint: 1, capability: c, unit: null, fidelity: "reported", points };
+      });
+      return sendJson(req, res, {
+        ...(format === "compact-v1" ? { format: "compact-v1" } : {}),
+        device: deviceId,
+        from,
+        to,
+        bucket_ms: bucketMs,
+        series,
+      });
+    }
+    const rel = u.pathname === "/" ? "index.html" : u.pathname.replace(/^\/+/, "");
+    const filePath = path.resolve(distDir, rel);
+    if (!filePath.startsWith(path.resolve(distDir)) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const body = fs.readFileSync(filePath);
+    res.writeHead(200, { "content-type": mime(filePath), "content-length": String(body.length) });
+    res.end(body);
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      resolve({ server, port: addr.port, url: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
 async function main() {
   const args = parseArgs(process.argv);
   fs.mkdirSync(args.out, { recursive: true });
@@ -579,7 +795,17 @@ async function main() {
   const expectedHash = args.overview ? "#/" : `#/devices/${args.device}`;
   let realOwnerToken = null;
   let bootstrapConfig = null;
-  if (args.autoTokenEnv) {
+  let fixtureUpstream = null;
+  if (args.fixture4Gpu) {
+    fixtureUpstream = await startFourGpuFixtureServer(args.distDir, args.device);
+    args.upstream = fixtureUpstream.url;
+    realOwnerToken = "fixture-4gpu-token";
+    bootstrapConfig = {
+      hash: expectedHash,
+      rangeStorageKey: args.overview ? null : `penatia.range.${args.device}`,
+      rangeKey: args.overview ? null : args.rangeKey,
+    };
+  } else if (args.autoTokenEnv) {
     realOwnerToken = process.env[args.autoTokenEnv] || null;
     if (!realOwnerToken) throw new Error(`Environment variable ${args.autoTokenEnv} is not set`);
     bootstrapConfig = {
@@ -865,6 +1091,11 @@ async function main() {
     if (forwarder?.server) {
       try {
         forwarder.server.close();
+      } catch {}
+    }
+    if (fixtureUpstream?.server) {
+      try {
+        fixtureUpstream.server.close();
       } catch {}
     }
     if (chromeChild) {
