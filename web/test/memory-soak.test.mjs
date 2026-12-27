@@ -506,7 +506,26 @@ await (async () => {
     assert.equal(seenUpstream.at(-1).path, "/api/v1/locations");
     assert.equal(seenUpstream.at(-1).auth, null, "non-allowlisted path must not receive real owner bearer");
 
-    // 4. Logs contain ZERO occurrences of real owner bearer!
+    // 4. Four-GPU telemetry stream (12 GPU capabilities) is classified as isGpuStream, NOT isMainStream,
+    //    so GPU polls never mask missing main-stream polls!
+    const fourGpuCaps = [1, 2, 3, 4].flatMap((i) => {
+      const id = String(i).padStart(12, "0");
+      return [
+        `x.host.gpu-${id}-utilization`,
+        `x.host.gpu-${id}-vram-used`,
+        `x.host.gpu-${id}-temperature`,
+      ];
+    });
+    await fetch(
+      `http://127.0.0.1:${fwd.port}/api/v1/devices/5/telemetry?capabilities=${encodeURIComponent(fourGpuCaps.join(","))}&from=0&to=86400000&buckets=240&format=compact-v1`,
+      { headers: { Authorization: `Bearer ${boot.token}` } },
+    );
+    const gpuEntry = fwd.entries.at(-1);
+    assert.equal(gpuEntry.capCount, 12);
+    assert.equal(gpuEntry.isGpuStream, true, "GPU telemetry must be classified as isGpuStream");
+    assert.equal(gpuEntry.isMainStream, false, "GPU telemetry must not be misclassified as isMainStream");
+
+    // 5. Logs contain ZERO occurrences of real owner bearer!
     const fwdLogText = fs.existsSync(fwdLog) ? fs.readFileSync(fwdLog, "utf8") : "";
     const valLogText = fs.existsSync(valLog) ? fs.readFileSync(valLog, "utf8") : "";
     assert(!fwdLogText.includes(DUMMY_REAL_SECRET), "forwarder log leaked real bearer");
@@ -516,7 +535,39 @@ await (async () => {
     mockUpstream.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  console.log("soak credential isolation (bootstrap, child env, allowlist, logs): PASS");
+  console.log("soak credential isolation & 4-GPU stream classification: PASS");
 })();
+
+// 9. Four-GPU fixture traffic added alongside main/mini/CPU streams still passes byte/request gates.
+{
+  const fourGpuTraffic = makeForwarderTraffic(60);
+  for (let i = 0; i < 60; i++) {
+    const t = BASE_TS + i * 60_000;
+    fourGpuTraffic.push({
+      ts: t,
+      status: 200,
+      wireBytes: 2400,
+      decodedBytes: 6000,
+      contentEncoding: "gzip",
+      pathname: "/api/v1/devices/5/telemetry",
+      device: 5,
+      from: t - 360_000 * 2,
+      to: t,
+      buckets: 2,
+      bucketMs: 360_000,
+      capCount: 12,
+      hasCpu: false,
+      hasMemoryPct: false,
+      isCpuStream: false,
+      isMiniStream: false,
+      isGpuStream: true,
+      isMainStream: false,
+      format: "compact-v1",
+    });
+  }
+  const run4Gpu = baseRun(60, makeSamples(60, () => 82), { forwarderEntries: fourGpuTraffic });
+  const res4Gpu = evaluateSoakRun(run4Gpu);
+  assert.equal(res4Gpu.pass, true, `4-GPU soak gate must pass: ${res4Gpu.failures.join("; ")}`);
+}
 
 console.log("memory-soak-assert & harness unit tests: ALL CASES PASS");

@@ -2149,16 +2149,318 @@ async function runMountedByteBudget(browser) {
   console.log("Mounted-UI 30-visible-minute byte gate: ALL 12 CASES PASS");
 }
 
+async function runGpu(browser) {
+  const gpuOut = `${out}/gpu`;
+  fs.mkdirSync(gpuOut, { recursive: true });
+  const baseUrl = process.env.PENATIA_UI || "http://127.0.0.1:4173/";
+  const now = Date.now();
+  const makeCap = (id, value, reported_at = now) => ({
+    id,
+    label: id,
+    type: typeof value === "string" ? "text" : "float",
+    unit: null,
+    min: null,
+    max: null,
+    readable: true,
+    writable: false,
+    reportable: true,
+    nullable: true,
+    can_set: false,
+    fidelity: "reported",
+    choices: [],
+    value,
+    reported_at,
+    pending: false,
+  });
+  const gpuGroup = (id, info, nums, at = now) => [
+    makeCap(`x.host.gpu-${id}-info`, JSON.stringify({ v: 1, ...info }), at),
+    makeCap(`x.host.gpu-${id}-utilization`, nums.util ?? null, at),
+    makeCap(`x.host.gpu-${id}-awake`, nums.awake ?? null, at),
+    makeCap(`x.host.gpu-${id}-vram-used`, nums.vramUsed ?? null, at),
+    makeCap(`x.host.gpu-${id}-shared-used`, nums.sharedUsed ?? null, at),
+    makeCap(`x.host.gpu-${id}-temperature`, nums.temp ?? null, at),
+    makeCap(`x.host.gpu-${id}-power`, nums.power ?? null, at),
+    makeCap(`x.host.gpu-${id}-clock`, nums.clock ?? null, at),
+  ];
+  const makeHost = (id, name, gpuCaps, availability = "available") => ({
+    ...computer,
+    id,
+    name,
+    availability,
+    endpoints: computer.endpoints.map((ep) =>
+      ep.number === 1
+        ? { ...ep, capabilities: [...ep.capabilities, ...gpuCaps] }
+        : ep,
+    ),
+  });
+
+  let discreteTemp = 100.0;
+  const buildHosts = (at) => [
+    makeHost(99101, "Discrete GPU host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
+      ...gpuGroup(
+        "000000000001",
+        {
+          model: "NVIDIA GeForce RTX 4090",
+          vendor: "nvidia",
+          driver: "nvidia 560.35.03",
+          kind: "discrete",
+          mem: "dedicated",
+          state: "ok",
+          src: "nvidia-smi",
+          vram_total: 24 * 1024 ** 3,
+          power_limit: 450,
+          clock_max: 2520,
+        },
+        { util: 47, vramUsed: 5 * 1024 ** 3, temp: discreteTemp, power: 182, clock: 2100 },
+        at,
+      ),
+    ]),
+    makeHost(99102, "Mali SBC host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
+      ...gpuGroup(
+        "3f9c0a17b2e4",
+        {
+          model: "Mali-G52",
+          vendor: "arm",
+          driver: "mali",
+          kind: "integrated",
+          mem: "shared",
+          state: "ok",
+          src: "mali-devfreq",
+          clock_max: 800,
+        },
+        { util: 32, temp: 47.8, clock: 200 },
+        at,
+      ),
+    ]),
+    makeHost(99103, "Intel i915 host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
+      ...gpuGroup(
+        "8d21e6f04c7a",
+        {
+          model: "Intel UHD Graphics",
+          vendor: "intel",
+          driver: "i915",
+          kind: "integrated",
+          mem: "shared",
+          state: "partial",
+          src: "none",
+          clock_max: 1400,
+        },
+        { awake: 12, clock: 0 },
+        at,
+      ),
+    ]),
+    makeHost(99104, "Apple M5 host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
+      ...gpuGroup(
+        "aabbccddeeff",
+        {
+          model: "Apple M5",
+          vendor: "apple",
+          driver: "AGXAcceleratorG17G",
+          kind: "integrated",
+          mem: "shared",
+          state: "ok",
+          src: "apple-agx",
+        },
+        { util: 47, sharedUsed: 2021539840 },
+        at,
+      ),
+    ]),
+    makeHost(99105, "Dual GPU host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 2, more: 1 }), at),
+      ...gpuGroup(
+        "ab1200000001",
+        {
+          model: "NVIDIA GeForce RTX 4090",
+          vendor: "nvidia",
+          driver: "nvidia 560.35.03",
+          kind: "discrete",
+          mem: "dedicated",
+          state: "ok",
+          src: "nvidia-smi",
+          vram_total: 24 * 1024 ** 3,
+        },
+        { util: 78, vramUsed: 8 * 1024 ** 3, temp: 71 },
+        at,
+      ),
+      ...gpuGroup(
+        "ab3400000002",
+        {
+          model: "NVIDIA GeForce RTX 4090",
+          vendor: "nvidia",
+          driver: "nvidia 560.35.03",
+          kind: "discrete",
+          mem: "dedicated",
+          state: "ok",
+          src: "nvidia-smi",
+          vram_total: 24 * 1024 ** 3,
+        },
+        { util: 22, vramUsed: 2 * 1024 ** 3, temp: 55 },
+        at,
+      ),
+    ]),
+    makeHost(99106, "No GPU host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 0, more: 0 }), at),
+    ]),
+    makeHost(99107, "Old agent host", []),
+    makeHost(99108, "Asleep GPU host", [
+      makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at),
+      ...gpuGroup(
+        "000000000008",
+        {
+          model: "NVIDIA GeForce RTX 4060",
+          vendor: "nvidia",
+          driver: "nvidia",
+          kind: "discrete",
+          mem: "dedicated",
+          state: "asleep",
+          src: "none",
+        },
+        {},
+        at,
+      ),
+    ]),
+    makeHost(
+      99109,
+      "Offline GPU host",
+      [
+        makeCap("x.host.gpu-scan", JSON.stringify({ v: 1, n: 1, more: 0 }), at - 60_000),
+        ...gpuGroup(
+          "000000000009",
+          {
+            model: "Mali-G52",
+            vendor: "arm",
+            driver: "mali",
+            kind: "integrated",
+            mem: "shared",
+            state: "ok",
+            src: "mali-devfreq",
+          },
+          { util: 15, temp: 45 },
+          at - 60_000,
+        ),
+      ],
+      "unavailable",
+    ),
+  ];
+
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 900 } });
+  const page = await ctx.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.addInitScript(() => localStorage.setItem("penatia.token", "gpu-fixture-token"));
+  let batchTs = now;
+  await page.route("**/api/v1/**", async (route) => {
+    const url = new URL(route.request().url());
+    const hosts = buildHosts(batchTs);
+    if (url.pathname === "/api/v1/devices") {
+      return route.fulfill({ json: { devices: hosts } });
+    }
+    if (url.pathname === "/api/v1/provisioning") {
+      return route.fulfill({ json: { discovered: [], paired: [] } });
+    }
+    const tm = /^\/api\/v1\/devices\/(\d+)\/telemetry$/.exec(url.pathname);
+    if (tm) {
+      const from = Number(url.searchParams.get("from")) || batchTs - 3600_000;
+      const to = Number(url.searchParams.get("to")) || batchTs;
+      const buckets = Number(url.searchParams.get("buckets")) || 120;
+      const bucketMs = (to - from) / buckets;
+      const caps = (url.searchParams.get("capabilities") || "").split(",").filter(Boolean);
+      const compact = url.searchParams.get("format") === "compact-v1";
+      const series = caps.map((c) => {
+        const val = c.endsWith("-vram-used") ? 5 * 1024 ** 3 : c.endsWith("-temperature") ? 65 : 42;
+        const pts = compact
+          ? [[0, val, val, val, 2], [buckets - 1, val, val, val, 2]]
+          : [
+              { t: Math.round(from + 0.5 * bucketMs), v: val, min: val, max: val, n: 2 },
+              { t: Math.round(from + (buckets - 0.5) * bucketMs), v: val, min: val, max: val, n: 2 },
+            ];
+        return { endpoint: 1, capability: c, unit: null, fidelity: "reported", points: pts };
+      });
+      return route.fulfill({
+        json: compact
+          ? { format: "compact-v1", device: Number(tm[1]), from, to, bucket_ms: bucketMs, series }
+          : { device: Number(tm[1]), from, to, bucket_ms: bucketMs, series },
+      });
+    }
+    return route.fulfill({ status: 404, json: { error: "not found" } });
+  });
+
+  // Overview checks across all 9 GPU fixture hosts.
+  await page.goto(`${baseUrl}#/`);
+  await page.locator(".tile").first().waitFor();
+  const overviewText = await page.locator("main").innerText();
+  assert.match(overviewText, /GPU 47% · 5\.0 \/ 24\sGiB/);
+  assert.match(overviewText, /GPU · powered up 12%/);
+  assert.match(overviewText, /2 GPUs · busiest 78%/);
+  await page.screenshot({ path: `${gpuOut}/overview.png`, fullPage: true });
+
+  // Discrete host: meters with aria-label, charts, no duplicate generic panel, hysteresis 100 -> 98 °C.
+  await page.goto(`${baseUrl}#/devices/99101`);
+  await page.locator(".gpu-card").first().waitFor();
+  assert.equal(await page.locator('.gpu-card [role="meter"]').count(), 2);
+  const meterLabel = await page.locator('.gpu-card [role="meter"]').first().getAttribute("aria-label");
+  assert.match(meterLabel || "", /utilization is 47%/);
+  assert.equal(await page.locator(".endpoint-panel").count(), 0, "no duplicate generic panel");
+  assert.equal(await page.locator(".gpu-card .mark-crit").count(), 1, "100 °C is Critical on card");
+  // Cool to 98 °C -> must stay Critical on BOTH verdict banner and card (clear is < 97 °C).
+  discreteTemp = 98.0;
+  batchTs += 4000;
+  await page.waitForTimeout(4500);
+  assert.equal(await page.locator(".verdict-crit").count(), 1);
+  assert.equal(await page.locator(".gpu-card .mark-crit").count(), 1);
+  // Keyboard reachability from help link into chart.
+  await page.locator(".gpu-help").focus();
+  await page.keyboard.press("Tab");
+  await page.screenshot({ path: `${gpuOut}/discrete.png`, fullPage: true });
+
+  // Intel i915, Apple M5, No GPU, Old agent, Asleep, Offline checks.
+  for (const [id, pattern, absent] of [
+    [99103, /Powered up[\s\S]*0\sMHz · idle/, null],
+    [99104, /shared system memory/, null],
+    [99105, /1 more GPU not shown\./, null],
+    [99106, /No GPU detected\./, null],
+    [99107, null, ".gpu-section"],
+    [99108, /Asleep/, null],
+    [99109, /Mali-G52/, null],
+  ]) {
+    await page.goto(`${baseUrl}#/devices/${id}`);
+    await page.locator("h1").waitFor();
+    if (absent) {
+      assert.equal(await page.locator(absent).count(), 0, `expected ${absent} hidden on ${id}`);
+    } else {
+      await page.locator(".gpu-section").waitFor();
+      assert.match(await page.locator(".gpu-section").innerText(), pattern, `host ${id}`);
+    }
+  }
+
+  // Narrow viewport 360 px: zero horizontal overflow on dual GPU host.
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto(`${baseUrl}#/devices/99105`);
+  await page.locator(".gpu-card").first().waitFor();
+  const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+  assert.equal(overflow, false, "360 px viewport must not overflow horizontally");
+  await page.screenshot({ path: `${gpuOut}/dual-360px.png`, fullPage: true });
+
+  assert.deepEqual(errors, [], `GPU dashboard page errors: ${errors.join("; ")}`);
+  await ctx.close();
+  console.log("GPU browser fixture suite (9 hosts, hysteresis, a11y, 360px): PASS");
+}
+
 (async () => {
   assertAnchoredFixtures();
   const browser = await chromium.launch({ channel: "chrome", headless: true });
   try {
     console.log("Chrome", browser.version());
-    // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, or =bytes runs one suite; unset runs all four.
+    // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, =bytes, or =gpu runs one suite; unset runs all five.
     const suite = process.env.PENATIA_FIXTURE_SUITE;
     if (!suite || suite === "tail") await runTail(browser);
     if (!suite || suite === "bytes") await runMountedByteBudget(browser);
     if (!suite || suite === "conol") await runConol(browser);
+    if (!suite || suite === "gpu") await runGpu(browser);
     if (!suite || suite === "dashboard") await run(browser);
   } finally {
     await browser.close();

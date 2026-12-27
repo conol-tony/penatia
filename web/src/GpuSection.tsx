@@ -1,6 +1,6 @@
 // Standalone GPU monitoring section rendered from App.tsx after <HostView> (Penatia #13).
 
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { Device, Point } from "./api";
 import { zeroAxis } from "./chart";
 import { bytes, byteTicks, percent } from "./format";
@@ -10,7 +10,7 @@ import {
   gpuHistoryIds,
   readGpus,
 } from "./gpu";
-import { hostCapabilities } from "./host";
+import { type HostHealth, type Level, hostCapabilities, signal } from "./host";
 import { Mark, points, windowOf } from "./HostView";
 import { type ChartSeries, type Cursor, TimeChart, type ValueAxis } from "./TimeChart";
 import { type Range, historyStart } from "./Toolbar";
@@ -22,6 +22,7 @@ interface Props {
   range: Range;
   now: number;
   live: boolean;
+  health?: HostHealth;
   onAccessLoss?: (status: number) => void;
 }
 
@@ -60,7 +61,7 @@ function formatPower(power: number | null, limit: number | null): string {
     : `${Math.round(power)}\u00a0W`;
 }
 
-export function GpuSection({ device, token, range, live, onAccessLoss }: Props) {
+export function GpuSection({ device, token, range, live, health, onAccessLoss }: Props) {
   const caps = hostCapabilities(device);
   const { scan, gpus } = useMemo(() => readGpus(caps), [caps]);
   const historyIds = useMemo(() => gpuHistoryIds(gpus), [gpus]);
@@ -86,6 +87,9 @@ export function GpuSection({ device, token, range, live, onAccessLoss }: Props) 
   });
 
   const [cursor, setCursor] = useState<Cursor | null>(null);
+  useEffect(() => {
+    setCursor(null);
+  }, [device.id, range.key]);
 
   if (scan === null) return null;
 
@@ -111,26 +115,36 @@ export function GpuSection({ device, token, range, live, onAccessLoss }: Props) 
         </a>
       </header>
 
-      {gpus.length === 0 ? (
+      {scan.n === 0 && scan.more === 0 ? (
         <p className="quiet gpu-empty">No GPU detected.</p>
-      ) : (
+      ) : gpus.length === 0 && scan.n > 0 ? (
+        <p className="quiet gpu-empty">GPU readings incomplete.</p>
+      ) : gpus.length > 0 ? (
         <div className="gpu-cards">
-          {gpus.map((gpu) => (
-            <GpuCard
-              key={gpu.id}
-              gpu={gpu}
-              live={live}
-              range={range}
-              window={w}
-              history={history}
-              historyStart={hStart}
-              fetchedAt={fetchedAt}
-              cursor={cursor}
-              onCursor={setCursor}
-            />
-          ))}
+          {gpus.map((gpu) => {
+            const evaluatedLevel = live
+              ? signal(health?.signals ?? [], `gpu-${gpu.id}-temperature`)?.level
+              : undefined;
+            const tempLevel: Level | undefined =
+              evaluatedLevel && evaluatedLevel !== "ok" ? evaluatedLevel : undefined;
+            return (
+              <GpuCard
+                key={gpu.id}
+                gpu={gpu}
+                live={live}
+                tempLevel={tempLevel}
+                range={range}
+                window={w}
+                history={history}
+                historyStart={hStart}
+                fetchedAt={fetchedAt}
+                cursor={cursor}
+                onCursor={setCursor}
+              />
+            );
+          })}
         </div>
-      )}
+      ) : null}
 
       {scan.more > 0 && (
         <p className="quiet small gpu-more">
@@ -144,6 +158,7 @@ export function GpuSection({ device, token, range, live, onAccessLoss }: Props) 
 function GpuCard(props: {
   gpu: Gpu;
   live: boolean;
+  tempLevel: Level | undefined;
   range: Range;
   window: ReturnType<typeof windowOf> | undefined;
   history: ReturnType<typeof useTelemetryWindow>["data"];
@@ -152,30 +167,23 @@ function GpuCard(props: {
   cursor: Cursor | null;
   onCursor: (c: Cursor | null) => void;
 }) {
-  const { gpu, live, range, window: w, history, historyStart: hStart, fetchedAt, cursor, onCursor } = props;
+  const { gpu, live, tempLevel, range, window: w, history, historyStart: hStart, fetchedAt, cursor, onCursor } = props;
   const kindChip = gpu.kind === "integrated" ? "Integrated" : gpu.kind === "discrete" ? "Discrete" : null;
-  const tempLevel =
-    live && gpu.temperature !== null
-      ? gpu.temperature >= 100
-        ? ("crit" as const)
-        : gpu.temperature >= 90
-          ? ("warn" as const)
-          : undefined
-      : undefined;
 
   const loadCapId =
-    gpu.loadKind === "utilization" || gpu.src !== "none"
-      ? `x.host.gpu-${gpu.id}-utilization`
-      : gpu.loadKind === "awake" || gpu.vendor === "intel"
-        ? `x.host.gpu-${gpu.id}-awake`
-        : null;
+    gpu.vendor === "intel"
+      ? `x.host.gpu-${gpu.id}-awake`
+      : `x.host.gpu-${gpu.id}-utilization`;
   const memCapId =
     gpu.mem === "dedicated"
       ? `x.host.gpu-${gpu.id}-vram-used`
-      : gpu.sharedUsed !== null || gpu.vendor === "apple"
+      : gpu.vendor === "apple"
         ? `x.host.gpu-${gpu.id}-shared-used`
         : null;
-  const tempCapId = gpu.temperature !== null ? `x.host.gpu-${gpu.id}-temperature` : null;
+  const tempCapId =
+    gpu.vendor !== "intel" && gpu.vendor !== "apple"
+      ? `x.host.gpu-${gpu.id}-temperature`
+      : null;
 
   const loadPts = loadCapId ? points(history, loadCapId) : [];
   const memPts = memCapId ? points(history, memCapId) : [];
@@ -350,59 +358,65 @@ function GpuCard(props: {
               <dd>{formatClock(gpu.clock, gpu.clockMax)}</dd>
             </div>
           </dl>
-
-          {w && (loadSeries.length > 0 || memSeries.length > 0 || tempSeries.length > 0) && (
-            <div className="gpu-charts">
-              {loadSeries.length > 0 && (
-                <TimeChart
-                  id={`gpu-${gpu.id}-load`}
-                  name={`${gpu.label} ${loadSeries[0]!.label.toLowerCase()}, ${range.name}`}
-                  window={w}
-                  series={loadSeries}
-                  axis={PERCENT_AXIS}
-                  height={140}
-                  cursor={cursor}
-                  onCursor={onCursor}
-                  historyStart={hStart}
-                  live={live}
-                  fetchedAt={fetchedAt}
-                />
-              )}
-              {memSeries.length > 0 && (
-                <TimeChart
-                  id={`gpu-${gpu.id}-mem`}
-                  name={`${gpu.label} memory, ${range.name}`}
-                  window={w}
-                  series={memSeries}
-                  axis={byteAxis(Math.max(peak(memPts), gpu.vramTotal ?? 0, gpu.sharedUsed ?? 0))}
-                  height={140}
-                  cursor={cursor}
-                  onCursor={onCursor}
-                  historyStart={hStart}
-                  live={live}
-                  fetchedAt={fetchedAt}
-                />
-              )}
-              {tempSeries.length > 0 && (
-                <TimeChart
-                  id={`gpu-${gpu.id}-temp`}
-                  name={`${gpu.label} temperature, ${range.name}`}
-                  window={w}
-                  series={tempSeries}
-                  axis={tempAxis(peak(tempPts))}
-                  rules={[{ value: 90, label: "90 °C warn" }]}
-                  height={140}
-                  cursor={cursor}
-                  onCursor={onCursor}
-                  historyStart={hStart}
-                  live={live}
-                  fetchedAt={fetchedAt}
-                />
-              )}
-            </div>
-          )}
         </>
       )}
+
+      {w &&
+        (gpu.state === "ok" ||
+          gpu.state === "partial" ||
+          loadPts.length > 0 ||
+          memPts.length > 0 ||
+          tempPts.length > 0) &&
+        (loadSeries.length > 0 || memSeries.length > 0 || tempSeries.length > 0) && (
+          <div className="gpu-charts">
+            {loadSeries.length > 0 && (
+              <TimeChart
+                id={`gpu-${gpu.id}-load`}
+                name={`${gpu.label} ${loadSeries[0]!.label.toLowerCase()}, ${range.name}`}
+                window={w}
+                series={loadSeries}
+                axis={PERCENT_AXIS}
+                height={140}
+                cursor={cursor}
+                onCursor={onCursor}
+                historyStart={hStart}
+                live={live}
+                fetchedAt={fetchedAt}
+              />
+            )}
+            {memSeries.length > 0 && (
+              <TimeChart
+                id={`gpu-${gpu.id}-mem`}
+                name={`${gpu.label} memory, ${range.name}`}
+                window={w}
+                series={memSeries}
+                axis={byteAxis(Math.max(peak(memPts), gpu.vramTotal ?? 0, gpu.sharedUsed ?? 0))}
+                height={140}
+                cursor={cursor}
+                onCursor={onCursor}
+                historyStart={hStart}
+                live={live}
+                fetchedAt={fetchedAt}
+              />
+            )}
+            {tempSeries.length > 0 && (
+              <TimeChart
+                id={`gpu-${gpu.id}-temp`}
+                name={`${gpu.label} temperature, ${range.name}`}
+                window={w}
+                series={tempSeries}
+                axis={tempAxis(peak(tempPts))}
+                rules={[{ value: 90, label: "90 °C warn" }]}
+                height={140}
+                cursor={cursor}
+                onCursor={onCursor}
+                historyStart={hStart}
+                live={live}
+                fetchedAt={fetchedAt}
+              />
+            )}
+          </div>
+        )}
     </article>
   );
 }

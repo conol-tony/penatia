@@ -139,10 +139,13 @@ export function readGpus(caps: Map<string, Capability>): GpuSnapshot {
   }
   const n = safeInt(scanObj.n, 0);
   const more = safeInt(scanObj.more ?? 0, 0);
-  if (n === null || more === null) {
+  if (n === null || n > 4 || more === null || more > 255) {
     return { scan: null, gpus: [] };
   }
   const scan: GpuScan = { v: 1, n, more, reportedAt: scanCap.reported_at };
+  if (scan.n === 0) {
+    return { scan, gpus: [] };
+  }
 
   const rawIds: string[] = [];
   for (const id of caps.keys()) {
@@ -166,8 +169,11 @@ export function readGpus(caps: Map<string, Capability>): GpuSnapshot {
     const mem = typeof info.mem === "string" && MEM_KINDS.has(info.mem) ? (info.mem as GpuMemKind) : null;
     const state = typeof info.state === "string" && STATES.has(info.state) ? (info.state as GpuState) : null;
     const src = typeof info.src === "string" && SOURCES.has(info.src) ? (info.src as GpuUtilSource) : null;
-    if (!model || !vendor || !kind || !mem || !state || !src) continue;
+    if (!model || model.length > 40 || !vendor || !kind || !mem || !state || !src) continue;
 
+    if (info.driver !== undefined && (typeof info.driver !== "string" || info.driver.trim().length > 24)) {
+      continue;
+    }
     const driver =
       typeof info.driver === "string" && info.driver.trim() ? info.driver.trim() : null;
     const vramTotal = mem === "dedicated" ? safeInt(info.vram_total, 1) : null;
@@ -178,22 +184,29 @@ export function readGpus(caps: Map<string, Capability>): GpuSnapshot {
     const utilization = inactive
       ? null
       : batchNumber(caps, `x.host.gpu-${id}-utilization`, scan.reportedAt, 0, 100);
-    const awake = inactive
-      ? null
-      : batchNumber(caps, `x.host.gpu-${id}-awake`, scan.reportedAt, 0, 100);
+    const awake =
+      inactive || vendor !== "intel"
+        ? null
+        : batchNumber(caps, `x.host.gpu-${id}-awake`, scan.reportedAt, 0, 100);
     const rawVramUsed =
       inactive || mem !== "dedicated"
         ? null
         : batchNumber(caps, `x.host.gpu-${id}-vram-used`, scan.reportedAt, 0, MAX_SAFE_INT);
     const vramUsed =
-      rawVramUsed !== null && vramTotal !== null && rawVramUsed <= vramTotal ? rawVramUsed : null;
+      rawVramUsed !== null &&
+      Number.isInteger(rawVramUsed) &&
+      vramTotal !== null &&
+      rawVramUsed <= vramTotal
+        ? rawVramUsed
+        : null;
     const vramPercent =
       vramUsed !== null && vramTotal !== null && vramTotal > 0
         ? (vramUsed / vramTotal) * 100
         : null;
-    const sharedUsed = inactive
+    const rawSharedUsed = inactive
       ? null
       : batchNumber(caps, `x.host.gpu-${id}-shared-used`, scan.reportedAt, 0, MAX_SAFE_INT);
+    const sharedUsed = rawSharedUsed !== null && Number.isInteger(rawSharedUsed) ? rawSharedUsed : null;
     const temperature = inactive
       ? null
       : batchNumber(caps, `x.host.gpu-${id}-temperature`, scan.reportedAt, -50, 200);
@@ -344,23 +357,29 @@ export function gpuSummary(caps: Map<string, Capability>): string | null {
   return null;
 }
 
-/** History capability IDs for the GPU section (at most three per GPU). */
+/**
+ * History capability IDs for the GPU section (at most three per GPU).
+ *
+ * Derived strictly from static GPU metadata (vendor, memory kind) rather than
+ * live readings so a transient null sample or sleep state never changes the
+ * telemetry window key or discards chart history.
+ */
 export function gpuHistoryIds(gpus: Gpu[]): string[] {
   const ids: string[] = [];
   for (const g of gpus) {
-    if (g.loadKind === "utilization" || g.src !== "none") {
-      ids.push(`x.host.gpu-${g.id}-utilization`);
-    } else if (g.loadKind === "awake" || g.vendor === "intel") {
+    if (g.vendor === "intel") {
       ids.push(`x.host.gpu-${g.id}-awake`);
+    } else {
+      ids.push(`x.host.gpu-${g.id}-utilization`);
     }
 
     if (g.mem === "dedicated") {
       ids.push(`x.host.gpu-${g.id}-vram-used`);
-    } else if (g.sharedUsed !== null || g.vendor === "apple") {
+    } else if (g.vendor === "apple") {
       ids.push(`x.host.gpu-${g.id}-shared-used`);
     }
 
-    if (g.temperature !== null) {
+    if (g.vendor !== "intel" && g.vendor !== "apple") {
       ids.push(`x.host.gpu-${g.id}-temperature`);
     }
   }

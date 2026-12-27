@@ -1763,7 +1763,7 @@ input[aria-invalid="true"] {
 }
 .gpu-model {
   margin: 0;
-  font-size: var(--fs-16);
+  font-size: var(--fs-15);
   font-weight: 600;
   overflow-wrap: anywhere;
   min-width: 0;
@@ -1851,7 +1851,7 @@ input[aria-invalid="true"] {
 }
 .gpu-metrics dd {
   margin: 2px 0 0;
-  font-size: var(--fs-14);
+  font-size: var(--fs-13);
   font-weight: 550;
   overflow-wrap: anywhere;
 }

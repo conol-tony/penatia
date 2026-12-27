@@ -1102,6 +1102,7 @@ function DevicePage(props: {
             range={range}
             now={now}
             live={live}
+            health={health}
             onAccessLoss={onAccessLoss}
           />
         </>

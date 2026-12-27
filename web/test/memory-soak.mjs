@@ -104,7 +104,7 @@ export function verifyDisposableProfileClean(userDataDir, rootPid, childEnv = pr
   let lsofChecked = false;
   let debuggingListenerDetected = false;
   if (Number.isInteger(rootPid) && rootPid > 0) {
-    const res = spawnSync("lsof", ["-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
+    const res = spawnSync("lsof", ["-w", "-nP", "-a", "-p", String(rootPid), "-iTCP", "-sTCP:LISTEN"], {
       encoding: "utf8",
       env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
@@ -354,7 +354,13 @@ export function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts 
             Math.abs(bucketMs - 60_000) < 1 &&
             (buckets === 60 || buckets === 2) &&
             caps.length <= 4;
-          const isMainStream = Boolean(deviceMatch) && !isCpuStream && !isMiniStream;
+          const isGpuStream =
+            Boolean(deviceMatch) &&
+            !isCpuStream &&
+            !isMiniStream &&
+            caps.length > 0 &&
+            caps.every((id) => id.startsWith("x.host.gpu-"));
+          const isMainStream = Boolean(deviceMatch) && !isCpuStream && !isMiniStream && !isGpuStream;
 
           const entry = {
             ts: Date.now(),
@@ -373,6 +379,7 @@ export function startGetOnlyForwarder(upstreamBase, logPath, validityPath, opts 
             hasMemoryPct: deviceMatch ? hasMemoryPct : null,
             isCpuStream: deviceMatch ? isCpuStream : null,
             isMiniStream: deviceMatch ? isMiniStream : null,
+            isGpuStream: deviceMatch ? isGpuStream : null,
             isMainStream: deviceMatch ? isMainStream : null,
             format: url.searchParams.get("format"),
           };

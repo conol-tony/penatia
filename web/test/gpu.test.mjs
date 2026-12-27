@@ -2,7 +2,10 @@
 // Run: node --test test/gpu.test.mjs (from web/)
 
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { after, test } from "node:test";
+import React from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { createServer } from "vite";
 
 const server = await createServer({
@@ -30,6 +33,8 @@ const {
   evaluateHostHealth,
   signals,
 } = await server.ssrLoadModule("/src/host.ts");
+const { GpuSection } = await server.ssrLoadModule("/src/GpuSection.tsx");
+const { RANGES } = await server.ssrLoadModule("/src/Toolbar.tsx");
 
 function cap(id, value, reported_at = 1000, overrides = {}) {
   return {
@@ -318,27 +323,183 @@ test("overview_never_mixes_cards", () => {
 });
 
 test("capability_name_grammar_matches_shared_cases", () => {
-  for (const ok of [
-    "x.host.gpu-scan",
-    "x.host.gpu-3f9c0a17b2e4-info",
-    "x.host.gpu-3f9c0a17b2e4-utilization",
-    "x.host.gpu-3f9c0a17b2e4-awake",
-    "x.host.gpu-3f9c0a17b2e4-vram-used",
-    "x.host.gpu-3f9c0a17b2e4-shared-used",
-    "x.host.gpu-3f9c0a17b2e4-temperature",
-    "x.host.gpu-3f9c0a17b2e4-power",
-    "x.host.gpu-3f9c0a17b2e4-clock",
-  ]) {
-    assert.equal(GPU_CAP.test(ok), true, ok);
+  const cases = JSON.parse(
+    fs.readFileSync(
+      new URL("../../crates/penatia-agent/tests/fixtures/gpu/capability-cases.json", import.meta.url),
+      "utf8",
+    ),
+  );
+  for (const ok of cases.valid) {
+    assert.equal(GPU_CAP.test(ok.name), true, ok.name);
   }
-  for (const bad of [
-    "x.host.gpu-3F9C0A17B2E4-info",
-    "x.host.gpu-3f9c0a17b2e-info",
-    "x.host.gpu-3f9c0a17b2e4-uuid",
-    "x.host.gpu-count",
-  ]) {
+  for (const bad of cases.invalid) {
     assert.equal(GPU_CAP.test(bad), false, bad);
   }
+});
+
+test("strict_scan_and_info_bounds_and_stable_history_ids", () => {
+  // Reject n > 4, more > 255, and ignore info when n === 0.
+  assert.equal(
+    readGpus(makeCaps([cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 5, more: 0 }), 1000)])).scan,
+    null,
+  );
+  assert.equal(
+    readGpus(makeCaps([cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 256 }), 1000)])).scan,
+    null,
+  );
+  const zeroWithInfo = readGpus(
+    makeCaps([
+      cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 0, more: 0 }), 1000),
+      ...fullGpuCaps("000000000001", 1000),
+    ]),
+  );
+  assert.equal(zeroWithInfo.gpus.length, 0);
+
+  // Oversized model or driver rejected; fractional byte count rejected.
+  const badMeta = readGpus(
+    makeCaps([
+      cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 2, more: 0 }), 1000),
+      ...fullGpuCaps("000000000001", 1000, { model: "M".repeat(41) }),
+      ...fullGpuCaps("000000000002", 1000, { driver: "D".repeat(25) }),
+    ]),
+  );
+  assert.equal(badMeta.gpus.length, 0);
+
+  const fracBytes = readGpus(
+    makeCaps([
+      cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 1000),
+      ...fullGpuCaps("000000000001", 1000, {}, { vramUsed: 123.5 }),
+    ]),
+  );
+  assert.equal(fracBytes.gpus[0].vramUsed, null);
+
+  // History IDs must stay identical even if live temperature or utilization briefly goes null.
+  const liveGpus = readGpus(
+    makeCaps([
+      cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 1000),
+      ...fullGpuCaps("000000000001", 1000, {}, { util: 50, temp: 65 }),
+    ]),
+  ).gpus;
+  const nullTickGpus = readGpus(
+    makeCaps([
+      cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 2000),
+      ...fullGpuCaps("000000000001", 2000, {}, { util: null, temp: null }),
+    ]),
+  ).gpus;
+  assert.deepEqual(gpuHistoryIds(liveGpus), gpuHistoryIds(nullTickGpus));
+});
+
+test("rendered_gpu_section_states_accessibility_and_temperature_hysteresis", () => {
+  const deviceWith = (entries) => ({
+    id: 42,
+    name: "Workstation",
+    model: "Penatia Agent",
+    vendor: null,
+    plugin: "dev.conol.host@test",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [{ number: 1, device_type: null, label: "Processor", capabilities: entries }],
+  });
+
+  // 1. Null scan renders nothing.
+  const nullHtml = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith([cap(GPU_SCAN_ID, null, null)]),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+    }),
+  );
+  assert.equal(nullHtml, "");
+
+  // 2. Empty scan (n:0, more:0) -> "No GPU detected."
+  const emptyHtml = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith([cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 0, more: 0 }), 1000)]),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+    }),
+  );
+  assert.match(emptyHtml, /No GPU detected\./);
+
+  // 3. Incomplete scan (n:1, missing matching info) -> "GPU readings incomplete.", NOT "No GPU detected."
+  const incompleteHtml = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith([cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 2000)]),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+    }),
+  );
+  assert.match(incompleteHtml, /GPU readings incomplete\./);
+  assert.doesNotMatch(incompleteHtml, /No GPU detected\./);
+
+  // 4. Overflow-only scan (n:0, more:1 after 32-ID cap) -> "1 more GPU not shown.", NOT "No GPU detected."
+  const overflowHtml = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith([cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 0, more: 1 }), 2000)]),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+    }),
+  );
+  assert.match(overflowHtml, /1 more GPU not shown\./);
+  assert.doesNotMatch(overflowHtml, /No GPU detected\./);
+
+  // 5. Hysteresis consistency: 100 -> 98 °C stays Critical on BOTH host health and rendered card!
+  const cpuWindow = evaluateCpuWindow(undefined, 0, 0, CPU_BUCKET_MS, null, 10_000);
+  const hot100 = makeCaps([
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 1000),
+    ...fullGpuCaps("000000000001", 1000, {}, { temp: 100 }),
+  ]);
+  const step1 = evaluateHostHealth(hot100, cpuWindow, undefined, 1000);
+  const cool98 = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 2000),
+    ...fullGpuCaps("000000000001", 2000, {}, { temp: 98 }),
+  ];
+  const step2 = evaluateHostHealth(makeCaps(cool98), cpuWindow, step1.nextLevels, 2000);
+  const cardHtml98 = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith(cool98),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+      health: step2.health,
+    }),
+  );
+  assert.match(cardHtml98, /role="meter"/);
+  assert.match(cardHtml98, /aria-label="NVIDIA GeForce RTX 4090 utilization is 47%"/);
+  assert.match(cardHtml98, /mark-crit/, "card must show Critical at 98 °C during hysteresis hold");
+  assert.match(cardHtml98, /level-crit/);
+
+  // 90 -> 88 °C stays High (warn) on card!
+  const warm90 = makeCaps([
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 3000),
+    ...fullGpuCaps("000000000001", 3000, {}, { temp: 90 }),
+  ]);
+  const w1 = evaluateHostHealth(warm90, cpuWindow, undefined, 3000);
+  const cool88 = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 4000),
+    ...fullGpuCaps("000000000001", 4000, {}, { temp: 88 }),
+  ];
+  const w2 = evaluateHostHealth(makeCaps(cool88), cpuWindow, w1.nextLevels, 4000);
+  const cardHtml88 = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: deviceWith(cool88),
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+      health: w2.health,
+    }),
+  );
+  assert.match(cardHtml88, /mark-warn/, "card must show High at 88 °C during hysteresis hold");
 });
 
 test("seeded_property_invariants_permutation_batch_and_bounds", () => {
