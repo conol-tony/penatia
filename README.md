@@ -229,8 +229,11 @@ on port 18080, run the fixture alone or include the online Daikin remote.
 Playwright is an optional test dependency.
 
 ```sh
+# Location model and state-machine unit tests (no Playwright required)
+node --test web/test/locations.test.mjs
+# Isolated location CRUD, permission and revision browser tests against web/dist
+npm --prefix web run build
 npm install --prefix web --no-save --package-lock=false playwright@1.63.0
-# Isolated location CRUD, permission and revision tests against web/dist
 node web/test/locations.cjs
 env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
