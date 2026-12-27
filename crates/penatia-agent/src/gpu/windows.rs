@@ -151,7 +151,8 @@ pub fn merge_windows_adapters_with_cache(
         .map(|a| (a.luid, (a.vendor_id, a.device_id)))
         .collect();
     // Discard any cached entry whose LUID disappeared or changed hardware IDs.
-    pci_cache.retain(|_, link| active_nv.get(&link.luid) == Some(&(link.vendor_id, link.device_id)));
+    pci_cache
+        .retain(|_, link| active_nv.get(&link.luid) == Some(&(link.vendor_id, link.device_id)));
 
     let mut dxgi_vd_counts: HashMap<String, usize> = HashMap::new();
     for a in &nv_adapters {

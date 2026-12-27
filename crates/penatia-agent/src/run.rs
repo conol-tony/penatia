@@ -254,7 +254,10 @@ fn run_unix(
             }
         }
 
-        if stdout_pipe.is_none() && stderr_pipe.is_none() && let Some(status) = exit_status {
+        if stdout_pipe.is_none()
+            && stderr_pipe.is_none()
+            && let Some(status) = exit_status
+        {
             return Ok(Output {
                 status,
                 stdout,
@@ -458,11 +461,8 @@ mod tests {
         if !Path::new("/usr/bin/setsid").exists() {
             return;
         }
-        let thread_count = || -> Option<usize> {
-            std::fs::read_dir("/proc/self/task")
-                .ok()
-                .map(|d| d.count())
-        };
+        let thread_count =
+            || -> Option<usize> { std::fs::read_dir("/proc/self/task").ok().map(|d| d.count()) };
         let before = thread_count();
         for _ in 0..3 {
             let start = Instant::now();

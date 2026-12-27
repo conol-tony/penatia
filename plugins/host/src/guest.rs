@@ -347,31 +347,32 @@ impl Guest for Host {
     fn on_event(event: Event) -> Result<Vec<Effect>, Error> {
         // The P1 backend delivers one authenticated, length-bounded line per event.
         match event {
-            Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => match route_serial_line(&rx.data)
-            {
-                IncomingLine::Gpu(record) => {
-                    let out = GPU.with(|t| t.borrow_mut().on_record(&record));
-                    Ok(apply_gpu(out))
-                }
-                IncomingLine::GpuMalformed | IncomingLine::Unknown => Ok(vec![]),
-                IncomingLine::Conol(report) => {
-                    if report.is_some() {
-                        timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
-                    } else {
-                        timer::cancel(CONOL_WATCHDOG);
+            Event::SerialRx(rx) if Some(rx.handle) == PORT.get() => {
+                match route_serial_line(&rx.data) {
+                    IncomingLine::Gpu(record) => {
+                        let out = GPU.with(|t| t.borrow_mut().on_record(&record));
+                        Ok(apply_gpu(out))
                     }
-                    Ok(observe_conol(report.as_ref()))
-                }
-                IncomingLine::Host(report) => {
-                    timer::set(WATCHDOG, EXPIRY_MS, false);
-                    GPU.with(|t| t.borrow_mut().on_host_report());
-                    let mut effects = vec![availability(true)];
-                    for (endpoint, _, metrics) in groups(&report) {
-                        effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
+                    IncomingLine::GpuMalformed | IncomingLine::Unknown => Ok(vec![]),
+                    IncomingLine::Conol(report) => {
+                        if report.is_some() {
+                            timer::set(CONOL_WATCHDOG, EXPIRY_MS, false);
+                        } else {
+                            timer::cancel(CONOL_WATCHDOG);
+                        }
+                        Ok(observe_conol(report.as_ref()))
                     }
-                    Ok(effects)
+                    IncomingLine::Host(report) => {
+                        timer::set(WATCHDOG, EXPIRY_MS, false);
+                        GPU.with(|t| t.borrow_mut().on_host_report());
+                        let mut effects = vec![availability(true)];
+                        for (endpoint, _, metrics) in groups(&report) {
+                            effects.extend(metrics.into_iter().map(|m| observe(endpoint, m)));
+                        }
+                        Ok(effects)
+                    }
                 }
-            },
+            }
             Event::SerialClosed(handle) if Some(handle) == PORT.get() => {
                 Self::teardown()?;
                 let mut effects = open()?;
