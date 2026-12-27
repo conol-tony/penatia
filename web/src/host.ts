@@ -3,6 +3,7 @@
 
 import type { Capability, Device, Point } from "./api";
 import { bytes, percent } from "./format";
+import { GPU_CAP, gpuSignals } from "./gpu";
 
 export const HOST = {
   cpu: "x.host.cpu-percent",
@@ -69,7 +70,7 @@ export const THRESHOLDS: Record<"disk" | "memory" | "swap" | "load" | "cpu", Thr
   cpu: { warn: 80, warnClear: 77, crit: 95, critClear: 92 },
 };
 
-export type SignalKey = keyof typeof THRESHOLDS;
+export type SignalKey = keyof typeof THRESHOLDS | `gpu-${string}`;
 
 export const LEVEL_WORD: Record<Level, string> = { ok: "Normal", warn: "High", crit: "Critical" };
 
@@ -135,7 +136,15 @@ export function cores(caps: Map<string, Capability>): number | null {
 export function consumed(caps: Map<string, Capability>): Set<string> {
   const ids = new Set<string>(Object.values(HOST));
   for (const id of caps.keys()) {
-    if (id.startsWith("x.conol.") || id.startsWith(AGENT_PREFIX) || CORES.test(id) || CPU_MODEL.test(id) || OS_VERSION.test(id) || UPTIME.test(id)) {
+    if (
+      id.startsWith("x.conol.") ||
+      id.startsWith(AGENT_PREFIX) ||
+      CORES.test(id) ||
+      CPU_MODEL.test(id) ||
+      OS_VERSION.test(id) ||
+      UPTIME.test(id) ||
+      GPU_CAP.test(id)
+    ) {
       ids.add(id);
     }
   }
@@ -312,6 +321,7 @@ export function signals(
       phrase: `CPU ${percent(cpuMean)} over 5 min`,
     });
   }
+  out.push(...gpuSignals(caps, previous));
   return out;
 }
 
@@ -347,9 +357,13 @@ export function worst(list: Signal[]): Level {
 
 /** The offenders, worst first. Empty when healthy. */
 export function offenders(list: Signal[]): Signal[] {
+  const rankKey = (k: SignalKey) => {
+    const i = ORDER.indexOf(k);
+    return i === -1 ? ORDER.length : i;
+  };
   return list
     .filter((s) => s.level !== "ok")
-    .sort((a, b) => RANK[a.level] - RANK[b.level] || ORDER.indexOf(a.key) - ORDER.indexOf(b.key));
+    .sort((a, b) => RANK[a.level] - RANK[b.level] || rankKey(a.key) - rankKey(b.key) || a.key.localeCompare(b.key));
 }
 
 export function signal(list: Signal[], key: SignalKey): Signal | undefined {

@@ -6,6 +6,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import { api, type Device, type Point } from "./api";
+import { gpuSignature } from "./gpu";
 import {
   CPU_BUCKETS,
   CPU_BUCKET_MS,
@@ -241,6 +242,7 @@ export function useHostHealth(
         cpuState.status,
         cpuState.mean !== null ? cpuState.mean.toFixed(2) : "null",
         expiredFlag,
+        gpuSignature(caps),
       ].join("|");
 
       const prevSig = lastObservation.current.get(d.id);

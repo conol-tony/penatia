@@ -5,7 +5,7 @@ import { RESYNC_MS, TelemetryWindowController, type TelemetryWindowSnapshot } fr
 export interface TelemetryWindowOptions {
   token: string;
   deviceId: number;
-  stream: "main" | "mini";
+  stream: "main" | "mini" | "gpu";
   rangeKey: string;
   /** Stable ordered endpoint/capability membership key (never includes live values). */
   membershipKey: string;

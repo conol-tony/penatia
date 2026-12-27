@@ -239,7 +239,7 @@ judged when the agent reports that count; the dashboard never guesses it.
 
 | Endpoint | Metrics | Meaning |
 | --- | --- | --- |
-| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version` | Aggregate CPU usage, raw load averages, logical CPU count and optional CPU and OS descriptions |
+| 1 Processor | `cpu-percent`, `load-1`, `load-5`, `load-15`, `cpu-count`, `cpu-model`, `os-version`, `gpu-scan`, `gpu-<id>-*` | Aggregate CPU usage, raw load averages, logical CPU count, optional CPU/OS descriptions, and optional [GPU readings](gpu-monitoring.md) |
 | 2 Memory | `memory-percent`, `memory-used`, `memory-total`, `swap-used`, `swap-total` | RAM and swap, with percentage derived from RAM used / total |
 | 3 I/O | `network-rx`, `network-tx`, `disk-read`, `disk-write` | Bytes per second over actual elapsed time |
 | 4 Root volume | `disk-free`, `disk-used`, `disk-total` | Space available to the user on /, total minus available, and capacity |
