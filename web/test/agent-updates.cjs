@@ -340,8 +340,51 @@ async function run() {
   }
   const initialPid = agentChild.pid;
 
-  // 1. Upload 9.1.0 via browser as draft -> wait for a real subsequent check and verify no offer.
-  await uploadViaBrowser(page, "9.1.0");
+  // 1. Upload 9.1.0 via browser as draft while concurrently changing host policy
+  //    (Fable R2-3 regression guard: changing policy during upload MUST NOT cancel upload!).
+  {
+    const uploadForm = page.locator(".updates-upload-form");
+    await uploadForm.locator('input[type="file"]').nth(0).setInputFiles(fixtureBin("9.1.0"));
+    await uploadForm.locator('input[type="file"]').nth(1).setInputFiles(fixtureSidecar("9.1.0"));
+    await page.getByText("9.1.0").first().waitFor();
+
+    // Briefly delay the POST /api/v1/agent-releases request so policy PUT overlaps in flight!
+    await page.route("**/api/v1/agent-releases", async (route) => {
+      if (route.request().method() === "POST") {
+        await sleep(400);
+      }
+      await route.continue();
+    });
+    const uploadRespP = page.waitForResponse(
+      (r) => r.url().endsWith("/api/v1/agent-releases") && r.request().method() === "POST",
+    );
+    await uploadForm.getByRole("button", { name: "Upload as draft" }).click();
+    // Immediately change host policy auto -> hold -> auto while upload is in flight!
+    const polHoldP = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
+    );
+    await page.locator(`tr[data-enrollment="${enrollment}"] select`).selectOption("hold");
+    assert.equal((await polHoldP).status(), 200);
+    const uploadResp = await uploadRespP;
+    assert.equal(uploadResp.status(), 201, "concurrent policy change MUST NOT cancel in-flight upload");
+    await page.unroute("**/api/v1/agent-releases");
+    await page.getByText(`Uploaded 9.1.0 (${targetTag}) as draft.`).waitFor();
+    assert.equal(
+      await uploadForm.locator(".alert-text").count(),
+      0,
+      "unexpected upload error shown after concurrent policy change + 201 upload",
+    );
+    const remainingFiles = await uploadForm.evaluate((el) =>
+      Array.from(el.querySelectorAll('input[type="file"]')).map((i) => i.files.length),
+    );
+    assert.deepEqual(remainingFiles, [0, 0], "file inputs must reset after upload");
+    // Restore policy back to auto before testing draft/canary checks.
+    const polAutoP = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
+    );
+    await page.locator(`tr[data-enrollment="${enrollment}"] select`).selectOption("auto");
+    assert.equal((await polAutoP).status(), 200);
+  }
   const checkBeforeDraft = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
     ?.last_check_at ?? 0;
   let hostRow = await waitForNextCheck(enrollment, checkBeforeDraft);
@@ -395,27 +438,52 @@ async function run() {
     30_000,
     50,
   );
+  const partialInoBefore = fs.statSync(partial910).ino;
   assert(
     partialBeforeRestart > 0 && partialBeforeRestart < total910,
     `expected partial between 1 and ${total910 - 1}, got ${partialBeforeRestart}`,
   );
-  console.log(`Caught live partial on disk (${partialBeforeRestart}/${total910} bytes); restarting gateway to verify resume`);
+  console.log(
+    `Caught live partial on disk (${partialBeforeRestart}/${total910} bytes, ino=${partialInoBefore}); restarting gateway to verify resume`,
+  );
   gatewayRestarting = true;
   await stopGateway();
+  // Confirm partial file survived gateway stop intact before starting gateway again!
+  assert(fs.existsSync(partial910), "partial file must survive gateway stop");
+  const partialDuringStop = fs.statSync(partial910);
+  assert.equal(partialDuringStop.ino, partialInoBefore, "partial inode must stay unchanged across stop");
+  assert(
+    partialDuringStop.size >= partialBeforeRestart && partialDuringStop.size < total910,
+    `partial size must stay monotonic and incomplete across stop (${partialDuringStop.size}/${total910})`,
+  );
   await startGateway();
   gatewayRestarting = false;
 
+  // Observe monotonic nonzero resume after restart (same inode or already completed swap!).
+  let observedResume = false;
   await until(
     "host upgrades to 9.1.0 and confirms applied",
     async () => {
+      if (fs.existsSync(partial910)) {
+        const st = fs.statSync(partial910);
+        assert(
+          st.size >= partialBeforeRestart,
+          `partial truncated after restart: ${st.size} < ${partialBeforeRestart}`,
+        );
+        if (st.ino === partialInoBefore && st.size > partialDuringStop.size) {
+          observedResume = true;
+        }
+      }
       const r = await api("agent-updates");
       if (!r.ok) return false;
       const c = r.json.computers.find((x) => x.enrollment === enrollment);
       return c && c.version === "9.1.0" && c.state === "applied";
     },
     120_000,
-    500,
+    100,
   );
+  assert.equal(agentChild.pid, initialPid, "in-place exec upgrade must keep supervised PID");
+  assert.equal(agentRestarts, 0, "clean upgrade must not crash/restart supervisor");
   assert.equal(sha256File(installedBin), sha910);
   assert.equal(sha256File(prevBin), sha900);
   const devicesAfter910 = (await api("devices")).json.devices;
@@ -424,6 +492,31 @@ async function run() {
   const caps910 = devAfter910.endpoints.flatMap((e) => e.capabilities);
   assert.equal(caps910.find((c) => c.id === "x.host.agent-version").value, "9.1.0");
   assert.equal(caps910.find((c) => c.id === "x.host.agent-update").value, "applied");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-update-mode").value, "auto");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-platform").value, targetTag);
+  // Verify fresh telemetry cadence after upgrade!
+  const prevCpuAt = caps910.find((c) => c.id === "x.host.cpu-percent")?.reported_at ?? 0;
+  assert(prevCpuAt > 0, "expected x.host.cpu-percent reported_at timestamp on host device");
+  await until(
+    "fresh host telemetry after 9.1.0 upgrade",
+    async () => {
+      const r = await api("devices");
+      if (!r.ok) return false;
+      const d = r.json.devices.find((x) => x.id === baselineDeviceId);
+      const cpu = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === "x.host.cpu-percent");
+      return cpu && cpu.reported_at > prevCpuAt;
+    },
+    20_000,
+    500,
+  );
+  // Verify Overview tile and Device detail view reflect updated agent state in the browser!
+  await page.goto(`${origin}/#/`);
+  await page.getByText("Canary Host").first().waitFor();
+  await page.goto(`${origin}/#/devices/${baselineDeviceId}`);
+  await page.getByText("9.1.0").first().waitFor();
+  await page.goto(`${origin}/#/updates`);
+  await page.getByRole("heading", { name: "Agent updates" }).waitFor();
+
   // Verify audit trail recorded publish, state, policy, offered, and result events.
   const audit910 = await api("agent-updates/audit?limit=100");
   assert.equal(audit910.status, 200);
@@ -431,7 +524,9 @@ async function run() {
   for (const expectedOp of ["publish", "state", "policy", "offered", "result"]) {
     assert(ops.has(expectedOp), `missing audit op ${expectedOp}`);
   }
-  console.log("Upgraded 9.0.0 -> 9.1.0 across gateway restart with verified nonzero resume, .prev, and stable device ID");
+  console.log(
+    `Upgraded 9.0.0 -> 9.1.0 across gateway restart (same-inode growth observed=${observedResume}), .prev, overview/detail UI, and stable device ID`,
+  );
 
   // Promote 9.1.0 to active.
   await page.reload();
@@ -516,6 +611,12 @@ async function run() {
     ).status,
     200,
   );
+  // Wait for a REAL subsequent check while host policy is `hold` and 9.3.0 is active!
+  const checkBeforeHold = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
+    ?.last_check_at ?? 0;
+  const holdRow = await waitForNextCheck(enrollment, checkBeforeHold);
+  assert.equal(holdRow.policy, "hold");
+  assert.equal(holdRow.offered_version, null, "held host MUST NOT be offered active 9.3.0");
   // Flip one byte inside the stored artifact in the disposable DB without changing its size.
   execFileSync(
     "psql",

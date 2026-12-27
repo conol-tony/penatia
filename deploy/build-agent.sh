@@ -47,7 +47,9 @@ if [ "$release_strict" = "1" ]; then
   if [ -n "${PENATIA_AGENT_RELEASE_KEYS:-}" ] \
     || [ -n "${PENATIA_FIXTURE_VERSION:-}" ] \
     || [ -n "${PENATIA_FIXTURE_TRUSTED_KEYS:-}" ] \
-    || [ -n "${PENATIA_FIXTURE_CRASH_PROBATION:-}" ]; then
+    || [ -n "${PENATIA_FIXTURE_CRASH_PROBATION:-}" ] \
+    || [ -n "${PENATIA_FIXTURE_POLL_SECS:-}" ] \
+    || [ -n "${PENATIA_FIXTURE_PROBATION_SECS:-}" ]; then
     echo "Strict release build forbids fixture or runtime key override environment variables" >&2
     exit 1
   fi

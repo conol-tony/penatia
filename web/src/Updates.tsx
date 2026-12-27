@@ -81,22 +81,44 @@ export function UpdatesPage(props: {
   const [pendingAction, setPendingAction] = useState<PendingAction | null>(null);
   const [editingNotesId, setEditingNotesId] = useState<string | null>(null);
   const [notesDraft, setNotesDraft] = useState<string>("");
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
   const [actionStatus, setActionStatus] = useState<string>("");
   const [actionError, setActionError] = useState<string>("");
 
   const mountedRef = useRef(true);
-  const mutationAbortRef = useRef<AbortController | null>(null);
+  const activeControllersRef = useRef<Set<AbortController>>(new Set());
   const dialogTriggerRef = useRef<HTMLElement | null>(null);
   const dialogCancelRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
+    const controllers = activeControllersRef.current;
     return () => {
       mountedRef.current = false;
-      mutationAbortRef.current?.abort();
+      for (const c of controllers) c.abort();
+      controllers.clear();
     };
   }, []);
+
+  function startRequest(): { controller: AbortController; release: () => void } {
+    const controller = new AbortController();
+    activeControllersRef.current.add(controller);
+    return {
+      controller,
+      release: () => {
+        activeControllersRef.current.delete(controller);
+      },
+    };
+  }
+
+  function markBusy(key: string, active: boolean) {
+    setBusyKeys((prev) => {
+      const next = new Set(prev);
+      if (active) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+  }
 
   // Move focus into the confirmation alertdialog when opened, close on Escape,
   // and restore focus to the triggering button when closed.
@@ -169,9 +191,7 @@ export function UpdatesPage(props: {
     if (!binaryFile || !sidecarPreview) return;
     // Capture the form element synchronously BEFORE awaiting (React clears event.currentTarget after yield).
     const form = event.currentTarget;
-    mutationAbortRef.current?.abort();
-    const controller = new AbortController();
-    mutationAbortRef.current = controller;
+    const { controller, release } = startRequest();
     setUploading(true);
     setUploadError("");
     setUploadStatus("");
@@ -201,6 +221,7 @@ export function UpdatesPage(props: {
       }
       setUploadError(err instanceof ApiError ? err.message : "Release upload failed.");
     } finally {
+      release();
       if (mountedRef.current) setUploading(false);
     }
   }
@@ -208,10 +229,9 @@ export function UpdatesPage(props: {
   async function runConfirmedAction() {
     if (!pendingAction) return;
     const act = pendingAction;
-    mutationAbortRef.current?.abort();
-    const controller = new AbortController();
-    mutationAbortRef.current = controller;
-    setBusyKey(`rel:${act.release.id}`);
+    const key = `rel:${act.release.id}`;
+    const { controller, release } = startRequest();
+    markBusy(key, true);
     setActionError("");
     setActionStatus("");
     try {
@@ -253,15 +273,15 @@ export function UpdatesPage(props: {
         setActionError(err instanceof ApiError ? err.message : "Release update failed.");
       }
     } finally {
-      if (mountedRef.current) setBusyKey(null);
+      release();
+      if (mountedRef.current) markBusy(key, false);
     }
   }
 
   async function saveNotes(release: AgentRelease) {
-    mutationAbortRef.current?.abort();
-    const controller = new AbortController();
-    mutationAbortRef.current = controller;
-    setBusyKey(`notes:${release.id}`);
+    const key = `notes:${release.id}`;
+    const { controller, release: releaseCtrl } = startRequest();
+    markBusy(key, true);
     setActionError("");
     setActionStatus("");
     try {
@@ -295,16 +315,16 @@ export function UpdatesPage(props: {
         setActionError(err instanceof ApiError ? err.message : "Could not save notes.");
       }
     } finally {
-      if (mountedRef.current) setBusyKey(null);
+      releaseCtrl();
+      if (mountedRef.current) markBusy(key, false);
     }
   }
 
   async function changePolicy(computer: ComputerUpdate, nextPolicy: UpdatePolicy) {
     if (nextPolicy === computer.policy) return;
-    mutationAbortRef.current?.abort();
-    const controller = new AbortController();
-    mutationAbortRef.current = controller;
-    setBusyKey(`pol:${computer.enrollment}`);
+    const key = `pol:${computer.enrollment}`;
+    const { controller, release } = startRequest();
+    markBusy(key, true);
     setActionError("");
     setActionStatus("");
     try {
@@ -329,7 +349,8 @@ export function UpdatesPage(props: {
         setActionError(err instanceof ApiError ? err.message : "Could not change policy.");
       }
     } finally {
-      if (mountedRef.current) setBusyKey(null);
+      release();
+      if (mountedRef.current) markBusy(key, false);
     }
   }
 
@@ -489,7 +510,7 @@ export function UpdatesPage(props: {
                       </thead>
                       <tbody>
                         {group.rows.map((rel) => {
-                          const rowBusy = busyKey === `rel:${rel.id}` || busyKey === `notes:${rel.id}`;
+                          const rowBusy = busyKeys.has(`rel:${rel.id}`) || busyKeys.has(`notes:${rel.id}`);
                           const confirming = pendingAction?.release.id === rel.id ? pendingAction : null;
                           return (
                             <tr key={rel.id} data-release-id={rel.id}>
@@ -689,7 +710,7 @@ export function UpdatesPage(props: {
                   <tbody>
                     {data.computers.map((c) => {
                       const summary = describeAgentUpdate(c);
-                      const busy = busyKey === `pol:${c.enrollment}`;
+                      const busy = busyKeys.has(`pol:${c.enrollment}`);
                       return (
                         <tr key={c.enrollment} data-enrollment={c.enrollment}>
                           <td>

@@ -142,6 +142,7 @@ export function discoveryActive(state: ProvisioningState, devices: Device[], con
 function HostUpdateSettings(props: { token: string; enrollment: string; open: boolean }) {
   const { token, enrollment, open } = props;
   const [computer, setComputer] = useState<ComputerUpdate | null>(null);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -151,13 +152,17 @@ function HostUpdateSettings(props: { token: string; enrollment: string; open: bo
         const list = await api.agentUpdates(token, signal);
         const found = list.find((c) => c.enrollment === enrollment) ?? null;
         setComputer(found);
+        setLoaded(true);
         setError("");
       } catch (e) {
         if (signal?.aborted) return;
         if (e instanceof ApiError && (e.status === 403 || e.status === 404)) {
           setComputer(null);
+          setLoaded(true);
+          setError("");
           return;
         }
+        setLoaded(true);
         setError(e instanceof ApiError ? e.message : "Could not load agent update policy.");
       }
     },
@@ -166,6 +171,7 @@ function HostUpdateSettings(props: { token: string; enrollment: string; open: bo
 
   useEffect(() => {
     if (!open) return;
+    setLoaded(false);
     const controller = new AbortController();
     void fetchOne(controller.signal);
     return () => controller.abort();
@@ -187,7 +193,7 @@ function HostUpdateSettings(props: { token: string; enrollment: string; open: bo
   }
 
   if (!open) return null;
-  if (!computer && !error) return <p className="quiet small">Loading update policy…</p>;
+  if (!loaded && !computer && !error) return <p className="quiet small">Loading update policy…</p>;
   if (!computer) {
     return error ? (
       <p className="alert-text" role="alert">

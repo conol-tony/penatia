@@ -53,17 +53,19 @@ push channel, or HTTP client on the monitored host is required.
 * `au1 get <sha256> <offset>` pulls sequential 690-byte chunks (RFC 4648
   canonical base64, ≤ 938-byte body, framed line ≤ 1024 bytes).
 * Host and Conol 6-second reports stay prioritized: chunking stops at a 4 s
-  cutoff per report cycle, exchanges share a single absolute deadline clamped
-  to the report interval, and file sync, SHA-256 verification, `--self-test`
-  (20 s timeout), and temporary backup creation run on a dedicated background
-  worker off the report thread.
-* **Provisional attempt charging & suppression:** before running `--self-test`
-  or swapping, the agent charges 1 attempt (max 3 lifetime attempts per
-  version) with a 24-hour cooldown so a crash or hold/withdrawal during
-  self-test cannot loop. Once a version is confirmed `applied`, its cooldown
-  is cleared; failed/rolled-back versions remain suppressed for 24 h (or
-  permanently after 3 attempts), while a strictly higher version is eligible
-  immediately.
+  cutoff per report cycle, each admitted `au1 get` exchange uses its own 5 s
+  read timeout so a slow block reply does not drop the session, and file sync,
+  SHA-256 verification, `--self-test` (20 s timeout), and temporary backup
+  creation run on a dedicated background worker off the report thread.
+* **Provisional attempt charging & suppression:** after signature, SHA-256, and
+  executable format verification succeed (so corrupt downloads never consume
+  attempts), and before running `--self-test` or swapping, the agent charges 1
+  attempt (max 3 lifetime attempts per version) with a 24-hour cooldown so a
+  crash or hold/withdrawal during self-test cannot loop. Once a version is
+  confirmed `applied`, its cooldown is cleared while preserving its lifetime
+  attempt count across any future rollback; failed/rolled-back versions remain
+  suppressed for 24 h (or permanently after 3 attempts), while a strictly higher
+  version is eligible immediately.
 * **Latency note:** a 3 MiB binary requires ~4,560 sequential round trips
   (~137 s of RTT alone on a 30 ms Tailscale link). Partial downloads survive
   disconnects and resume from disk after a fresh identical offer.
@@ -114,10 +116,11 @@ penatia agent-release verify --key "$PUBHEX" \
 
 Or use `deploy/release-agent.sh` to verify approved tag commit + independent
 build provenance BEFORE signing, then optionally upload drafts via a `0600`
-curl config file (keeping bearer tokens out of argv and logs). The script
-refuses to sign without `--commit <40-hex>` AND either `--digests <file>`
-(independently obtained SHA-256 digests from trusted CI build logs) or
-`--attestation` (`gh attestation verify` bound to repo, workflow, and commit):
+curl config file (keeping bearer tokens out of argv and logs). The primary
+provenance path for `.github/workflows/release.yml` is `--commit <40-hex>` plus
+`--digests <file>` (copy the 3-line verified SHA-256 block printed in the
+trusted release workflow run log). `--attestation` is also supported for
+workflows that enable `actions/attest-build-provenance` with `attestations: write`:
 
 ```sh
 PENATIA_RELEASE_KEY="$keydir/agent-v1.seed" \
@@ -283,9 +286,18 @@ install -m 0755 "$backup" "$bin.restore"
 mv -f "$bin.restore" "$bin"
 ```
 
-To inspect or repair `~/.config/penatia-agent/update-state.json` without
-resetting suppression history, read the file first, keep the `bad` array intact,
-and never delete `gateway.json` or `conol.json` as an update repair step.
+To inspect or repair `~/.config/penatia-agent/update-state.json` after a manual
+binary replacement (when boot recovery detects a live-binary hash mismatch and
+falls back to `manual` with `history`):
+
+1. Stop the `penatia-agent` service and remove any stale `~/.local/bin/penatia-agent.prev`
+   (after confirming it is no longer needed).
+2. Compute the SHA-256 of the newly installed `~/.local/bin/penatia-agent`.
+3. Update `~/.config/penatia-agent/update-state.json` (preserving mode `0600`
+   and keeping the `bad` suppression array intact): set `"live_sha256"` to the
+   new hash, and remove `"backup"` and `"pending"`.
+4. Start the service and verify `penatia-agent --update-status` reports
+   `mode auto`. Never delete `gateway.json` or `conol.json` as an update repair step.
 
 ### Windows follow-up
 
@@ -293,10 +305,13 @@ Automatic updates are not yet enabled on Windows (`main` does not include the
 Windows agent branch; this manual procedure applies only to the Windows-capable
 branch):
 
-1. Stop the Windows scheduled task or service (`Stop-ScheduledTask -TaskName PenatiaAgent`).
+1. Stop the scheduled task (`Stop-ScheduledTask -TaskName "Penatia Agent"`) and
+   confirm no `penatia-agent.exe` process remains running (`Get-Process penatia-agent -ErrorAction SilentlyContinue`).
 2. Verify the new binary SHA-256 with `Get-FileHash -Algorithm SHA256 <new.exe>` against the trusted publisher digest.
 3. Back up the current executable (`Copy-Item $exe "$exe.bak"`), replace `$exe`, and smoke-test (`& $exe --sample`).
-4. Restart the task (`Start-ScheduledTask -TaskName PenatiaAgent`); on failure, stop the task, restore `$exe.bak`, and restart.
+4. Restart the task (`Start-ScheduledTask -TaskName "Penatia Agent"`) and verify
+   fresh reports arrive in the gateway; on failure, stop the task, restore
+   `$exe.bak`, and restart.
 
 Automatic Windows self-update requires a future launcher-owned swap/recovery
 wrapper and PE header validation.

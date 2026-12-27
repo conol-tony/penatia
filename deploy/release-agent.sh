@@ -196,22 +196,32 @@ for target in "${targets[@]}"; do
     printf '%s' "$att_json" | python3 -c '
 import json, sys
 expected_commit = sys.argv[1]
+expected_repo_uri = f"https://github.com/{sys.argv[2]}"
 items = json.load(sys.stdin)
 if not items:
     sys.exit("no matching attestation found")
 matched = False
 for item in items:
     pred = item.get("verificationResult", {}).get("statement", {}).get("predicate", {})
-    ext = pred.get("buildDefinition", {}).get("externalParameters", {})
-    wf = ext.get("workflow", {})
     resolved = pred.get("buildDefinition", {}).get("resolvedDependencies", [])
-    commits = [r.get("digest", {}).get("gitCommit") for r in resolved if isinstance(r, dict)]
-    if expected_commit in commits:
-        matched = True
+    for dep in resolved:
+        if not isinstance(dep, dict):
+            continue
+        uri = dep.get("uri", "")
+        git_commit = dep.get("digest", {}).get("gitCommit")
+        if git_commit == expected_commit and (
+            uri == expected_repo_uri
+            or uri.startswith(expected_repo_uri + "@")
+            or uri == f"git+{expected_repo_uri}"
+            or uri.startswith(f"git+{expected_repo_uri}@")
+        ):
+            matched = True
+            break
+    if matched:
         break
 if not matched:
-    sys.exit(f"attestation commit does not match approved commit {expected_commit}")
-' "$commit"
+    sys.exit(f"attestation source repo/commit does not match {expected_repo_uri}@{expected_commit}")
+' "$commit" "$repo"
   fi
 done
 

@@ -91,6 +91,13 @@ jobs:
             cp "dist/agents/${asset}.sha256" "dist/${asset}.sha256"
           done
 
+          echo "=== Verified standalone agent SHA-256 digests (${GITHUB_REF_NAME} @ ${GITHUB_SHA}) ==="
+          cat \
+            "dist/penatia-agent-${version}-linux-x86_64.sha256" \
+            "dist/penatia-agent-${version}-linux-aarch64.sha256" \
+            "dist/penatia-agent-${version}-macos-aarch64.sha256"
+          echo "=== End verified agent SHA-256 digests ==="
+
           # Put the identical static aarch64 agent artifact inside the GNU gateway bundle.
           cp target/release/penatia deploy/penatia-agent.service LICENSE README.md "dist/${name}/"
           cp "dist/penatia-agent-${version}-linux-aarch64" "dist/${name}/penatia-agent"
