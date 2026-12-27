@@ -46,6 +46,8 @@ import { useTelemetryWindow } from "./useTelemetryWindow";
 
 const TOKEN_KEY = "penatia.token";
 const RANGE_KEY = "penatia.range";
+const LOCATION_FILTER_KEY = "penatia.locations.filter";
+const LOCATION_GROUPED_KEY = "penatia.locations.grouped";
 
 function readStored(key: string): string | null {
   try {
@@ -61,6 +63,23 @@ function store(key: string, value: string | null) {
     else window.localStorage.setItem(key, value);
   } catch {
     // Private mode: the token lasts for this page only.
+  }
+}
+
+function readSession(key: string): string | null {
+  try {
+    return window.sessionStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function storeSession(key: string, value: string | null) {
+  try {
+    if (value === null) window.sessionStorage.removeItem(key);
+    else window.sessionStorage.setItem(key, value);
+  } catch {
+    // Private mode: filter state lasts for this view only.
   }
 }
 
@@ -433,8 +452,16 @@ function Overview(props: {
 }) {
   const { now, connected, healthOf } = props;
   const { catalog, index } = useLocations();
-  const [filter, setFilter] = useState("");
-  const [grouped, setGrouped] = useState(false);
+  const [filter, setFilterState] = useState(() => readSession(LOCATION_FILTER_KEY) ?? "");
+  const [grouped, setGroupedState] = useState(() => readSession(LOCATION_GROUPED_KEY) === "1");
+  const setFilter = (next: string) => {
+    storeSession(LOCATION_FILTER_KEY, next || null);
+    setFilterState(next);
+  };
+  const setGrouped = (next: boolean) => {
+    storeSession(LOCATION_GROUPED_KEY, next ? "1" : null);
+    setGroupedState(next);
+  };
   const active = catalog?.sites.length && (filter === "unassigned" ||
     catalog.sites.some(s => filter === `site-${s.id}`) || catalog.rooms.some(r => filter === `room-${r.id}`)) ? filter : "";
   const devices = active ? props.devices.filter(d => {

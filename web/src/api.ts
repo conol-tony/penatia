@@ -95,6 +95,7 @@ export class ApiError extends Error {
     readonly status: number,
     message: string,
     readonly code?: string,
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
   }
@@ -155,7 +156,8 @@ async function request<T>(token: string, path: string, init: RequestInit = {}, t
       ? String((body as { error: unknown }).error)
       : `HTTP ${response.status}`;
   const code = body && typeof body === "object" && "code" in body ? String(body.code) : undefined;
-  throw new ApiError(response.status, message, code);
+  const details = body && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
+  throw new ApiError(response.status, message, code, details);
 }
 
 export interface Candidate {
