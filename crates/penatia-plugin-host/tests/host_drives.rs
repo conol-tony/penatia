@@ -182,6 +182,9 @@ fn malformed_drive_lines_never_retire_or_refresh_host_liveness() {
     );
     for bad in [
         r#"{"drive":null,"drives":{"v":1,"g":2,"n":0,"state":"ok"}}"#,
+        r#"{"drives":{"v":1,"g":2,"n":0,"state":{"ok":null}}}"#,
+        r#"{"drives":{"v":1,"g":0,"n":0,"state":{"disabled":null}}}"#,
+        r#"{"drive":{"v":1,"g":2,"id":"76d4f8102b90","node":"nvme0n1","bus":{"nvme":null},"kind":"ssd","state":{"ok":null},"src":{"smartctl":null},"age":1}}"#,
         r#"{"drives":[1,2,0,"ok",null,null]}"#,
         padded_959.as_str(),
         hostile_host.as_str(),

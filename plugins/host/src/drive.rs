@@ -25,7 +25,30 @@ pub const MAX_SAFE_INT: u64 = (1u64 << 53) - 1;
 pub const STORAGE_ENDPOINT: u16 = 4;
 pub const DRIVE_SCAN_CAP: &str = "x.host.drive-scan";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+macro_rules! impl_str_enum {
+    ($ty:ty, $expect:literal, { $($lit:literal => $variant:expr),+ $(,)? }) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct StrEnumVisitor;
+                impl<'de> Visitor<'de> for StrEnumVisitor {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                        f.write_str($expect)
+                    }
+                    fn visit_str<E: de::Error>(self, v: &str) -> Result<$ty, E> {
+                        match v {
+                            $($lit => Ok($variant),)+
+                            other => Err(E::unknown_variant(other, &[$($lit),+])),
+                        }
+                    }
+                }
+                deserializer.deserialize_str(StrEnumVisitor)
+            }
+        }
+    };
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Bus {
     Nvme,
@@ -37,7 +60,17 @@ pub enum Bus {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(Bus, "a bus string", {
+    "nvme" => Bus::Nvme,
+    "sata" => Bus::Sata,
+    "sas" => Bus::Sas,
+    "usb" => Bus::Usb,
+    "mmc" => Bus::Mmc,
+    "virtual" => Bus::Virtual,
+    "other" => Bus::Other,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Kind {
     Ssd,
@@ -45,7 +78,13 @@ pub enum Kind {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(Kind, "a drive kind string", {
+    "ssd" => Kind::Ssd,
+    "hdd" => Kind::Hdd,
+    "unknown" => Kind::Unknown,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DriveState {
     Ok,
@@ -54,7 +93,14 @@ pub enum DriveState {
     Unavailable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(DriveState, "a drive state string", {
+    "ok" => DriveState::Ok,
+    "partial" => DriveState::Partial,
+    "asleep" => DriveState::Asleep,
+    "unavailable" => DriveState::Unavailable,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Reason {
     ToolMissing,
@@ -67,7 +113,18 @@ pub enum Reason {
     ExportMismatch,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(Reason, "a reason string", {
+    "tool-missing" => Reason::ToolMissing,
+    "tool-incompatible" => Reason::ToolIncompatible,
+    "permission" => Reason::Permission,
+    "unsupported" => Reason::Unsupported,
+    "timeout" => Reason::Timeout,
+    "invalid" => Reason::Invalid,
+    "export-stale" => Reason::ExportStale,
+    "export-mismatch" => Reason::ExportMismatch,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Source {
     Smartctl,
@@ -78,7 +135,16 @@ pub enum Source {
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(Source, "a source string", {
+    "smartctl" => Source::Smartctl,
+    "export" => Source::Export,
+    "sysfs" => Source::Sysfs,
+    "diskutil" => Source::Diskutil,
+    "windows" => Source::Windows,
+    "none" => Source::None,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OsVerdict {
     Verified,
@@ -88,13 +154,27 @@ pub enum OsVerdict {
     Unhealthy,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+impl_str_enum!(OsVerdict, "an OS verdict string", {
+    "verified" => OsVerdict::Verified,
+    "failing" => OsVerdict::Failing,
+    "healthy" => OsVerdict::Healthy,
+    "warning" => OsVerdict::Warning,
+    "unhealthy" => OsVerdict::Unhealthy,
+});
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScanState {
     Ok,
     Error,
     Disabled,
 }
+
+impl_str_enum!(ScanState, "a scan state string", {
+    "ok" => ScanState::Ok,
+    "error" => ScanState::Error,
+    "disabled" => ScanState::Disabled,
+});
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Metrics {
@@ -1306,6 +1386,9 @@ mod tests {
             r#"{"other":{}}"#.to_owned(),
             r#"{"drive":null,"drives":{"v":1,"g":2,"n":0,"state":"ok"}}"#.to_owned(),
             r#"{"drives":{"v":1,"g":2,"n":0,"state":"ok"},"drive":null}"#.to_owned(),
+            r#"{"drives":{"v":1,"g":2,"n":0,"state":{"ok":null}}}"#.to_owned(),
+            r#"{"drives":{"v":1,"g":0,"n":0,"state":{"disabled":null}}}"#.to_owned(),
+            r#"{"drive":{"v":1,"g":1,"id":"76d4f8102b90","node":"sda","bus":{"sata":null},"kind":"hdd","state":{"ok":null},"src":{"smartctl":null},"age":1}}"#.to_owned(),
             r#"{"drives":[1,2,0,"ok",null,null]}"#.to_owned(),
             r#"{"drives":{"v":1,"v":1,"g":2,"n":0,"state":"ok"}}"#.to_owned(),
             r#"{"drives":{"v":1,"g":2,"n":0,"state":"ok","reason":null}}"#.to_owned(),
@@ -1858,6 +1941,7 @@ mod tests {
                 Just(serde_json::json!(-9999)),
                 Just(serde_json::json!([1, 2, 3])),
                 Just(serde_json::json!("bad\u{0085}value")),
+                Just(serde_json::json!({"ok": null})),
                 Just(serde_json::json!({"nested": true})),
             ],
         ) {
