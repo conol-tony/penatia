@@ -2,11 +2,24 @@
 # Build, verify, and package a native standalone `penatia-agent` release asset.
 # Reused by `.github/workflows/ci.yml` and `.github/workflows/release.yml`.
 #
-# Usage: deploy/build-agent.sh <target-triple> [out-dir]
+# Usage: deploy/build-agent.sh [--release-strict] <target-triple> [out-dir]
 #   target-triple: x86_64-unknown-linux-musl | aarch64-unknown-linux-musl | aarch64-apple-darwin
+#
+# `--release-strict` (or `PENATIA_RELEASE_STRICT=1`) fails closed unless:
+#   - `TRUSTED_KEYS` in `penatia-wire` is non-empty (enforced at compile time
+#     via `PENATIA_REQUIRE_TRUSTED_KEYS=1` and verified via `--update-status`)
+#   - no `test-fixtures` feature or `PENATIA_FIXTURE_*` / `PENATIA_AGENT_RELEASE_KEYS`
+#     overrides are present
+#   - `PENATIA_AGENT_BUILD` is a 12-hex commit id (never `unknown`)
 set -euo pipefail
 
-triple="${1:?usage: deploy/build-agent.sh <target-triple> [out-dir]}"
+release_strict="${PENATIA_RELEASE_STRICT:-0}"
+if [ "${1:-}" = "--release-strict" ]; then
+  release_strict=1
+  shift
+fi
+
+triple="${1:?usage: deploy/build-agent.sh [--release-strict] <target-triple> [out-dir]}"
 out_dir="${2:-dist/agents}"
 
 case "$triple" in
@@ -30,6 +43,17 @@ case "$triple" in
     ;;
 esac
 
+if [ "$release_strict" = "1" ]; then
+  if [ -n "${PENATIA_AGENT_RELEASE_KEYS:-}" ] \
+    || [ -n "${PENATIA_FIXTURE_VERSION:-}" ] \
+    || [ -n "${PENATIA_FIXTURE_TRUSTED_KEYS:-}" ] \
+    || [ -n "${PENATIA_FIXTURE_CRASH_PROBATION:-}" ]; then
+    echo "Strict release build forbids fixture or runtime key override environment variables" >&2
+    exit 1
+  fi
+  export PENATIA_REQUIRE_TRUSTED_KEYS=1
+fi
+
 version="$(cargo metadata --locked --no-deps --format-version 1 \
   | python3 -c 'import json,sys; m=json.load(sys.stdin); print(next(p["version"] for p in m["packages"] if p["name"]=="penatia-agent"))')"
 
@@ -47,6 +71,13 @@ if [ -z "${PENATIA_AGENT_BUILD:-}" ]; then
   fi
 fi
 
+if [ "$release_strict" = "1" ]; then
+  if [[ ! "${PENATIA_AGENT_BUILD:-}" =~ ^[0-9a-f]{12}$ ]]; then
+    echo "Strict release build requires a 12-hex PENATIA_AGENT_BUILD commit id" >&2
+    exit 1
+  fi
+fi
+
 if [ "$is_linux" -eq 1 ]; then
   export RUSTFLAGS="-C target-feature=+crt-static ${RUSTFLAGS:-}"
   case "$triple" in
@@ -61,7 +92,8 @@ fi
 
 cargo build --locked --release -p penatia-agent --target "$triple"
 
-built="target/${triple}/release/penatia-agent"
+target_dir="${CARGO_TARGET_DIR:-target}"
+built="${target_dir}/${triple}/release/penatia-agent"
 asset_name="penatia-agent-${version}-${platform}"
 mkdir -p "$out_dir"
 dest="${out_dir}/${asset_name}"
@@ -95,19 +127,29 @@ fi
 # Smoke-test built binary natively on this runner.
 ver_out="$("$dest" --version)"
 echo "version: $ver_out"
-case "$ver_out" in
-  "penatia-agent ${version} ${platform} "*) ;;
-  *)
-    echo "Unexpected --version output: ${ver_out}" >&2
-    exit 1
-    ;;
-esac
+expected_build="${PENATIA_AGENT_BUILD:-unknown}"
+if [ "$ver_out" != "penatia-agent ${version} ${platform} ${expected_build}" ]; then
+  echo "Unexpected --version output: ${ver_out} (expected penatia-agent ${version} ${platform} ${expected_build})" >&2
+  exit 1
+fi
 
 self_out="$("$dest" --self-test)"
 echo "self-test: $self_out"
 if [ "$self_out" != "penatia-agent ${version} ${platform}" ]; then
   echo "Unexpected --self-test output: ${self_out}" >&2
   exit 1
+fi
+
+status_home="$(mktemp -d "${TMPDIR:-/tmp}/penatia-build-status.XXXXXX")"
+trap 'rm -rf "$status_home"' EXIT
+status_out="$(HOME="$status_home" "$dest" --update-status)"
+echo "$status_out"
+trusted_line="$(printf '%s\n' "$status_out" | awk '$1 == "trusted_keys" { print $2 }')"
+if [ "$release_strict" = "1" ]; then
+  if [ -z "$trusted_line" ] || [ "$trusted_line" = "-" ]; then
+    echo "Strict release build refused: built agent has no embedded trusted keys" >&2
+    exit 1
+  fi
 fi
 
 "$dest" --sample > /dev/null

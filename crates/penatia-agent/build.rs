@@ -24,7 +24,15 @@ fn valid_hex(s: &str, len: usize) -> bool {
 }
 
 fn main() {
+    println!("cargo::rustc-check-cfg=cfg(penatia_require_trusted_keys)");
     println!("cargo:rerun-if-env-changed=PENATIA_AGENT_BUILD");
+    println!("cargo:rerun-if-env-changed=PENATIA_REQUIRE_TRUSTED_KEYS");
+    println!("cargo:rerun-if-env-changed=PENATIA_AGENT_RELEASE_KEYS");
+
+    let require_trusted = matches!(
+        std::env::var("PENATIA_REQUIRE_TRUSTED_KEYS").as_deref(),
+        Ok("1")
+    );
 
     let pkg_version = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
     assert!(
@@ -42,6 +50,22 @@ fn main() {
         }
         _ => "unknown".to_owned(),
     };
+    if require_trusted {
+        assert!(
+            build_id != "unknown",
+            "PENATIA_REQUIRE_TRUSTED_KEYS=1 requires a 12-hex PENATIA_AGENT_BUILD commit id"
+        );
+        assert!(
+            std::env::var("PENATIA_AGENT_RELEASE_KEYS")
+                .map(|v| v.is_empty())
+                .unwrap_or(true),
+            "PENATIA_REQUIRE_TRUSTED_KEYS=1 forbids PENATIA_AGENT_RELEASE_KEYS overrides"
+        );
+        #[cfg(feature = "test-fixtures")]
+        panic!("PENATIA_REQUIRE_TRUSTED_KEYS=1 forbids the test-fixtures feature");
+        #[cfg(not(feature = "test-fixtures"))]
+        println!("cargo:rustc-cfg=penatia_require_trusted_keys");
+    }
     println!("cargo:rustc-env=PENATIA_AGENT_BUILD_ID={build_id}");
 
     #[cfg(feature = "test-fixtures")]

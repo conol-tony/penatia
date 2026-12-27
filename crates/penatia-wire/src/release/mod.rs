@@ -688,14 +688,26 @@ mod tests {
 
     #[test]
     fn manifest_roundtrips_and_mutations_never_verify() {
-        // Fixed public known-answer test vector (disposable seed [0x42; 32]).
+        // Fixed external known-answer vector independently derived via OpenSSL/Node crypto
+        // for disposable seed [0x42; 32] and domain "penatia-agent-release-v1\n".
+        const KNOWN_PUB_HEX: &str =
+            "2152f8d19b791d24453242e15f2eab6cb7cffa7b6a5ed30097960e069881db12";
+        const KNOWN_KEY_ID: &str = "3097e2dee2cb4a34";
+        const KNOWN_DIGEST: &str =
+            "d58548872dbb5a72d6a518237a170b8173e6a91212356f7d9b249cbf591dc713";
+        const KNOWN_MANIFEST: &str = "PAR1 0.2.1 linux x86_64 64 d58548872dbb5a72d6a518237a170b8173e6a91212356f7d9b249cbf591dc713";
+        const KNOWN_SIG_HEX: &str = "d67e7f5cff212dae9c15e468a524de1d233b7ed4112653fc0bbf5503c8761fca584e0c2151bb712745144a9dc17ff5fb870ff610ec6942d1cd10f1047bbd4801";
+
         let signing = key(0x42);
         let pub_bytes = signing.verifying_key().to_bytes();
-        let keys = ReleaseKeys::from_bytes(&[pub_bytes]).unwrap();
+        assert_eq!(hex::encode(pub_bytes), KNOWN_PUB_HEX);
+        let keys = ReleaseKeys::from_hex([KNOWN_PUB_HEX]).unwrap();
         let expected_key_id = KeyId::from_public_bytes(&pub_bytes);
+        assert_eq!(expected_key_id.to_string(), KNOWN_KEY_ID);
 
         let artifact = valid_header(Target::LinuxX86_64);
         let digest: [u8; 32] = Sha256::digest(&artifact).into();
+        assert_eq!(hex::encode(digest), KNOWN_DIGEST);
         let manifest = Manifest::new(
             Version(0, 2, 1),
             Target::LinuxX86_64,
@@ -707,23 +719,16 @@ mod tests {
         assert_eq!(verify_manifest(&keys, &signed), Ok(expected_key_id));
         assert_eq!(verify_artifact(&signed.manifest, &artifact), Ok(()));
 
-        // Known-answer check on canonical manifest string and sidecar roundtrip.
+        // Known-answer check on canonical manifest string, exact signature, and sidecar roundtrip.
         let encoded = manifest.encode();
-        assert_eq!(
-            encoded,
-            format!("PAR1 0.2.1 linux x86_64 64 {}", hex::encode(digest))
-        );
+        assert_eq!(encoded, KNOWN_MANIFEST);
         assert_eq!(Manifest::decode(&encoded).unwrap(), manifest);
+        let sig_hex = hex::encode(signed.signature);
+        assert_eq!(sig_hex, KNOWN_SIG_HEX);
         let sidecar = signed.encode_sidecar();
+        assert_eq!(sidecar, format!("{KNOWN_MANIFEST}\n{KNOWN_SIG_HEX}\n"));
         assert_eq!(
             SignedRelease::decode_sidecar(sidecar.as_bytes()).unwrap(),
-            signed
-        );
-        // Fixed deterministic Ed25519 signature bytes for seed 0x42 on this vector.
-        let sig_hex = hex::encode(signed.signature);
-        assert_eq!(sig_hex.len(), 128);
-        assert_eq!(
-            SignedRelease::decode_sidecar(format!("{encoded}\n{sig_hex}\n").as_bytes()).unwrap(),
             signed
         );
 
@@ -872,8 +877,22 @@ mod tests {
 
             let mut mutated_sig = signed.signature;
             mutated_sig[flip_pos % 64] ^= flip_byte;
-            let bad_signed = SignedRelease { manifest, signature: mutated_sig };
+            let bad_signed = SignedRelease { manifest: manifest.clone(), signature: mutated_sig };
             prop_assert!(verify_manifest(&keys, &bad_signed).is_err());
+
+            // Arbitrary canonical manifest field mutations never verify under the original signature.
+            let mut m_bytes = manifest.encode().into_bytes();
+            let m_idx = flip_pos % m_bytes.len();
+            m_bytes[m_idx] ^= flip_byte;
+            if let Ok(s) = std::str::from_utf8(&m_bytes)
+                && let Ok(mutated_m) = Manifest::decode(s)
+            {
+                let bad_m = SignedRelease {
+                    manifest: mutated_m,
+                    signature: signed.signature,
+                };
+                prop_assert!(verify_manifest(&keys, &bad_m).is_err());
+            }
         }
 
         #[test]
@@ -925,7 +944,53 @@ mod tests {
             }
             eligible.sort_by_key(|c| (c.version, c.id));
             let expected = eligible.last().copied();
+            let expected_id = expected.map(|c| c.id);
             prop_assert_eq!(select(&candidates, target, current, policy, &trusted), expected);
+
+            // Permutation invariance + inserting ineligible rows never changes selection.
+            let mut reversed = candidates.clone();
+            reversed.reverse();
+            prop_assert_eq!(
+                select(&reversed, target, current, policy, &trusted).map(|c| c.id),
+                expected_id
+            );
+            let mut with_ineligible = candidates;
+            let wrong_target = match target {
+                Target::LinuxX86_64 => Target::LinuxAarch64,
+                _ => Target::LinuxX86_64,
+            };
+            with_ineligible.push(Candidate {
+                id: 9001,
+                version: Version(u32::MAX, u32::MAX, u32::MAX),
+                target,
+                stage: Stage::Draft,
+                key_id: all_ids[0],
+            });
+            with_ineligible.push(Candidate {
+                id: 9002,
+                version: Version(u32::MAX, u32::MAX, u32::MAX),
+                target,
+                stage: Stage::Withdrawn,
+                key_id: all_ids[0],
+            });
+            with_ineligible.push(Candidate {
+                id: 9003,
+                version: Version(u32::MAX, u32::MAX, u32::MAX),
+                target: wrong_target,
+                stage: Stage::Active,
+                key_id: all_ids[0],
+            });
+            with_ineligible.push(Candidate {
+                id: 9004,
+                version: current,
+                target,
+                stage: Stage::Active,
+                key_id: all_ids[0],
+            });
+            prop_assert_eq!(
+                select(&with_ineligible, target, current, policy, &trusted).map(|c| c.id),
+                expected_id
+            );
         }
     }
 
@@ -1092,5 +1157,41 @@ mod tests {
                 "should reject response {bad_resp:?}"
             );
         }
+
+        // Explicit worst-case wire boundary combinations fit cleanly under 958 / 1024 bytes.
+        let mut four_keys: Vec<KeyId> = (1u8..=4)
+            .map(|s| KeyId::from_verifying_key(&key(s).verifying_key()))
+            .collect();
+        four_keys.sort();
+        let max_ver = Version(u32::MAX, u32::MAX, u32::MAX);
+        let max_check = ControlRequest::Check(Check {
+            version: max_ver,
+            target: Target::LinuxAarch64,
+            key_ids: four_keys,
+            mode: Mode::Manual,
+            state: UpdateState::RolledBack,
+            subject: Some(max_ver),
+            code: Some(ReasonCode::Unsupported),
+        });
+        let enc_max_check = max_check.encode().unwrap();
+        assert!(enc_max_check.len() <= MAX_BODY);
+        assert!(enc_max_check.len() + 66 <= crate::MAX_LINE);
+        assert_eq!(
+            ControlRequest::decode(enc_max_check.as_bytes()).unwrap(),
+            max_check
+        );
+
+        let max_data = ControlResponse::Data {
+            offset: MAX_ARTIFACT_SIZE - 1,
+            bytes: vec![0xab; CHUNK_SIZE],
+        };
+        let enc_max_data = max_data.encode().unwrap();
+        assert_eq!(enc_max_data.len(), 938);
+        assert!(enc_max_data.len() <= MAX_BODY);
+        assert!(enc_max_data.len() + 66 <= crate::MAX_LINE);
+        assert_eq!(
+            ControlResponse::decode(enc_max_data.as_bytes()).unwrap(),
+            max_data
+        );
     }
 }

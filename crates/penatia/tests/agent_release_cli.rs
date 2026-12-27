@@ -39,7 +39,8 @@ fn parse_field(stdout: &str, key: &str) -> String {
 #[test]
 fn keygen_sign_verify_rotation_and_security_guards() {
     let dir = TempDir::new().unwrap();
-    let keydir = dir.path().join("keys");
+    let root = dir.path().canonicalize().unwrap();
+    let keydir = root.join("keys");
     fs::create_dir(&keydir).unwrap();
     fs::set_permissions(&keydir, fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -99,7 +100,7 @@ fn keygen_sign_verify_rotation_and_security_guards() {
     let pub_b = parse_field(&String::from_utf8(gen_b.stdout).unwrap(), "public_key");
 
     // Sign valid x86_64 ELF binary.
-    let work = dir.path().join("work");
+    let work = root.join("work");
     fs::create_dir(&work).unwrap();
     let bin = work.join("penatia-agent-0.2.1-linux-x86_64");
     fs::write(&bin, valid_elf_x86_64()).unwrap();
@@ -125,25 +126,30 @@ fn keygen_sign_verify_rotation_and_security_guards() {
     let sidecar = work.join("penatia-agent-0.2.1-linux-x86_64.release");
     assert!(!sidecar.exists());
 
-    // Refuse permissive seed file mode (0644).
-    fs::set_permissions(&seed_a, fs::Permissions::from_mode(0o644)).unwrap();
-    let bad_mode = penatia()
-        .args([
-            "agent-release",
-            "sign",
-            "--key",
-            seed_a.to_str().unwrap(),
-            "--version",
-            "0.2.1",
-            "--os",
-            "linux",
-            "--arch",
-            "x86_64",
-        ])
-        .arg(&bin)
-        .output()
-        .unwrap();
-    assert!(!bad_mode.status.success());
+    // Refuse permissive seed file mode (0644) and owner-executable mode (0700).
+    for mode in [0o644u32, 0o700u32] {
+        fs::set_permissions(&seed_a, fs::Permissions::from_mode(mode)).unwrap();
+        let bad_mode = penatia()
+            .args([
+                "agent-release",
+                "sign",
+                "--key",
+                seed_a.to_str().unwrap(),
+                "--version",
+                "0.2.1",
+                "--os",
+                "linux",
+                "--arch",
+                "x86_64",
+            ])
+            .arg(&bin)
+            .output()
+            .unwrap();
+        assert!(
+            !bad_mode.status.success(),
+            "must refuse seed mode {mode:04o}"
+        );
+    }
     fs::set_permissions(&seed_a, fs::Permissions::from_mode(0o600)).unwrap();
 
     // Refuse symlink seed path.

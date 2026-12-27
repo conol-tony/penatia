@@ -114,7 +114,7 @@ fn open_parent_nofollow(path: &Path) -> Result<(File, OsString)> {
     Ok((dir.into(), file_name))
 }
 
-fn check_private_owner_and_mode(file: &File, expected_mask: u32, desc: &str) -> Result<()> {
+fn check_private_owner_and_mode(file: &File, exact_mode: u32, desc: &str) -> Result<()> {
     let meta = file.metadata()?;
     let euid = rustix::process::geteuid().as_raw();
     ensure!(
@@ -122,17 +122,19 @@ fn check_private_owner_and_mode(file: &File, expected_mask: u32, desc: &str) -> 
         "{desc} is not owned by the current user (uid {}, expected {euid})",
         meta.uid()
     );
+    let actual = meta.mode() & 0o7777;
     ensure!(
-        meta.mode() & expected_mask == 0,
-        "{desc} has permissive mode {:04o}",
-        meta.mode() & 0o7777
+        actual == exact_mode,
+        "{desc} must have mode {:04o}, found {:04o}",
+        exact_mode,
+        actual
     );
     Ok(())
 }
 
 pub fn keygen(out: &Path) -> Result<()> {
     let (parent_fd, name) = open_parent_nofollow(out)?;
-    check_private_owner_and_mode(&parent_fd, 0o077, "key directory")?;
+    check_private_owner_and_mode(&parent_fd, 0o700, "key directory")?;
 
     let mut seed = [0u8; 32];
     getrandom::fill(&mut seed).map_err(|e| anyhow::anyhow!("OS entropy failed: {e}"))?;
@@ -170,7 +172,7 @@ pub fn keygen(out: &Path) -> Result<()> {
 
 fn load_seed(path: &Path) -> Result<SigningKey> {
     let (parent_fd, name) = open_parent_nofollow(path)?;
-    check_private_owner_and_mode(&parent_fd, 0o077, "seed parent directory")?;
+    check_private_owner_and_mode(&parent_fd, 0o700, "seed parent directory")?;
     let stat = rfs::statat(&parent_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
         .with_context(|| format!("stating seed file {}", path.display()))?;
     ensure!(
@@ -187,7 +189,7 @@ fn load_seed(path: &Path) -> Result<SigningKey> {
         )
         .with_context(|| format!("opening seed file {}", path.display()))?,
     );
-    check_private_owner_and_mode(&file, 0o077, "seed file")?;
+    check_private_owner_and_mode(&file, 0o600, "seed file")?;
     let meta = file.metadata()?;
     ensure!(
         meta.is_file() && meta.len() <= 128,

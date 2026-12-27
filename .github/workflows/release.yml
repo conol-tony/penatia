@@ -43,8 +43,8 @@ jobs:
       - if: matrix.musl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools binutils
       - uses: Swatinem/rust-cache@v2
-      - name: package agent
-        run: deploy/build-agent.sh ${{ matrix.triple }} dist/agents
+      - name: package agent (strict production release gate)
+        run: deploy/build-agent.sh --release-strict ${{ matrix.triple }} dist/agents
       - uses: actions/upload-artifact@v4
         with:
           name: agent-${{ matrix.platform }}
@@ -101,6 +101,10 @@ jobs:
           cp -r migrations "dist/${name}/migrations"
           cp -r target/plugins "dist/${name}/plugins"
           tar -C dist -czf "dist/${name}.tar.gz" "${name}"
+          # Re-extract penatia-agent from the final tarball and verify exact hash equality.
+          extracted_sha="$(tar -xzOf "dist/${name}.tar.gz" "${name}/penatia-agent" | sha256sum | awk '{print $1}')"
+          standalone_sha="$(sha256sum "dist/penatia-agent-${version}-linux-aarch64" | awk '{print $1}')"
+          test "$extracted_sha" = "$standalone_sha"
           (cd dist && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
 
       - name: publish the release
