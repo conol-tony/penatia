@@ -384,6 +384,8 @@ async fn max_blob_roundtrips_under_app_timeout() {
         .artifact_slice(
             &enr,
             rel.id,
+            Target::LinuxX86_64,
+            key_id,
             &signed.manifest.sha256,
             0,
             MAX_ARTIFACT_SLICE,
@@ -395,9 +397,36 @@ async fn max_blob_roundtrips_under_app_timeout() {
     assert_eq!(head.len(), MAX_ARTIFACT_SLICE as usize);
     assert_eq!(head, bytes[..MAX_ARTIFACT_SLICE as usize]);
 
+    // Mismatched target or key_id is refused.
+    assert!(
+        store
+            .artifact_slice(
+                &enr,
+                rel.id,
+                Target::LinuxAarch64,
+                key_id,
+                &signed.manifest.sha256,
+                0,
+                690,
+                &keys,
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     let mid_off = (MAX_ARTIFACT_SIZE / 2) - 13;
     let mid = store
-        .artifact_slice(&enr, rel.id, &signed.manifest.sha256, mid_off, 1024, &keys)
+        .artifact_slice(
+            &enr,
+            rel.id,
+            Target::LinuxX86_64,
+            key_id,
+            &signed.manifest.sha256,
+            mid_off,
+            1024,
+            &keys,
+        )
         .await
         .unwrap()
         .unwrap();
@@ -408,6 +437,8 @@ async fn max_blob_roundtrips_under_app_timeout() {
         .artifact_slice(
             &enr,
             rel.id,
+            Target::LinuxX86_64,
+            key_id,
             &signed.manifest.sha256,
             tail_off,
             MAX_ARTIFACT_SLICE,
@@ -425,6 +456,8 @@ async fn max_blob_roundtrips_under_app_timeout() {
             .artifact_slice(
                 &enr,
                 rel.id,
+                Target::LinuxX86_64,
+                key_id,
                 &signed.manifest.sha256,
                 MAX_ARTIFACT_SIZE,
                 690,
@@ -559,12 +592,69 @@ async fn policy_check_and_retirement_serialize() {
     ));
     assert!(
         store
-            .artifact_slice(&enr, rel.id, &signed.manifest.sha256, 0, 690, &keys)
+            .artifact_slice(
+                &enr,
+                rel.id,
+                Target::LinuxX86_64,
+                key_id,
+                &signed.manifest.sha256,
+                0,
+                690,
+                &keys,
+            )
             .await
             .unwrap()
             .is_none()
     );
     assert!(!store.recent_update_audit(50).await.unwrap().is_empty());
+
+    drop(store);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn concurrent_policy_updates_do_not_exhaust_pool() {
+    let Some(db) = TestDb::create("pool4").await else {
+        return;
+    };
+    let (store, _) = db.connect_store().await;
+    let keys = ReleaseKeys::empty();
+
+    // Create 4 distinct host enrollments (matching the 4-client app pool size)
+    // and update all 4 policies concurrently.
+    let mut enrs = Vec::new();
+    for i in 0..4u8 {
+        let enr = format!("{:032x}", 0x100 + usize::from(i));
+        store
+            .approve(&host_pairing(&enr, &format!("Host{i}")))
+            .await
+            .unwrap();
+        enrs.push(enr);
+    }
+
+    let run_one = |enr: String| {
+        let s = store.clone();
+        let k = keys.clone();
+        async move {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                s.set_agent_update_policy(&enr, Policy::Auto, Policy::Hold, "user:1", &k),
+            )
+            .await
+            .expect("policy update must not deadlock on 4-client pool")
+            .expect("policy update must succeed")
+        }
+    };
+    let (r0, r1, r2, r3) = tokio::join!(
+        run_one(enrs[0].clone()),
+        run_one(enrs[1].clone()),
+        run_one(enrs[2].clone()),
+        run_one(enrs[3].clone()),
+    );
+    for (enr, row) in enrs.iter().zip([r0, r1, r2, r3].iter()) {
+        assert_eq!(&row.enrollment, enr);
+        assert_eq!(row.policy, Policy::Hold);
+    }
 
     drop(store);
     db.drop_db().await;

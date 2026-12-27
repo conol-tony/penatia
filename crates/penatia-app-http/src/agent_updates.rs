@@ -10,6 +10,7 @@ use axum::body::Body;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
+use http_body_util::BodyExt;
 use penatia_core::model::{Principal, UnixMillis};
 use penatia_wire::release::{
     KeyId, MAX_ARTIFACT_SIZE, Manifest, Policy, ReleaseError, SignedRelease, Stage, Target,
@@ -27,12 +28,43 @@ pub const UPDATES_TIMEOUT: Duration = Duration::from_secs(4);
 pub const UPDATES_PUBLISH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum time streaming an upload body may take.
 pub const UPLOAD_BODY_TIMEOUT: Duration = Duration::from_secs(120);
+/// Maximum time reading a small JSON mutation body may take.
+pub const JSON_BODY_TIMEOUT: Duration = Duration::from_secs(15);
 /// Best-effort timeout for denial/rejection audit logging.
 pub const UPDATES_AUDIT_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum JSON request body size for PATCH / PUT routes.
 const MAX_JSON_BODY_BYTES: usize = 16 * 1024;
 /// Maximum release notes length in characters.
 const MAX_NOTES_CHARS: usize = 2000;
+
+enum BodyReadError {
+    TooLarge,
+    TimedOut,
+    Stream,
+}
+
+async fn read_bounded_body(
+    mut body: Body,
+    max_bytes: usize,
+    timeout: Duration,
+) -> Result<Vec<u8>, BodyReadError> {
+    let mut out = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let frame = match tokio::time::timeout_at(deadline, body.frame()).await {
+            Ok(Some(Ok(frame))) => frame,
+            Ok(Some(Err(_))) => return Err(BodyReadError::Stream),
+            Ok(None) => return Ok(out),
+            Err(_) => return Err(BodyReadError::TimedOut),
+        };
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ReleaseDto {
@@ -498,9 +530,12 @@ pub(crate) async fn post_release(
         }
     }
 
-    // Bound concurrent uploads before buffering into memory.
+    // Bound concurrent uploads before buffering into memory. Keep the permit
+    // alive through both body streaming AND off-thread verification so a
+    // cancelled request cannot release the permit while hashing is running.
     let sem = service.upload_semaphore();
-    let Ok(_permit) = sem.try_acquire_owned() else {
+    let Ok(permit) = sem.try_acquire_owned() else {
+        record_rejection(&service, principal, "upload_busy").await;
         return api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
@@ -508,14 +543,10 @@ pub(crate) async fn post_release(
         );
     };
 
-    let bytes = match tokio::time::timeout(
-        UPLOAD_BODY_TIMEOUT,
-        axum::body::to_bytes(body, MAX_ARTIFACT_SIZE as usize),
-    )
-    .await
+    let bytes = match read_bounded_body(body, MAX_ARTIFACT_SIZE as usize, UPLOAD_BODY_TIMEOUT).await
     {
-        Ok(Ok(buf)) => buf.to_vec(),
-        Ok(Err(_)) => {
+        Ok(buf) => buf,
+        Err(BodyReadError::TooLarge) => {
             record_rejection(&service, principal, "payload_too_large").await;
             return api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
@@ -523,12 +554,20 @@ pub(crate) async fn post_release(
                 "artifact exceeds maximum size of 32 MiB",
             );
         }
-        Err(_) => {
+        Err(BodyReadError::TimedOut) => {
             record_rejection(&service, principal, "upload_timeout").await;
             return api_error(
                 StatusCode::REQUEST_TIMEOUT,
                 "upload_timeout",
                 "upload body timed out",
+            );
+        }
+        Err(BodyReadError::Stream) => {
+            record_rejection(&service, principal, "upload_aborted").await;
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "upload_aborted",
+                "upload body stream terminated unexpectedly",
             );
         }
     };
@@ -547,15 +586,16 @@ pub(crate) async fn post_release(
         Err(resp) => return resp,
     }
 
-    // Hash and inspect executable header off the async worker pool.
+    // Hash and inspect executable header off the async worker pool, holding the
+    // upload concurrency permit inside the blocking task until work completes.
     let verify_manifest = signed.manifest.clone();
-    let (bytes, verify_result) = match tokio::task::spawn_blocking(move || {
+    let (bytes, verify_result, _permit) = match tokio::task::spawn_blocking(move || {
         let res = verify_artifact(&verify_manifest, &bytes);
-        (bytes, res)
+        (bytes, res, permit)
     })
     .await
     {
-        Ok(pair) => pair,
+        Ok(triple) => triple,
         Err(_) => {
             return api_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -577,12 +617,17 @@ pub(crate) async fn post_release(
 
     match tokio::time::timeout(
         UPDATES_PUBLISH_TIMEOUT,
-        service.publish(signed, bytes, key_id, String::new(), principal),
+        service.publish(signed, bytes, key_id, String::new(), principal.clone()),
     )
     .await
     {
         Ok(Ok(release)) => json_no_store(StatusCode::CREATED, json!({ "release": release })),
-        Ok(Err(err)) => map_service_error(err),
+        Ok(Err(err)) => {
+            if matches!(err, UpdateServiceError::Conflict(_)) {
+                record_rejection(&service, principal, "release_conflict").await;
+            }
+            map_service_error(err)
+        }
         Err(_) => api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "unavailable",
@@ -620,22 +665,43 @@ pub(crate) async fn patch_release(
     }
     let id = match parse_positive_i64(&raw_id) {
         Ok(id) => id,
-        Err(resp) => return resp,
+        Err(resp) => {
+            record_rejection(&service, principal, "invalid_release_id").await;
+            return resp;
+        }
     };
     if !is_media_type(&headers, "application/json") {
+        record_rejection(&service, principal, "unsupported_media_type").await;
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
             "Content-Type must be application/json",
         );
     }
-    let raw = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
+    let raw = match read_bounded_body(body, MAX_JSON_BODY_BYTES, JSON_BODY_TIMEOUT).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
+            record_rejection(&service, principal, "payload_too_large").await;
             return api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
                 "request body is too large",
+            );
+        }
+        Err(BodyReadError::TimedOut) => {
+            record_rejection(&service, principal, "body_timeout").await;
+            return api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "body_timeout",
+                "request body timed out",
+            );
+        }
+        Err(BodyReadError::Stream) => {
+            record_rejection(&service, principal, "bad_request").await;
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "request body stream error",
             );
         }
     };
@@ -653,7 +719,10 @@ pub(crate) async fn patch_release(
     }
     let req: PatchReleaseRequest = match serde_json::from_slice(&raw) {
         Ok(r) => r,
-        Err(err) => return api_error(StatusCode::BAD_REQUEST, "bad_request", err),
+        Err(err) => {
+            record_rejection(&service, principal, "invalid_json").await;
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", err);
+        }
     };
     let expected_state: Stage = match req.expected_state.parse() {
         Ok(s) => s,
@@ -789,6 +858,7 @@ pub(crate) async fn put_policy(
         );
     }
     if !penatia_wire::is_hex(&enrollment, 32) {
+        record_rejection(&service, principal, "invalid_enrollment").await;
         return api_error(
             StatusCode::BAD_REQUEST,
             "invalid_enrollment",
@@ -796,19 +866,37 @@ pub(crate) async fn put_policy(
         );
     }
     if !is_media_type(&headers, "application/json") {
+        record_rejection(&service, principal, "unsupported_media_type").await;
         return api_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported_media_type",
             "Content-Type must be application/json",
         );
     }
-    let raw = match axum::body::to_bytes(body, MAX_JSON_BODY_BYTES).await {
+    let raw = match read_bounded_body(body, MAX_JSON_BODY_BYTES, JSON_BODY_TIMEOUT).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
+            record_rejection(&service, principal, "payload_too_large").await;
             return api_error(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "payload_too_large",
                 "request body is too large",
+            );
+        }
+        Err(BodyReadError::TimedOut) => {
+            record_rejection(&service, principal, "body_timeout").await;
+            return api_error(
+                StatusCode::REQUEST_TIMEOUT,
+                "body_timeout",
+                "request body timed out",
+            );
+        }
+        Err(BodyReadError::Stream) => {
+            record_rejection(&service, principal, "bad_request").await;
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_request",
+                "request body stream error",
             );
         }
     };
@@ -826,7 +914,10 @@ pub(crate) async fn put_policy(
     }
     let req: PutPolicyRequest = match serde_json::from_slice(&raw) {
         Ok(r) => r,
-        Err(err) => return api_error(StatusCode::BAD_REQUEST, "bad_request", err),
+        Err(err) => {
+            record_rejection(&service, principal, "invalid_json").await;
+            return api_error(StatusCode::BAD_REQUEST, "bad_request", err);
+        }
     };
     let expected_policy: Policy = match req.expected_policy.parse() {
         Ok(p) => p,

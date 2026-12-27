@@ -579,6 +579,197 @@ async fn bounded_upload_rejects_bad_headers_and_streams() {
 }
 
 #[tokio::test]
+async fn chunked_upload_caps_permit_prebuffer_and_stream_errors() {
+    use axum::body::Bytes;
+    use http_body_util::{BodyExt, Full};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let signing = SigningKey::from_bytes(&[8u8; 32]);
+    let other = SigningKey::from_bytes(&[7u8; 32]);
+    let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
+    let enr = "d".repeat(32);
+    let svc = FakeUpdates::new(keys, &enr);
+    let app = make_app(Some(svc.clone()));
+
+    let bin = elf_x86_64(256);
+    let digest: [u8; 32] = Sha256::digest(&bin).into();
+    let manifest = Manifest::new(
+        Version(0, 2, 1),
+        Target::LinuxX86_64,
+        bin.len() as u32,
+        digest,
+    )
+    .unwrap();
+    let signed = SignedRelease::sign(&signing, manifest.clone());
+    let manifest_str = manifest.encode();
+    let sig_hex = hex::encode(signed.signature);
+
+    // 1. Pre-buffer signature rejection must NOT pull any chunk from the body stream.
+    let pulled = Arc::new(AtomicBool::new(false));
+    let pulled_clone = Arc::clone(&pulled);
+    let unread_body = Body::new(
+        Full::new(Bytes::from_static(b"should never be read")).map_frame(move |f| {
+            pulled_clone.store(true, Ordering::SeqCst);
+            f
+        }),
+    );
+    let bad_signed = SignedRelease::sign(&other, manifest.clone());
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/agent-releases")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("X-Penatia-Manifest", &manifest_str)
+        .header("X-Penatia-Signature", hex::encode(bad_signed.signature))
+        .body(unread_body)
+        .unwrap();
+    assert_eq!(send(&app, req).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        !pulled.load(Ordering::SeqCst),
+        "body stream must not be read when signature verification fails"
+    );
+
+    // 2. Concurrent upload permit returns 503 busy when one upload is already in flight.
+    let held_permit = svc.upload_semaphore().try_acquire_owned().unwrap();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/agent-releases")
+        .header(header::AUTHORIZATION, "Bearer admin")
+        .header(header::CONTENT_TYPE, "application/octet-stream")
+        .header("X-Penatia-Manifest", &manifest_str)
+        .header("X-Penatia-Signature", &sig_hex)
+        .body(Body::from(bin.clone()))
+        .unwrap();
+    let (status, _, body) = send(&app, req).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["code"], "busy");
+    drop(held_permit);
+
+    // Real HTTP/1.1 server on loopback for genuine chunked Transfer-Encoding (no Content-Length)
+    // and mid-stream client disconnect tests!
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv_router = router(app.clone());
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, srv_router).await;
+    });
+
+    // 3. Truncated chunked stream (client disconnects / malformed chunk) -> 400 upload_aborted (NOT 413!).
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /api/v1/agent-releases HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer admin\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             X-Penatia-Manifest: {manifest_str}\r\n\
+             X-Penatia-Signature: {sig_hex}\r\n\
+             \r\n\
+             10\r\nhello"
+        );
+        s.write_all(hdr.as_bytes()).await.unwrap();
+        s.shutdown().await.unwrap();
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        // Handler either receives stream error and responds 400 upload_aborted (never 413!).
+        assert!(
+            !resp.contains("413"),
+            "aborted stream must not be 413: {resp}"
+        );
+        if !resp.is_empty() {
+            assert!(
+                resp.contains("400") && resp.contains("upload_aborted"),
+                "{resp}"
+            );
+        }
+    }
+
+    // 4. Chunked stream (no Content-Length) exceeding 32 MiB returns 413 payload_too_large.
+    {
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /api/v1/agent-releases HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: close\r\n\
+             Authorization: Bearer admin\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             X-Penatia-Manifest: {manifest_str}\r\n\
+             X-Penatia-Signature: {sig_hex}\r\n\
+             \r\n"
+        );
+        s.write_all(hdr.as_bytes()).await.unwrap();
+        let one_mib = vec![0u8; 1024 * 1024];
+        let chunk_hdr = format!("{:x}\r\n", one_mib.len());
+        for _ in 0..33 {
+            if s.write_all(chunk_hdr.as_bytes()).await.is_err()
+                || s.write_all(&one_mib).await.is_err()
+                || s.write_all(b"\r\n").await.is_err()
+            {
+                break;
+            }
+        }
+        let _ = s.write_all(b"0\r\n\r\n").await;
+        let mut resp = String::new();
+        let _ = s.read_to_string(&mut resp).await;
+        assert!(
+            resp.contains("413") && resp.contains("payload_too_large"),
+            "expected 413 payload_too_large, got: {resp}"
+        );
+    }
+
+    // 5. Chunked stream (no Content-Length) at exact 32 MiB cap returns 201 Created!
+    {
+        let mut exact_cap = vec![0u8; MAX_ARTIFACT_SIZE as usize];
+        exact_cap[..64].copy_from_slice(&elf_x86_64(64));
+        let cap_digest: [u8; 32] = Sha256::digest(&exact_cap).into();
+        let cap_manifest = Manifest::new(
+            Version(0, 2, 2),
+            Target::LinuxX86_64,
+            MAX_ARTIFACT_SIZE,
+            cap_digest,
+        )
+        .unwrap();
+        let cap_signed = SignedRelease::sign(&signing, cap_manifest.clone());
+
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let hdr = format!(
+            "POST /api/v1/agent-releases HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Connection: close\r\n\
+             Authorization: Bearer admin\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Transfer-Encoding: chunked\r\n\
+             X-Penatia-Manifest: {}\r\n\
+             X-Penatia-Signature: {}\r\n\
+             \r\n",
+            cap_manifest.encode(),
+            hex::encode(cap_signed.signature)
+        );
+        s.write_all(hdr.as_bytes()).await.unwrap();
+        for piece in exact_cap.chunks(1024 * 1024) {
+            s.write_all(format!("{:x}\r\n", piece.len()).as_bytes())
+                .await
+                .unwrap();
+            s.write_all(piece).await.unwrap();
+            s.write_all(b"\r\n").await.unwrap();
+        }
+        s.write_all(b"0\r\n\r\n").await.unwrap();
+        s.flush().await.unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).await.unwrap();
+        assert!(
+            resp.contains("201") && resp.contains("\"version\":\"0.2.2\""),
+            "expected 201 Created for exact 32 MiB chunked upload, got: {resp}"
+        );
+    }
+
+    server.abort();
+}
+
+#[tokio::test]
 async fn release_and_policy_conflicts_are_explicit() {
     let signing = SigningKey::from_bytes(&[3u8; 32]);
     let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();

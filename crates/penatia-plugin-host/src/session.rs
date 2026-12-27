@@ -385,13 +385,22 @@ impl Peer {
                     return self.send(b"leave");
                 }
                 let body = self.verify(&record)?;
-                if (body.starts_with(b"au1 ") || body == b"au1")
-                    && let Some(handler) = control.as_deref_mut()
-                {
+                let is_reserved_au1 = body == b"au1"
+                    || (body.starts_with(b"au1")
+                        && body.get(3).is_some_and(|b| !b.is_ascii_alphanumeric()));
+                if is_reserved_au1 && let Some(handler) = control.as_deref_mut() {
                     if body.len() > MAX_LINE - 66 {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
-                    let response = handler(body)?;
+                    let response = match handler(body) {
+                        Ok(resp) => resp,
+                        Err(err) => {
+                            if revoked.load(Ordering::Acquire) {
+                                return self.send(b"leave");
+                            }
+                            return Err(err);
+                        }
+                    };
                     if response.is_empty()
                         || response.len() > MAX_LINE - 66
                         || response.contains(&b'\n')
@@ -796,5 +805,86 @@ mod tests {
             PortInput::Closed
         );
         assert_eq!(called.load(Ordering::SeqCst), 1);
+        drop(dev);
+        drop(_port);
+
+        // Independently invalid MAC never reaches control or guest.
+        let (tx2, rx2) = mpsc::channel();
+        let _port2 = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx2.send(i);
+                }),
+            )
+            .unwrap();
+        let (mut dev2, _nonces2) = connect_p1(addr, &id, &key);
+        writeln!(dev2.get_mut(), "{} au1 check", "0".repeat(64)).unwrap();
+        assert_eq!(
+            rx2.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+        assert_eq!(called.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn malformed_au1_lookalike_and_revoke_during_error() {
+        let key = "a".repeat(64);
+        let id = "6".repeat(32);
+        let (hub, addr) = Hub::bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let factory: ControlFactory =
+            Arc::new(move || Box::new(move |_body: &[u8]| Err(io::ErrorKind::InvalidData.into())));
+        let mut listener = hub
+            .register_with_control(&id, key.clone(), Some(factory))
+            .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let _port = listener
+            .open(
+                ENDPOINT,
+                0,
+                Box::new(move |i| {
+                    let _ = tx.send(i);
+                }),
+            )
+            .unwrap();
+
+        // Tab-delimited lookalike `au1\tcheck` is intercepted and never reaches the guest.
+        let (mut dev, nonces) = connect_p1(addr, &id, &key);
+        writeln!(
+            dev.get_mut(),
+            "{}",
+            frame(&key, &nonces, 'D', 1, "au1\tcheck")
+        )
+        .unwrap();
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            PortInput::Closed
+        );
+
+        // Simultaneous revoke + control handler error still sends `leave`.
+        let id2 = "7".repeat(32);
+        let hub2 = hub.clone();
+        let id2_clone = id2.clone();
+        let err_revoke_factory: ControlFactory = Arc::new(move || {
+            let hub = hub2.clone();
+            let id = id2_clone.clone();
+            Box::new(move |_body: &[u8]| {
+                hub.revoke(&id, "t".repeat(64));
+                Err(io::ErrorKind::InvalidData.into())
+            })
+        });
+        let mut listener2 = hub
+            .register_with_control(&id2, key.clone(), Some(err_revoke_factory))
+            .unwrap();
+        let _port2 = listener2.open(ENDPOINT, 0, Box::new(|_| {})).unwrap();
+        let (mut dev2, nonces2) = connect_p1(addr, &id2, &key);
+        writeln!(
+            dev2.get_mut(),
+            "{}",
+            frame(&key, &nonces2, 'D', 1, "au1 check")
+        )
+        .unwrap();
+        assert_eq!(read(&mut dev2), frame(&key, &nonces2, 'G', 1, "leave"));
     }
 }

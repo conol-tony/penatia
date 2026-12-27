@@ -254,12 +254,34 @@ impl Store {
         notes: &str,
         actor: &str,
     ) -> Result<ReleaseRow, UpdateStoreError> {
+        verify_artifact(&signed.manifest, bytes)
+            .map_err(|e| UpdateStoreError::Invalid(e.to_string()))?;
+        self.publish_agent_release_verified(signed, bytes, key_id, notes, actor)
+            .await
+    }
+
+    /// Insert a release whose binary bytes were already verified off-thread
+    /// with [`verify_artifact`]. Avoids re-hashing up to 32 MiB synchronously
+    /// on the async executor while still checking exact size and header.
+    pub async fn publish_agent_release_verified(
+        &self,
+        signed: &SignedRelease,
+        bytes: &[u8],
+        key_id: KeyId,
+        notes: &str,
+        actor: &str,
+    ) -> Result<ReleaseRow, UpdateStoreError> {
         if notes.chars().count() > MAX_NOTES_CHARS {
             return Err(UpdateStoreError::Invalid(format!(
                 "notes must be at most {MAX_NOTES_CHARS} characters"
             )));
         }
-        verify_artifact(&signed.manifest, bytes)
+        if bytes.len() != signed.manifest.size as usize {
+            return Err(UpdateStoreError::Invalid(
+                "artifact size does not match manifest".into(),
+            ));
+        }
+        penatia_wire::release::check_executable_header(signed.manifest.target, bytes)
             .map_err(|e| UpdateStoreError::Invalid(e.to_string()))?;
 
         let major = i64::from(signed.manifest.version.major());
@@ -641,13 +663,64 @@ impl Store {
             )
             .await?;
         }
-        tx.commit().await?;
 
-        self.agent_update_fleet(gateway_keys)
+        // Read the updated fleet row on the SAME transaction/client so we
+        // never check out a second pool connection while holding one.
+        let fleet_row = tx
+            .query_opt(
+                "SELECT p.enrollment, p.instance, d.id, p.name,
+                        COALESCE(s.policy, 'auto'),
+                        s.version, s.os, s.arch, s.key_ids, s.mode, s.state, s.subject, s.code,
+                        r.major, r.minor, r.patch,
+                        (extract(epoch FROM s.last_check_at) * 1000)::bigint,
+                        (extract(epoch FROM s.changed_at) * 1000)::bigint
+                 FROM app.pairings p
+                 LEFT JOIN app.agent_update_status s ON s.enrollment = p.enrollment
+                 LEFT JOIN app.devices d
+                   ON d.plugin_id = p.instance
+                  AND d.key = 'host'
+                  AND d.lifecycle <> 'removed'
+                 LEFT JOIN app.agent_releases r ON r.id = s.offered
+                 WHERE p.enrollment = $1
+                   AND p.credential IS NOT NULL
+                   AND p.release_token IS NULL
+                   AND p.instance = 'dev.conol.host@' || p.enrollment",
+                &[&enrollment],
+            )
             .await?
-            .into_iter()
-            .find(|r| r.enrollment == enrollment)
-            .ok_or_else(|| UpdateStoreError::Missing("active host enrollment not found".into()))
+            .ok_or_else(|| UpdateStoreError::Missing("active host enrollment not found".into()))?;
+
+        let live_releases = tx
+            .query(
+                &format!(
+                    "SELECT {RELEASE_COLS} FROM app.agent_releases r
+                     WHERE r.deleted_at IS NULL
+                       AND r.state IN ('canary', 'active')
+                       AND EXISTS (
+                           SELECT 1 FROM app.agent_release_artifacts a
+                           WHERE a.release_id = r.id
+                       )"
+                ),
+                &[],
+            )
+            .await?;
+        let mut candidates = Vec::new();
+        for rel_row in &live_releases {
+            let rel = decode_release_row(rel_row)?;
+            if verify_stored_release(&rel, gateway_keys).is_some() {
+                candidates.push(Candidate {
+                    id: rel.id,
+                    version: rel.version,
+                    target: rel.target,
+                    stage: rel.state,
+                    key_id: rel.key_id,
+                });
+            }
+        }
+        let gw_ids = gateway_keys.key_ids();
+        let decoded = decode_fleet_row(&fleet_row, &candidates, &gw_ids)?;
+        tx.commit().await?;
+        Ok(decoded)
     }
 
     /// Record an agent's `au1 check` status snapshot and compute the authorized
@@ -878,11 +951,15 @@ impl Store {
 
     /// Read up to [`MAX_ARTIFACT_SLICE`] bytes starting at `offset` for an
     /// authorized release, verifying active enrollment, policy, stage, target,
-    /// sha256, and trusted signature before slicing the `EXTERNAL` bytea blob.
+    /// signer key id, sha256, and trusted signature before slicing the
+    /// `EXTERNAL` bytea blob.
+    #[allow(clippy::too_many_arguments)]
     pub async fn artifact_slice(
         &self,
         enrollment: &str,
         release_id: i64,
+        expected_target: Target,
+        expected_key_id: KeyId,
         expected_sha256: &[u8; 32],
         offset: u32,
         max_len: u32,
@@ -911,6 +988,9 @@ impl Store {
             return Ok(None);
         };
         let release = decode_release_row(&row)?;
+        if release.target != expected_target || release.key_id != expected_key_id {
+            return Ok(None);
+        }
         let policy_str: &str = row.get(16);
         let policy: Policy = policy_str
             .parse()
