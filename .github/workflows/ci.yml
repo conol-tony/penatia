@@ -35,7 +35,7 @@ jobs:
     env:
       PENATIA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/penatia
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # rust-toolchain.toml selects the channel, components and the wasm target.
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -61,7 +61,7 @@ jobs:
         run: cargo build --workspace --locked
       - name: build plugins
         run: cargo xtask plugins
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: plugins
           path: target/plugins
@@ -74,8 +74,8 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -103,7 +103,7 @@ jobs:
             musl: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add ${{ matrix.triple }}
       - if: matrix.musl
@@ -151,14 +151,14 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             . -> target
             . -> target/guests
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: npm
@@ -184,7 +184,7 @@ jobs:
     name: dependency licences
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
           command: check licenses
@@ -208,7 +208,7 @@ jobs:
       PGPASSWORD: postgres
       PGDATABASE: penatia
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: apply
         run: |
           for f in migrations/0*.sql; do

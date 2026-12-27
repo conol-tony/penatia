@@ -37,7 +37,7 @@ jobs:
             musl: false
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - run: rustup target add ${{ matrix.triple }}
       - if: matrix.musl
@@ -45,7 +45,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: package agent (strict production release gate)
         run: deploy/build-agent.sh --release-strict ${{ matrix.triple }} dist/agents
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: agent-${{ matrix.platform }}
           path: dist/agents
@@ -56,7 +56,7 @@ jobs:
     # Native arm64 runner for the glibc gateway bundle (DR-0003).
     runs-on: ubuntu-24.04-arm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@v2
 
@@ -68,7 +68,7 @@ jobs:
         run: cargo xtask plugins
 
       - name: download standalone agent assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: agent-*
           merge-multiple: true
@@ -131,12 +131,12 @@ jobs:
             "dist/penatia-agent-${version}-macos-aarch64.sha256" \
             --generate-notes --verify-tag
 
-      - uses: docker/login-action@v3
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           file: deploy/Dockerfile
