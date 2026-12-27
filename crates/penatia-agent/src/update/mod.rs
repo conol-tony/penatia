@@ -263,7 +263,7 @@ pub fn offline_rollback(home: &Path, exe_path: &Path) -> Result<()> {
     let backup_sha = backup.sha256.clone();
     let backup_size = u64::from(backup.size);
 
-    match st.pending.as_ref() {
+    let abandoned_ver = match st.pending.as_ref() {
         Some(p) if p.phase == PendingPhase::Install => {
             let expected_live = p.sha256.clone();
             let abandoned = p.to.parse::<Version>().unwrap_or(current);
@@ -277,36 +277,30 @@ pub fn offline_rollback(home: &Path, exe_path: &Path) -> Result<()> {
                 ReasonCode::Config,
             )
             .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            abandoned
         }
         Some(p) if p.phase == PendingPhase::Restore => {
             // Check whether the interrupted restore already swapped the backup
-            // into live (needs journal finalization) or still has the abandoned
+            // into live (needs journal finalization via shared finalizer, NEVER
+            // unlinking an unrelated `.prev`, R3-2) or still has the abandoned
             // binary live (needs verified swap + finalization).
             let mut ops = RealOps::open(install_dir, exe_name, &cfg_dir, false)
                 .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
             let live = state::UpdateOps::read_live_image(&ops)
                 .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
-            let abandoned = p.to.parse::<Version>().unwrap_or(current);
+            let abandoned =
+                p.to.parse::<Version>()
+                    .context("restore journal has invalid abandoned version")?;
             if live.sha256 == backup_sha && live.size == backup_size {
                 let reason = p
                     .reason
                     .as_deref()
                     .and_then(|s| s.parse::<ReasonCode>().ok())
                     .unwrap_or(ReasonCode::Config);
-                let _ = state::UpdateOps::unlink_prev(&mut ops);
-                let _ = state::UpdateOps::sync_install_dir(&mut ops);
-                st.record_failure_cooldown(abandoned, unix_now_secs());
-                st.pending = None;
-                st.backup = None;
-                st.live_sha256 = Some(backup_sha);
-                st.last = Some(LastResult {
-                    version: Some(abandoned.to_string()),
-                    state: UpdateState::RolledBack.as_str().to_owned(),
-                    code: Some(reason.as_str().to_owned()),
-                    at: unix_now_secs(),
-                });
-                state::UpdateOps::save_journal(&mut ops, &st)
-                    .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+                state::run_finalize_completed_restore(
+                    &mut ops, &mut st, backup_sha, abandoned, reason,
+                )
+                .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
             } else {
                 let expected_live = p.abandoned_sha256.clone().context(
                     "restore journal is missing abandoned image digest; use manual rescue runbook",
@@ -322,6 +316,7 @@ pub fn offline_rollback(home: &Path, exe_path: &Path) -> Result<()> {
                 )
                 .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
             }
+            abandoned
         }
         None => {
             let expected_live = st
@@ -338,11 +333,12 @@ pub fn offline_rollback(home: &Path, exe_path: &Path) -> Result<()> {
                 ReasonCode::Config,
             )
             .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            current
         }
         _ => bail!("invalid pending state; use manual rescue runbook"),
-    }
+    };
     println!(
-        "Rolled back from {current} to {backup_ver}. Set fleet policy to hold before restarting."
+        "Rolled back from {abandoned_ver} to {backup_ver}. Set fleet policy to hold before restarting."
     );
     Ok(())
 }
@@ -599,40 +595,24 @@ impl Updater {
             }
         };
 
-        // Reconcile any stray `penatia-agent.prev.tmp-*` or provably redundant
-        // `.prev` link left by an interrupted commit BEFORE single-link
-        // eligibility (R2-6), only when install path is owned/authorized (R2-5)!
+        // Reconcile stray `penatia-agent.prev.tmp-*` or provably redundant `.prev`
+        // links left by an interrupted commit BEFORE single-link eligibility (R2-6),
+        // ONLY when a loaded journal matches THIS managed install path (R3-2)!
+        // With no journal or an ineligible path, never remove any file!
         if let (Some(install_dir), Some(exe_name)) = (
             exe_path.parent(),
             exe_path.file_name().and_then(|s| s.to_str()),
-        ) {
-            match load_state(&config_dir, &exe_str) {
-                StateLoad::Loaded(st) => {
-                    cleanup_stale_backup_tmps(install_dir);
-                    let mut pre = Some(*st);
-                    let _ = reconcile_interrupted_backup_before_eligibility(
-                        install_dir,
-                        exe_name,
-                        &config_dir,
-                        &mut pre,
-                        version,
-                    );
-                }
-                StateLoad::Missing => {
-                    if check_install_path_policy(home, exe_path, true).is_ok() {
-                        cleanup_stale_backup_tmps(install_dir);
-                    }
-                    let mut pre = None;
-                    let _ = reconcile_interrupted_backup_before_eligibility(
-                        install_dir,
-                        exe_name,
-                        &config_dir,
-                        &mut pre,
-                        version,
-                    );
-                }
-                StateLoad::Foreign(_) | StateLoad::Corrupt => {}
-            }
+        ) && check_install_path_policy(home, exe_path, true).is_ok()
+            && let StateLoad::Loaded(mut st) = load_state(&config_dir, &exe_str)
+        {
+            cleanup_stale_backup_tmps(install_dir);
+            let _ = reconcile_interrupted_backup_before_eligibility(
+                install_dir,
+                exe_name,
+                &config_dir,
+                &mut st,
+                version,
+            );
         }
 
         let (mut mode, mut mode_reason, loaded_state, ident) = resolve_effective_mode(
@@ -709,31 +689,44 @@ impl Updater {
                             .as_ref()
                             .map(|p| p.sha256.clone())
                             .unwrap_or_else(|| live_image.sha256.clone());
-                        match ProbationGate::start(rem, move |removal_pending| {
+                        match ProbationGate::start(rem, move |handoff| {
                             eprintln!(
                                 "Update probation deadline elapsed for {tv}; restoring previous version"
                             );
                             if let Ok(cfg_fd) = open_dir_nofollow_checked(&wd_cfg_path, false, true)
+                                && let StateLoad::Loaded(mut s) = load_state(&cfg_fd, &wd_exe_str)
+                                && restore_verified_backup(
+                                    &wd_install_dir,
+                                    &wd_exe_name,
+                                    &cfg_fd,
+                                    &mut s,
+                                    &wd_expected_live,
+                                    tv,
+                                    ReasonCode::Probation,
+                                )
+                                .is_ok()
                             {
-                                if removal_pending {
-                                    let _ =
-                                        rfs::unlinkat(&cfg_fd, "gateway.json", AtFlags::empty());
-                                    let _ = cfg_fd.sync_all();
-                                }
-                                if let StateLoad::Loaded(mut s) = load_state(&cfg_fd, &wd_exe_str)
-                                    && restore_verified_backup(
-                                        &wd_install_dir,
-                                        &wd_exe_name,
-                                        &cfg_fd,
-                                        &mut s,
-                                        &wd_expected_live,
-                                        tv,
-                                        ReasonCode::Probation,
-                                    )
-                                    .is_ok()
-                                {
-                                    let err = exec_installed(&wd_exe_path, &wd_args);
-                                    eprintln!("Watchdog rollback exec failed: {err}");
+                                let res = handoff.finalize_before_exec(
+                                    || {
+                                        match rfs::unlinkat(
+                                            &cfg_fd,
+                                            "gateway.json",
+                                            AtFlags::empty(),
+                                        ) {
+                                            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+                                            Err(err) => return Err(std::io::Error::from(err)),
+                                        }
+                                        cfg_fd.sync_all()
+                                    },
+                                    || {
+                                        let err = exec_installed(&wd_exe_path, &wd_args);
+                                        eprintln!("Watchdog rollback exec failed: {err}");
+                                    },
+                                );
+                                if let Err(err) = res {
+                                    eprintln!(
+                                        "Watchdog refused exec after credential removal/sync failure: {err}"
+                                    );
                                 }
                             }
                             std::process::exit(1);
@@ -1023,11 +1016,13 @@ impl Updater {
         // Cancel and reap any background worker BEFORE deleting files or re-enrolling!
         self.cancel_transfer_and_join(true);
 
-        // Hold `handoff_lock` ONLY when removal won (when `WatchdogWon`, watchdog
-        // may already hold `handoff_lock` while restoring; delete `gateway.json`
-        // immediately and then join the watchdog without deadlocking!).
-        let _handoff_guard = match claim {
-            Some(RemovalClaim::Won(ref lock)) => Some(lock.lock().unwrap()),
+        // Hold `handoff_lock` for BOTH `Won` and `WatchdogWon` so credential
+        // deletion + directory sync is strictly serialized BEFORE the watchdog's
+        // `finalize_before_exec` can replace the process (R3-1).
+        let handoff_guard = match claim {
+            Some(RemovalClaim::Won(ref lock)) | Some(RemovalClaim::WatchdogWon(ref lock)) => {
+                Some(lock.lock().unwrap())
+            }
             _ => None,
         };
 
@@ -1126,9 +1121,11 @@ impl Updater {
                     gate.finish_removal();
                 }
             }
-            Some(RemovalClaim::WatchdogWon) => {
-                // Watchdog won before removal; wait for it to finish restore+exec
-                // (never returning Ok to re-enroll on an unresolved probation binary!).
+            Some(RemovalClaim::WatchdogWon(_)) => {
+                // Release `handoff_lock` now that `gateway.json` is durably deleted
+                // and synced, so watchdog can finish `finalize_before_exec`, then
+                // join watchdog (never returning Ok to re-enroll on unresolved probation!).
+                drop(handoff_guard);
                 if let Some(gate) = self.probation_gate.take() {
                     gate.join_watchdog();
                 }
@@ -3289,8 +3286,18 @@ mod tests {
 
     #[test]
     fn interrupted_hardlink_backup_reconciles_to_auto_across_boots() {
-        // R2-6: live and .prev are hard-linked (nlink == 2) with backup=None, pending=None.
+        // R2-6 + R3-2: live and .prev are hard-linked (nlink == 2) WITH a real
+        // matching journal + charged attempt (just like a crash between step 2
+        // backup promotion and step 3 install intent).
         let (_tmp, home, exe) = setup_home();
+        let cfg_dir =
+            open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true).unwrap();
+        let live_sha = sha256_file(&exe).unwrap().0;
+        let mut st = UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(live_sha));
+        st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+            .unwrap();
+        save_state(&cfg_dir, &st).unwrap();
+
         let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
         fs::hard_link(&exe, &prev).unwrap();
         assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
@@ -3316,6 +3323,151 @@ mod tests {
             assert!(!prev.exists());
             assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
         }
+    }
+
+    #[test]
+    fn missing_journal_ineligible_paths_and_completed_restore_preserve_unrelated_prev() {
+        // R3-2 Case 1: Ineligible binary `alt/agent` with NO journal and a
+        // hard-linked `penatia-agent.prev` MUST NOT lose `.prev` on boot!
+        {
+            let (_tmp, home, _exe) = setup_home();
+            let alt_dir = home.join("alt");
+            fs::create_dir_all(&alt_dir).unwrap();
+            fs::set_permissions(&alt_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let alt_exe = alt_dir.join("agent");
+            fs::write(&alt_exe, make_valid_elf(128)).unwrap();
+            fs::set_permissions(&alt_exe, fs::Permissions::from_mode(0o700)).unwrap();
+            let prev = alt_dir.join(install::PREV_FILE_NAME);
+            fs::hard_link(&alt_exe, &prev).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &alt_exe,
+                Some(&alt_exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Manual);
+            assert!(
+                prev.exists(),
+                "missing journal / ineligible path MUST NOT remove penatia-agent.prev"
+            );
+            assert_eq!(fs::metadata(&alt_exe).unwrap().nlink(), 2);
+        }
+
+        // R3-2 Case 2: Standard `~/.local/bin/penatia-agent` with NO journal
+        // and a hard-linked `.prev` MUST NOT remove `.prev` either!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::hard_link(&exe, &prev).unwrap();
+
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(u.mode, Mode::Manual);
+            assert!(
+                prev.exists(),
+                "missing journal supplies no ownership evidence; must preserve .prev"
+            );
+        }
+
+        // R3-2 Case 3: Completed restore where an UNRELATED file now occupies `.prev`:
+        // offline `--rollback` finalization MUST succeed AND preserve that unrelated file!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let old_bytes = make_valid_elf(128);
+            let mut new_bytes = make_valid_elf(160);
+            new_bytes[80] = 0x55;
+            let old_sha = hex::encode(Sha256::digest(&old_bytes));
+            let new_sha = hex::encode(Sha256::digest(&new_bytes));
+            fs::write(&exe, &old_bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            let unrelated_content = b"user-placed-unrelated-file-do-not-delete";
+            fs::write(&prev, unrelated_content).unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(old_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup = Some(state::BackupMeta {
+                version: agent_version().to_string(),
+                sha256: old_sha.clone(),
+                size: old_bytes.len() as u32,
+            });
+            st.pending = Some(state::PendingMeta {
+                phase: PendingPhase::Restore,
+                from: agent_version().to_string(),
+                to: "9.1.0".into(),
+                sha256: old_sha.clone(),
+                abandoned_sha256: Some(new_sha),
+                started_at: unix_now_secs(),
+                deadline: unix_now_secs() + 600,
+                starts: 1,
+                reason: Some("probation".into()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            offline_rollback(&home, &exe).unwrap();
+            assert_eq!(
+                fs::read(&prev).unwrap(),
+                unrelated_content,
+                "completed-restore finalization MUST NOT unlink unrelated file at .prev"
+            );
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("expected loaded state");
+            };
+            assert!(after.pending.is_none());
+            assert!(after.backup.is_none());
+        }
+    }
+
+    #[test]
+    fn check_error_until_suppresses_status_transition_checks_during_backoff() {
+        // Fable R3 note 5: removing `check_error_until` MUST fail this test!
+        let (_tmp, home, exe) = setup_home();
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            ReleaseKeys::empty(),
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        u.note_check_reported();
+        // Mutate state so `needs_status_check()` WOULD normally fire immediately.
+        u.state = UpdateState::Failed;
+        u.code = Some(ReasonCode::Io);
+        assert!(u.needs_status_check());
+        // After a control exchange error, `check_error_until` MUST suppress
+        // immediate status-transition checks until backoff elapses!
+        u.schedule_error_backoff();
+        assert!(
+            !u.needs_status_check(),
+            "check_error_until must suppress status-transition check loops during error backoff"
+        );
     }
 
     #[test]

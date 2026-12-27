@@ -499,6 +499,11 @@ pub fn load_state(config_dir: &File, expected_install_path: &str) -> StateLoad {
 }
 
 pub fn save_state(config_dir: &File, state: &UpdateStateFile) -> io::Result<()> {
+    // Validate state invariants BEFORE serializing so an invalid journal can
+    // never be persisted to disk (R3-3).
+    state
+        .validate()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid update state"))?;
     let bytes =
         serde_json::to_vec(state).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     if bytes.len() as u64 > MAX_STATE_BYTES {
@@ -710,7 +715,7 @@ pub fn run_boot_recovery(
     let Some(pending) = state.pending.clone() else {
         // Normal boot: verify live bytes match saved live_sha256 if recorded!
         // If someone replaced the binary out-of-band without updating the journal,
-        // invalidate stale backup proof so `--rollback` cannot use stale metadata.
+        // refuse to continue with stale metadata.
         if let Some(ref recorded) = state.live_sha256
             && recorded != &live.sha256
         {
@@ -718,6 +723,49 @@ pub fn run_boot_recovery(
                 subject: None,
                 code: ReasonCode::History,
             };
+        }
+        // R3-3: If a previous interrupted recovery unlinked `.prev` (or left a
+        // redundant copy of the currently running version) before crashing prior
+        // to clearing `state.backup`, retire the stale same-version proof now!
+        if let Some(backup) = state.backup.clone()
+            && backup.version == current_version.to_string()
+            && backup.sha256 == live.sha256
+        {
+            let prev_matches_live = match ops.read_prev_image() {
+                Ok(Some(prev)) => {
+                    (prev.dev == live.dev && prev.ino == live.ino)
+                        || (prev.sha256 == backup.sha256 && prev.size == u64::from(backup.size))
+                }
+                Ok(None) => false,
+                Err(code) => {
+                    return BootOutcome::ManualRequired {
+                        subject: None,
+                        code,
+                    };
+                }
+            };
+            if prev_matches_live {
+                if let Err(code) = ops.unlink_prev() {
+                    return BootOutcome::ManualRequired {
+                        subject: None,
+                        code,
+                    };
+                }
+                if let Err(code) = ops.sync_install_dir() {
+                    return BootOutcome::ManualRequired {
+                        subject: None,
+                        code,
+                    };
+                }
+            }
+            state.backup = None;
+            state.live_sha256 = Some(live.sha256);
+            if let Err(code) = ops.save_journal(state) {
+                return BootOutcome::ManualRequired {
+                    subject: None,
+                    code,
+                };
+            }
         }
         if let Some(ref last) = state.last
             && let Ok(last_st) = last.state.parse::<UpdateState>()
@@ -748,15 +796,26 @@ pub fn run_boot_recovery(
             // Branch 1: Swap was interrupted BEFORE staged -> live completed.
             // Must match BOTH version AND exact old binary digest!
             if from_ver == Some(current_version) && expected_old_sha == Some(live.sha256.as_str()) {
-                // Check if `.prev` is a redundant hard link to live; if so, unlink
-                // it AND clear backup metadata so `--rollback` does not advertise a
-                // nonexistent backup!
-                let redundant_link = match ops.read_prev_image() {
-                    Ok(Some(prev)) if prev.dev == live.dev && prev.ino == live.ino => true,
-                    Ok(_) => false,
-                    Err(_) => false,
+                // R3-3: Retire redundant `.prev` AND stale backup metadata in the
+                // SAME first-boot recovery transition for BOTH hard-link AND copy
+                // backups (and even when `.prev` was already unlinked before a
+                // second crash!). Never unlink an unrelated `.prev` file (R3-2).
+                let expected_backup_size = state.backup.as_ref().map(|b| u64::from(b.size));
+                let redundant_prev = match ops.read_prev_image() {
+                    Ok(Some(prev)) => {
+                        (prev.dev == live.dev && prev.ino == live.ino)
+                            || (prev.sha256 == live.sha256
+                                && expected_backup_size == Some(prev.size))
+                    }
+                    Ok(None) => false,
+                    Err(code) => {
+                        return BootOutcome::ManualRequired {
+                            subject: to_ver,
+                            code,
+                        };
+                    }
                 };
-                if redundant_link {
+                if redundant_prev {
                     if let Err(code) = ops.unlink_prev() {
                         return BootOutcome::ManualRequired {
                             subject: to_ver,
@@ -769,8 +828,8 @@ pub fn run_boot_recovery(
                             code,
                         };
                     }
-                    state.backup = None;
                 }
+                state.backup = None;
                 state.pending = None;
                 state.live_sha256 = Some(live.sha256);
                 if let Some(tv) = to_ver {
@@ -867,28 +926,25 @@ pub fn run_boot_recovery(
                 .unwrap_or(ReasonCode::Probation);
 
             // Already running old image: must verify EXACT restored bytes match `pending.sha256`!
+            // Uses shared `run_finalize_completed_restore` (never unlinks `.prev`, R3-2).
             if from_ver == Some(current_version) && live.sha256 == pending.sha256 {
-                state.pending = None;
-                state.backup = None;
-                state.live_sha256 = Some(live.sha256);
-                if let Some(tv) = to_ver {
-                    state.record_failure_cooldown(tv, now_unix);
-                }
-                state.last = Some(LastResult {
-                    version: Some(pending.to),
-                    state: UpdateState::RolledBack.as_str().to_owned(),
-                    code: Some(reason.as_str().to_owned()),
-                    at: now_unix,
-                });
-                if let Err(code) = ops.save_journal(state) {
+                let Some(tv) = to_ver else {
                     return BootOutcome::ManualRequired {
-                        subject: to_ver,
+                        subject: None,
+                        code: ReasonCode::History,
+                    };
+                };
+                if let Err(code) =
+                    run_finalize_completed_restore(ops, state, live.sha256, tv, reason)
+                {
+                    return BootOutcome::ManualRequired {
+                        subject: Some(tv),
                         code,
                     };
                 }
                 return BootOutcome::Ready {
                     state: UpdateState::RolledBack,
-                    subject: to_ver,
+                    subject: Some(tv),
                     code: Some(reason),
                 };
             }
@@ -1064,11 +1120,40 @@ pub fn run_confirm_probation(
     Ok(())
 }
 
+/// Shared finalizer for an already-completed restore (called by both boot
+/// recovery and offline `--rollback`, R3-2). Never unlinks `.prev` because the
+/// completed restore rename already consumed `.prev`; any file now occupying
+/// `.prev` is unrelated and must be preserved. Propagates all durability errors.
+pub fn run_finalize_completed_restore(
+    ops: &mut impl UpdateOps,
+    state: &mut UpdateStateFile,
+    restored_sha256: String,
+    abandoned_version: Version,
+    reason: ReasonCode,
+) -> Result<(), ReasonCode> {
+    let now_unix = ops.now_unix();
+    let mut next = state.clone();
+    next.pending = None;
+    next.backup = None;
+    next.live_sha256 = Some(restored_sha256);
+    next.record_failure_cooldown(abandoned_version, now_unix);
+    next.last = Some(LastResult {
+        version: Some(abandoned_version.to_string()),
+        state: UpdateState::RolledBack.as_str().to_owned(),
+        code: Some(reason.as_str().to_owned()),
+        at: now_unix,
+    });
+    ops.save_journal(&next)?;
+    *state = next;
+    Ok(())
+}
+
 /// Production verified backup restoration driven directly over [`UpdateOps`].
-/// ALWAYS verifies BOTH the live executable being replaced (`expected_live_sha`)
-/// AND the backup image (`.prev` exact sha256 + size), journals `Restore` intent
-/// with both digests before renaming, atomically renames `.prev` -> live, syncs
-/// install dir, and finalizes `rolled-back`.
+/// ALWAYS refuses same-version restores BEFORE mutating history (R3-3), verifies
+/// BOTH the live executable being replaced (`expected_live_sha`) AND the backup
+/// image (`.prev` exact sha256 + size), journals `Restore` intent with both
+/// digests before renaming, atomically renames `.prev` -> live, syncs install
+/// dir, and finalizes `rolled-back`.
 pub fn run_restore_backup(
     ops: &mut impl UpdateOps,
     state: &mut UpdateStateFile,
@@ -1077,6 +1162,14 @@ pub fn run_restore_backup(
     reason: ReasonCode,
 ) -> Result<(), ReasonCode> {
     let backup = state.backup.clone().ok_or(ReasonCode::History)?;
+    let backup_ver = backup
+        .version
+        .parse::<Version>()
+        .map_err(|_| ReasonCode::History)?;
+    // R3-3: Refuse same-version or identical-digest restore BEFORE touching history!
+    if backup_ver == abandoned_version || backup.sha256 == expected_live_sha {
+        return Err(ReasonCode::History);
+    }
     let live = ops.read_live_image()?;
     if live.sha256 != expected_live_sha {
         return Err(ReasonCode::History);
@@ -1107,18 +1200,8 @@ pub fn run_restore_backup(
     ops.rename_prev_to_live()?;
     ops.sync_install_dir()?;
 
-    // Finalize journal after swap completes.
-    state.pending = None;
-    state.backup = None;
-    state.live_sha256 = Some(backup.sha256);
-    state.last = Some(LastResult {
-        version: Some(abandoned_version.to_string()),
-        state: UpdateState::RolledBack.as_str().to_owned(),
-        code: Some(reason.as_str().to_owned()),
-        at: now_unix,
-    });
-    ops.save_journal(state)?;
-    Ok(())
+    // Finalize journal after swap completes via shared finalizer.
+    run_finalize_completed_restore(ops, state, backup.sha256, abandoned_version, reason)
 }
 
 #[cfg(test)]
@@ -1195,6 +1278,7 @@ mod tests {
         disk: SimDisk,
         now: i64,
         snapshots: Vec<SimDisk>,
+        force_copy: bool,
         fail_save: bool,
         fail_sync_install: bool,
         fail_sync_after_live_rename: bool,
@@ -1207,6 +1291,7 @@ mod tests {
                 snapshots: vec![disk.clone()],
                 disk,
                 now,
+                force_copy: false,
                 fail_save: false,
                 fail_sync_install: false,
                 fail_sync_after_live_rename: false,
@@ -1285,31 +1370,46 @@ mod tests {
             Ok(())
         }
         fn save_journal(&mut self, state: &UpdateStateFile) -> Result<(), ReasonCode> {
+            // Mirror production `save_state` invariant validation BEFORE writing (R3-3).
+            state.validate().map_err(|_| ReasonCode::History)?;
             if self.fail_save {
                 return Err(ReasonCode::Io);
             }
-            // Crash boundary BEFORE temp-to-final rename (old journal intact).
+            // Boundary 1: temp journal written+synced, rename not yet issued (old journal live).
             self.record();
-            self.disk.journal = serde_json::to_string(state).unwrap();
-            // Crash boundary AFTER atomic rename + dir sync (new journal durable).
+            let encoded = serde_json::to_string(state).unwrap();
+            let prev_journal = std::mem::replace(&mut self.disk.journal, encoded);
+            // Boundary 2: atomic rename visible on disk, parent dir sync still pending!
+            self.record();
+            // Boundary 3 (if power lost before parent dir sync): rename lost -> old journal.
+            if self.disk.journal != prev_journal {
+                let mut reverted = self.disk.clone();
+                reverted.journal = prev_journal;
+                self.snapshots.push(reverted);
+            }
+            // Boundary 4: parent dir synced (new journal durable).
             self.record();
             Ok(())
         }
         fn rename_backup_tmp_to_prev(&mut self, _tmp_name: &str) -> Result<(), ReasonCode> {
+            let before = self.disk.clone();
             let f = self.disk.backup_tmp.take().ok_or(ReasonCode::Swap)?;
-            let linked = self.disk.live.as_ref() == Some(&f);
+            let linked = !self.force_copy && self.disk.live.as_ref() == Some(&f);
             self.disk.prev = Some(f);
             self.disk.prev_hardlinked_to_live = linked;
-            // Crash boundary right after rename, BEFORE sync_install_dir.
+            // Pre-sync crash can observe EITHER post-rename OR pre-rename state!
+            self.snapshots.push(before);
             self.record();
             Ok(())
         }
         fn rename_staged_to_live(&mut self, _staged_name: &str) -> Result<(), ReasonCode> {
+            let before = self.disk.clone();
             let f = self.disk.staged.take().ok_or(ReasonCode::Swap)?;
             self.disk.live = Some(f);
             self.disk.prev_hardlinked_to_live = false;
             self.live_renamed = true;
-            // Crash boundary right after live rename, BEFORE dir sync.
+            // Pre-sync crash can observe EITHER post-rename OR pre-rename state!
+            self.snapshots.push(before);
             self.record();
             Ok(())
         }
@@ -1317,15 +1417,19 @@ mod tests {
             Ok(())
         }
         fn rename_prev_to_live(&mut self) -> Result<(), ReasonCode> {
+            let before = self.disk.clone();
             let f = self.disk.prev.take().ok_or(ReasonCode::Swap)?;
             self.disk.live = Some(f);
             self.disk.prev_hardlinked_to_live = false;
+            self.snapshots.push(before);
             self.record();
             Ok(())
         }
         fn unlink_prev(&mut self) -> Result<(), ReasonCode> {
+            let before = self.disk.clone();
             self.disk.prev = None;
             self.disk.prev_hardlinked_to_live = false;
+            self.snapshots.push(before);
             self.record();
             Ok(())
         }
@@ -1348,176 +1452,231 @@ mod tests {
 
     #[test]
     fn production_state_machine_exhaustive_crash_point_bfs() {
+        // R3-4: Start BEFORE charging/staging/backup preparation, explore BOTH
+        // hard-link AND copy backup modes, pre-sync rename outcomes (persisted
+        // vs lost before dir sync), cooldown retry exhaustion (attempts 1..=3
+        // -> 4th refused), successor upgrades (Old -> New -> Higher), second
+        // crashes during recovery/restore/cleanup, deduplicated transition
+        // edges, and shortest-trace predecessor tracking!
         let install_path = "/home/u/.local/bin/penatia-agent".to_owned();
-        let mut init_journal =
-            UpdateStateFile::empty(install_path.clone(), Some(SimFile::Old.sha()));
-        init_journal
-            .charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
-            .unwrap();
-
+        let clean_journal = UpdateStateFile::empty(install_path.clone(), Some(SimFile::Old.sha()));
         let init_disk = SimDisk {
             live: Some(SimFile::Old),
             prev: None,
             prev_hardlinked_to_live: false,
-            backup_tmp: Some(SimFile::Old),
-            staged: Some(SimFile::New),
-            journal: serde_json::to_string(&init_journal).unwrap(),
+            backup_tmp: None,
+            staged: None,
+            journal: serde_json::to_string(&clean_journal).unwrap(),
             gateway_cred: "cred-unchanged".into(),
             conol_cfg: "conol-unchanged".into(),
         };
 
-        // Explore every reachable disk state across Old->New AND New->Higher
-        // upgrades, crashes at every persistent boundary, boot recovery
-        // (before deadline, at deadline, backward clock jump), confirm,
-        // exec failure, timeout restore, and second crashes during recovery!
-        let mut visited: BTreeSet<String> = BTreeSet::new();
-        let mut queue: VecDeque<SimDisk> = VecDeque::new();
         let key_of = |d: &SimDisk| format!("{d:?}");
-        visited.insert(key_of(&init_disk));
+        let init_key = key_of(&init_disk);
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut predecessors: std::collections::HashMap<String, (String, String)> =
+            std::collections::HashMap::new();
+        let mut unique_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+        let mut queue: VecDeque<SimDisk> = VecDeque::new();
+        visited.insert(init_key.clone());
         queue.push_back(init_disk.clone());
 
-        let mut transitions = 0usize;
+        let format_trace = |preds: &std::collections::HashMap<String, (String, String)>,
+                            end_key: &str|
+         -> String {
+            let mut steps = Vec::new();
+            let mut cur = end_key.to_owned();
+            while let Some((parent, action)) = preds.get(&cur) {
+                steps.push(action.clone());
+                cur = parent.clone();
+            }
+            steps.reverse();
+            steps.join(" -> ")
+        };
+
         let mut saw_applied_new = false;
         let mut saw_applied_higher = false;
         let mut saw_rolled_back = false;
         let mut saw_interrupted_swap_failed = false;
+        let mut saw_exhausted_attempts = false;
 
         while let Some(disk) = queue.pop_front() {
-            assert_eq!(disk.gateway_cred, "cred-unchanged");
-            assert_eq!(disk.conol_cfg, "conol-unchanged");
+            let from_key = key_of(&disk);
+            assert_eq!(
+                disk.gateway_cred,
+                "cred-unchanged",
+                "gateway cred modified along trace: {}",
+                format_trace(&predecessors, &from_key)
+            );
+            assert_eq!(
+                disk.conol_cfg,
+                "conol-unchanged",
+                "conol cfg modified along trace: {}",
+                format_trace(&predecessors, &from_key)
+            );
             assert!(
                 matches!(
                     disk.live,
                     Some(SimFile::Old | SimFile::New | SimFile::Higher)
                 ),
-                "invalid live image in {disk:?}"
+                "invalid live image along trace: {}",
+                format_trace(&predecessors, &from_key)
             );
             let st_check = parse_journal(&disk.journal);
             assert!(
                 st_check.validate().is_ok(),
-                "corrupt journal produced: {st_check:?}"
+                "invalid journal produced along trace: {}",
+                format_trace(&predecessors, &from_key)
             );
+            for b in &st_check.bad {
+                assert!(
+                    b.attempts <= MAX_INSTALL_ATTEMPTS,
+                    "attempt bound exceeded along trace: {}",
+                    format_trace(&predecessors, &from_key)
+                );
+            }
 
-            let mut enqueue = |snaps: Vec<SimDisk>| {
+            let mut enqueue = |action: &str, snaps: Vec<SimDisk>| {
                 for s in snaps {
-                    transitions += 1;
-                    if visited.insert(key_of(&s)) {
+                    let to_key = key_of(&s);
+                    if to_key != from_key {
+                        unique_edges.insert((from_key.clone(), action.to_owned(), to_key.clone()));
+                    }
+                    if visited.insert(to_key.clone()) {
+                        predecessors.insert(to_key, (from_key.clone(), action.to_owned()));
                         queue.push_back(s);
                     }
                 }
             };
 
-            // Action A1: commit Old -> New.
-            if st_check.pending.is_none()
-                && disk.staged == Some(SimFile::New)
-                && disk.backup_tmp == Some(SimFile::Old)
-                && disk.live == Some(SimFile::Old)
-            {
-                let mut ops = RecordingSimOps::new(disk.clone(), 1000);
-                let mut st = parse_journal(&disk.journal);
-                let live_id = ops.read_live_image().unwrap();
-                let bmeta = BackupMeta {
-                    version: "0.2.0".into(),
-                    sha256: SimFile::Old.sha(),
-                    size: SimFile::Old.size(),
+            // Action 0: Stage + charge attempt + prepare backup (link & copy)
+            // for Old->New (including cooldown retry cycle up to 3 attempts!)
+            // and New->Higher!
+            if st_check.pending.is_none() && disk.staged.is_none() && disk.backup_tmp.is_none() {
+                let target_spec = match disk.live {
+                    Some(SimFile::Old) => Some((SimFile::Old, SimFile::New, Version(0, 2, 1))),
+                    Some(SimFile::New) => Some((SimFile::New, SimFile::Higher, Version(0, 2, 2))),
+                    _ => None,
                 };
-                let outcome = run_commit_swap(
-                    &mut ops,
-                    &mut st,
-                    &live_id,
-                    "stage-new.part",
-                    1,
-                    SimFile::New.ino(),
-                    SimFile::New.size(),
-                    &SimFile::New.sha(),
-                    "prev.tmp",
-                    1,
-                    SimFile::Old.ino(),
-                    &bmeta,
-                    Version(0, 2, 0),
-                    Version(0, 2, 1),
-                    600,
-                );
-                assert_eq!(outcome, CommitOutcome::SwappedExec);
-                let live_swap_idx = ops
-                    .snapshots
-                    .iter()
-                    .position(|s| s.live == Some(SimFile::New))
-                    .expect("live must become New");
-                let intent_idx = ops
-                    .snapshots
-                    .iter()
-                    .position(|s| parse_journal(&s.journal).pending.is_some())
-                    .expect("install intent must be journaled");
-                assert!(
-                    intent_idx < live_swap_idx,
-                    "install intent MUST be persisted BEFORE staged->live rename!"
-                );
-                enqueue(ops.snapshots);
-            }
-
-            // Action A2: after New is confirmed applied, test successor upgrade New -> Higher!
-            if st_check.pending.is_none()
-                && disk.live == Some(SimFile::New)
-                && disk.staged.is_none()
-                && !st_check.is_suppressed(Version(0, 2, 2), 2000)
-            {
-                let mut d2 = disk.clone();
-                let mut st2 = parse_journal(&d2.journal);
-                if st2
-                    .charge_attempt(Version(0, 2, 2), Version(0, 2, 1), 2000)
-                    .is_ok()
-                {
-                    d2.staged = Some(SimFile::Higher);
-                    d2.backup_tmp = Some(SimFile::New);
-                    d2.journal = serde_json::to_string(&st2).unwrap();
-                    let mut ops = RecordingSimOps::new(d2, 2000);
-                    let live_id = ops.read_live_image().unwrap();
-                    let bmeta = BackupMeta {
-                        version: "0.2.1".into(),
-                        sha256: SimFile::New.sha(),
-                        size: SimFile::New.size(),
-                    };
-                    let outcome = run_commit_swap(
-                        &mut ops,
-                        &mut st2,
-                        &live_id,
-                        "stage-higher.part",
-                        1,
-                        SimFile::Higher.ino(),
-                        SimFile::Higher.size(),
-                        &SimFile::Higher.sha(),
-                        "prev.tmp",
-                        1,
-                        SimFile::New.ino(),
-                        &bmeta,
-                        Version(0, 2, 1),
-                        Version(0, 2, 2),
-                        600,
-                    );
-                    assert_eq!(outcome, CommitOutcome::SwappedExec);
-                    enqueue(ops.snapshots);
+                if let Some((from_img, to_img, to_ver)) = target_spec {
+                    let existing_attempts = st_check
+                        .bad
+                        .iter()
+                        .find(|b| b.version == to_ver.to_string())
+                        .map_or(0, |b| b.attempts);
+                    // Canonical per-attempt clock after cooldown expires (strictly finite!).
+                    let base_t = if from_img == SimFile::Old { 1000 } else { 2000 };
+                    let attempt_now = base_t + i64::from(existing_attempts) * (COOLDOWN_SECS + 10);
+                    let mut st_try = parse_journal(&disk.journal);
+                    match st_try.charge_attempt(to_ver, from_img.version(), attempt_now) {
+                        Ok(()) => {
+                            let mut d_prep = disk.clone();
+                            d_prep.staged = Some(to_img);
+                            d_prep.backup_tmp = Some(from_img);
+                            d_prep.journal = serde_json::to_string(&st_try).unwrap();
+                            enqueue("stage_charge_prepare", vec![d_prep]);
+                        }
+                        Err(_) if existing_attempts >= MAX_INSTALL_ATTEMPTS => {
+                            saw_exhausted_attempts = true;
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
 
-            // Action B: run REAL `run_boot_recovery` under 3 clock regimes
-            // (in-window, expired, clock-jump-back) using bounded timestamps
-            // so the BFS state space stays strictly finite!
+            // Action 1: Commit swap (both hard-link and copy modes!).
+            if st_check.pending.is_none()
+                && let (Some(live_img), Some(staged_img), Some(btmp_img)) =
+                    (&disk.live, &disk.staged, &disk.backup_tmp)
+                && *btmp_img == *live_img
+                && staged_img.version() > live_img.version()
+            {
+                let attempts_now = st_check
+                    .bad
+                    .iter()
+                    .find(|b| b.version == staged_img.version().to_string())
+                    .map_or(1, |b| b.attempts);
+                let base_t = if *live_img == SimFile::Old {
+                    1000
+                } else {
+                    2000
+                };
+                let commit_now =
+                    base_t + i64::from(attempts_now.saturating_sub(1)) * (COOLDOWN_SECS + 10);
+                for force_copy in [false, true] {
+                    let mut ops = RecordingSimOps::new(disk.clone(), commit_now);
+                    ops.force_copy = force_copy;
+                    let mut st = parse_journal(&disk.journal);
+                    let live_id = ops.read_live_image().unwrap();
+                    let bmeta = BackupMeta {
+                        version: live_img.version().to_string(),
+                        sha256: live_img.sha(),
+                        size: live_img.size(),
+                    };
+                    let outcome = run_commit_swap(
+                        &mut ops,
+                        &mut st,
+                        &live_id,
+                        "stage.part",
+                        1,
+                        staged_img.ino(),
+                        staged_img.size(),
+                        &staged_img.sha(),
+                        "prev.tmp",
+                        1,
+                        live_img.ino(),
+                        &bmeta,
+                        live_img.version(),
+                        staged_img.version(),
+                        600,
+                    );
+                    assert_eq!(
+                        outcome,
+                        CommitOutcome::SwappedExec,
+                        "commit failed along trace: {}",
+                        format_trace(&predecessors, &from_key)
+                    );
+                    let live_swap_idx = ops
+                        .snapshots
+                        .iter()
+                        .position(|s| s.live.as_ref() == Some(staged_img))
+                        .expect("live must become staged");
+                    let intent_idx = ops
+                        .snapshots
+                        .iter()
+                        .position(|s| parse_journal(&s.journal).pending.is_some())
+                        .expect("install intent must be journaled");
+                    assert!(
+                        intent_idx < live_swap_idx,
+                        "install intent MUST be persisted BEFORE staged->live rename!"
+                    );
+                    enqueue(
+                        if force_copy {
+                            "commit_copy"
+                        } else {
+                            "commit_link"
+                        },
+                        ops.snapshots,
+                    );
+                }
+            }
+
+            // Action 2: REAL `run_boot_recovery` under bounded clock regimes!
             let (win_in, win_after, win_back) = match st_check.pending.as_ref() {
                 Some(p) if p.phase == PendingPhase::Install => {
                     (p.started_at + 100, p.deadline + 100, p.started_at - 100)
                 }
                 Some(p) => (p.started_at, p.started_at, p.started_at),
-                None => (1100, 2000, 500),
+                None => (1100, 1100, 1100),
             };
             let boot_clocks: &[i64] = if st_check
                 .pending
                 .as_ref()
-                .is_some_and(|p| p.phase == PendingPhase::Restore)
+                .is_some_and(|p| p.phase == PendingPhase::Install)
             {
-                &[win_in]
-            } else {
                 &[win_in, win_after, win_back]
+            } else {
+                &[win_in]
             };
             for &boot_now in boot_clocks {
                 let mut ops = RecordingSimOps::new(disk.clone(), boot_now);
@@ -1537,6 +1696,13 @@ mod tests {
                         code: Some(ReasonCode::Swap),
                         ..
                     } => {
+                        // R3-3: First recovery of interrupted swap MUST clear backup proof
+                        // for BOTH hard-link AND copy backups!
+                        assert!(
+                            st.backup.is_none(),
+                            "stale backup metadata survived first-boot recovery along trace: {}",
+                            format_trace(&predecessors, &from_key)
+                        );
                         saw_interrupted_swap_failed = true;
                     }
                     BootOutcome::Ready {
@@ -1548,14 +1714,17 @@ mod tests {
                     BootOutcome::Ready { .. } => {}
                     BootOutcome::ManualRequired { code, .. }
                     | BootOutcome::UncountedProbationFailed { code, .. } => {
-                        panic!("unexpected failure ({code}) from clean crash state {disk:?}");
+                        panic!(
+                            "unexpected failure ({code}) from clean crash state along trace: {}",
+                            format_trace(&predecessors, &from_key)
+                        );
                     }
                 }
-                enqueue(ops.snapshots);
+                enqueue("boot_recovery", ops.snapshots);
             }
 
-            // Action C: if pending Install and live == to, test REAL `run_confirm_probation`
-            // and REAL `run_restore_backup`.
+            // Action 3: If pending Install and live == to, test REAL
+            // `run_confirm_probation` and `run_restore_backup`.
             if let Some(PendingMeta {
                 phase: PendingPhase::Install,
                 ref to,
@@ -1575,7 +1744,7 @@ mod tests {
                 } else if to_ver == Version(0, 2, 2) {
                     saw_applied_higher = true;
                 }
-                enqueue(ops_c.snapshots);
+                enqueue("confirm_probation", ops_c.snapshots);
 
                 let mut ops_r = RecordingSimOps::new(disk.clone(), win_in);
                 let mut st_r = parse_journal(&disk.journal);
@@ -1588,21 +1757,29 @@ mod tests {
                 )
                 .unwrap();
                 saw_rolled_back = true;
-                enqueue(ops_r.snapshots);
+                enqueue("restore_backup", ops_r.snapshots);
             }
         }
 
         eprintln!(
-            "production_state_machine_exhaustive_crash_point_bfs: visited {} unique disk states across {} transitions",
+            "production_state_machine_exhaustive_crash_point_bfs: visited {} unique disk states across {} unique edges",
             visited.len(),
-            transitions
+            unique_edges.len()
         );
-        assert!(visited.len() > 60, "explored {} states", visited.len());
-        assert!(transitions > 200);
+        assert!(visited.len() > 150, "explored {} states", visited.len());
+        assert!(
+            unique_edges.len() > 400,
+            "explored {} edges",
+            unique_edges.len()
+        );
         assert!(saw_applied_new);
         assert!(saw_applied_higher);
         assert!(saw_rolled_back);
         assert!(saw_interrupted_swap_failed);
+        assert!(
+            saw_exhausted_attempts,
+            "BFS must explore retry+cooldown exhaustion up to MAX_INSTALL_ATTEMPTS"
+        );
     }
 
     #[test]
@@ -1917,5 +2094,143 @@ mod tests {
             st.pending.is_some(),
             "pending must remain armed on mismatch"
         );
+    }
+
+    #[test]
+    fn same_version_restore_and_invalid_journal_write_are_refused() {
+        // R3-3: run_restore_backup MUST refuse same-version restore BEFORE
+        // touching history or writing a journal, and save_state MUST refuse
+        // invalid state structs without writing!
+        let mut st = UpdateStateFile::empty("/bin/penatia-agent".into(), Some(SimFile::Old.sha()));
+        st.backup = Some(BackupMeta {
+            version: "0.2.0".into(),
+            sha256: SimFile::Old.sha(),
+            size: SimFile::Old.size(),
+        });
+        let disk = SimDisk {
+            live: Some(SimFile::Old),
+            prev: Some(SimFile::Old),
+            prev_hardlinked_to_live: false,
+            backup_tmp: None,
+            staged: None,
+            journal: serde_json::to_string(&st).unwrap(),
+            gateway_cred: "gw".into(),
+            conol_cfg: "conol".into(),
+        };
+        let mut ops = RecordingSimOps::new(disk, 1050);
+        assert_eq!(
+            run_restore_backup(
+                &mut ops,
+                &mut st,
+                &SimFile::Old.sha(),
+                Version(0, 2, 0),
+                ReasonCode::Config
+            ),
+            Err(ReasonCode::History)
+        );
+        assert!(
+            st.bad.is_empty(),
+            "same-version restore refusal must NOT mutate bad history"
+        );
+        assert!(st.pending.is_none());
+
+        // save_state refuses invalid journal (backup without live_sha256).
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = open_dir_nofollow_checked(&root, false, true).unwrap();
+        let mut invalid = UpdateStateFile::empty("/a/b".into(), None);
+        invalid.backup = Some(BackupMeta {
+            version: "0.2.0".into(),
+            sha256: "a".repeat(64),
+            size: 128,
+        });
+        assert!(save_state(&cfg, &invalid).is_err());
+        assert!(!root.join(STATE_FILE_NAME).exists());
+    }
+
+    #[test]
+    fn interrupted_copy_backup_clears_on_first_boot_and_recovers_from_cleanup_crash() {
+        // R3-3: 1) Pending Install interrupted before live rename with a COPY backup
+        // MUST clear BOTH `.prev` AND `state.backup` on FIRST boot!
+        let mut st = UpdateStateFile::empty("/bin/penatia-agent".into(), Some(SimFile::Old.sha()));
+        st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+            .unwrap();
+        st.backup = Some(BackupMeta {
+            version: "0.2.0".into(),
+            sha256: SimFile::Old.sha(),
+            size: SimFile::Old.size(),
+        });
+        st.pending = Some(PendingMeta {
+            phase: PendingPhase::Install,
+            from: "0.2.0".into(),
+            to: "0.2.1".into(),
+            sha256: SimFile::New.sha(),
+            abandoned_sha256: None,
+            started_at: 1000,
+            deadline: 1600,
+            starts: 0,
+            reason: None,
+        });
+        let disk = SimDisk {
+            live: Some(SimFile::Old),
+            prev: Some(SimFile::Old),
+            prev_hardlinked_to_live: false, // COPY backup, not hard link!
+            backup_tmp: None,
+            staged: Some(SimFile::New),
+            journal: serde_json::to_string(&st).unwrap(),
+            gateway_cred: "gw".into(),
+            conol_cfg: "conol".into(),
+        };
+        let mut ops = RecordingSimOps::new(disk.clone(), 1100);
+        let mut st1 = st.clone();
+        let out = run_boot_recovery(&mut ops, Version(0, 2, 0), &mut st1);
+        assert_eq!(
+            out,
+            BootOutcome::Ready {
+                state: UpdateState::Failed,
+                subject: Some(Version(0, 2, 1)),
+                code: Some(ReasonCode::Swap),
+            }
+        );
+        assert!(
+            st1.backup.is_none(),
+            "first boot MUST clear stale copy backup proof"
+        );
+        assert!(st1.pending.is_none());
+        assert!(
+            ops.disk.prev.is_none(),
+            "first boot MUST remove redundant copy .prev"
+        );
+
+        // 2) Replay crash during cleanup (after unlink_prev, before save_journal):
+        // next boot with `.prev` already absent STILL retires stale `backup` cleanly!
+        let mut ops_crash = RecordingSimOps::new(disk, 1100);
+        ops_crash.fail_save = true;
+        let mut st_crash = st;
+        assert!(matches!(
+            run_boot_recovery(&mut ops_crash, Version(0, 2, 0), &mut st_crash),
+            BootOutcome::ManualRequired {
+                code: ReasonCode::Io,
+                ..
+            }
+        ));
+        assert!(
+            ops_crash.disk.prev.is_none(),
+            ".prev was unlinked before crash"
+        );
+        let mut st_next = parse_journal(&ops_crash.disk.journal);
+        let mut ops_next = RecordingSimOps::new(ops_crash.disk, 1150);
+        let out_next = run_boot_recovery(&mut ops_next, Version(0, 2, 0), &mut st_next);
+        assert_eq!(
+            out_next,
+            BootOutcome::Ready {
+                state: UpdateState::Failed,
+                subject: Some(Version(0, 2, 1)),
+                code: Some(ReasonCode::Swap),
+            }
+        );
+        assert!(st_next.backup.is_none());
+        assert!(st_next.pending.is_none());
     }
 }

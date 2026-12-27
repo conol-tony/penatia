@@ -149,20 +149,20 @@ fn invoked_via_symlink(argv0: Option<&Path>) -> bool {
 }
 
 /// Reconcile a provably redundant `.prev` backup left by a crash AFTER
-/// promoting temp backup -> `.prev` and BEFORE recording install intent (R2-6).
+/// promoting temp backup -> `.prev` and BEFORE recording install intent (R2-6, R3-2).
 ///
-/// Must run under the trusted exclusive lock BEFORE the single-link
-/// eligibility check so an interrupted hard-link backup never permanently
-/// disables automatic updates on future boots! Never touches unknown files or
-/// valid backups for a different version/digest.
+/// Requires a loaded journal matching this managed install path (`st`) and
+/// verified ownership evidence (charged attempt history + live SHA-256 match)
+/// so an unrelated file or second hard link on an untracked/ineligible install
+/// is NEVER touched!
 pub fn reconcile_interrupted_backup_before_eligibility(
     install_dir: &Path,
     exe_name: &str,
     config_dir_fd: &File,
-    state: &mut Option<UpdateStateFile>,
+    st: &mut UpdateStateFile,
     current_version: Version,
 ) -> Result<(), ReasonCode> {
-    if state.as_ref().is_some_and(|st| st.pending.is_some()) {
+    if st.pending.is_some() {
         return Ok(());
     }
     let dir_fd = match open_dir_nofollow_checked(install_dir, false, false) {
@@ -179,48 +179,71 @@ pub fn reconcile_interrupted_backup_before_eligibility(
         Ok(fd) => File::from(fd),
         Err(_) => return Ok(()),
     };
+    let Ok(live_meta) = live_file.metadata() else {
+        return Ok(());
+    };
+    if !live_meta.is_file() || live_meta.uid() != euid {
+        return Ok(());
+    }
+    let Ok((live_sha, live_sz)) = sha256_opened(&live_file) else {
+        return Ok(());
+    };
+    // Require journal live_sha256 proof to match the running executable!
+    if st.live_sha256.as_deref() != Some(live_sha.as_str()) {
+        return Ok(());
+    }
+
     let prev_file = match rfs::openat(
         &dir_fd,
         PREV_FILE_NAME,
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
         RMode::empty(),
     ) {
-        Ok(fd) => File::from(fd),
+        Ok(fd) => Some(File::from(fd)),
+        Err(rustix::io::Errno::NOENT) => None,
         Err(_) => return Ok(()),
     };
-    let (Ok(live_meta), Ok(prev_meta)) = (live_file.metadata(), prev_file.metadata()) else {
-        return Ok(());
-    };
-    if !live_meta.is_file()
-        || !prev_meta.is_file()
-        || live_meta.uid() != euid
-        || prev_meta.uid() != euid
+
+    // Case 1: hard-link OR copy backup interrupted between backup promotion (step 2)
+    // and install intent (step 3): `backup = None, pending = None`, charged attempt
+    // exists in `st.bad`, and `.prev` is either hard-linked to `live` OR an exact
+    // byte-for-byte copy of `live` matching `st.live_sha256`!
+    if st.backup.is_none()
+        && !st.bad.is_empty()
+        && let Some(ref pf) = prev_file
+        && let Ok(prev_meta) = pf.metadata()
+        && prev_meta.is_file()
+        && prev_meta.uid() == euid
     {
-        return Ok(());
+        let is_same_inode =
+            live_meta.dev() == prev_meta.dev() && live_meta.ino() == prev_meta.ino();
+        let is_exact_copy = !is_same_inode
+            && prev_meta.len() == live_sz
+            && sha256_opened(pf).is_ok_and(|(sha, sz)| sha == live_sha && sz == live_sz);
+        if is_same_inode || is_exact_copy {
+            rfs::unlinkat(&dir_fd, PREV_FILE_NAME, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
+            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+            return Ok(());
+        }
     }
 
-    // Case 1: hard-link backup interrupted between backup promotion and install
-    // intent (`backup = None, pending = None`, `live` and `.prev` share exact inode!).
-    let backup_is_none = state.as_ref().is_none_or(|st| st.backup.is_none());
-    if backup_is_none && live_meta.dev() == prev_meta.dev() && live_meta.ino() == prev_meta.ino() {
-        rfs::unlinkat(&dir_fd, PREV_FILE_NAME, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
-        dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
-        return Ok(());
-    }
-
-    // Case 2: copy-backup interrupted before install intent (or stale same-version
-    // backup proof matching live bytes exactly with `pending = None`).
-    if let Some(st) = state.as_mut()
-        && let Some(ref backup) = st.backup
+    // Case 2: copy-backup or stale same-version backup proof matching live bytes
+    // exactly (including when `.prev` was already unlinked before a crash!).
+    if let Some(ref backup) = st.backup
         && backup.version == current_version.to_string()
-        && let (Ok((live_sha, _)), Ok((prev_sha, prev_sz))) =
-            (sha256_opened(&live_file), sha256_opened(&prev_file))
         && live_sha == backup.sha256
-        && prev_sha == backup.sha256
-        && prev_sz == u64::from(backup.size)
     {
-        rfs::unlinkat(&dir_fd, PREV_FILE_NAME, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
-        dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+        if let Some(ref pf) = prev_file
+            && let Ok(prev_meta) = pf.metadata()
+            && prev_meta.is_file()
+            && prev_meta.uid() == euid
+            && let Ok((prev_sha, prev_sz)) = sha256_opened(pf)
+            && prev_sha == backup.sha256
+            && prev_sz == u64::from(backup.size)
+        {
+            rfs::unlinkat(&dir_fd, PREV_FILE_NAME, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
+            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+        }
         st.backup = None;
         save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
     }
@@ -1074,26 +1097,55 @@ pub enum ProbationWinner {
     Removed,
 }
 
+/// Final handoff token passed to the probation watchdog callback so credential
+/// removal and final process replacement (`exec`) share a single serialized
+/// owner (R3-1).
+pub struct WatchdogHandoff {
+    state: Arc<(Mutex<ProbationGateState>, Condvar)>,
+    handoff_lock: Arc<Mutex<()>>,
+}
+
+impl WatchdogHandoff {
+    /// Acquire the final handoff lock, re-check whether authenticated removal
+    /// arrived at any time (including during restore), durably delete + sync
+    /// credentials if so (propagating errors and refusing `do_exec` on failure),
+    /// and invoke `do_exec` while still holding the handoff lock.
+    pub fn finalize_before_exec<D, E>(&self, delete_cred: D, do_exec: E) -> io::Result<()>
+    where
+        D: FnOnce() -> io::Result<()>,
+        E: FnOnce(),
+    {
+        let _handoff = self.handoff_lock.lock().unwrap();
+        let removal_pending = self.state.0.lock().unwrap().removal_requested;
+        if removal_pending {
+            delete_cred()?;
+        }
+        do_exec();
+        Ok(())
+    }
+}
+
 /// Result of requesting authenticated removal on a `ProbationGate`.
 pub enum RemovalClaim {
     /// Removal won before timeout/confirm; caller owns the handoff lock and
     /// must delete `gateway.json` + restore `.prev` + exec.
     Won(Arc<Mutex<()>>),
-    /// Watchdog already claimed timeout; caller deletes `gateway.json` and
-    /// joins watchdog so `main.rs` never re-enrolls while watchdog replaces process.
-    WatchdogWon,
+    /// Watchdog already claimed timeout; caller acquires the shared handoff lock
+    /// to order `gateway.json` deletion + sync BEFORE watchdog's `finalize_before_exec`,
+    /// then drops the lock and joins watchdog (R3-1).
+    WatchdogWon(Arc<Mutex<()>>),
     /// Probation was already durably confirmed before removal arrived.
     AlreadyConfirmed,
 }
 
 impl ProbationGate {
     /// Start the probation watchdog thread with an absolute monotonic deadline
-    /// captured BEFORE thread creation. `on_timeout(removal_requested)` runs
-    /// inside `handoff_lock` ONLY if the watchdog wins the mutex before confirm
-    /// or removal.
+    /// captured BEFORE thread creation. `on_timeout(handoff)` runs ONLY if the
+    /// watchdog wins the mutex before confirm or removal, and MUST call
+    /// `handoff.finalize_before_exec(...)` before replacing the process (R3-1).
     pub fn start<F>(remaining: Duration, on_timeout: F) -> io::Result<Self>
     where
-        F: FnOnce(bool) + Send + 'static,
+        F: FnOnce(WatchdogHandoff) + Send + 'static,
     {
         let deadline = Instant::now() + remaining;
         let state = Arc::new((
@@ -1127,10 +1179,11 @@ impl ProbationGate {
                                 guard.status = GateStatus::Final(ProbationWinner::TimedOut);
                                 cvar.notify_all();
                                 drop(guard);
-                                // Serialize timeout restore+exec with any concurrent removal!
-                                let _handoff = bg_handoff.lock().unwrap();
-                                let removal_pending = lock.lock().unwrap().removal_requested;
-                                on_timeout(removal_pending);
+                                let handoff = WatchdogHandoff {
+                                    state: Arc::clone(&bg_state),
+                                    handoff_lock: Arc::clone(&bg_handoff),
+                                };
+                                on_timeout(handoff);
                                 return;
                             };
                             let (g, _) = cvar.wait_timeout(guard, left).unwrap();
@@ -1192,7 +1245,9 @@ impl ProbationGate {
                 RemovalClaim::Won(Arc::clone(&self.handoff_lock))
             }
             GateStatus::Removing => RemovalClaim::Won(Arc::clone(&self.handoff_lock)),
-            GateStatus::Final(ProbationWinner::TimedOut) => RemovalClaim::WatchdogWon,
+            GateStatus::Final(ProbationWinner::TimedOut) => {
+                RemovalClaim::WatchdogWon(Arc::clone(&self.handoff_lock))
+            }
             GateStatus::Final(ProbationWinner::Confirmed) => RemovalClaim::AlreadyConfirmed,
             GateStatus::Final(ProbationWinner::Removed) => {
                 RemovalClaim::Won(Arc::clone(&self.handoff_lock))
@@ -1385,28 +1440,153 @@ mod tests {
 
     #[test]
     fn removal_and_timeout_handoff_serialize_before_process_replacement() {
-        // Exact R2-11 barrier test: hold handoff_lock when timeout fires, request
-        // removal concurrently, and prove watchdog observes `removal_requested == true`
-        // before running its exec step!
-        let saw_removal = Arc::new(AtomicBool::new(false));
-        let s2 = Arc::clone(&saw_removal);
-        let gate = ProbationGate::start(Duration::from_millis(40), move |removal_pending| {
-            s2.store(removal_pending, Ordering::SeqCst);
-        })
-        .unwrap();
+        // R3-1: test BOTH orderings with a real credential file on disk and a
+        // recording replacement callback asserting `gateway.json` is ALREADY
+        // durably deleted at the exact moment replacement runs, AND test that
+        // a credential deletion/sync error refuses replacement!
 
-        // Hold handoff_lock while deadline expires so watchdog claims TimedOut
-        // and blocks on handoff_lock while main thread calls request_removal!
-        let held = gate.handoff_lock.lock().unwrap();
-        std::thread::sleep(Duration::from_millis(80));
-        assert_eq!(gate.winner(), Some(ProbationWinner::TimedOut));
-        assert!(matches!(gate.request_removal(), RemovalClaim::WatchdogWon));
-        drop(held);
-        std::thread::sleep(Duration::from_millis(40));
-        assert!(
-            saw_removal.load(Ordering::SeqCst),
-            "watchdog must observe concurrent removal request before exec"
-        );
+        // Ordering A: removal arrives BEFORE watchdog enters finalize_before_exec
+        // (while restore is already running behind a barrier!).
+        {
+            let (_tmp, root) = canonical_temp();
+            let cred_path = root.join("gateway.json");
+            std::fs::write(&cred_path, b"{\"id\":\"revoked\"}").unwrap();
+            let cred_wd = cred_path.clone();
+
+            let restore_started = Arc::new(std::sync::Barrier::new(2));
+            let restore_release = Arc::new(std::sync::Barrier::new(2));
+            let b_start = Arc::clone(&restore_started);
+            let b_rel = Arc::clone(&restore_release);
+            let cred_absent_at_exec = Arc::new(AtomicBool::new(false));
+            let exec_flag = Arc::clone(&cred_absent_at_exec);
+            let exec_called = Arc::new(AtomicBool::new(false));
+            let exec_called_bg = Arc::clone(&exec_called);
+
+            let gate = ProbationGate::start(Duration::from_millis(30), move |handoff| {
+                // Signal that timeout fired and restore is in progress!
+                b_start.wait();
+                // Wait while removal arrives mid-restore!
+                b_rel.wait();
+                let res = handoff.finalize_before_exec(
+                    || {
+                        match std::fs::remove_file(&cred_wd) {
+                            Ok(()) => {}
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                        }
+                        File::open(cred_wd.parent().unwrap())?.sync_all()?;
+                        Ok(())
+                    },
+                    || {
+                        exec_called_bg.store(true, Ordering::SeqCst);
+                        exec_flag.store(!cred_wd.exists(), Ordering::SeqCst);
+                    },
+                );
+                assert!(res.is_ok());
+            })
+            .unwrap();
+
+            restore_started.wait();
+            assert_eq!(gate.winner(), Some(ProbationWinner::TimedOut));
+            // Removal arrives WHILE watchdog is inside restore!
+            let RemovalClaim::WatchdogWon(lock) = gate.request_removal() else {
+                panic!("expected WatchdogWon");
+            };
+            // Release watchdog so it races against main thread on handoff_lock!
+            restore_release.wait();
+            {
+                let _g = lock.lock().unwrap();
+                let _ = std::fs::remove_file(&cred_path);
+                File::open(&root).unwrap().sync_all().unwrap();
+            }
+            gate.join_watchdog();
+            assert!(exec_called.load(Ordering::SeqCst));
+            assert!(
+                cred_absent_at_exec.load(Ordering::SeqCst),
+                "gateway.json MUST be durably deleted BEFORE watchdog exec when removal arrives during restore"
+            );
+            assert!(!cred_path.exists());
+        }
+
+        // Ordering B: removal arrives BEFORE watchdog enters restore (held on handoff_lock).
+        {
+            let (_tmp, root) = canonical_temp();
+            let cred_path = root.join("gateway.json");
+            std::fs::write(&cred_path, b"{\"id\":\"revoked\"}").unwrap();
+            let cred_wd = cred_path.clone();
+
+            let cred_absent_at_exec = Arc::new(AtomicBool::new(false));
+            let exec_flag = Arc::clone(&cred_absent_at_exec);
+            let gate = ProbationGate::start(Duration::from_millis(30), move |handoff| {
+                handoff
+                    .finalize_before_exec(
+                        || {
+                            match std::fs::remove_file(&cred_wd) {
+                                Ok(()) => {}
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
+                            File::open(cred_wd.parent().unwrap())?.sync_all()?;
+                            Ok(())
+                        },
+                        || {
+                            exec_flag.store(!cred_wd.exists(), Ordering::SeqCst);
+                        },
+                    )
+                    .unwrap();
+            })
+            .unwrap();
+
+            let held = gate.handoff_lock.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(70));
+            assert_eq!(gate.winner(), Some(ProbationWinner::TimedOut));
+            assert!(matches!(
+                gate.request_removal(),
+                RemovalClaim::WatchdogWon(_)
+            ));
+            drop(held);
+            gate.join_watchdog();
+            assert!(
+                cred_absent_at_exec.load(Ordering::SeqCst),
+                "watchdog must delete credential before exec when removal arrived before handoff"
+            );
+            assert!(!cred_path.exists());
+        }
+
+        // Ordering C: credential deletion/sync failure MUST propagate Err and refuse exec!
+        {
+            let exec_called = Arc::new(AtomicBool::new(false));
+            let exec_called_bg = Arc::clone(&exec_called);
+            let saw_err = Arc::new(AtomicBool::new(false));
+            let saw_err_bg = Arc::clone(&saw_err);
+
+            let gate = ProbationGate::start(Duration::from_millis(30), move |handoff| {
+                let res = handoff.finalize_before_exec(
+                    || Err(io::Error::other("simulated sync failure")),
+                    || {
+                        exec_called_bg.store(true, Ordering::SeqCst);
+                    },
+                );
+                if res.is_err() {
+                    saw_err_bg.store(true, Ordering::SeqCst);
+                }
+            })
+            .unwrap();
+
+            let held = gate.handoff_lock.lock().unwrap();
+            std::thread::sleep(Duration::from_millis(70));
+            assert!(matches!(
+                gate.request_removal(),
+                RemovalClaim::WatchdogWon(_)
+            ));
+            drop(held);
+            gate.join_watchdog();
+            assert!(saw_err.load(Ordering::SeqCst));
+            assert!(
+                !exec_called.load(Ordering::SeqCst),
+                "exec MUST NOT run if credential deletion/sync failed"
+            );
+        }
     }
 
     #[test]
@@ -1644,25 +1824,42 @@ mod tests {
                     ));
                 }
 
-                // Reconcile any interrupted backup promotion BEFORE eligibility check (R2-6)!
-                let mut loaded_opt = match load_state(&cfg_dir_fd, &live_path.to_string_lossy()) {
-                    StateLoad::Loaded(s) => Some(*s),
+                // Reconcile any interrupted backup promotion BEFORE eligibility check (R2-6, R3-2)!
+                let mut loaded = match load_state(&cfg_dir_fd, &live_path.to_string_lossy()) {
+                    StateLoad::Loaded(s) => *s,
                     _ => panic!("journal unreadable after crash at fail_at={fail_at}"),
                 };
                 reconcile_interrupted_backup_before_eligibility(
                     &bin_dir,
                     "penatia-agent",
                     &cfg_dir_fd,
-                    &mut loaded_opt,
+                    &mut loaded,
                     running_ver,
                 )
                 .unwrap();
-                let mut loaded = loaded_opt.unwrap();
                 // Clean stale `prev.tmp-*` before eligibility check, mirroring `Updater::boot`.
                 cleanup_stale_backup_tmps(&bin_dir);
 
-                // Also inject a second fault during restore on fail_at == 7 to verify
-                // interrupted restore recovers cleanly on the NEXT boot (R2-10)!
+                // For interrupted pre-rename swaps with pending install, ALSO replay a
+                // second crash during recovery cleanup (fail after unlink_prev, before
+                // save_journal) before completing recovery cleanly (R3-3, R3-4)!
+                if loaded.pending.is_some() && live_on_disk == old_bytes {
+                    let mut crash_cleanup = FaultRealOps::wrap(
+                        RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
+                        1100,
+                        Some(3), // fail save_journal right after unlink_prev + sync_install_dir!
+                    );
+                    let mut st_tmp = loaded.clone();
+                    let _ = run_boot_recovery(&mut crash_cleanup, running_ver, &mut st_tmp);
+                    // Reload journal from disk and run normal recovery on next boot.
+                    let StateLoad::Loaded(reloaded) =
+                        load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                    else {
+                        panic!("journal unreadable after interrupted cleanup");
+                    };
+                    loaded = *reloaded;
+                }
+
                 let mut boot_ops = FaultRealOps::wrap(
                     RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false).unwrap(),
                     1100,
@@ -1672,6 +1869,16 @@ mod tests {
                 match boot_out {
                     BootOutcome::Ready { .. } => {
                         assert_eq!(live_on_disk, old_bytes);
+                        // R3-3: First recovery MUST clear BOTH backup metadata AND `.prev`
+                        // for BOTH hard-link AND copy backups!
+                        assert!(
+                            loaded.backup.is_none(),
+                            "stale backup metadata must be cleared on first boot (force_copy={force_copy}, fail_at={fail_at})"
+                        );
+                        assert!(
+                            !bin_dir.join(PREV_FILE_NAME).exists(),
+                            "redundant .prev must be removed on first boot (force_copy={force_copy}, fail_at={fail_at})"
+                        );
                         // After reconciliation, live MUST be eligible again (`nlink == 1`)!
                         assert!(inspect_install_readonly(&live_path, Some(&live_path)).is_ok());
                     }
@@ -1682,6 +1889,25 @@ mod tests {
                     } => {
                         assert_eq!(live_on_disk, new_bytes);
                         if fail_at % 2 == 0 {
+                            // R3-4: Inject a fault on confirm journal save FIRST, verify
+                            // pending stays armed, then retry cleanly!
+                            let mut fail_confirm = FaultRealOps::wrap(
+                                RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false)
+                                    .unwrap(),
+                                1100,
+                                Some(1),
+                            );
+                            assert!(
+                                run_confirm_probation(
+                                    &mut fail_confirm,
+                                    &mut loaded,
+                                    &live_image,
+                                    Version(0, 2, 1),
+                                )
+                                .is_err()
+                            );
+                            assert!(loaded.pending.is_some());
+
                             run_confirm_probation(
                                 &mut boot_ops,
                                 &mut loaded,
@@ -1701,27 +1927,47 @@ mod tests {
                                     matches!(out, BootOutcome::Probation { starts, .. } if starts == s)
                                 );
                             }
-                            // Inject a second crash right after Restore intent journal save!
-                            let mut crash_restore = FaultRealOps::wrap(
-                                RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false)
-                                    .unwrap(),
-                                1100,
-                                Some(3), // fail during rename_prev_to_live after journal saved!
-                            );
-                            let _ = run_boot_recovery(
-                                &mut crash_restore,
-                                Version(0, 2, 1),
-                                &mut loaded,
-                            );
+                            // R3-4: Inject second crashes at restore journal save, restore
+                            // rename, AND post-rename finalization!
+                            for restore_fail in [1usize, 3, 5] {
+                                let mut crash_restore = FaultRealOps::wrap(
+                                    RealOps::open(&bin_dir, "penatia-agent", &cfg_dir_fd, false)
+                                        .unwrap(),
+                                    1100,
+                                    Some(restore_fail),
+                                );
+                                let StateLoad::Loaded(mut st_step) =
+                                    load_state(&cfg_dir_fd, &live_path.to_string_lossy())
+                                else {
+                                    panic!("journal unreadable before restore fault");
+                                };
+                                let cur_v = if std::fs::read(&live_path).unwrap() == old_bytes {
+                                    Version(0, 2, 0)
+                                } else {
+                                    Version(0, 2, 1)
+                                };
+                                let _ = run_boot_recovery(&mut crash_restore, cur_v, &mut st_step);
+                            }
                             // Next boot completes the interrupted restore cleanly!
                             let StateLoad::Loaded(mut reloaded) =
                                 load_state(&cfg_dir_fd, &live_path.to_string_lossy())
                             else {
                                 panic!("journal unreadable after interrupted restore");
                             };
-                            let out_final =
-                                run_boot_recovery(&mut boot_ops, Version(0, 2, 1), &mut reloaded);
-                            assert!(matches!(out_final, BootOutcome::RestoredExec { .. }));
+                            let cur_v = if std::fs::read(&live_path).unwrap() == old_bytes {
+                                Version(0, 2, 0)
+                            } else {
+                                Version(0, 2, 1)
+                            };
+                            let out_final = run_boot_recovery(&mut boot_ops, cur_v, &mut reloaded);
+                            assert!(matches!(
+                                out_final,
+                                BootOutcome::RestoredExec { .. }
+                                    | BootOutcome::Ready {
+                                        state: UpdateState::RolledBack,
+                                        ..
+                                    }
+                            ));
                             assert_eq!(std::fs::read(&live_path).unwrap(), old_bytes);
                             assert!(!bin_dir.join(PREV_FILE_NAME).exists());
                         }
