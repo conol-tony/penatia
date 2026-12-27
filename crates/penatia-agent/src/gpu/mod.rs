@@ -344,7 +344,12 @@ impl PlatformWorkerState {
         let now = Instant::now();
         #[cfg(target_os = "macos")]
         {
-            let _ = (want_nvidia, &self.config, &mut self.nv_client, &mut self.nv_backoff);
+            let _ = (
+                want_nvidia,
+                &self.config,
+                &mut self.nv_client,
+                &mut self.nv_backoff,
+            );
             if self.mac_backoff.allowed(now) {
                 match macos::sample_ioreg() {
                     Ok(readings) => {
@@ -361,7 +366,8 @@ impl PlatformWorkerState {
                         None
                     }
                     Err(crate::run::RunError::Io(_)) => {
-                        self.mac_backoff.record_failure("macos", "ioreg failed", now);
+                        self.mac_backoff
+                            .record_failure("macos", "ioreg failed", now);
                         None
                     }
                 }
@@ -1015,9 +1021,11 @@ mod tests {
         let malformed_raw = "ioreg: unable to connect to IOKit\n";
         let missing_stats_raw = "+-o AGXAcceleratorG17G  <class AGXAcceleratorG17G, id 0x1, registered>\n  {\n    \"model\" = \"Apple M5\"\n  }\n";
         let mut known_seq = None;
-        let step1 =
-            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_deref())
-                .unwrap();
+        let step1 = resolve_mac_readings(
+            &mut known_seq,
+            macos::parse_checked(good_raw).ok().as_deref(),
+        )
+        .unwrap();
         assert_eq!(step1.len(), 1);
         assert_eq!(step1[0].st, State::Ok);
         let step2 = resolve_mac_readings(
@@ -1036,9 +1044,11 @@ mod tests {
         assert_eq!(step3.len(), 1);
         assert_eq!(step3[0].id, step1[0].id);
         assert_eq!(step3[0].st, State::Unavailable);
-        let step4 =
-            resolve_mac_readings(&mut known_seq, macos::parse_checked(good_raw).ok().as_deref())
-                .unwrap();
+        let step4 = resolve_mac_readings(
+            &mut known_seq,
+            macos::parse_checked(good_raw).ok().as_deref(),
+        )
+        .unwrap();
         assert_eq!(step4.len(), 1);
         assert_eq!(step4[0].id, step1[0].id);
         assert_eq!(step4[0].st, State::Ok);

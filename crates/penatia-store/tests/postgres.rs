@@ -28,7 +28,9 @@ async fn connect_serialized(config: &DbConfig) -> (Store, Vec<&'static str>) {
     for attempt in 0..8 {
         match Store::connect(config).await {
             Ok(ok) => return ok,
-            Err(err) if attempt < 7 && format!("{err:?}").contains("tuple concurrently updated") => {
+            Err(err)
+                if attempt < 7 && format!("{err:?}").contains("tuple concurrently updated") =>
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(50 * (attempt + 1))).await;
             }
             Err(err) => panic!("Store::connect failed: {err:?}"),
