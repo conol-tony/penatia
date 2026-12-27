@@ -20,6 +20,7 @@ const {
   GPU_SCAN_ID,
   gpuHistoryIds,
   gpuLabel,
+  gpuLoadSeriesKind,
   gpuSignals,
   gpuSignature,
   gpuSummary,
@@ -178,6 +179,108 @@ test("intel_shows_powered_up_not_utilization", () => {
   assert.equal(gpus[0].clock, 0);
   assert.equal(gpuSummary(caps), "GPU · powered up 12%");
   assert.deepEqual(gpuHistoryIds(gpus), ["x.host.gpu-8d21e6f04c7a-awake"]);
+});
+
+test("intel_pdh_charts_utilization_not_awake", () => {
+  const pdhEntries = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 2000),
+    cap(
+      "x.host.gpu-998877665544-info",
+      gpuInfo({
+        model: "Intel Iris Xe Graphics",
+        vendor: "intel",
+        driver: "dxgi",
+        kind: "integrated",
+        mem: "shared",
+        state: "ok",
+        src: "pdh-engine",
+        vram_total: undefined,
+        power_limit: undefined,
+        clock_max: undefined,
+      }),
+      2000,
+    ),
+    cap("x.host.gpu-998877665544-utilization", 64, 2000),
+    cap("x.host.gpu-998877665544-awake", null, 2000),
+  ];
+  const { gpus } = readGpus(makeCaps(pdhEntries));
+  assert.equal(gpus.length, 1);
+  assert.equal(gpus[0].loadKind, "utilization");
+  assert.equal(gpuLoadSeriesKind(gpus[0]), "utilization");
+  assert.equal(gpuSummary(makeCaps(pdhEntries)), "GPU 64%");
+  assert.deepEqual(gpuHistoryIds(gpus), ["x.host.gpu-998877665544-utilization"]);
+
+  // Even when `driver` was dropped under the 958 B budget, `src: "pdh-engine"` keeps utilization.
+  const noDrvEntries = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 3000),
+    cap(
+      "x.host.gpu-998877665544-info",
+      gpuInfo({
+        model: "Intel Iris Xe",
+        vendor: "intel",
+        driver: undefined,
+        kind: "integrated",
+        mem: "shared",
+        state: "ok",
+        src: "pdh-engine",
+        vram_total: undefined,
+        power_limit: undefined,
+        clock_max: undefined,
+      }),
+      3000,
+    ),
+    cap("x.host.gpu-998877665544-utilization", 64, 3000),
+  ];
+  assert.deepEqual(gpuHistoryIds(readGpus(makeCaps(noDrvEntries)).gpus), [
+    "x.host.gpu-998877665544-utilization",
+  ]);
+
+  // Even on a transient null tick, `driver: "dxgi"` keeps history on `-utilization`.
+  const nullTick = [
+    cap(GPU_SCAN_ID, JSON.stringify({ v: 1, n: 1, more: 0 }), 4000),
+    cap(
+      "x.host.gpu-998877665544-info",
+      gpuInfo({
+        model: "Intel Iris Xe Graphics",
+        vendor: "intel",
+        driver: "dxgi",
+        kind: "integrated",
+        mem: "shared",
+        state: "unavailable",
+        src: "none",
+        vram_total: undefined,
+        power_limit: undefined,
+        clock_max: undefined,
+      }),
+      4000,
+    ),
+  ];
+  assert.deepEqual(gpuHistoryIds(readGpus(makeCaps(nullTick)).gpus), [
+    "x.host.gpu-998877665544-utilization",
+  ]);
+
+  // SSR rendered GpuSection shows Utilization 64%, never Powered up.
+  const html = renderToStaticMarkup(
+    React.createElement(GpuSection, {
+      device: {
+        id: 43,
+        name: "Win MiniPC",
+        model: "Penatia Agent",
+        vendor: null,
+        plugin: "dev.conol.host@win",
+        lifecycle: "ready",
+        availability: "available",
+        endpoints: [{ number: 1, device_type: null, label: "Processor", capabilities: pdhEntries }],
+      },
+      token: "t",
+      range: RANGES[1],
+      now: 10_000,
+      live: true,
+    }),
+  );
+  assert.match(html, /Utilization/);
+  assert.match(html, /64%/);
+  assert.doesNotMatch(html, /Powered up/);
 });
 
 test("shared_memory_has_no_percentage", () => {

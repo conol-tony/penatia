@@ -8,6 +8,7 @@ import {
   type Gpu,
   formatVramPair,
   gpuHistoryIds,
+  gpuLoadSeriesKind,
   readGpus,
 } from "./gpu";
 import { type HostHealth, type Level, hostCapabilities, signal } from "./host";
@@ -170,8 +171,9 @@ function GpuCard(props: {
   const { gpu, live, tempLevel, range, window: w, history, historyStart: hStart, fetchedAt, cursor, onCursor } = props;
   const kindChip = gpu.kind === "integrated" ? "Integrated" : gpu.kind === "discrete" ? "Discrete" : null;
 
+  const loadSeriesKind = gpuLoadSeriesKind(gpu);
   const loadCapId =
-    gpu.vendor === "intel"
+    loadSeriesKind === "awake"
       ? `x.host.gpu-${gpu.id}-awake`
       : `x.host.gpu-${gpu.id}-utilization`;
   const memCapId =
@@ -193,17 +195,19 @@ function GpuCard(props: {
     ? [
         {
           key: loadCapId,
-          label: gpu.loadKind === "awake" || loadCapId.endsWith("-awake") ? "Powered up" : "Utilization",
+          label: loadSeriesKind === "awake" ? "Powered up" : "Utilization",
           points: loadPts,
           tone: "s1",
           form: "area",
           band: true,
           format: (v) => percent(v, 1),
           now:
-            gpu.utilization !== null
-              ? percent(gpu.utilization, 1)
-              : gpu.awake !== null
+            loadSeriesKind === "awake"
+              ? gpu.awake !== null
                 ? percent(gpu.awake, 1)
+                : undefined
+              : gpu.utilization !== null
+                ? percent(gpu.utilization, 1)
                 : undefined,
         },
       ]

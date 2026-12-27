@@ -538,7 +538,9 @@ await (async () => {
   console.log("soak credential isolation & 4-GPU stream classification: PASS");
 })();
 
-// 9. Four-GPU fixture traffic added alongside main/mini/CPU streams still passes byte/request gates.
+// 9. Evaluator & traffic-gate unit check: 4-GPU compact-v1 stream alongside main/mini/CPU streams
+//    passes request-count and byte-budget gates (real browser 4-GPU rendering is checked in dashboard.cjs
+//    and live browser heap stability is measured by running memory-soak.mjs against a live target).
 {
   const fourGpuTraffic = makeForwarderTraffic(60);
   for (let i = 0; i < 60; i++) {

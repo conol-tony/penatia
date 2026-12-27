@@ -358,20 +358,35 @@ export function gpuSummary(caps: Map<string, Capability>): string | null {
 }
 
 /**
+ * Select which load history series a GPU uses:
+ * - Linux Intel i915/xe report RC6 residency ("awake") rather than utilization.
+ * - Windows DXGI/PDH and all other providers report utilization ("utilization").
+ */
+export function gpuLoadSeriesKind(gpu: Gpu): "awake" | "utilization" {
+  if (gpu.driver === "i915" || gpu.driver === "xe") return "awake";
+  if (gpu.src === "pdh-engine" || gpu.driver === "dxgi" || gpu.utilization !== null) {
+    return "utilization";
+  }
+  if (gpu.vendor === "intel") return "awake";
+  return "utilization";
+}
+
+/**
  * History capability IDs for the GPU section (at most three per GPU).
  *
- * Derived strictly from static GPU metadata (vendor, memory kind) rather than
- * live readings so a transient null sample or sleep state never changes the
- * telemetry window key or discards chart history.
+ * Derived from GPU provider/driver metadata rather than live numeric presence
+ * so a transient null sample or sleep state never changes the telemetry window
+ * key or discards chart history.
  */
 export function gpuHistoryIds(gpus: Gpu[]): string[] {
   const ids: string[] = [];
   for (const g of gpus) {
-    if (g.vendor === "intel") {
-      ids.push(`x.host.gpu-${g.id}-awake`);
-    } else {
-      ids.push(`x.host.gpu-${g.id}-utilization`);
-    }
+    const loadKind = gpuLoadSeriesKind(g);
+    ids.push(
+      loadKind === "awake"
+        ? `x.host.gpu-${g.id}-awake`
+        : `x.host.gpu-${g.id}-utilization`,
+    );
 
     if (g.mem === "dedicated") {
       ids.push(`x.host.gpu-${g.id}-vram-used`);

@@ -1,5 +1,5 @@
 // From repository root with a fresh disposable PostgreSQL cluster, Playwright,
-// built web/dist, cargo build -p penatia and cargo xtask plugins. No LAN access.
+// built web/dist, cargo build -p penatia -p penatia-agent and cargo xtask plugins. No LAN access.
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
 const { randomBytes, createHmac, createECDH, hkdfSync } = require("node:crypto");
@@ -467,93 +467,184 @@ async function test() {
   const agentBin = fs.existsSync("target/release/penatia-agent")
     ? "target/release/penatia-agent"
     : "target/debug/penatia-agent";
-  if (fs.existsSync(agentBin)) {
-    const gpuRoot = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-e2e-"));
-    const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-home-"));
-    const maliSrc = "crates/penatia-agent/tests/fixtures/gpu/mali-rk3568";
-    fs.cpSync(maliSrc, gpuRoot, { recursive: true });
-    fs.writeFileSync(path.join(gpuRoot, "sys/class/devfreq/fde60000.gpu/load"), "38@600000000Hz\n");
-    let agentProc = spawn(agentBin, ["--gateway", "127.0.0.1:14636"], {
-      env: { ...process.env, HOME: agentHome, PENATIA_GPU_ROOT: gpuRoot },
+  assert(
+    fs.existsSync(agentBin),
+    "Build penatia-agent first: cargo build -p penatia -p penatia-agent",
+  );
+  const queryGpuSeries = (deviceId) => {
+    const raw = execFileSync(
+      psqlBin,
+      [
+        db,
+        "-At",
+        "-F",
+        "=",
+        "-c",
+        `SELECT extension, id FROM app.capabilities WHERE device_id = ${deviceId} AND extension LIKE 'x.host.gpu-%' ORDER BY extension;`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    return Object.fromEntries(
+      raw
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => {
+          const [ext, sid] = line.split("=");
+          return [ext, Number(sid)];
+        }),
+    );
+  };
+  const adoptNewAgent = async (name, envOverrides) => {
+    const beforeIds = new Set(
+      (await api("provisioning")).discovered.map((c) => c.id),
+    );
+    const proc = spawn(agentBin, ["--gateway", "127.0.0.1:14636"], {
+      env: { ...process.env, ...envOverrides },
       stdio: "ignore",
     });
-    try {
-      await page.goto(base.split("/api/")[0] + "#/");
-      const form = page.locator("form.adopt").last();
-      await form.waitFor({ timeout: 20000 });
-      await form.getByLabel("Device name").fill("Mali E2E");
-      await form.getByRole("button", { name: "Adopt", exact: true }).click();
-      const gpuDev = await until(async () =>
-        (await devices()).find(
-          (d) =>
-            d.name === "Mali E2E" &&
-            d.endpoints.some((e) => e.capabilities.some((c) => c.id.endsWith("-utilization") && c.value === 38)),
-        ),
+    const cand = await until(async () => {
+      assert.equal(proc.exitCode, null, `penatia-agent exited early for ${name}`);
+      return (await api("provisioning")).discovered.find((c) => !beforeIds.has(c.id));
+    });
+    await page.goto(base.split("/api/")[0] + "/#/");
+    const shortId = cand.id.slice(0, 8);
+    await page.getByText(shortId, { exact: true }).waitFor({ timeout: 20000 });
+    const form = page.locator("form.enrollment").filter({ hasText: shortId });
+    await form.waitFor({ timeout: 20000 });
+    await form.getByLabel("Device name").fill(name);
+    const post = page.waitForResponse(
+      (r) => r.url() === base + "provisioning" && r.request().method() === "POST",
+      { timeout: 45000 },
+    );
+    await form.getByRole("button", { name: "Adopt", exact: true }).click();
+    assert.equal((await post).status(), 200);
+    return proc;
+  };
+
+  const gpuRoot = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-e2e-"));
+  const agentHome = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-home-"));
+  const maliSrc = "crates/penatia-agent/tests/fixtures/gpu/mali-rk3568";
+  fs.cpSync(maliSrc, gpuRoot, { recursive: true });
+  fs.writeFileSync(path.join(gpuRoot, "sys/class/devfreq/fde60000.gpu/load"), "38@600000000Hz\n");
+  const gpuWindowStart = Date.now() - 5000;
+  let agentProc;
+  try {
+    agentProc = await adoptNewAgent("Mali E2E", {
+      HOME: agentHome,
+      PENATIA_GPU_ROOT: gpuRoot,
+    });
+    const gpuDev = await until(async () =>
+      (await devices()).find(
+        (d) =>
+          d.name === "Mali E2E" &&
+          d.endpoints.some((e) => e.capabilities.some((c) => c.id.endsWith("-utilization") && c.value === 38)),
+      ),
+    );
+    const utilCap = gpuDev.endpoints
+      .flatMap((e) => e.capabilities)
+      .find((c) => c.id.endsWith("-utilization"));
+    assert(utilCap, "Mali utilization capability declared");
+
+    // Verify PostgreSQL series IDs and actual persisted telemetry points.
+    const seriesIdsBefore = queryGpuSeries(gpuDev.id);
+    assert.equal(Object.keys(seriesIdsBefore).length, 9, `expected gpu-scan + 8 GPU capabilities: ${JSON.stringify(seriesIdsBefore)}`);
+    const utilTelemetryBefore = await until(async () => {
+      const res = await api(
+        `devices/${gpuDev.id}/telemetry?capabilities=${encodeURIComponent(utilCap.id)}&from=${gpuWindowStart}&to=${Date.now() + 60000}&buckets=20`,
       );
-      const utilCap = gpuDev.endpoints
-        .flatMap((e) => e.capabilities)
-        .find((c) => c.id.endsWith("-utilization"));
-      assert(utilCap, "Mali utilization capability declared");
-      const seriesBefore = (
-        await api(`devices/${gpuDev.id}/telemetry?capabilities=${encodeURIComponent(utilCap.id)}&from=${Date.now() - 60000}&to=${Date.now() + 60000}&buckets=12`)
-      ).series;
-      assert.equal(seriesBefore.length, 1);
+      return res.series.length === 1 && res.series[0].points.length > 0 ? res.series[0].points : null;
+    });
 
-      // Browser renders the Mali card.
-      await page.goto(`${base.split("/api/")[0]}#/devices/${gpuDev.id}`);
-      await page.locator(".gpu-card").waitFor({ timeout: 15000 });
-      assert.match(await page.locator(".gpu-card").innerText(), /Mali-G52/);
+    // Browser renders the Mali card and chart points.
+    await page.goto(`${base.split("/api/")[0]}/#/devices/${gpuDev.id}`);
+    await page.locator(".gpu-card").waitFor({ timeout: 15000 });
+    await page.locator(".gpu-charts .line").first().waitFor({ timeout: 15000 });
+    assert.match(await page.locator(".gpu-card").innerText(), /Mali-G52/);
 
-      // Remove GPU from sysfs -> card disappears.
-      const gpuNode = path.join(gpuRoot, "sys/class/devfreq/fde60000.gpu");
-      const gpuBackup = path.join(gpuRoot, "mali-backup");
-      fs.renameSync(gpuNode, gpuBackup);
-      await until(async () => {
-        const d = (await devices()).find((x) => x.id === gpuDev.id);
-        const cap = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === utilCap.id);
-        return cap && cap.value === null;
-      });
+    // Remove GPU from sysfs -> confirmed empty scan and card disappears in browser.
+    const gpuNode = path.join(gpuRoot, "sys/class/devfreq/fde60000.gpu");
+    const gpuBackup = path.join(gpuRoot, "mali-backup");
+    fs.renameSync(gpuNode, gpuBackup);
+    await until(async () => {
+      const d = (await devices()).find((x) => x.id === gpuDev.id);
+      const caps = d?.endpoints.flatMap((e) => e.capabilities) ?? [];
+      const u = caps.find((c) => c.id === utilCap.id);
+      const scan = caps.find((c) => c.id === "x.host.gpu-scan");
+      return u && u.value === null && scan && scan.value === '{"v":1,"n":0,"more":0}';
+    });
+    await page.locator(".gpu-empty").getByText("No GPU detected.").waitFor({ timeout: 15000 });
+    assert.equal(await page.locator(".gpu-card").count(), 0, "GPU card must disappear after removal");
 
-      // Restore GPU -> same capability ID & series resumes; survives gateway restart.
-      fs.renameSync(gpuBackup, gpuNode);
-      await until(async () => {
-        const d = (await devices()).find((x) => x.id === gpuDev.id);
-        const cap = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === utilCap.id);
-        return cap && cap.value === 38;
-      });
-      await stop();
-      await start();
-      await until(async () => {
-        const d = (await devices()).find((x) => x.id === gpuDev.id);
-        const cap = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === utilCap.id);
-        return cap && cap.value === 38;
-      });
+    // Restore GPU -> allow > 60 s for the Linux inventory cache TTL; verify same PostgreSQL series IDs and new points.
+    fs.renameSync(gpuBackup, gpuNode);
+    fs.writeFileSync(path.join(gpuNode, "load"), "52@600000000Hz\n");
+    await until(async () => {
+      const d = (await devices()).find((x) => x.id === gpuDev.id);
+      const cap = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === utilCap.id);
+      return cap && cap.value === 52;
+    }, 650);
+    await page.locator(".gpu-card").waitFor({ timeout: 15000 });
+    assert.match(await page.locator(".gpu-card").innerText(), /Mali-G52/);
+    assert.deepEqual(
+      queryGpuSeries(gpuDev.id),
+      seriesIdsBefore,
+      "PostgreSQL series IDs must stay identical after GPU removal and restore",
+    );
+    const utilTelemetryAfterRestore = await until(async () => {
+      const res = await api(
+        `devices/${gpuDev.id}/telemetry?capabilities=${encodeURIComponent(utilCap.id)}&from=${gpuWindowStart}&to=${Date.now() + 60000}&buckets=40`,
+      );
+      const pts = res.series[0]?.points ?? [];
+      return pts.length > 0 && pts.some((p) => p.max >= 50) ? pts : null;
+    });
+    assert(
+      utilTelemetryAfterRestore.length >= utilTelemetryBefore.length,
+      `expected telemetry history continuity after restore (${utilTelemetryBefore.length} -> ${utilTelemetryAfterRestore.length})`,
+    );
 
-      // PENATIA_GPU=off agent leaves gpu-scan null and renders no Graphics section.
-      agentProc.kill();
-      const offHome = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-off-"));
-      agentProc = spawn(agentBin, ["--gateway", "127.0.0.1:14636"], {
-        env: { ...process.env, HOME: offHome, PENATIA_GPU: "off" },
-        stdio: "ignore",
+    // Gateway restart -> card returns with exact same PostgreSQL series IDs.
+    await stop();
+    await start();
+    await until(async () => {
+      const d = (await devices()).find((x) => x.id === gpuDev.id);
+      const cap = d?.endpoints.flatMap((e) => e.capabilities).find((c) => c.id === utilCap.id);
+      return cap && cap.value === 52;
+    });
+    assert.deepEqual(
+      queryGpuSeries(gpuDev.id),
+      seriesIdsBefore,
+      "PostgreSQL series IDs must stay identical across gateway restart",
+    );
+    await page.goto(`${base.split("/api/")[0]}/#/devices/${gpuDev.id}`);
+    await page.locator(".gpu-card").waitFor({ timeout: 15000 });
+    assert.match(await page.locator(".gpu-card").innerText(), /Mali-G52/);
+
+    // PENATIA_GPU=off agent leaves gpu-scan null and renders no Graphics section.
+    agentProc.kill();
+    const offHome = fs.mkdtempSync(path.join(os.tmpdir(), "penatia-gpu-off-"));
+    try {
+      agentProc = await adoptNewAgent("GPU Off Host", {
+        HOME: offHome,
+        PENATIA_GPU: "off",
       });
-      await page.goto(base.split("/api/")[0] + "#/");
-      const offForm = page.locator("form.adopt").last();
-      await offForm.waitFor({ timeout: 20000 });
-      await offForm.getByLabel("Device name").fill("GPU Off Host");
-      await offForm.getByRole("button", { name: "Adopt", exact: true }).click();
       const offDev = await until(async () =>
         (await devices()).find((d) => d.name === "GPU Off Host" && d.availability === "available"),
       );
-      await page.goto(`${base.split("/api/")[0]}#/devices/${offDev.id}`);
-      await page.locator("h1").waitFor();
+      const offScan = offDev.endpoints
+        .flatMap((e) => e.capabilities)
+        .find((c) => c.id === "x.host.gpu-scan");
+      assert.equal(offScan?.value ?? null, null, "PENATIA_GPU=off must leave x.host.gpu-scan null");
+      await page.goto(`${base.split("/api/")[0]}/#/devices/${offDev.id}`);
+      await page.locator(".summary-tile").first().waitFor({ timeout: 15000 });
       assert.equal(await page.locator(".gpu-section").count(), 0);
-      fs.rmSync(offHome, { recursive: true, force: true });
-      console.log("GPU E2E (real agent, Mali remove/restore, restart, PENATIA_GPU=off): PASS");
+      console.log("GPU E2E (real agent, Mali remove/restore, series IDs, restart, PENATIA_GPU=off): PASS");
     } finally {
-      agentProc?.kill();
-      fs.rmSync(gpuRoot, { recursive: true, force: true });
-      fs.rmSync(agentHome, { recursive: true, force: true });
+      fs.rmSync(offHome, { recursive: true, force: true });
     }
+  } finally {
+    agentProc?.kill();
+    fs.rmSync(gpuRoot, { recursive: true, force: true });
+    fs.rmSync(agentHome, { recursive: true, force: true });
   }
 
   assert.deepEqual(errors, []);
