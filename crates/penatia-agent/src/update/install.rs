@@ -19,8 +19,9 @@ use rustix::fs::{self as rfs, AtFlags, Mode as RMode, OFlags};
 
 use super::download::{DownloadJob, StagingDir};
 use super::state::{
-    BackupMeta, CommitOutcome, ImageIdentity, UpdateOps, UpdateStateFile, check_private_file,
-    open_dir_nofollow_checked, run_commit_swap, run_restore_backup, save_state, sha256_opened,
+    BackupMeta, BackupTempRecord, CommitOutcome, ImageIdentity, UpdateOps, UpdateStateFile,
+    check_private_file, open_dir_nofollow_checked, run_commit_swap, run_restore_backup, save_state,
+    sha256_opened,
 };
 pub use super::state::{PREV_FILE_NAME, is_managed_backup_tmp};
 
@@ -77,49 +78,69 @@ fn file_is_prefix_of(candidate: &File, reference: &File) -> io::Result<bool> {
     }
 }
 
-/// Remove ONLY a temporary backup file explicitly recorded in `st.backup_tmp`
-/// after verifying ownership evidence (`!st.bad.is_empty()`, matching live
-/// digest, and either recorded `(dev, ino)` on the same mount, same-inode /
-/// exact-content match if `dev` changed after a reboot, or exact recorded
-/// SHA-256/size for an older-version backup record).
-///
-/// Clears `st.backup_tmp` ONLY after durable deletion (`unlinkat` +
-/// `dir_fd.sync_all()`) or confirmed absence (`ENOENT` + `dir_fd.sync_all()`).
-/// Retains `st.backup_tmp` and returns `Err(ReasonCode::Io)` on any transient
-/// open/unlink/sync failure so a later boot can recover (R4-2, R5-1).
-/// Never scans the directory and NEVER removes unrelated files.
-pub fn cleanup_recorded_backup_tmp(
+/// Classification returned by off-thread or boot-time inspection of a recorded
+/// `BackupTempRecord` (R6-1, Fable R6 follow-up A).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReconcileTmpOutcome {
+    /// Target file is already absent (`ENOENT`); sync install dir and clear record.
+    AlreadyAbsent,
+    /// Target file is verified owned by this updater at `(dev, ino)`; O(1) recheck,
+    /// unlink, sync install dir, and clear record.
+    Owned { dev: u64, ino: u64 },
+    /// Target file is provably foreign or an unverifiable partial copy from an
+    /// older version; preserve the file untouched on disk, log its path, and
+    /// drop the stale record so updates are not permanently blocked.
+    Foreign,
+    /// Transient I/O failure, cancellation, or live-digest mismatch where ownership
+    /// cannot safely be decided; retain `st.backup_tmp` and back off.
+    IoError(ReasonCode),
+}
+
+/// Inspect a recorded `BackupTempRecord` (performing any needed SHA-256 /
+/// prefix content comparison so callers can run it off the report thread).
+/// Never deletes files or writes the journal itself (R6-1).
+pub fn inspect_recorded_backup_tmp(
     install_dir: &Path,
     exe_name: &str,
-    config_dir_fd: &File,
-    st: &mut UpdateStateFile,
+    expected_live_sha256: Option<&str>,
+    rec: &BackupTempRecord,
     current_version: Version,
-) -> Result<(), ReasonCode> {
-    let Some(rec) = st.backup_tmp.clone() else {
-        return Ok(());
+    cancel: &AtomicBool,
+) -> ReconcileTmpOutcome {
+    if cancel.load(Ordering::Acquire) {
+        return ReconcileTmpOutcome::IoError(ReasonCode::Io);
+    }
+    if !is_managed_backup_tmp(&rec.name) {
+        return ReconcileTmpOutcome::Foreign;
+    }
+    let dir_fd = match open_dir_nofollow_checked(install_dir, false, false) {
+        Ok(fd) => fd,
+        Err(_) => return ReconcileTmpOutcome::IoError(ReasonCode::Io),
     };
-    if st.bad.is_empty() || !is_managed_backup_tmp(&rec.name) {
-        return Ok(());
-    }
-    let dir_fd =
-        open_dir_nofollow_checked(install_dir, false, false).map_err(|_| ReasonCode::Io)?;
     let euid = rustix::process::geteuid().as_raw();
-    let live_file = File::from(
-        rfs::openat(
-            &dir_fd,
-            exe_name,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
-            RMode::empty(),
-        )
-        .map_err(|_| ReasonCode::Io)?,
-    );
-    let live_meta = live_file.metadata().map_err(|_| ReasonCode::Io)?;
+    let live_file = match rfs::openat(
+        &dir_fd,
+        exe_name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        RMode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(_) => return ReconcileTmpOutcome::IoError(ReasonCode::Io),
+    };
+    let Ok(live_meta) = live_file.metadata() else {
+        return ReconcileTmpOutcome::IoError(ReasonCode::Io);
+    };
     if !live_meta.is_file() || live_meta.uid() != euid {
-        return Ok(());
+        return ReconcileTmpOutcome::IoError(ReasonCode::History);
     }
-    let (live_sha, live_sz) = sha256_opened(&live_file).map_err(|_| ReasonCode::Io)?;
-    if st.live_sha256.as_deref() != Some(live_sha.as_str()) {
-        return Ok(());
+    let Ok((live_sha, live_sz)) = sha256_opened(&live_file) else {
+        return ReconcileTmpOutcome::IoError(ReasonCode::Io);
+    };
+    if cancel.load(Ordering::Acquire) {
+        return ReconcileTmpOutcome::IoError(ReasonCode::Io);
+    }
+    if expected_live_sha256 != Some(live_sha.as_str()) {
+        return ReconcileTmpOutcome::IoError(ReasonCode::History);
     }
     let matches_current = rec.version == current_version.to_string()
         && rec.sha256 == live_sha
@@ -133,9 +154,11 @@ pub fn cleanup_recorded_backup_tmp(
     ) {
         Ok(fd) => {
             let tf = File::from(fd);
-            let tmeta = tf.metadata().map_err(|_| ReasonCode::Io)?;
+            let Ok(tmeta) = tf.metadata() else {
+                return ReconcileTmpOutcome::IoError(ReasonCode::Io);
+            };
             if !tmeta.is_file() || tmeta.uid() != euid {
-                return Ok(());
+                return ReconcileTmpOutcome::Foreign;
             }
             let verified = if matches_current {
                 match (rec.dev, rec.ino) {
@@ -167,8 +190,9 @@ pub fn cleanup_recorded_backup_tmp(
                 }
             } else {
                 // Older-version backup_tmp (e.g. crash during prep followed by --rollback):
-                // require exact cryptographic match against recorded sha256 & size (and
-                // matching recorded inode when on the same device) before unlinking.
+                // complete copies matching exact recorded sha256 & size are ours;
+                // partial copies from another version or unrelated bytes can never be
+                // verified and are classified Foreign (preserved on disk, record dropped).
                 let dev_ino_ok = match (rec.dev, rec.ino) {
                     (Some(d), Some(i)) if d == live_meta.dev() => {
                         tmeta.dev() == d && tmeta.ino() == i
@@ -180,28 +204,130 @@ pub fn cleanup_recorded_backup_tmp(
                     && sha256_opened(&tf)
                         .is_ok_and(|(sha, sz)| sha == rec.sha256 && sz == u64::from(rec.size))
             };
-            if !verified {
-                // Path does not match recorded ownership evidence: preserve it untouched!
-                return Ok(());
+            if verified {
+                ReconcileTmpOutcome::Owned {
+                    dev: tmeta.dev(),
+                    ino: tmeta.ino(),
+                }
+            } else {
+                ReconcileTmpOutcome::Foreign
             }
-            rfs::unlinkat(&dir_fd, &rec.name, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
-            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
-            st.backup_tmp = None;
-            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
         }
-        Err(rustix::io::Errno::NOENT) => {
-            // Already promoted or never created: sync install dir so any prior
-            // interrupted unlink is durable BEFORE clearing the journal record (R5-1).
-            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
-            st.backup_tmp = None;
-            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
-        }
-        Err(_) => {
-            // Symlink or inaccessible entry at that name: never unlink!
-            return Err(ReasonCode::Io);
-        }
+        Err(rustix::io::Errno::NOENT) => ReconcileTmpOutcome::AlreadyAbsent,
+        Err(rustix::io::Errno::LOOP) => ReconcileTmpOutcome::Foreign,
+        Err(_) => ReconcileTmpOutcome::IoError(ReasonCode::Io),
     }
-    Ok(())
+}
+
+/// Synchronous boot-time / removal reconciliation for `st.backup_tmp`, built on
+/// [`inspect_recorded_backup_tmp`]. Never called from the normal report loop!
+///
+/// Clears `st.backup_tmp` ONLY after durable deletion (`unlinkat` +
+/// `dir_fd.sync_all()`), confirmed absence (`ENOENT` + `dir_fd.sync_all()`),
+/// or proof that the entry is foreign/unverifiable (preserving the file
+/// untouched on disk and logging its path). Retains `st.backup_tmp` and
+/// returns `Err` on any transient I/O failure or live-digest mismatch.
+pub fn cleanup_recorded_backup_tmp(
+    install_dir: &Path,
+    exe_name: &str,
+    config_dir_fd: &File,
+    st: &mut UpdateStateFile,
+    current_version: Version,
+) -> Result<(), ReasonCode> {
+    let Some(rec) = st.backup_tmp.clone() else {
+        return Ok(());
+    };
+    if st.bad.is_empty() {
+        return Ok(());
+    }
+    let never_cancel = AtomicBool::new(false);
+    match inspect_recorded_backup_tmp(
+        install_dir,
+        exe_name,
+        st.live_sha256.as_deref(),
+        &rec,
+        current_version,
+        &never_cancel,
+    ) {
+        ReconcileTmpOutcome::AlreadyAbsent => {
+            let dir_fd =
+                open_dir_nofollow_checked(install_dir, false, false).map_err(|_| ReasonCode::Io)?;
+            dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+            st.backup_tmp = None;
+            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
+            Ok(())
+        }
+        ReconcileTmpOutcome::Owned { dev, ino } => {
+            let dir_fd =
+                open_dir_nofollow_checked(install_dir, false, false).map_err(|_| ReasonCode::Io)?;
+            if cleanup_verified_backup_tmp(&dir_fd, &rec.name, dev, ino)? {
+                st.backup_tmp = None;
+                save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
+                Ok(())
+            } else {
+                Err(ReasonCode::Io)
+            }
+        }
+        ReconcileTmpOutcome::Foreign => {
+            eprintln!(
+                "Preserving unverified file {} and clearing stale backup_tmp record",
+                install_dir.join(&rec.name).display()
+            );
+            st.backup_tmp = None;
+            save_state(config_dir_fd, st).map_err(|_| ReasonCode::Io)?;
+            Ok(())
+        }
+        ReconcileTmpOutcome::IoError(code) => Err(code),
+    }
+}
+
+/// O(1) non-hashing cleanup for the report thread (after a failed or cancelled
+/// Phase 2 preparation). Performs ZERO file reads or SHA-256 hashing!
+///
+/// Returns `Ok(true)` iff the temporary file is durably confirmed absent
+/// (`ENOENT` + `dir_fd.sync_all()`, OR O(1) metadata match on recorded
+/// `(dev, ino)` or live hard-link `(dev, ino)` + `unlinkat` + `dir_fd.sync_all()`).
+/// Returns `Ok(false)` when content hashing is required (leaving `st.backup_tmp`
+/// intact for the off-thread reconciliation worker), or `Err(ReasonCode::Io)` on
+/// open/stat/unlink/sync failure (R6-1).
+pub fn cleanup_backup_tmp_fast_o1(
+    install_dir_fd: &File,
+    live_image: &ImageIdentity,
+    rec: &BackupTempRecord,
+) -> Result<bool, ReasonCode> {
+    if !is_managed_backup_tmp(&rec.name) {
+        return Ok(false);
+    }
+    let fd = match rfs::openat(
+        install_dir_fd,
+        &rec.name,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
+        RMode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            install_dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+            return Ok(true);
+        }
+        Err(_) => return Err(ReasonCode::Io),
+    };
+    let f = File::from(fd);
+    let meta = f.metadata().map_err(|_| ReasonCode::Io)?;
+    if !meta.is_file() {
+        return Ok(false);
+    }
+    let matches_fast = match (rec.dev, rec.ino) {
+        (Some(d), Some(i)) => {
+            meta.dev() == d && meta.ino() == i && meta.len() == u64::from(rec.size)
+        }
+        _ => meta.dev() == live_image.dev && meta.ino() == live_image.ino,
+    };
+    if !matches_fast {
+        return Ok(false);
+    }
+    rfs::unlinkat(install_dir_fd, &rec.name, AtFlags::empty()).map_err(|_| ReasonCode::Io)?;
+    install_dir_fd.sync_all().map_err(|_| ReasonCode::Io)?;
+    Ok(true)
 }
 
 /// Remove a specific temporary backup file ONLY if its opened `(dev, ino)`

@@ -27,10 +27,11 @@ use crate::protocol::{ControlOutcome, Reply, Session};
 
 use download::{DownloadJob, StagingDir};
 use install::{
-    InstallIdentity, PreparedCandidate, ProbationGate, RealOps, RemovalClaim, SELF_TEST_TIMEOUT,
-    VerifiedStaged, WatchdogHandoff, check_disk_space, cleanup_recorded_backup_tmp,
-    cleanup_verified_backup_tmp, commit_swap, exec_installed, generate_backup_tmp_name,
-    inspect_install_readonly, prepare_verified_staged, probe_install_writable,
+    InstallIdentity, PreparedCandidate, ProbationGate, RealOps, ReconcileTmpOutcome, RemovalClaim,
+    SELF_TEST_TIMEOUT, VerifiedStaged, WatchdogHandoff, check_disk_space,
+    cleanup_backup_tmp_fast_o1, cleanup_recorded_backup_tmp, cleanup_verified_backup_tmp,
+    commit_swap, exec_installed, generate_backup_tmp_name, inspect_install_readonly,
+    inspect_recorded_backup_tmp, prepare_verified_staged, probe_install_writable,
     reconcile_interrupted_backup_before_eligibility, remaining_probation, restore_verified_backup,
     unix_now_secs, verify_completed_staged,
 };
@@ -410,6 +411,17 @@ fn resolve_effective_mode(
 }
 
 enum WorkerJob {
+    /// Phase 0 (only when `st.backup_tmp` remained unresolved from an earlier
+    /// failed cleanup): inspect and verify the leftover off-thread BEFORE
+    /// starting any download or preparation so the report thread NEVER hashes
+    /// the live binary or temporary file (R6-1, Fable R6 follow-up A).
+    ReconcilingBackupTmp {
+        signed: SignedRelease,
+        record: BackupTempRecord,
+        cancel: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+        rx: mpsc::Receiver<ReconcileTmpOutcome>,
+    },
     /// Phase 1: signature + SHA-256 + binary format verification (BEFORE
     /// charging any lifetime install attempt, R2-3).
     Verifying {
@@ -1551,9 +1563,76 @@ impl Updater {
             self.schedule_backoff();
             return;
         }
+        // R6-1 + Fable R6 follow-up A: If a previous `backup_tmp` remained
+        // unresolved, reconcile it off-thread BEFORE downloading a single chunk
+        // so the report thread NEVER hashes the live binary and an unresolvable
+        // leftover never triggers repeated full downloads!
+        if let Some(ref st) = self.durable
+            && let Some(rec) = st.backup_tmp.clone()
+        {
+            self.start_background_reconcile_tmp(signed, rec);
+            return;
+        }
+        self.begin_download_or_verify(signed);
+    }
+
+    fn start_background_reconcile_tmp(&mut self, signed: SignedRelease, record: BackupTempRecord) {
+        let ver = signed.manifest.version;
+        let Some(ident) = self.ident.as_ref() else {
+            self.set_failed(Some(ver), ReasonCode::Unsupported);
+            return;
+        };
+        let install_dir = ident.install_dir.clone();
+        let exe_name = ident.exe_name.clone();
+        let expected_live_sha = self.durable.as_ref().and_then(|s| s.live_sha256.clone());
+        let current_version = self.version;
+        let rec_bg = record.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("update-reconcile".into())
+            .spawn(move || {
+                #[cfg(test)]
+                tests::maybe_pause_reconcile_worker(&rec_bg.name);
+                let res = inspect_recorded_backup_tmp(
+                    &install_dir,
+                    &exe_name,
+                    expected_live_sha.as_deref(),
+                    &rec_bg,
+                    current_version,
+                    &cancel_bg,
+                );
+                let _ = tx.send(res);
+            }) {
+            Ok(handle) => {
+                self.active_offer = Some(signed.clone());
+                self.worker = Some(WorkerJob::ReconcilingBackupTmp {
+                    signed,
+                    record,
+                    cancel,
+                    handle: Some(handle),
+                    rx,
+                });
+            }
+            Err(_) => {
+                self.active_offer = None;
+                self.set_failed(Some(ver), ReasonCode::Io);
+                self.schedule_backoff();
+            }
+        }
+    }
+
+    fn begin_download_or_verify(&mut self, signed: SignedRelease) {
+        let ver = signed.manifest.version;
+        let Some(ident) = self.ident.as_ref() else {
+            self.set_failed(Some(ver), ReasonCode::Unsupported);
+            return;
+        };
         let staging = match StagingDir::open_in(&ident.install_dir) {
             Ok(s) => s,
             Err(_) => {
+                self.active_offer = None;
                 self.set_failed(Some(ver), ReasonCode::Io);
                 self.schedule_backoff();
                 return;
@@ -1573,6 +1652,7 @@ impl Updater {
                 }
             }
             Err(code) => {
+                self.active_offer = None;
                 self.set_failed(Some(ver), code);
                 self.schedule_backoff();
             }
@@ -1652,27 +1732,23 @@ impl Updater {
             self.set_failed(Some(ver), ReasonCode::Size);
             return;
         };
-        // Reconcile any unresolved previous `backup_tmp` BEFORE overwriting it
-        // with a new temporary backup record (R5-1).
-        if let Some(ref mut st) = self.durable
-            && st.backup_tmp.is_some()
+        // R5-1 + R6-1: NEVER overwrite an unresolved `backup_tmp` record and NEVER
+        // hash the live binary on the report thread here! Any leftover must already
+        // have been reconciled off-thread in `WorkerJob::ReconcilingBackupTmp`.
+        if let Some(ref st) = self.durable
+            && let Some(ref bt) = st.backup_tmp
         {
-            let reconciled = cleanup_recorded_backup_tmp(
-                &ident.install_dir,
-                &ident.exe_name,
-                cfg_fd,
-                st,
-                self.version,
+            eprintln!(
+                "Refusing to overwrite unresolved temporary backup {} before preparation",
+                ident.install_dir.join(&bt.name).display()
             );
-            if reconciled.is_err() || st.backup_tmp.is_some() {
-                if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
-                    staging.discard(&sha);
-                }
-                self.active_offer = None;
-                self.set_failed(Some(ver), ReasonCode::Io);
-                self.schedule_backoff();
-                return;
+            if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
+                staging.discard(&sha);
             }
+            self.active_offer = None;
+            self.set_failed(Some(ver), ReasonCode::Io);
+            self.schedule_backoff();
+            return;
         }
         if let Some(ref mut st) = self.durable {
             if let Err(code) = st.charge_attempt(ver, self.version, unix_now_secs()) {
@@ -1751,10 +1827,18 @@ impl Updater {
 
     fn poll_worker(&mut self) {
         enum Done {
+            Reconciled(ReconcileTmpOutcome),
             Verified(Result<VerifiedStaged, ReasonCode>),
             Prepared(Result<PreparedCandidate, ReasonCode>),
         }
         let done = match self.worker.as_ref() {
+            Some(WorkerJob::ReconcilingBackupTmp { rx, .. }) => match rx.try_recv() {
+                Ok(res) => Some(Done::Reconciled(res)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Done::Reconciled(
+                    ReconcileTmpOutcome::IoError(ReasonCode::Io),
+                )),
+            },
             Some(WorkerJob::Verifying { rx, .. }) => match rx.try_recv() {
                 Ok(res) => Some(Done::Verified(res)),
                 Err(mpsc::TryRecvError::Empty) => None,
@@ -1773,6 +1857,92 @@ impl Updater {
             return;
         };
         match done {
+            Done::Reconciled(outcome) => {
+                let (signed, rec) = match self.worker.take() {
+                    Some(WorkerJob::ReconcilingBackupTmp {
+                        signed,
+                        record,
+                        mut handle,
+                        ..
+                    }) => {
+                        if let Some(h) = handle.take() {
+                            let _ = h.join();
+                        }
+                        (signed, record)
+                    }
+                    _ => return,
+                };
+                let ver = signed.manifest.version;
+                let (Some(ident), Some(cfg_fd), Some(st)) = (
+                    self.ident.as_ref(),
+                    self.config_dir.as_ref(),
+                    self.durable.as_mut(),
+                ) else {
+                    self.active_offer = None;
+                    self.set_failed(Some(ver), ReasonCode::Unsupported);
+                    return;
+                };
+                let rec_matches = st
+                    .backup_tmp
+                    .as_ref()
+                    .is_some_and(|cur| cur.name == rec.name);
+                if !rec_matches {
+                    self.active_offer = None;
+                    self.set_failed(Some(ver), ReasonCode::Io);
+                    self.schedule_backoff();
+                    return;
+                }
+                let rec_path = ident.install_dir.join(&rec.name);
+                // O(1) finalization ONLY on the report thread (ZERO hashing!):
+                let resolved: Result<(), ReasonCode> = match outcome {
+                    ReconcileTmpOutcome::AlreadyAbsent => {
+                        match open_dir_nofollow_checked(&ident.install_dir, false, false) {
+                            Ok(dir_fd) if dir_fd.sync_all().is_ok() => {
+                                st.backup_tmp = None;
+                                save_state(cfg_fd, st).map_err(|_| ReasonCode::Io)
+                            }
+                            _ => Err(ReasonCode::Io),
+                        }
+                    }
+                    ReconcileTmpOutcome::Owned { dev, ino } => {
+                        match open_dir_nofollow_checked(&ident.install_dir, false, false) {
+                            Ok(dir_fd) => {
+                                match cleanup_verified_backup_tmp(&dir_fd, &rec.name, dev, ino) {
+                                    Ok(true) => {
+                                        st.backup_tmp = None;
+                                        save_state(cfg_fd, st).map_err(|_| ReasonCode::Io)
+                                    }
+                                    _ => Err(ReasonCode::Io),
+                                }
+                            }
+                            Err(_) => Err(ReasonCode::Io),
+                        }
+                    }
+                    ReconcileTmpOutcome::Foreign => {
+                        eprintln!(
+                            "Preserving unverified file {} and clearing stale backup_tmp record",
+                            rec_path.display()
+                        );
+                        st.backup_tmp = None;
+                        save_state(cfg_fd, st).map_err(|_| ReasonCode::Io)
+                    }
+                    ReconcileTmpOutcome::IoError(code) => Err(code),
+                };
+                match resolved {
+                    Ok(()) => {
+                        self.begin_download_or_verify(signed);
+                    }
+                    Err(code) => {
+                        eprintln!(
+                            "Unresolved temporary backup {} ({code}); deferring update to {ver}",
+                            rec_path.display()
+                        );
+                        self.active_offer = None;
+                        self.set_failed(Some(ver), code);
+                        self.schedule_backoff();
+                    }
+                }
+            }
             Done::Verified(res) => {
                 let ver = match self.worker.take() {
                     Some(WorkerJob::Verifying {
@@ -1839,20 +2009,20 @@ impl Updater {
                     Err(code) => {
                         self.active_offer = None;
                         self.charged_job = None;
-                        if let (Some(ident), Some(cfg_fd), Some(st)) = (
-                            self.ident.as_ref(),
-                            self.config_dir.as_ref(),
-                            self.durable.as_mut(),
-                        ) {
-                            // Retain `st.backup_tmp` if cleanup fails; it is cleared ONLY
-                            // inside `cleanup_recorded_backup_tmp` once durably absent (R5-1).
-                            let _ = cleanup_recorded_backup_tmp(
-                                &ident.install_dir,
-                                &ident.exe_name,
-                                cfg_fd,
-                                st,
-                                self.version,
-                            );
+                        // O(1) non-hashing cleanup on the report thread (R5-1, R6-1):
+                        // clears `st.backup_tmp` ONLY if confirmed durably absent
+                        // (e.g. ENOENT + dir sync or O(1) verified unlink + sync).
+                        // Retains `st.backup_tmp` if unlink/sync fails or content
+                        // hashing is needed (handled off-thread on retry or boot).
+                        if let (Some(ident), Some(st)) =
+                            (self.ident.as_ref(), self.durable.as_mut())
+                            && let Some(ref rec) = st.backup_tmp
+                            && let Ok(dir_fd) =
+                                open_dir_nofollow_checked(&ident.install_dir, false, false)
+                            && cleanup_backup_tmp_fast_o1(&dir_fd, &ident.image, rec)
+                                .unwrap_or(false)
+                        {
+                            st.backup_tmp = None;
                         }
                         if let Some(ref mut st) = self.durable {
                             st.record_failure_cooldown(ver, unix_now_secs());
@@ -2092,6 +2262,14 @@ impl Updater {
             Some(WorkerJob::Ready(prepared)) => {
                 self.discard_prepared(&prepared);
             }
+            Some(WorkerJob::ReconcilingBackupTmp {
+                cancel, mut handle, ..
+            }) => {
+                cancel.store(true, Ordering::Release);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
             Some(WorkerJob::Verifying {
                 cancel, mut handle, ..
             }) => {
@@ -2116,14 +2294,12 @@ impl Updater {
                     self.ident.as_ref(),
                     self.config_dir.as_ref(),
                     self.durable.as_mut(),
-                ) {
-                    let _ = cleanup_recorded_backup_tmp(
-                        &ident.install_dir,
-                        &ident.exe_name,
-                        cfg_fd,
-                        st,
-                        self.version,
-                    );
+                ) && let Some(ref rec) = st.backup_tmp
+                    && let Ok(dir_fd) = open_dir_nofollow_checked(&ident.install_dir, false, false)
+                    && cleanup_backup_tmp_fast_o1(&dir_fd, &ident.image, rec).unwrap_or(false)
+                {
+                    st.backup_tmp = None;
+                    let _ = save_state(cfg_fd, st);
                 }
             }
             None => {}
@@ -2195,6 +2371,24 @@ mod tests {
     use tempfile::TempDir;
 
     use crate::protocol::Gateway;
+
+    type ReconcileHook = (
+        Arc<std::sync::Barrier>,
+        Arc<std::sync::Barrier>,
+        Arc<std::sync::Mutex<Option<std::thread::ThreadId>>>,
+    );
+    static RECONCILE_PAUSE_HOOKS: std::sync::LazyLock<
+        std::sync::Mutex<std::collections::HashMap<String, ReconcileHook>>,
+    > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+    pub(super) fn maybe_pause_reconcile_worker(rec_name: &str) {
+        let hook = RECONCILE_PAUSE_HOOKS.lock().unwrap().remove(rec_name);
+        if let Some((enter, release, tid_slot)) = hook {
+            *tid_slot.lock().unwrap() = Some(std::thread::current().id());
+            enter.wait();
+            release.wait();
+        }
+    }
 
     fn make_valid_elf(size: usize) -> Vec<u8> {
         let mut buf = vec![0u8; size.max(64)];
@@ -4480,6 +4674,665 @@ mod tests {
         assert_eq!(done_bt.name, bt.name);
         assert_eq!(done_bt.dev, Some(tmeta.dev()));
         assert_eq!(done_bt.ino, Some(tmeta.ino()));
+    }
+
+    #[test]
+    fn reconciling_retained_backup_tmp_runs_off_thread_without_blocking_reports() {
+        // R6-1: In-process retry after a failed cancellation retains a hard-link
+        // `backup_tmp`. After permissions are restored and a later release is
+        // offered, content verification runs strictly on the background
+        // `update-reconcile` worker thread while `tick()` and regular host + Conol
+        // reporting continue unblocked! Once the worker completes, `poll_worker`
+        // finishes O(1) cleanup and proceeds cleanly into download/verify.
+        let (_tmp, home, exe) = setup_home();
+        let bin_dir = exe.parent().unwrap().to_path_buf();
+        let cfg_path = home.join(".config/penatia-agent");
+        let cfg_dir = open_dir_nofollow_checked(&cfg_path, false, true).unwrap();
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[43u8; 32]);
+        let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
+
+        let payload_910 = make_valid_elf(256);
+        let d910: [u8; 32] = Sha256::digest(&payload_910).into();
+        let signed_910 = SignedRelease::sign(
+            &signing,
+            Manifest::new(Version(9, 1, 0), target, payload_910.len() as u32, d910).unwrap(),
+        );
+
+        let payload_920 = make_valid_elf(CHUNK_SIZE + 64);
+        let d920: [u8; 32] = Sha256::digest(&payload_920).into();
+        let signed_920 = SignedRelease::sign(
+            &signing,
+            Manifest::new(Version(9, 2, 0), target, payload_920.len() as u32, d920).unwrap(),
+        );
+        let offer_920 = ControlResponse::Offer(signed_920).encode().unwrap();
+
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            keys,
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        assert_eq!(u.mode, Mode::Auto);
+
+        // Simulate a prepared hard-link backup_tmp whose cancellation failed on
+        // a transiently read-only `install_dir`, then restore permissions.
+        let ident = u.ident.clone().unwrap();
+        let staging = StagingDir::open_in(&bin_dir).unwrap();
+        let staged_910_name = StagingDir::partial_name(&d910);
+        let staged_910_path = staging.path().join(&staged_910_name);
+        fs::write(&staged_910_path, &payload_910).unwrap();
+        fs::set_permissions(&staged_910_path, fs::Permissions::from_mode(0o700)).unwrap();
+        let staged_910_file = File::open(&staged_910_path).unwrap();
+        let staged_910_meta = staged_910_file.metadata().unwrap();
+
+        let tmp_name = install::generate_backup_tmp_name();
+        let dir_fd = open_dir_nofollow_checked(&bin_dir, false, false).unwrap();
+        let backup = install::prepare_backup_tmp(
+            &dir_fd,
+            "penatia-agent",
+            &tmp_name,
+            &ident.image,
+            agent_version(),
+            false,
+        )
+        .unwrap();
+        let tmp_path = bin_dir.join(&tmp_name);
+        assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
+
+        let st = u.durable.as_mut().unwrap();
+        st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+            .unwrap();
+        st.backup_tmp = Some(BackupTempRecord {
+            name: tmp_name.clone(),
+            version: agent_version().to_string(),
+            sha256: ident.image.sha256.clone(),
+            size: ident.image.size as u32,
+            dev: Some(backup.dev),
+            ino: Some(backup.ino),
+        });
+        save_state(&cfg_dir, st).unwrap();
+
+        u.active_offer = Some(signed_910.clone());
+        u.worker = Some(WorkerJob::Ready(PreparedCandidate {
+            signed: signed_910,
+            staged_name: staged_910_name,
+            _staged_file: staged_910_file,
+            staged_dev: staged_910_meta.dev(),
+            staged_ino: staged_910_meta.ino(),
+            backup_tmp_name: tmp_name.clone(),
+            _backup_tmp_file: backup.file,
+            backup_tmp_dev: backup.dev,
+            backup_tmp_ino: backup.ino,
+            backup_meta: backup.meta,
+            job_id: 1,
+        }));
+
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        u.cancel_transfer_and_join(true);
+        assert!(tmp_path.exists());
+        assert!(u.durable.as_ref().unwrap().backup_tmp.is_some());
+        fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Install pause barrier keyed to `tmp_name` on the background reconciliation worker!
+        let enter_b = Arc::new(std::sync::Barrier::new(2));
+        let release_b = Arc::new(std::sync::Barrier::new(2));
+        let worker_tid = Arc::new(std::sync::Mutex::new(None));
+        RECONCILE_PAUSE_HOOKS.lock().unwrap().insert(
+            tmp_name.clone(),
+            (
+                Arc::clone(&enter_b),
+                Arc::clone(&release_b),
+                Arc::clone(&worker_tid),
+            ),
+        );
+
+        let p920 = payload_920.clone();
+        let (gw, server) = scripted_session(move |r, k, nonces| {
+            let mut seq = 1u32;
+            let _ = read_line(r); // metadata
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let req = read_line(r); // check -> offer 9.2.0
+            assert!(req.contains("au1 check"), "{req}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, &offer_920)).unwrap();
+            seq += 1;
+            // Regular host + Conol report MUST arrive while reconciliation worker is paused!
+            let host_line = read_line(r);
+            assert!(host_line.contains(r#""cpu""#), "{host_line}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let conol_line = read_line(r);
+            assert!(conol_line.contains(r#""conol""#), "{conol_line}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            // After worker finishes, updater transitions to Downloading, sends metadata +
+            // status-transition check (refreshing grant!), then fetches chunk 0 -> busy!
+            let meta2 = read_line(r);
+            assert!(meta2.contains(r#""downloading""#), "{meta2}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let check2 = read_line(r);
+            assert!(
+                check2.contains("au1 check") && check2.contains("downloading"),
+                "{check2}"
+            );
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, &offer_920)).unwrap();
+            seq += 1;
+            let get0 = read_line(r);
+            assert!(get0.ends_with(" 0"), "{get0}");
+            let d0 = ControlResponse::Data {
+                offset: 0,
+                bytes: p920[..CHUNK_SIZE].to_vec(),
+            }
+            .encode()
+            .unwrap();
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, &d0)).unwrap();
+            seq += 1;
+            let get1 = read_line(r);
+            assert!(get1.contains("au1 get"), "{get1}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, "au1 busy")).unwrap();
+        });
+
+        let mut s = gw.connect().unwrap();
+        s.hello().unwrap();
+        // Tick #1 receives Offer 9.2.0 and spawns `WorkerJob::ReconcilingBackupTmp`
+        // WITHOUT hashing or downloading on the report thread!
+        u.tick(&mut s, Instant::now()).unwrap();
+        enter_b.wait();
+        assert!(matches!(
+            u.worker,
+            Some(WorkerJob::ReconcilingBackupTmp { .. })
+        ));
+        assert!(u.download.is_none());
+        let recorded_tid = worker_tid.lock().unwrap().unwrap();
+        assert_ne!(
+            recorded_tid,
+            std::thread::current().id(),
+            "backup_tmp reconciliation MUST execute off the report thread!"
+        );
+
+        // While worker is STILL paused, tick() returns immediately and normal
+        // host + Conol reporting succeeds unblocked!
+        let t0 = Instant::now();
+        u.tick(&mut s, Instant::now()).unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_millis(200),
+            "tick must stay non-blocking while reconciliation worker runs"
+        );
+        let conol = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
+        assert_eq!(
+            s.report(r#"{"cpu":1}"#, Some(conol)).unwrap(),
+            Reply::Accepted
+        );
+
+        // Release worker, let it complete off-thread, then tick() finishes O(1)
+        // unlink + sync + clears record and proceeds cleanly into download!
+        release_b.wait();
+        let wait_deadline = Instant::now() + Duration::from_secs(5);
+        while u.durable.as_ref().unwrap().backup_tmp.is_some() && Instant::now() < wait_deadline {
+            u.tick(&mut s, Instant::now()).unwrap();
+            thread::sleep(Duration::from_millis(10));
+        }
+        server.join().unwrap();
+        assert!(!tmp_path.exists());
+        assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
+        let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+            panic!("journal unreadable");
+        };
+        assert!(after.backup_tmp.is_none());
+    }
+
+    #[test]
+    fn unverifiable_older_partial_and_foreign_backup_tmp_clear_record_before_download() {
+        // Fable R6 follow-up A + Astra R6 non-blocking:
+        //  (a) partial copy from another version -> preserved untouched on disk,
+        //      stale record dropped BEFORE downloading, update proceeds!
+        //  (b) foreign file with changed `dev`, SAME length, DIFFERENT bytes ->
+        //      preserved untouched on disk, stale record dropped BEFORE downloading,
+        //      update proceeds!
+        //  (c) genuine unresolved I/O error (read-only install_dir with our real
+        //      hard link) -> record RETAINED, update deferred with ZERO chunks downloaded!
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[44u8; 32]);
+        let payload = make_valid_elf(CHUNK_SIZE + 32);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let signed = SignedRelease::sign(
+            &signing,
+            Manifest::new(Version(9, 2, 0), target, payload.len() as u32, digest).unwrap(),
+        );
+
+        // (a) Partial copy from another version (9.1.0, recorded size 256, 80 bytes on disk).
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let rec_name = "penatia-agent.prev.tmp-1234123412341234";
+            let rec_path = bin_dir.join(rec_name);
+            let partial_bytes = vec![0x42u8; 80];
+            fs::write(&rec_path, &partial_bytes).unwrap();
+            let st = u.durable.as_mut().unwrap();
+            st.charge_attempt(Version(9, 1, 0), Version(9, 0, 0), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: "9.1.0".into(),
+                sha256: "b".repeat(64),
+                size: 256,
+                dev: None,
+                ino: None,
+            });
+            save_state(&cfg_dir, st).unwrap();
+
+            u.handle_offer(signed.clone());
+            assert!(matches!(
+                u.worker,
+                Some(WorkerJob::ReconcilingBackupTmp { .. })
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while u.download.is_none() && Instant::now() < deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                u.download.is_some(),
+                "older-version partial copy must clear stale record and start download"
+            );
+            assert_eq!(
+                fs::read(&rec_path).unwrap(),
+                partial_bytes,
+                "unverifiable older-version partial file MUST be preserved untouched"
+            );
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert!(after.backup_tmp.is_none());
+        }
+
+        // (b) Foreign file with changed `dev`, SAME length as live, DIFFERENT bytes!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let live_meta = fs::metadata(&exe).unwrap();
+            let live_bytes = fs::read(&exe).unwrap();
+            let live_sha = hex::encode(Sha256::digest(&live_bytes));
+            let rec_name = "penatia-agent.prev.tmp-5678567856785678";
+            let rec_path = bin_dir.join(rec_name);
+            let foreign_same_len = vec![0x99u8; live_bytes.len()];
+            fs::write(&rec_path, &foreign_same_len).unwrap();
+            let fmeta = fs::metadata(&rec_path).unwrap();
+
+            let st = u.durable.as_mut().unwrap();
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: live_sha,
+                size: live_bytes.len() as u32,
+                dev: Some(live_meta.dev().wrapping_add(99)),
+                ino: Some(fmeta.ino()),
+            });
+            save_state(&cfg_dir, st).unwrap();
+
+            u.handle_offer(signed.clone());
+            assert!(matches!(
+                u.worker,
+                Some(WorkerJob::ReconcilingBackupTmp { .. })
+            ));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while u.download.is_none() && Instant::now() < deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                u.download.is_some(),
+                "changed-dev foreign same-length file must drop stale record and start download"
+            );
+            assert_eq!(
+                fs::read(&rec_path).unwrap(),
+                foreign_same_len,
+                "foreign file MUST be preserved untouched on disk"
+            );
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert!(after.backup_tmp.is_none());
+        }
+
+        // (c) Real unresolved hard-link on read-only install_dir: MUST retain record
+        //     and refuse BEFORE downloading a single byte!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap().to_path_buf();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let ident = u.ident.clone().unwrap();
+            let rec_name = "penatia-agent.prev.tmp-9090909090909090";
+            let rec_path = bin_dir.join(rec_name);
+            fs::hard_link(&exe, &rec_path).unwrap();
+            let rmeta = fs::metadata(&rec_path).unwrap();
+            let st = u.durable.as_mut().unwrap();
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: ident.image.sha256.clone(),
+                size: ident.image.size as u32,
+                dev: Some(rmeta.dev()),
+                ino: Some(rmeta.ino()),
+            });
+            save_state(&cfg_dir, st).unwrap();
+
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            u.handle_offer(signed);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while u.worker.is_some() && Instant::now() < deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(10));
+            }
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                u.download.is_none(),
+                "unresolved read-only temp link must fail BEFORE starting download"
+            );
+            assert_eq!(u.state, UpdateState::Failed);
+            assert_eq!(u.code, Some(ReasonCode::Io));
+            assert!(rec_path.exists());
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert_eq!(
+                after.backup_tmp.as_ref().map(|b| b.name.as_str()),
+                Some(rec_name),
+                "transient unlink failure MUST retain backup_tmp record"
+            );
+        }
+    }
+
+    #[test]
+    fn start_background_prepare_refuses_to_overwrite_unresolved_backup_tmp() {
+        // Fable R6 follow-up B (guard 1): calling `start_background_prepare` while
+        // `st.backup_tmp` is STILL `Some` MUST refuse without overwriting the
+        // existing record, without charging a new attempt, and without spawning a
+        // preparation worker! Removing the guard MUST fail this test!
+        let (_tmp, home, exe) = setup_home();
+        let bin_dir = exe.parent().unwrap();
+        let cfg_dir =
+            open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true).unwrap();
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[45u8; 32]);
+        let payload = make_valid_elf(256);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let signed = SignedRelease::sign(
+            &signing,
+            Manifest::new(Version(9, 2, 0), target, payload.len() as u32, digest).unwrap(),
+        );
+
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        let ident = u.ident.clone().unwrap();
+        let existing_rec = BackupTempRecord {
+            name: "penatia-agent.prev.tmp-fedcba9876543210".into(),
+            version: agent_version().to_string(),
+            sha256: ident.image.sha256.clone(),
+            size: ident.image.size as u32,
+            dev: Some(ident.image.dev),
+            ino: Some(ident.image.ino),
+        };
+        let st = u.durable.as_mut().unwrap();
+        st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+            .unwrap();
+        let bad_before = st.bad.clone();
+        st.backup_tmp = Some(existing_rec.clone());
+        save_state(&cfg_dir, st).unwrap();
+
+        let staging = StagingDir::open_in(bin_dir).unwrap();
+        let staged_name = StagingDir::partial_name(&digest);
+        let staged_path = staging.path().join(&staged_name);
+        fs::write(&staged_path, &payload).unwrap();
+        fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let staged_file = File::open(&staged_path).unwrap();
+        let smeta = staged_file.metadata().unwrap();
+        let verified = VerifiedStaged {
+            signed,
+            staged_name,
+            staged_file,
+            image: ImageIdentity {
+                sha256: hex::encode(digest),
+                size: smeta.len(),
+                dev: smeta.dev(),
+                ino: smeta.ino(),
+                nlink: smeta.nlink(),
+            },
+        };
+
+        u.start_background_prepare(verified);
+
+        assert!(
+            u.worker.is_none(),
+            "must NOT spawn prepare worker when unresolved backup_tmp exists"
+        );
+        assert_eq!(u.state, UpdateState::Failed);
+        assert_eq!(u.code, Some(ReasonCode::Io));
+        let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+            panic!("journal unreadable");
+        };
+        assert_eq!(
+            after.backup_tmp.as_ref(),
+            Some(&existing_rec),
+            "start_background_prepare MUST NOT overwrite an unresolved backup_tmp record"
+        );
+        assert_eq!(
+            after.bad, bad_before,
+            "refused prepare MUST NOT charge an attempt for 9.2.0"
+        );
+    }
+
+    #[test]
+    fn failed_preparation_clears_or_retains_backup_tmp_based_on_cleanup() {
+        // Fable R6 follow-up B (guard 2):
+        //  (a) When Phase 2 preparation fails before creating the temp file (e.g.
+        //      failing `--self-test`), `poll_worker` MUST clear `st.backup_tmp` on
+        //      disk after confirming absence + dir sync! Removing that cleanup
+        //      from `Done::Prepared(Err)` MUST fail this test!
+        //  (b) When Phase 2 preparation fails while a real recorded temp link
+        //      cannot be deleted (read-only install_dir), `poll_worker` MUST
+        //      retain `st.backup_tmp` while still saving failure cooldown!
+        let target = Target::current().unwrap();
+        let signing = SigningKey::from_bytes(&[46u8; 32]);
+
+        // (a) Failing `--self-test` -> `Done::Prepared(Err(Selftest))` clears `backup_tmp`!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let bad_script = b"#!/bin/sh\nexit 1\n".to_vec();
+            let digest: [u8; 32] = Sha256::digest(&bad_script).into();
+            let signed = SignedRelease::sign(
+                &signing,
+                Manifest::new(Version(9, 1, 0), target, bad_script.len() as u32, digest).unwrap(),
+            );
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let staging = StagingDir::open_in(bin_dir).unwrap();
+            let staged_name = StagingDir::partial_name(&digest);
+            let staged_path = staging.path().join(&staged_name);
+            fs::write(&staged_path, &bad_script).unwrap();
+            fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o600)).unwrap();
+            let staged_file = File::open(&staged_path).unwrap();
+            let smeta = staged_file.metadata().unwrap();
+            let verified = VerifiedStaged {
+                signed,
+                staged_name,
+                staged_file,
+                image: ImageIdentity {
+                    sha256: hex::encode(digest),
+                    size: smeta.len(),
+                    dev: smeta.dev(),
+                    ino: smeta.ino(),
+                    nlink: smeta.nlink(),
+                },
+            };
+
+            u.start_background_prepare(verified);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while u.worker.is_some() && Instant::now() < deadline {
+                u.poll_worker();
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert_eq!(u.state, UpdateState::Failed);
+            assert_eq!(u.code, Some(ReasonCode::Selftest));
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert!(
+                after.backup_tmp.is_none(),
+                "failed preparation with absent temp file MUST clear backup_tmp on disk"
+            );
+            assert!(after.is_suppressed(Version(9, 1, 0), unix_now_secs()));
+        }
+
+        // (b) Failed preparation with un-deletable temp hard link (read-only dir)
+        //     MUST RETAIN `backup_tmp` while saving failure cooldown!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let bin_dir = exe.parent().unwrap().to_path_buf();
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let payload = make_valid_elf(128);
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            let signed = SignedRelease::sign(
+                &signing,
+                Manifest::new(Version(9, 1, 0), target, payload.len() as u32, digest).unwrap(),
+            );
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            let ident = u.ident.clone().unwrap();
+            let rec_name = "penatia-agent.prev.tmp-abababababababab";
+            let rec_path = bin_dir.join(rec_name);
+            fs::hard_link(&exe, &rec_path).unwrap();
+            let st = u.durable.as_mut().unwrap();
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup_tmp = Some(BackupTempRecord {
+                name: rec_name.into(),
+                version: agent_version().to_string(),
+                sha256: ident.image.sha256.clone(),
+                size: ident.image.size as u32,
+                dev: None,
+                ino: None,
+            });
+            save_state(&cfg_dir, st).unwrap();
+
+            let (tx, rx) = mpsc::channel();
+            tx.send(Err(ReasonCode::Io)).unwrap();
+            u.worker = Some(WorkerJob::Preparing {
+                signed,
+                job_id: 1,
+                cancel: Arc::new(AtomicBool::new(false)),
+                handle: None,
+                rx,
+            });
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o500)).unwrap();
+            u.poll_worker();
+            fs::set_permissions(&bin_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+            assert_eq!(u.state, UpdateState::Failed);
+            assert_eq!(u.code, Some(ReasonCode::Io));
+            assert!(rec_path.exists());
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("journal unreadable");
+            };
+            assert_eq!(
+                after.backup_tmp.as_ref().map(|b| b.name.as_str()),
+                Some(rec_name),
+                "failed preparation with un-deletable temp file MUST retain backup_tmp"
+            );
+            assert!(after.is_suppressed(Version(9, 1, 0), unix_now_secs()));
+        }
     }
 
     #[test]
