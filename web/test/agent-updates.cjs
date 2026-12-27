@@ -56,6 +56,7 @@ fs.copyFileSync(fixtureBin("9.0.0"), installedBin);
 fs.chmodSync(installedBin, 0o700);
 const sha900 = sha256File(installedBin);
 const sha910 = sha256File(fixtureBin("9.1.0"));
+const sha920 = sha256File(fixtureBin("9.2.0"));
 const sha940 = sha256File(fixtureBin("9.4.0"));
 
 const gatewayConfig = path.join(runDir, "gateway.toml");
@@ -286,6 +287,44 @@ async function run() {
   const baselineDeviceId = device.id;
   console.log(`Adopted host device #${baselineDeviceId} (${enrollment.slice(0, 8)}) running 9.0.0`);
 
+  // Assign host to a site & room BEFORE updates and capture baseline telemetry window
+  // so we can verify placement and telemetry series continuity across 9.0.0 -> 9.1.0 (R3-4)!
+  const telemetryStartMs = Date.now() - 10_000;
+  const siteRes = await api("locations", {
+    method: "POST",
+    body: { op: "create_site", revision: 0, name: "Lab" },
+  });
+  assert.equal(siteRes.status, 201);
+  const roomRes = await api("locations", {
+    method: "POST",
+    body: { op: "create_room", revision: siteRes.json.revision, site_id: siteRes.json.id, name: "Rack" },
+  });
+  assert.equal(roomRes.status, 201);
+  const placeRes = await api("locations", {
+    method: "POST",
+    body: {
+      op: "place",
+      revision: roomRes.json.revision,
+      device_id: baselineDeviceId,
+      site_id: siteRes.json.id,
+      room_id: roomRes.json.id,
+    },
+  });
+  assert.equal(placeRes.status, 200);
+  // Wait for at least one persisted 9.0.0 telemetry point before upgrading.
+  await until(
+    "baseline 9.0.0 CPU telemetry persisted",
+    async () => {
+      const r = await api(
+        `devices/${baselineDeviceId}/telemetry?capabilities=x.host.cpu-percent&from=${telemetryStartMs}&to=${Date.now() + 2000}&buckets=24`,
+      );
+      return r.ok && r.json.series?.[0]?.points?.length > 0;
+    },
+    20_000,
+    500,
+  );
+  const preUpgradeTs = Date.now();
+
   // Open browser as admin (prefer system Chrome channel to match CI, fallback to Playwright Chromium).
   try {
     browser = await chromium.launch({ channel: "chrome", headless: true });
@@ -295,6 +334,7 @@ async function run() {
   const page = await browser.newPage();
   page.setDefaultTimeout(15_000);
   let gatewayRestarting = false;
+  let expectingConflict = false;
   const consoleErrors = [];
   page.on("pageerror", (e) => consoleErrors.push(`pageerror: ${e.message}`));
   page.on("console", (msg) => {
@@ -304,6 +344,9 @@ async function run() {
     }
     if (msg.type() === "error") {
       if (gatewayRestarting && text.includes("ERR_CONNECTION_REFUSED")) {
+        return;
+      }
+      if (expectingConflict && text.includes("status of 409")) {
         return;
       }
       consoleErrors.push(`console.error: ${text}`);
@@ -459,7 +502,7 @@ async function run() {
   await startGateway();
   gatewayRestarting = false;
 
-  // Observe monotonic nonzero resume after restart (same inode or already completed swap!).
+  // Observe AND ASSERT monotonic same-inode nonzero resume after restart (R3-4)!
   let observedResume = false;
   await until(
     "host upgrades to 9.1.0 and confirms applied",
@@ -480,7 +523,12 @@ async function run() {
       return c && c.version === "9.1.0" && c.state === "applied";
     },
     120_000,
-    100,
+    40,
+  );
+  assert.equal(
+    observedResume,
+    true,
+    "MUST observe same-inode nonzero partial growth after gateway restart (R3-4)",
   );
   assert.equal(agentChild.pid, initialPid, "in-place exec upgrade must keep supervised PID");
   assert.equal(agentRestarts, 0, "clean upgrade must not crash/restart supervisor");
@@ -489,12 +537,26 @@ async function run() {
   const devicesAfter910 = (await api("devices")).json.devices;
   const devAfter910 = devicesAfter910.find((x) => x.id === baselineDeviceId);
   assert(devAfter910 && devAfter910.availability === "available");
+  // Verify ALL 7 x.host.agent-* capability values after 9.1.0 upgrade (R3-4)!
   const caps910 = devAfter910.endpoints.flatMap((e) => e.capabilities);
   assert.equal(caps910.find((c) => c.id === "x.host.agent-version").value, "9.1.0");
-  assert.equal(caps910.find((c) => c.id === "x.host.agent-update").value, "applied");
-  assert.equal(caps910.find((c) => c.id === "x.host.agent-update-mode").value, "auto");
   assert.equal(caps910.find((c) => c.id === "x.host.agent-platform").value, targetTag);
-  // Verify fresh telemetry cadence after upgrade!
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-build").value, "f00000000910");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-update-mode").value, "auto");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-update").value, "applied");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-update-version").value, "9.1.0");
+  assert.equal(caps910.find((c) => c.id === "x.host.agent-update-code").value, null);
+
+  // Verify placement (site + room) was preserved across upgrade (R3-4)!
+  const locAfter910 = await api("locations");
+  assert.equal(locAfter910.status, 200);
+  const placement = locAfter910.json.placements?.find((p) => p.device_id === baselineDeviceId);
+  assert(
+    placement && placement.site_id === siteRes.json.id && placement.room_id === roomRes.json.id,
+    `host placement lost across upgrade: ${JSON.stringify(locAfter910.json)}`,
+  );
+
+  // Verify fresh telemetry cadence AND series continuity before & after upgrade (R3-4)!
   const prevCpuAt = caps910.find((c) => c.id === "x.host.cpu-percent")?.reported_at ?? 0;
   assert(prevCpuAt > 0, "expected x.host.cpu-percent reported_at timestamp on host device");
   await until(
@@ -509,13 +571,60 @@ async function run() {
     20_000,
     500,
   );
-  // Verify Overview tile and Device detail view reflect updated agent state in the browser!
+  await until(
+    "telemetry series continuous across 9.0.0 -> 9.1.0 swap",
+    async () => {
+      const r = await api(
+        `devices/${baselineDeviceId}/telemetry?capabilities=x.host.cpu-percent&from=${telemetryStartMs}&to=${Date.now() + 2000}&buckets=48`,
+      );
+      if (!r.ok) return false;
+      const pts = r.json.series?.[0]?.points ?? [];
+      return pts.some((p) => p.t <= preUpgradeTs) && pts.some((p) => p.t >= preUpgradeTs);
+    },
+    20_000,
+    500,
+  );
+
+  // Verify Overview tile, Device detail view, navigation away from Updates, and
+  // stale 409 conflict recovery in the browser (R3-4)!
   await page.goto(`${origin}/#/`);
   await page.getByText("Canary Host").first().waitFor();
   await page.goto(`${origin}/#/devices/${baselineDeviceId}`);
   await page.getByText("9.1.0").first().waitFor();
   await page.goto(`${origin}/#/updates`);
   await page.getByRole("heading", { name: "Agent updates" }).waitFor();
+
+  // Trigger a genuine 409 stale-policy conflict in the browser (change policy via API
+  // out-of-band while the browser still shows `canary`, then select `hold` in UI -> 409
+  // triggers conflict message + reload, then restore `canary` cleanly!).
+  {
+    const polRow = page.locator(`tr[data-enrollment="${enrollment}"] select`);
+    await until("UI shows canary policy", async () => (await polRow.inputValue()) === "canary", 10_000, 200);
+    assert.equal(
+      (
+        await api(`agent-updates/${enrollment}`, {
+          method: "PUT",
+          body: { expected_policy: "canary", policy: "auto" },
+        })
+      ).status,
+      200,
+    );
+    expectingConflict = true;
+    const conflictRespP = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
+    );
+    await polRow.selectOption("hold");
+    assert.equal((await conflictRespP).status(), 409, "stale UI policy change must return 409 Conflict");
+    await page.getByText(/Refreshing/i).first().waitFor();
+    expectingConflict = false;
+    // Wait for automatic reload to reflect `auto`, then set back to `canary`.
+    await until("UI refreshed to auto after 409", async () => (await polRow.inputValue()) === "auto", 10_000, 200);
+    const restoreCanaryP = page.waitForResponse(
+      (r) => r.url().includes(`/api/v1/agent-updates/${enrollment}`) && r.request().method() === "PUT",
+    );
+    await polRow.selectOption("canary");
+    assert.equal((await restoreCanaryP).status(), 200);
+  }
 
   // Verify audit trail recorded publish, state, policy, offered, and result events.
   const audit910 = await api("agent-updates/audit?limit=100");
@@ -570,14 +679,22 @@ async function run() {
   );
   assert(agentRestarts > restartsBefore, "expected supervisor to restart crashed 9.2.0");
   assert.equal(sha256File(installedBin), sha910, "live binary must be exact 9.1.0 after rollback");
-  // Verify failed-version suppression: while 9.2.0 is STILL active, wait for a
-  // subsequent check and confirm 9.2.0 is NOT re-downloaded or re-installed!
+  // Verify failed-version suppression persists across a full supervised restart
+  // while 9.2.0 is STILL active: NO re-download partial for 9.2.0, stays on 9.1.0 (R3-4)!
+  const partial920 = path.join(binDir, ".penatia-agent-update", `stage-${sha920}.part`);
+  await stopSupervisor();
+  startSupervisor();
   const rbCheckAt = (await api("agent-updates")).json.computers.find((c) => c.enrollment === enrollment)
     ?.last_check_at ?? 0;
   const suppressedRow = await waitForNextCheck(enrollment, rbCheckAt);
   assert.equal(suppressedRow.version, "9.1.0");
   assert.equal(suppressedRow.state, "rolled-back");
   assert.equal(sha256File(installedBin), sha910);
+  assert.equal(
+    fs.existsSync(partial920),
+    false,
+    "suppressed 9.2.0 must NOT be re-downloaded after supervised restart",
+  );
   // Now withdraw 9.2.0.
   assert.equal(
     (

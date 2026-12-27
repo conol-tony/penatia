@@ -219,14 +219,28 @@ pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
         Err(e) => return Err(e.into()),
     }
     fs::set_permissions(out_dir, fs::Permissions::from_mode(0o700))?;
-    // Keep sentinel present throughout build so an interrupted run stays re-runnable.
-    fs::write(out_dir.join(SENTINEL), "penatia-agent-fixtures-v1\n")?;
+    // Persist tracked paths incrementally BEFORE creating each file so an
+    // interrupted first run (even right after keygen) cleans up cleanly on retry!
     let mut generated_files: Vec<String> = Vec::new();
+    let write_sentinel = |files: &[String]| -> Result<()> {
+        let mut body = String::from("penatia-agent-fixtures-v1\n");
+        for f in files {
+            body.push_str(f);
+            body.push('\n');
+        }
+        fs::write(out_dir.join(SENTINEL), body)?;
+        Ok(())
+    };
+    write_sentinel(&generated_files)?;
+    let mut track = |rel: String| -> Result<()> {
+        generated_files.push(rel);
+        write_sentinel(&generated_files)
+    };
     let key_dir = out_dir.join("keys");
     fs::create_dir_all(&key_dir)?;
     fs::set_permissions(&key_dir, fs::Permissions::from_mode(0o700))?;
     let seed_path = key_dir.join("fixture.seed");
-    generated_files.push("keys/fixture.seed".to_owned());
+    track("keys/fixture.seed".to_owned())?;
 
     let keygen = Command::new(&penatia_bin)
         .args(["agent-release", "keygen", "--out"])
@@ -280,9 +294,9 @@ pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
         let built = target_dir.join("debug/penatia-agent");
         let asset_name = format!("penatia-agent-{ver}-{os}-{arch}");
         let dest = out_dir.join(&asset_name);
+        track(asset_name.clone())?;
         fs::copy(&built, &dest)?;
         fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
-        generated_files.push(asset_name.clone());
 
         // Independently verify embedded identity via `--version`.
         let ver_check = Command::new(&dest)
@@ -297,6 +311,9 @@ pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
             "fixture {ver} --version mismatch: got `{actual_ver_line}`, expected `{expected_ver_line}`"
         );
 
+        let sidecar_name = format!("{asset_name}.release");
+        let sidecar = out_dir.join(&sidecar_name);
+        track(sidecar_name)?;
         let sign = Command::new(&penatia_bin)
             .args([
                 "agent-release",
@@ -318,9 +335,6 @@ pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
             "signing fixture {ver} failed: {}",
             String::from_utf8_lossy(&sign.stderr)
         );
-        let sidecar_name = format!("{asset_name}.release");
-        let sidecar = out_dir.join(&sidecar_name);
-        generated_files.push(sidecar_name);
         let verify = Command::new(&penatia_bin)
             .args(["agent-release", "verify", "--key", &public_key])
             .arg(&dest)
@@ -334,19 +348,13 @@ pub fn build_agent_fixtures(out_dir: &Path) -> Result<AgentFixtures> {
         );
     }
 
+    track("manifest.json".to_owned())?;
     fs::write(
         out_dir.join("manifest.json"),
         format!(
             "{{\"public_key\":\"{public_key}\",\"key_id\":\"{key_id}\",\"os\":\"{os}\",\"arch\":\"{arch}\"}}\n"
         ),
     )?;
-    generated_files.push("manifest.json".to_owned());
-    let mut sentinel_body = String::from("penatia-agent-fixtures-v1\n");
-    for f in &generated_files {
-        sentinel_body.push_str(f);
-        sentinel_body.push('\n');
-    }
-    fs::write(out_dir.join(SENTINEL), sentinel_body)?;
 
     Ok(AgentFixtures {
         dir: out_dir.to_path_buf(),

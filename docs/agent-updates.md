@@ -54,9 +54,11 @@ push channel, or HTTP client on the monitored host is required.
   canonical base64, ≤ 938-byte body, framed line ≤ 1024 bytes).
 * Host and Conol 6-second reports stay prioritized: chunking stops at a 4 s
   cutoff per report cycle, each admitted `au1 get` exchange uses its own 5 s
-  read timeout so a slow block reply does not drop the session, and file sync,
-  SHA-256 verification, `--self-test` (20 s timeout), and temporary backup
-  creation run on a dedicated background worker off the report thread.
+  read timeout so a slow block reply does not drop the session, and heavy
+  artifact work (staged binary sync, SHA-256 verification, `--self-test` with
+  20 s timeout, and temporary backup preparation) runs on a dedicated
+  background worker off the report thread, leaving only small synchronous
+  journal and directory syncs for commit and probation confirmation.
 * **Provisional attempt charging & suppression:** after signature, SHA-256, and
   executable format verification succeed (so corrupt downloads never consume
   attempts), and before running `--self-test` or swapping, the agent charges 1
