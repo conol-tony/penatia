@@ -140,28 +140,30 @@ fn self_test() -> Result<()> {
 }
 
 /// Acquire the exclusive close-on-exec agent lock. Prefers the symlink-free
-/// verified descriptor path; falls back to standard path locking when the
-/// config directory lives behind a user symlink so monitoring still starts
-/// (while the updater disables itself safely in manual mode).
-fn acquire_agent_lock(dir: &Path) -> Result<fs::File> {
-    let lock = match update::state::open_dir_nofollow_checked(dir, true, true)
+/// verified descriptor path (`lock_trusted = true`); falls back to standard
+/// path locking (`lock_trusted = false`) when the config directory lives behind
+/// a user symlink so monitoring still starts while updater mutations/recovery
+/// stay disabled in safe manual/off mode (R2-5, Fable B1).
+fn acquire_agent_lock(dir: &Path) -> Result<(fs::File, bool)> {
+    let (lock, trusted) = match update::state::open_dir_nofollow_checked(dir, true, true)
         .and_then(|cfg_fd| update::state::open_lock_nofollow(&cfg_fd))
     {
-        Ok(file) => file,
+        Ok(file) => (file, true),
         Err(_) => {
             fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
                 .create(dir)?;
-            OpenOptions::new()
+            let file = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .mode(0o600)
-                .open(dir.join("lock"))?
+                .open(dir.join("lock"))?;
+            (file, false)
         }
     };
     lock.try_lock().context("Another agent is running")?;
-    Ok(lock)
+    Ok((lock, trusted))
 }
 
 fn main() -> Result<()> {
@@ -234,14 +236,15 @@ fn main() -> Result<()> {
     let exe = std::env::current_exe().context("Could not determine executable path")?;
     let dir = home.join(".config/penatia-agent");
     // Keep `_lock` (O_CLOEXEC) alive through exec and every returning path!
-    let _lock = acquire_agent_lock(&dir)?;
+    let (_lock, lock_trusted) = acquire_agent_lock(&dir)?;
     let mut updater = Updater::boot(
         &home,
         &exe,
         argv0.as_deref(),
         orig_args,
         update::default_trusted_keys(),
-    );
+        lock_trusted,
+    )?;
     let path = dir.join("gateway.json");
     let mut readers = Readers::load(&home);
     loop {

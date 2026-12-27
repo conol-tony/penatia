@@ -12,7 +12,7 @@ use penatia_wire::release::{
 };
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode as RMode, OFlags};
 
-use super::state::{check_private_file, open_dir_nofollow_checked};
+use super::state::{ImageIdentity, check_private_file, open_dir_nofollow_checked};
 
 pub const STAGING_DIR_NAME: &str = ".penatia-agent-update";
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -240,15 +240,17 @@ impl DownloadJob {
         Ok((self.file, self.file_name, self.manifest))
     }
 
-    /// Sync and close a completed partial handle, reopen read-only, and verify
-    /// complete size, SHA-256, and executable header on disk. Intended to run
-    /// off the report loop (on the bounded background worker).
+    /// Sync and close a completed partial handle, reopen read-only, verify
+    /// complete size, SHA-256, and executable header on disk, and return the
+    /// STILL-OPEN verified read-only `File` descriptor + `ImageIdentity` so
+    /// downstream `--self-test` and commit never reopen by path without identity
+    /// proof (R2-4).
     pub fn sync_and_verify_completed(
         file: File,
         file_name: String,
         manifest: &Manifest,
         staging: &StagingDir,
-    ) -> Result<String, ReasonCode> {
+    ) -> Result<(File, String, ImageIdentity), ReasonCode> {
         file.sync_all().map_err(|_| ReasonCode::Io)?;
         drop(file);
 
@@ -261,7 +263,8 @@ impl DownloadJob {
         .map_err(|_| ReasonCode::Io)?;
         let ro_file = File::from(ro_fd);
         check_private_file(&ro_file, 0o600).map_err(|_| ReasonCode::Io)?;
-        verify_artifact_reader(manifest, ro_file).map_err(|err| {
+        let meta = ro_file.metadata().map_err(|_| ReasonCode::Io)?;
+        verify_artifact_reader(manifest, &ro_file).map_err(|err| {
             staging.discard(&manifest.sha256);
             match err {
                 ReleaseError::SizeMismatch => ReasonCode::Size,
@@ -270,7 +273,14 @@ impl DownloadJob {
                 _ => ReasonCode::Io,
             }
         })?;
-        Ok(file_name)
+        let ident = ImageIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.len(),
+            sha256: hex::encode(manifest.sha256),
+            nlink: meta.nlink(),
+        };
+        Ok((ro_file, file_name, ident))
     }
 }
 
@@ -334,7 +344,8 @@ mod tests {
                 }
                 if done {
                     let (f, name, m) = job.into_completed_parts().unwrap();
-                    let name = DownloadJob::sync_and_verify_completed(f, name, &m, &staging).unwrap();
+                    let (_ro, name, _id) =
+                        DownloadJob::sync_and_verify_completed(f, name, &m, &staging).unwrap();
                     let on_disk = std::fs::read(staging.path().join(name)).unwrap();
                     prop_assert_eq!(on_disk, payload);
                     break;
@@ -411,7 +422,7 @@ mod tests {
         assert!(job2.is_complete());
         let (f2, name2, m2) = job2.into_completed_parts().unwrap();
         assert_eq!(
-            DownloadJob::sync_and_verify_completed(f2, name2, &m2, &staging),
+            DownloadJob::sync_and_verify_completed(f2, name2, &m2, &staging).map(|_| ()),
             Err(ReasonCode::Digest)
         );
         assert!(!p.exists());

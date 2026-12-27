@@ -27,17 +27,18 @@ use crate::protocol::{ControlOutcome, Reply, Session};
 
 use download::{DownloadJob, StagingDir};
 use install::{
-    InstallIdentity, PreparedCandidate, ProbationGate, ProbationWinner, RealOps, SELF_TEST_TIMEOUT,
-    check_disk_space, cleanup_backup_tmp, cleanup_stale_backup_tmps, commit_swap, exec_installed,
-    inspect_install_readonly, probe_install_writable, remaining_probation, restore_verified_backup,
-    unix_now_secs, verify_and_prepare_completed,
+    InstallIdentity, PreparedCandidate, ProbationGate, RealOps, RemovalClaim, SELF_TEST_TIMEOUT,
+    VerifiedStaged, check_disk_space, cleanup_backup_tmp, cleanup_stale_backup_tmps, commit_swap,
+    exec_installed, inspect_install_readonly, prepare_verified_staged, probe_install_writable,
+    reconcile_interrupted_backup_before_eligibility, remaining_probation, restore_verified_backup,
+    unix_now_secs, verify_completed_staged,
 };
 #[cfg(not(feature = "test-fixtures"))]
 use state::DEFAULT_PROBATION_SECS;
 use state::{
-    BootOutcome, CommitOutcome, LastResult, LocalModeSetting, ModeSource, StateLoad,
-    UpdateStateFile, check_install_path_policy, load_config, load_state, open_dir_nofollow_checked,
-    run_boot_recovery, run_confirm_probation, save_state,
+    BootOutcome, CommitOutcome, ImageIdentity, LastResult, LocalModeSetting, ModeSource,
+    PendingPhase, StateLoad, UpdateStateFile, check_install_path_policy, load_config, load_state,
+    open_dir_nofollow_checked, run_boot_recovery, run_confirm_probation, save_state,
 };
 
 #[cfg(penatia_require_trusted_keys)]
@@ -202,10 +203,14 @@ pub fn print_update_status(home: &Path, exe_path: &Path, argv0: Option<&Path>) -
             );
         }
         let now = unix_now_secs();
+        let current_ver_str = version.to_string();
         let active_bad: Vec<String> = st
             .bad
             .iter()
-            .filter(|b| applied_ver != Some(b.version.as_str()))
+            .filter(|b| {
+                applied_ver != Some(b.version.as_str())
+                    && !(b.version == current_ver_str && b.until == 0)
+            })
             .map(|b| {
                 let retry = if b.attempts >= state::MAX_INSTALL_ATTEMPTS {
                     "exhausted".to_owned()
@@ -255,17 +260,87 @@ pub fn offline_rollback(home: &Path, exe_path: &Path) -> Result<()> {
         .context("missing executable name")?;
     let current = agent_version();
     let backup_ver = backup.version.clone();
-    let expected_live = st.live_sha256.clone();
-    restore_verified_backup(
-        install_dir,
-        exe_name,
-        &cfg_dir,
-        &mut st,
-        expected_live.as_deref(),
-        current,
-        ReasonCode::Config,
-    )
-    .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+    let backup_sha = backup.sha256.clone();
+    let backup_size = u64::from(backup.size);
+
+    match st.pending.as_ref() {
+        Some(p) if p.phase == PendingPhase::Install => {
+            let expected_live = p.sha256.clone();
+            let abandoned = p.to.parse::<Version>().unwrap_or(current);
+            restore_verified_backup(
+                install_dir,
+                exe_name,
+                &cfg_dir,
+                &mut st,
+                &expected_live,
+                abandoned,
+                ReasonCode::Config,
+            )
+            .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+        }
+        Some(p) if p.phase == PendingPhase::Restore => {
+            // Check whether the interrupted restore already swapped the backup
+            // into live (needs journal finalization) or still has the abandoned
+            // binary live (needs verified swap + finalization).
+            let mut ops = RealOps::open(install_dir, exe_name, &cfg_dir, false)
+                .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            let live = state::UpdateOps::read_live_image(&ops)
+                .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            let abandoned = p.to.parse::<Version>().unwrap_or(current);
+            if live.sha256 == backup_sha && live.size == backup_size {
+                let reason = p
+                    .reason
+                    .as_deref()
+                    .and_then(|s| s.parse::<ReasonCode>().ok())
+                    .unwrap_or(ReasonCode::Config);
+                let _ = state::UpdateOps::unlink_prev(&mut ops);
+                let _ = state::UpdateOps::sync_install_dir(&mut ops);
+                st.record_failure_cooldown(abandoned, unix_now_secs());
+                st.pending = None;
+                st.backup = None;
+                st.live_sha256 = Some(backup_sha);
+                st.last = Some(LastResult {
+                    version: Some(abandoned.to_string()),
+                    state: UpdateState::RolledBack.as_str().to_owned(),
+                    code: Some(reason.as_str().to_owned()),
+                    at: unix_now_secs(),
+                });
+                state::UpdateOps::save_journal(&mut ops, &st)
+                    .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            } else {
+                let expected_live = p.abandoned_sha256.clone().context(
+                    "restore journal is missing abandoned image digest; use manual rescue runbook",
+                )?;
+                restore_verified_backup(
+                    install_dir,
+                    exe_name,
+                    &cfg_dir,
+                    &mut st,
+                    &expected_live,
+                    abandoned,
+                    ReasonCode::Config,
+                )
+                .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+            }
+        }
+        None => {
+            let expected_live = st
+                .live_sha256
+                .clone()
+                .context("update state is missing live image digest; use manual rescue runbook")?;
+            restore_verified_backup(
+                install_dir,
+                exe_name,
+                &cfg_dir,
+                &mut st,
+                &expected_live,
+                current,
+                ReasonCode::Config,
+            )
+            .map_err(|code| anyhow::anyhow!("verified rollback failed ({code})"))?;
+        }
+        _ => bail!("invalid pending state; use manual rescue runbook"),
+    }
     println!(
         "Rolled back from {current} to {backup_ver}. Set fleet policy to hold before restarting."
     );
@@ -338,7 +413,17 @@ fn resolve_effective_mode(
 }
 
 enum WorkerJob {
-    Running {
+    /// Phase 1: signature + SHA-256 + binary format verification (BEFORE
+    /// charging any lifetime install attempt, R2-3).
+    Verifying {
+        signed: SignedRelease,
+        cancel: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+        rx: mpsc::Receiver<Result<VerifiedStaged, ReasonCode>>,
+    },
+    /// Phase 2: chmod + `--self-test` + verified temp backup (AFTER charging
+    /// attempt durably, carrying the original verified fd, R2-4).
+    Preparing {
         signed: SignedRelease,
         job_id: u64,
         cancel: Arc<AtomicBool>,
@@ -386,11 +471,17 @@ pub struct Updater {
     unsupported_session: bool,
     skip_pre_report_probation: bool,
     probation_gate: Option<ProbationGate>,
+    probation_live_image: Option<ImageIdentity>,
     /// Active in-memory transfer (cleared on gone/cancel/offer change).
     active_offer: Option<SignedRelease>,
     download: Option<DownloadJob>,
-    /// Allows at most ONE immediate reconnect check to resume an active partial.
+    /// Allows at most ONE immediate reconnect check to resume an active partial
+    /// at a given byte offset (prevents infinite reconnect loops on broken links).
     resume_check_pending: bool,
+    last_resume_offset: Option<u32>,
+    /// Suppresses status-transition checks while backing off after a control
+    /// exchange error (Fable R2-1).
+    check_error_until: Option<Instant>,
     worker: Option<WorkerJob>,
     next_job_id: u64,
     /// Binds attempt-charging exemption to the EXACT prepared job `(ver, sha, job_id)`
@@ -403,14 +494,17 @@ impl Updater {
     /// BEFORE any readers, enrollment, DNS, or reconnect sleeps.
     ///
     /// Never fatally exits `penatia-agent` on unsafe/symlinked config or
-    /// install paths: falls back to `manual` (or `off`) so monitoring continues.
+    /// install paths (falls back to `manual` or `off` so monitoring continues).
+    /// Returns `Err` ONLY when an uncounted probation candidate fails both
+    /// boot-count persistence AND verified rollback (R2-1).
     pub fn boot(
         home: &Path,
         exe_path: &Path,
         argv0: Option<&Path>,
         orig_args: Vec<String>,
         keys: ReleaseKeys,
-    ) -> Self {
+        lock_trusted: bool,
+    ) -> Result<Self> {
         Self::boot_with_options(
             home,
             exe_path,
@@ -420,6 +514,7 @@ impl Updater {
             std::env::var("PENATIA_UPDATE").ok(),
             default_poll_interval(),
             default_probation_secs(),
+            lock_trusted,
         )
     }
 
@@ -433,59 +528,112 @@ impl Updater {
         env_override: Option<String>,
         poll_interval: Duration,
         probation_secs: i64,
-    ) -> Self {
+        lock_trusted: bool,
+    ) -> Result<Self> {
         let cfg_path = home.join(".config/penatia-agent");
         let version = agent_version();
         let target = Target::current();
         let exe_str = exe_path.to_string_lossy().into_owned();
         let init_backoff = poll_interval.as_secs().clamp(1, INITIAL_BACKOFF_SECS);
 
+        let fallback_manual = |reason_msg: Option<String>| {
+            if let Some(msg) = reason_msg {
+                eprintln!("{msg}");
+            }
+            let (mode, reason) = match env_override.as_deref().and_then(LocalModeSetting::parse) {
+                Some(LocalModeSetting::Off) => (Mode::Off, None),
+                _ => (Mode::Manual, Some(ReasonCode::Config)),
+            };
+            Ok(Self {
+                version,
+                target,
+                keys: keys.clone(),
+                exe_path: exe_path.to_path_buf(),
+                orig_args: orig_args.clone(),
+                config_dir: None,
+                ident: None,
+                mode,
+                mode_reason: reason,
+                durable: None,
+                state: UpdateState::Idle,
+                subject: None,
+                code: reason,
+                poll_interval,
+                probation_secs,
+                next_check_at: Instant::now(),
+                backoff_secs: init_backoff,
+                last_metadata_sent: None,
+                last_check_reported: None,
+                unsupported_session: false,
+                skip_pre_report_probation: false,
+                probation_gate: None,
+                probation_live_image: None,
+                active_offer: None,
+                download: None,
+                resume_check_pending: false,
+                last_resume_offset: None,
+                check_error_until: None,
+                worker: None,
+                next_job_id: 1,
+                charged_job: None,
+            })
+        };
+
+        // Never run recovery, cleanup, or auto-installs under an untrusted fallback lock (R2-5).
+        if !lock_trusted {
+            return fallback_manual(Some(format!(
+                "Agent updates disabled (untrusted fallback lock for {})",
+                cfg_path.display()
+            )));
+        }
+
         // Non-fatal config-dir check: if `~/.config` or `~/.config/penatia-agent`
         // is symlinked or unsafe, fall back to `manual` (or `off`) and keep monitoring!
         let config_dir = match open_dir_nofollow_checked(&cfg_path, true, true) {
             Ok(dir) => dir,
             Err(err) => {
-                eprintln!(
+                return fallback_manual(Some(format!(
                     "Agent updates disabled (unsafe or symlinked config path {}): {err}",
                     cfg_path.display()
-                );
-                let (mode, reason) = match env_override.as_deref().and_then(LocalModeSetting::parse)
-                {
-                    Some(LocalModeSetting::Off) => (Mode::Off, None),
-                    _ => (Mode::Manual, Some(ReasonCode::Config)),
-                };
-                return Self {
-                    version,
-                    target,
-                    keys,
-                    exe_path: exe_path.to_path_buf(),
-                    orig_args,
-                    config_dir: None,
-                    ident: None,
-                    mode,
-                    mode_reason: reason,
-                    durable: None,
-                    state: UpdateState::Idle,
-                    subject: None,
-                    code: reason,
-                    poll_interval,
-                    probation_secs,
-                    next_check_at: Instant::now(),
-                    backoff_secs: init_backoff,
-                    last_metadata_sent: None,
-                    last_check_reported: None,
-                    unsupported_session: false,
-                    skip_pre_report_probation: false,
-                    probation_gate: None,
-                    active_offer: None,
-                    download: None,
-                    resume_check_pending: false,
-                    worker: None,
-                    next_job_id: 1,
-                    charged_job: None,
-                };
+                )));
             }
         };
+
+        // Reconcile any stray `penatia-agent.prev.tmp-*` or provably redundant
+        // `.prev` link left by an interrupted commit BEFORE single-link
+        // eligibility (R2-6), only when install path is owned/authorized (R2-5)!
+        if let (Some(install_dir), Some(exe_name)) = (
+            exe_path.parent(),
+            exe_path.file_name().and_then(|s| s.to_str()),
+        ) {
+            match load_state(&config_dir, &exe_str) {
+                StateLoad::Loaded(st) => {
+                    cleanup_stale_backup_tmps(install_dir);
+                    let mut pre = Some(*st);
+                    let _ = reconcile_interrupted_backup_before_eligibility(
+                        install_dir,
+                        exe_name,
+                        &config_dir,
+                        &mut pre,
+                        version,
+                    );
+                }
+                StateLoad::Missing => {
+                    if check_install_path_policy(home, exe_path, true).is_ok() {
+                        cleanup_stale_backup_tmps(install_dir);
+                    }
+                    let mut pre = None;
+                    let _ = reconcile_interrupted_backup_before_eligibility(
+                        install_dir,
+                        exe_name,
+                        &config_dir,
+                        &mut pre,
+                        version,
+                    );
+                }
+                StateLoad::Foreign(_) | StateLoad::Corrupt => {}
+            }
+        }
 
         let (mut mode, mut mode_reason, loaded_state, ident) = resolve_effective_mode(
             home,
@@ -498,12 +646,16 @@ impl Updater {
 
         let mut durable = loaded_state;
         let mut probation_gate = None;
+        let mut probation_live_image = None;
         let mut state = UpdateState::Idle;
         let mut subject = None;
         let mut code = mode_reason;
 
-        // Clean up any stray `penatia-agent.prev.tmp-*` files and stale partials (> 7 days).
-        if let Some(install_dir) = exe_path.parent() {
+        // Clean up stray `penatia-agent.prev.tmp-*` files and stale partials (> 7 days)
+        // ONLY when authorized over this install (valid ident or matching durable state, R2-5).
+        if (ident.is_some() || durable.is_some())
+            && let Some(install_dir) = exe_path.parent()
+        {
             cleanup_stale_backup_tmps(install_dir);
             if let Ok(staging) = StagingDir::open_existing_in(install_dir) {
                 staging.gc(None, SystemTime::now());
@@ -534,6 +686,7 @@ impl Updater {
                         starts,
                         started_at,
                         deadline,
+                        live_image,
                     } => {
                         if fixture_should_crash_probation() {
                             eprintln!("test-fixtures: simulated probation crash (start {starts})");
@@ -551,31 +704,43 @@ impl Updater {
                         let wd_args = orig_args.clone();
                         let wd_cfg_path = cfg_path.clone();
                         let wd_exe_str = exe_str.clone();
-                        let wd_expected_live = st.pending.as_ref().map(|p| p.sha256.clone());
-                        match ProbationGate::start(rem, move || {
+                        let wd_expected_live = st
+                            .pending
+                            .as_ref()
+                            .map(|p| p.sha256.clone())
+                            .unwrap_or_else(|| live_image.sha256.clone());
+                        match ProbationGate::start(rem, move |removal_pending| {
                             eprintln!(
                                 "Update probation deadline elapsed for {tv}; restoring previous version"
                             );
                             if let Ok(cfg_fd) = open_dir_nofollow_checked(&wd_cfg_path, false, true)
-                                && let StateLoad::Loaded(mut s) = load_state(&cfg_fd, &wd_exe_str)
-                                && restore_verified_backup(
-                                    &wd_install_dir,
-                                    &wd_exe_name,
-                                    &cfg_fd,
-                                    &mut s,
-                                    wd_expected_live.as_deref(),
-                                    tv,
-                                    ReasonCode::Probation,
-                                )
-                                .is_ok()
                             {
-                                let err = exec_installed(&wd_exe_path, &wd_args);
-                                eprintln!("Watchdog rollback exec failed: {err}");
+                                if removal_pending {
+                                    let _ =
+                                        rfs::unlinkat(&cfg_fd, "gateway.json", AtFlags::empty());
+                                    let _ = cfg_fd.sync_all();
+                                }
+                                if let StateLoad::Loaded(mut s) = load_state(&cfg_fd, &wd_exe_str)
+                                    && restore_verified_backup(
+                                        &wd_install_dir,
+                                        &wd_exe_name,
+                                        &cfg_fd,
+                                        &mut s,
+                                        &wd_expected_live,
+                                        tv,
+                                        ReasonCode::Probation,
+                                    )
+                                    .is_ok()
+                                {
+                                    let err = exec_installed(&wd_exe_path, &wd_args);
+                                    eprintln!("Watchdog rollback exec failed: {err}");
+                                }
                             }
                             std::process::exit(1);
                         }) {
                             Ok(gate) => {
                                 probation_gate = Some(gate);
+                                probation_live_image = Some(live_image);
                                 state = UpdateState::Probation;
                                 subject = Some(tv);
                                 code = None;
@@ -584,37 +749,63 @@ impl Updater {
                                 eprintln!(
                                     "Could not start probation watchdog thread ({err}); restoring previous version"
                                 );
-                                let expected_live = st.pending.as_ref().map(|p| p.sha256.clone());
+                                let expected_live = st
+                                    .pending
+                                    .as_ref()
+                                    .map(|p| p.sha256.clone())
+                                    .unwrap_or_else(|| live_image.sha256.clone());
                                 if restore_verified_backup(
                                     install_dir,
                                     exe_name,
                                     &config_dir,
                                     st,
-                                    expected_live.as_deref(),
+                                    &expected_live,
                                     tv,
                                     ReasonCode::Io,
                                 )
                                 .is_ok()
                                 {
                                     let e = exec_installed(exe_path, &orig_args);
-                                    eprintln!("Rollback exec failed: {e}");
-                                    std::process::exit(1);
+                                    bail!("Rollback exec failed: {e}");
                                 }
-                                mode = Mode::Manual;
-                                mode_reason = Some(ReasonCode::Io);
-                                state = UpdateState::Failed;
-                                subject = Some(tv);
-                                code = Some(ReasonCode::Io);
+                                bail!(
+                                    "Could not start probation watchdog and verified rollback failed; refusing unguarded probation boot"
+                                );
                             }
                         }
+                    }
+                    BootOutcome::UncountedProbationFailed {
+                        version: tv,
+                        live_sha256,
+                        code: c,
+                    } => {
+                        eprintln!(
+                            "Could not persist probation boot count for {tv} ({c}); attempting verified rollback"
+                        );
+                        if restore_verified_backup(
+                            install_dir,
+                            exe_name,
+                            &config_dir,
+                            st,
+                            &live_sha256,
+                            tv,
+                            c,
+                        )
+                        .is_ok()
+                        {
+                            let err = exec_installed(exe_path, &orig_args);
+                            bail!("Uncounted probation rollback exec failed: {err}");
+                        }
+                        bail!(
+                            "Could not persist probation boot count ({c}) and verified rollback failed; refusing uncounted probation boot"
+                        );
                     }
                     BootOutcome::RestoredExec { abandoned, reason } => {
                         eprintln!(
                             "Restored previous version after {abandoned} ({reason}); restarting"
                         );
                         let err = exec_installed(exe_path, &orig_args);
-                        eprintln!("Rollback exec failed: {err}");
-                        std::process::exit(1);
+                        bail!("Rollback exec failed: {err}");
                     }
                     BootOutcome::ManualRequired {
                         subject: sub,
@@ -640,7 +831,7 @@ impl Updater {
             durable = Some(UpdateStateFile::empty(exe_str, live_sha));
         }
 
-        Self {
+        Ok(Self {
             version,
             target,
             keys,
@@ -663,13 +854,16 @@ impl Updater {
             unsupported_session: false,
             skip_pre_report_probation: false,
             probation_gate,
+            probation_live_image,
             active_offer: None,
             download: None,
             resume_check_pending: false,
+            last_resume_offset: None,
+            check_error_until: None,
             worker: None,
             next_job_id: 1,
             charged_job: None,
-        }
+        })
     }
 
     pub fn in_probation(&self) -> bool {
@@ -678,17 +872,17 @@ impl Updater {
 
     /// Called on every newly authenticated P1 session. Preserves backoff and
     /// `next_check_at` across reconnects (never resetting exponential backoff!),
-    /// while allowing ONE immediate check if a partial download was interrupted
-    /// mid-transfer so it can resume cleanly.
+    /// while allowing at most ONE immediate check per byte offset if a partial
+    /// download was interrupted mid-transfer so it can resume cleanly.
     pub fn on_new_session(&mut self) {
         self.unsupported_session = false;
         self.last_metadata_sent = None;
-        let had_active_download = self.download.is_some();
-        // Drop the in-memory chunk handle while preserving the partial file on
-        // disk so the new session sends a fresh `au1 check` before resuming.
-        self.download = None;
-        if had_active_download {
-            self.resume_check_pending = true;
+        if let Some(dl) = self.download.take() {
+            let off = dl.offset();
+            if self.last_resume_offset != Some(off) {
+                self.last_resume_offset = Some(off);
+                self.resume_check_pending = true;
+            }
         }
     }
 
@@ -755,10 +949,12 @@ impl Updater {
                     self.unsupported_session = true;
                 }
                 Ok(ControlOutcome::Response(_)) => {
+                    self.check_error_until = None;
                     self.note_check_reported();
                 }
                 Err(err) => {
                     self.skip_pre_report_probation = true;
+                    self.schedule_error_backoff();
                     return Err(err);
                 }
             }
@@ -767,36 +963,42 @@ impl Updater {
     }
 
     /// Confirm probation after authenticated ready + first accepted regular
-    /// host report cycle. Persists confirmation durably BEFORE disarming the
-    /// watchdog or claiming `applied`.
+    /// host report cycle. Uses provisional `begin_confirm()` so the watchdog
+    /// stays ALIVE if journal persistence fails (R2-1), and O(1) live identity
+    /// checking so confirmation never rehashes on the report thread (R2-8).
     pub fn confirm_probation_if_pending(&mut self) {
         let Some(gate) = self.probation_gate.as_ref() else {
             return;
         };
-        if !gate.try_win(ProbationWinner::Confirmed) {
+        if !gate.begin_confirm() {
             return;
         }
-        let persisted =
-            if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut()) {
-                let install_dir = self.exe_path.parent().unwrap_or_else(|| Path::new("/"));
-                let exe_name = self
-                    .exe_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("penatia-agent");
-                match RealOps::open(install_dir, exe_name, cfg_fd, false) {
-                    Ok(mut ops) => run_confirm_probation(&mut ops, st, self.version),
-                    Err(c) => Err(c),
-                }
-            } else {
-                Err(ReasonCode::Io)
-            };
+        let persisted = if let (Some(cfg_fd), Some(st), Some(live_image)) = (
+            self.config_dir.as_ref(),
+            self.durable.as_mut(),
+            self.probation_live_image.as_ref(),
+        ) {
+            let install_dir = self.exe_path.parent().unwrap_or_else(|| Path::new("/"));
+            let exe_name = self
+                .exe_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("penatia-agent");
+            match RealOps::open(install_dir, exe_name, cfg_fd, false) {
+                Ok(mut ops) => run_confirm_probation(&mut ops, st, live_image, self.version),
+                Err(c) => Err(c),
+            }
+        } else {
+            Err(ReasonCode::Io)
+        };
         if let Err(code) = persisted {
-            eprintln!("Probation confirmation journal write failed ({code}); keeping gate armed");
-            gate.rollback_claim_on_io_error();
+            eprintln!("Probation confirmation journal write failed ({code}); watchdog stays armed");
+            gate.abort_confirm();
             return;
         }
+        gate.finish_confirm();
         self.probation_gate = None;
+        self.probation_live_image = None;
         self.state = UpdateState::Applied;
         self.subject = Some(self.version);
         self.code = None;
@@ -806,19 +1008,28 @@ impl Updater {
     }
 
     /// Honor authenticated removal (`removed` / `leave`) durably and atomically:
-    /// 1. Win `probation_gate` FIRST so watchdog cannot race with removal.
+    /// 1. Serialize with `probation_gate` FIRST so watchdog cannot race removal (R2-11).
     /// 2. Cancel AND join any active background worker (reaping `--self-test`).
-    /// 3. Unlink `gateway.json` and sync the config directory (propagating errors!).
+    /// 3. Unlink `gateway.json` and sync the config directory (propagating ALL errors!).
     /// 4. Clean up verified updater temporaries (`stage-<64-hex>.part`, `prev.tmp-*`).
-    /// 5. If removed during probation, restore verified backup and exec ONLY on success.
+    /// 5. If removed during probation, restore verified backup and exec ONLY on success;
+    ///    never return `Ok(())` to re-enroll on an unresolved probation binary!
     pub fn on_removed(&mut self, gateway_dir: &Path, gateway_name: &str) -> Result<()> {
-        let won_probation_removal = self
+        let claim = self
             .probation_gate
-            .take()
-            .is_some_and(|g| g.try_win(ProbationWinner::Removed));
+            .as_ref()
+            .map(ProbationGate::request_removal);
 
         // Cancel and reap any background worker BEFORE deleting files or re-enrolling!
         self.cancel_transfer_and_join(true);
+
+        // Hold `handoff_lock` ONLY when removal won (when `WatchdogWon`, watchdog
+        // may already hold `handoff_lock` while restoring; delete `gateway.json`
+        // immediately and then join the watchdog without deadlocking!).
+        let _handoff_guard = match claim {
+            Some(RemovalClaim::Won(ref lock)) => Some(lock.lock().unwrap()),
+            _ => None,
+        };
 
         // Clean verified updater temporaries in install dir if known.
         if let Some(ref ident) = self.ident {
@@ -828,7 +1039,7 @@ impl Updater {
             }
         }
 
-        // Durably remove `gateway.json` and sync its parent directory!
+        // Durably remove `gateway.json` and sync its parent directory (NEVER ignore dir open/sync errors!).
         if let Some(ref cfg_fd) = self.config_dir {
             match rfs::unlinkat(cfg_fd, gateway_name, AtFlags::empty()) {
                 Ok(()) | Err(rustix::io::Errno::NOENT) => {}
@@ -847,46 +1058,86 @@ impl Updater {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e).context("removing revoked gateway credential"),
             }
-            if let Ok(dir_fd) = File::open(gateway_dir) {
-                dir_fd
-                    .sync_all()
-                    .context("syncing config directory after credential removal")?;
-            }
+            let dir_fd = File::open(gateway_dir)
+                .context("opening config directory to sync credential removal")?;
+            dir_fd
+                .sync_all()
+                .context("syncing config directory after credential removal")?;
         }
 
-        if won_probation_removal
-            && let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
-            && st.pending.is_some()
-        {
-            let install_dir = self.exe_path.parent().unwrap_or_else(|| Path::new("/"));
-            let exe_name = self
-                .exe_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("penatia-agent");
-            let expected_live = st.pending.as_ref().map(|p| p.sha256.clone());
-            match restore_verified_backup(
-                install_dir,
-                exe_name,
-                cfg_fd,
-                st,
-                expected_live.as_deref(),
-                self.version,
-                ReasonCode::Probation,
-            ) {
-                Ok(()) => {
-                    let err = exec_installed(&self.exe_path, &self.orig_args);
-                    bail!("Removal rollback exec failed: {err}");
+        match claim {
+            Some(RemovalClaim::Won(_)) => {
+                if let (Some(cfg_fd), Some(st)) = (self.config_dir.as_ref(), self.durable.as_mut())
+                    && st.pending.is_some()
+                {
+                    let install_dir = self.exe_path.parent().unwrap_or_else(|| Path::new("/"));
+                    let exe_name = self
+                        .exe_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("penatia-agent");
+                    let expected_live = st
+                        .pending
+                        .as_ref()
+                        .map(|p| {
+                            if p.phase == PendingPhase::Restore {
+                                p.abandoned_sha256.clone().unwrap_or_else(|| p.sha256.clone())
+                            } else {
+                                p.sha256.clone()
+                            }
+                        })
+                        .or_else(|| self.probation_live_image.as_ref().map(|i| i.sha256.clone()))
+                        .ok_or_else(|| {
+                            anyhow::anyhow!(
+                                "Removal during probation missing expected live digest; refusing re-enrollment"
+                            )
+                        })?;
+                    match restore_verified_backup(
+                        install_dir,
+                        exe_name,
+                        cfg_fd,
+                        st,
+                        &expected_live,
+                        self.version,
+                        ReasonCode::Probation,
+                    ) {
+                        Ok(()) => {
+                            if let Some(ref gate) = self.probation_gate {
+                                gate.finish_removal();
+                            }
+                            let err = exec_installed(&self.exe_path, &self.orig_args);
+                            bail!("Removal rollback exec failed: {err}");
+                        }
+                        Err(code) => {
+                            if let Some(ref gate) = self.probation_gate {
+                                gate.finish_removal();
+                            }
+                            self.mode = Mode::Manual;
+                            self.mode_reason = Some(code);
+                            self.state = UpdateState::Failed;
+                            self.code = Some(code);
+                            bail!(
+                                "Removal during probation could not restore verified backup ({code}); refusing re-enrollment"
+                            );
+                        }
+                    }
                 }
-                Err(code) => {
-                    eprintln!(
-                        "Removal during probation could not restore verified backup ({code}); staying in manual mode"
-                    );
-                    self.mode = Mode::Manual;
-                    self.mode_reason = Some(code);
-                    self.state = UpdateState::Failed;
-                    self.code = Some(code);
+                if let Some(gate) = self.probation_gate.take() {
+                    gate.finish_removal();
                 }
+            }
+            Some(RemovalClaim::WatchdogWon) => {
+                // Watchdog won before removal; wait for it to finish restore+exec
+                // (never returning Ok to re-enroll on an unresolved probation binary!).
+                if let Some(gate) = self.probation_gate.take() {
+                    gate.join_watchdog();
+                }
+                bail!(
+                    "Probation watchdog triggered during authenticated removal; refusing re-enrollment"
+                );
+            }
+            Some(RemovalClaim::AlreadyConfirmed) | None => {
+                self.probation_gate = None;
             }
         }
         Ok(())
@@ -897,6 +1148,9 @@ impl Updater {
     }
 
     fn needs_status_check(&self) -> bool {
+        if self.check_error_until.is_some_and(|t| Instant::now() < t) {
+            return false;
+        }
         match self.last_check_reported {
             None => false,
             Some((prev_st, prev_sub, prev_code, at)) => {
@@ -984,6 +1238,9 @@ impl Updater {
         }
 
         // 5. If downloading, fetch chunks sequentially up to the 4 s cutoff / 2048 chunks.
+        //    Each admitted `au1 get` gets its full 5 s per-exchange read timeout (not
+        //    clamped to `cycle_deadline`) so a slow gateway reply does not tear down
+        //    the session (R2-8).
         if self.download.is_some() {
             let chunk_deadline = (cycle_start + CHUNK_CUTOFF).min(cycle_deadline);
             let mut fetched = 0usize;
@@ -995,10 +1252,24 @@ impl Updater {
                     let dl = self.download.as_ref().unwrap();
                     (dl.manifest().sha256, dl.offset())
                 };
-                match session.exchange_control_until(
-                    &ControlRequest::Get { sha256, offset },
-                    cycle_deadline,
-                )? {
+                let outcome =
+                    match session.exchange_control(&ControlRequest::Get { sha256, offset }) {
+                        Ok(o) => {
+                            self.check_error_until = None;
+                            o
+                        }
+                        Err(err) => {
+                            // Schedule backoff before returning error (Fable R2-1). Keep
+                            // `self.download` ONLY if we haven't already tried a reconnect
+                            // resume at this exact offset; otherwise wait for backoff.
+                            self.schedule_error_backoff();
+                            if self.last_resume_offset == Some(offset) {
+                                self.download = None;
+                            }
+                            return Err(err);
+                        }
+                    };
+                match outcome {
                     ControlOutcome::Removed => return Ok(TickAction::Removed),
                     ControlOutcome::Unsupported => {
                         self.unsupported_session = true;
@@ -1024,10 +1295,11 @@ impl Updater {
                         bytes,
                     }) => {
                         fetched += 1;
+                        self.last_resume_offset = None;
                         let dl = self.download.as_mut().unwrap();
                         match dl.append_chunk(resp_off, &bytes) {
                             Ok(true) => {
-                                // Complete! Hand off to background worker for fsync + verify + self-test.
+                                // Complete! Hand off to Phase 1 background worker (verify BEFORE charging attempt, R2-3).
                                 let dl = self.download.take().unwrap();
                                 let signed = self.active_offer.clone().unwrap();
                                 self.start_background_verify(dl, signed);
@@ -1073,22 +1345,37 @@ impl Updater {
             self.schedule_next_poll();
             return Ok(CheckStep::Continue);
         };
-        match session.exchange_control_until(&ControlRequest::Check(check), deadline)? {
+        let outcome = match session.exchange_control_until(&ControlRequest::Check(check), deadline)
+        {
+            Ok(o) => {
+                self.check_error_until = None;
+                o
+            }
+            Err(err) => {
+                // Schedule backoff BEFORE returning error so reconnect does NOT
+                // enter an endless immediate-check loop (Fable R2-1)!
+                self.download = None;
+                self.schedule_error_backoff();
+                return Err(err);
+            }
+        };
+        match outcome {
             ControlOutcome::Removed => Ok(CheckStep::Removed),
             ControlOutcome::Unsupported => {
                 if !self.unsupported_session {
                     eprintln!("Gateway does not support au1 agent updates yet");
                 }
                 self.unsupported_session = true;
+                self.download = None;
                 self.schedule_next_poll();
                 Ok(CheckStep::Continue)
             }
             ControlOutcome::Response(ControlResponse::Busy) => {
-                if !status_only {
-                    self.schedule_backoff();
-                } else {
-                    self.note_check_reported();
-                }
+                // ALWAYS pause active transfer on Busy (preserving partial bytes on
+                // disk!) and back off until a fresh check authorizes resume (R2-7).
+                self.download = None;
+                self.note_check_reported();
+                self.schedule_backoff();
                 Ok(CheckStep::Continue)
             }
             ControlOutcome::Response(ControlResponse::None) => {
@@ -1132,9 +1419,9 @@ impl Updater {
                 Ok(CheckStep::Continue)
             }
             ControlOutcome::Response(_) => {
-                if !status_only {
-                    self.schedule_backoff();
-                }
+                self.download = None;
+                self.note_check_reported();
+                self.schedule_backoff();
                 Ok(CheckStep::Continue)
             }
         }
@@ -1231,9 +1518,11 @@ impl Updater {
         }
     }
 
+    /// Phase 1: verify signature, SHA-256, and ELF/Mach-O header off-thread
+    /// BEFORE charging any lifetime install attempt (R2-3).
     fn start_background_verify(&mut self, dl: DownloadJob, signed: SignedRelease) {
         let ver = signed.manifest.version;
-        let (Some(ident), Some(cfg_fd)) = (self.ident.as_ref(), self.config_dir.as_ref()) else {
+        let Some(ident) = self.ident.as_ref() else {
             self.set_failed(Some(ver), ReasonCode::Unsupported);
             return;
         };
@@ -1247,14 +1536,59 @@ impl Updater {
             }
         };
 
-        // Charge attempt + provisional 24 h cooldown durably BEFORE running self-test/swap!
-        // Bound strictly to this unique job_id so repeated busy/errors can NEVER bypass suppression.
+        let ident_clone = ident.clone();
+        let keys_clone = self.keys.clone();
+        let signed_clone = signed.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("update-verify".into())
+            .spawn(move || {
+                let res = verify_completed_staged(
+                    &ident_clone,
+                    &keys_clone,
+                    signed_clone,
+                    partial_file,
+                    staged_name,
+                    &cancel_bg,
+                );
+                let _ = tx.send(res);
+            }) {
+            Ok(handle) => {
+                self.worker = Some(WorkerJob::Verifying {
+                    signed,
+                    cancel,
+                    handle: Some(handle),
+                    rx,
+                });
+            }
+            Err(_) => {
+                self.active_offer = None;
+                self.set_failed(Some(ver), ReasonCode::Io);
+                self.schedule_backoff();
+            }
+        }
+    }
+
+    /// Phase 2: charge attempt durably AFTER verification succeeds, then spawn
+    /// self-test + backup preparation carrying the original verified fd (R2-3, R2-4).
+    fn start_background_prepare(&mut self, verified: VerifiedStaged) {
+        let ver = verified.signed.manifest.version;
+        let sha = verified.signed.manifest.sha256;
+        let signed = verified.signed.clone();
+        let (Some(ident), Some(cfg_fd)) = (self.ident.as_ref(), self.config_dir.as_ref()) else {
+            self.active_offer = None;
+            self.set_failed(Some(ver), ReasonCode::Unsupported);
+            return;
+        };
+
         let job_id = self.next_job_id;
         self.next_job_id = self.next_job_id.wrapping_add(1);
         if let Some(ref mut st) = self.durable {
             if let Err(code) = st.charge_attempt(ver, self.version, unix_now_secs()) {
                 if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
-                    staging.discard(&signed.manifest.sha256);
+                    staging.discard(&sha);
                 }
                 self.active_offer = None;
                 self.set_failed(Some(ver), code);
@@ -1263,32 +1597,27 @@ impl Updater {
             }
             if save_state(cfg_fd, st).is_err() {
                 if let Ok(staging) = StagingDir::open_existing_in(&ident.install_dir) {
-                    staging.discard(&signed.manifest.sha256);
+                    staging.discard(&sha);
                 }
                 self.active_offer = None;
                 self.set_failed(Some(ver), ReasonCode::Io);
                 self.schedule_backoff();
                 return;
             }
-            self.charged_job = Some((ver, signed.manifest.sha256, job_id));
+            self.charged_job = Some((ver, sha, job_id));
         }
 
         let ident_clone = ident.clone();
-        let keys_clone = self.keys.clone();
-        let signed_clone = signed.clone();
         let current_version = self.version;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         match std::thread::Builder::new()
-            .name("update-verify".into())
+            .name("update-prepare".into())
             .spawn(move || {
-                let res = verify_and_prepare_completed(
+                let res = prepare_verified_staged(
                     &ident_clone,
-                    &keys_clone,
-                    signed_clone,
-                    partial_file,
-                    staged_name,
+                    verified,
                     current_version,
                     SELF_TEST_TIMEOUT,
                     job_id,
@@ -1297,7 +1626,7 @@ impl Updater {
                 let _ = tx.send(res);
             }) {
             Ok(handle) => {
-                self.worker = Some(WorkerJob::Running {
+                self.worker = Some(WorkerJob::Preparing {
                     signed,
                     job_id,
                     cancel,
@@ -1315,49 +1644,95 @@ impl Updater {
     }
 
     fn poll_worker(&mut self) {
+        enum Done {
+            Verified(Result<VerifiedStaged, ReasonCode>),
+            Prepared(Result<PreparedCandidate, ReasonCode>),
+        }
         let done = match self.worker.as_ref() {
-            Some(WorkerJob::Running { rx, .. }) => match rx.try_recv() {
-                Ok(res) => Some(res),
+            Some(WorkerJob::Verifying { rx, .. }) => match rx.try_recv() {
+                Ok(res) => Some(Done::Verified(res)),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err(ReasonCode::Selftest)),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Done::Verified(Err(ReasonCode::Io))),
+            },
+            Some(WorkerJob::Preparing { rx, .. }) => match rx.try_recv() {
+                Ok(res) => Some(Done::Prepared(res)),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Done::Prepared(Err(ReasonCode::Selftest)))
+                }
             },
             _ => None,
         };
-        let Some(res) = done else {
+        let Some(done) = done else {
             return;
         };
-        let (ver, sha, job_id) = match self.worker.take() {
-            Some(WorkerJob::Running {
-                signed,
-                job_id,
-                mut handle,
-                ..
-            }) => {
-                if let Some(h) = handle.take() {
-                    let _ = h.join();
+        match done {
+            Done::Verified(res) => {
+                let ver = match self.worker.take() {
+                    Some(WorkerJob::Verifying {
+                        signed, mut handle, ..
+                    }) => {
+                        if let Some(h) = handle.take() {
+                            let _ = h.join();
+                        }
+                        signed.manifest.version
+                    }
+                    _ => return,
+                };
+                match res {
+                    Ok(verified) => {
+                        // Phase 1 passed (signature + SHA-256 + binary format):
+                        // NOW charge attempt durably and start Phase 2 (`--self-test` + backup).
+                        self.start_background_prepare(verified);
+                    }
+                    Err(code) => {
+                        // Corrupt download / bad signature / bad format: DO NOT charge
+                        // a lifetime install attempt (R2-3), just back off exponentially!
+                        self.active_offer = None;
+                        self.set_failed(Some(ver), code);
+                        self.schedule_backoff();
+                    }
                 }
-                (signed.manifest.version, signed.manifest.sha256, job_id)
             }
-            _ => return,
-        };
-        match res {
-            Ok(prepared) => {
-                // Candidate passed full SHA-256 + ELF/Mach-O + self-test: real progress!
-                self.backoff_secs = self.poll_interval.as_secs().clamp(1, INITIAL_BACKOFF_SECS);
-                self.state = UpdateState::Staged;
-                self.subject = Some(ver);
-                self.code = None;
-                self.worker = Some(WorkerJob::Ready(prepared));
-            }
-            Err(code) => {
-                self.active_offer = None;
-                self.charged_job = None;
-                if let Some(ref mut st) = self.durable {
-                    st.record_failure_cooldown(ver, unix_now_secs());
+            Done::Prepared(res) => {
+                let (ver, sha, job_id) = match self.worker.take() {
+                    Some(WorkerJob::Preparing {
+                        signed,
+                        job_id,
+                        mut handle,
+                        ..
+                    }) => {
+                        if let Some(h) = handle.take() {
+                            let _ = h.join();
+                        }
+                        (signed.manifest.version, signed.manifest.sha256, job_id)
+                    }
+                    _ => return,
+                };
+                match res {
+                    Ok(prepared) => {
+                        // Candidate passed full SHA-256 + ELF/Mach-O + self-test: real progress!
+                        self.backoff_secs =
+                            self.poll_interval.as_secs().clamp(1, INITIAL_BACKOFF_SECS);
+                        self.state = UpdateState::Staged;
+                        self.subject = Some(ver);
+                        self.code = None;
+                        self.worker = Some(WorkerJob::Ready(prepared));
+                    }
+                    Err(code) => {
+                        self.active_offer = None;
+                        self.charged_job = None;
+                        if let Some(ref mut st) = self.durable {
+                            st.record_failure_cooldown(ver, unix_now_secs());
+                            if let Some(ref cfg_fd) = self.config_dir {
+                                let _ = save_state(cfg_fd, st);
+                            }
+                        }
+                        let _ = (sha, job_id);
+                        self.set_failed(Some(ver), code);
+                        self.schedule_backoff();
+                    }
                 }
-                let _ = (sha, job_id);
-                self.set_failed(Some(ver), code);
-                self.schedule_backoff();
             }
         }
     }
@@ -1376,22 +1751,35 @@ impl Updater {
         if !job_matches {
             self.discard_prepared(&prepared);
             self.charged_job = None;
+            self.active_offer = None;
+            self.state = UpdateState::Idle;
+            self.subject = None;
+            self.code = self.mode_reason;
             return Ok(TickAction::Continue);
         }
         let Some(check) = self.build_check() else {
             self.discard_prepared(&prepared);
             self.charged_job = None;
+            self.active_offer = None;
+            self.state = UpdateState::Idle;
+            self.subject = None;
+            self.code = self.mode_reason;
             return Ok(TickAction::Continue);
         };
 
         // Require a fresh staged check authorizing the IDENTICAL signed release.
         let outcome = match session.exchange_control_until(&ControlRequest::Check(check), deadline)
         {
-            Ok(o) => o,
+            Ok(o) => {
+                self.check_error_until = None;
+                o
+            }
             Err(err) => {
                 self.discard_prepared(&prepared);
                 self.charged_job = None;
                 self.active_offer = None;
+                self.set_failed(Some(ver), ReasonCode::Io);
+                self.schedule_error_backoff();
                 return Err(err);
             }
         };
@@ -1401,6 +1789,8 @@ impl Updater {
                 self.discard_prepared(&prepared);
                 self.charged_job = None;
                 self.active_offer = None;
+                self.state = UpdateState::Idle;
+                self.subject = None;
                 Ok(TickAction::Removed)
             }
             ControlOutcome::Response(ControlResponse::Offer(fresh)) if fresh == prepared.signed => {
@@ -1411,6 +1801,9 @@ impl Updater {
                 ) else {
                     self.discard_prepared(&prepared);
                     self.charged_job = None;
+                    self.active_offer = None;
+                    self.state = UpdateState::Idle;
+                    self.subject = None;
                     return Ok(TickAction::Continue);
                 };
                 match commit_swap(
@@ -1476,10 +1869,14 @@ impl Updater {
             ControlOutcome::Response(ControlResponse::Busy)
             | ControlOutcome::Unsupported
             | ControlOutcome::Response(_) => {
-                // Clear `charged_job` so repeated Busy responses CANNOT bypass suppression!
+                // Clear `charged_job` and reset `state` from Staged -> Idle so
+                // UI never stays stuck on `Staged` after Busy (R2-7)!
                 self.discard_prepared(&prepared);
                 self.active_offer = None;
                 self.charged_job = None;
+                self.state = UpdateState::Idle;
+                self.subject = None;
+                self.code = self.mode_reason;
                 if let Some(ref mut st) = self.durable {
                     st.record_failure_cooldown(ver, unix_now_secs());
                     if let Some(ref cfg_fd) = self.config_dir {
@@ -1511,7 +1908,7 @@ impl Updater {
             exe_name,
             cfg_fd,
             st,
-            Some(expected_new_sha),
+            expected_new_sha,
             to_ver,
             ReasonCode::Exec,
         )?;
@@ -1537,11 +1934,20 @@ impl Updater {
         self.download = None;
         self.charged_job = None;
         self.resume_check_pending = false;
+        self.last_resume_offset = None;
         match self.worker.take() {
             Some(WorkerJob::Ready(prepared)) => {
                 self.discard_prepared(&prepared);
             }
-            Some(WorkerJob::Running {
+            Some(WorkerJob::Verifying {
+                cancel, mut handle, ..
+            }) => {
+                cancel.store(true, Ordering::Release);
+                if let Some(h) = handle.take() {
+                    let _ = h.join();
+                }
+            }
+            Some(WorkerJob::Preparing {
                 cancel,
                 mut handle,
                 rx,
@@ -1594,6 +2000,11 @@ impl Updater {
         let wait = Duration::from_secs(self.backoff_secs);
         self.backoff_secs = (self.backoff_secs * 2).min(MAX_BACKOFF_SECS);
         self.next_check_at = Instant::now() + jittered_interval(wait);
+    }
+
+    fn schedule_error_backoff(&mut self) {
+        self.schedule_backoff();
+        self.check_error_until = Some(self.next_check_at);
     }
 }
 
@@ -1743,7 +2154,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         assert_eq!(u.mode, Mode::Manual);
         assert_eq!(u.mode_reason, Some(ReasonCode::Config));
         assert!(u.config_dir.is_none());
@@ -1758,9 +2171,30 @@ mod tests {
             Some("off".into()),
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         assert_eq!(u_off.mode, Mode::Off);
         assert!(u_off.config_dir.is_none());
+
+        // Untrusted fallback lock (`lock_trusted = false`) disables updates & recovery (R2-5).
+        let (_tmp2, home2, exe2) = setup_home();
+        let u_untrusted = Updater::boot_with_options(
+            &home2,
+            &exe2,
+            Some(&exe2),
+            vec![],
+            ReleaseKeys::empty(),
+            None,
+            Duration::from_secs(300),
+            600,
+            false,
+        )
+        .unwrap();
+        assert_eq!(u_untrusted.mode, Mode::Manual);
+        assert_eq!(u_untrusted.mode_reason, Some(ReasonCode::Config));
+        assert!(u_untrusted.config_dir.is_none());
+        assert!(u_untrusted.durable.is_none());
     }
 
     #[test]
@@ -1842,7 +2276,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         assert_eq!(u.backoff_secs, 300);
 
         let expected = [
@@ -1889,7 +2325,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         let new_sha = sha256_file(&exe).unwrap().0;
         let prev_path = exe.parent().unwrap().join(install::PREV_FILE_NAME);
         fs::write(&prev_path, b"corrupt-backup").unwrap();
@@ -1931,7 +2369,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
 
         // Spawn a slow cancellable worker thread and confirm `on_removed` cancels & joins it!
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1948,7 +2388,7 @@ mod tests {
         let signing = SigningKey::from_bytes(&[2u8; 32]);
         let m =
             Manifest::new(Version(9, 0, 1), Target::current().unwrap(), 128, [1u8; 32]).unwrap();
-        u.worker = Some(WorkerJob::Running {
+        u.worker = Some(WorkerJob::Preparing {
             signed: SignedRelease::sign(&signing, m),
             job_id: 1,
             cancel,
@@ -2050,7 +2490,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut session = gw.connect().unwrap();
             assert_eq!(session.hello().unwrap(), Reply::Accepted);
             updater.tick(&mut session, Instant::now()).unwrap();
@@ -2078,7 +2520,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         let mut session = gw.connect().unwrap();
         assert_eq!(session.hello().unwrap(), Reply::Accepted);
         updater.tick(&mut session, Instant::now()).unwrap();
@@ -2141,7 +2585,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut s = gw.connect().unwrap();
             s.hello().unwrap();
             u.tick(&mut s, Instant::now()).unwrap();
@@ -2156,6 +2602,11 @@ mod tests {
             }
             assert_eq!(u.code, Some(ReasonCode::Digest));
             assert_eq!(sha256_file(&exe).unwrap().0, before);
+            // Corrupt download must NOT consume any lifetime install attempt (R2-3)!
+            assert!(
+                u.durable.as_ref().unwrap().bad.is_empty(),
+                "corrupt download must not charge an install attempt"
+            );
         }
 
         // 2. reject_offset_overlap_or_oversize
@@ -2189,7 +2640,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut s = gw.connect().unwrap();
             s.hello().unwrap();
             u.tick(&mut s, Instant::now()).unwrap();
@@ -2222,7 +2675,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut s = gw.connect().unwrap();
             s.hello().unwrap();
             u.tick(&mut s, Instant::now()).unwrap();
@@ -2253,7 +2708,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut s = gw.connect().unwrap();
             s.hello().unwrap();
             assert!(matches!(
@@ -2294,7 +2751,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             let mut s1 = gw1.connect().unwrap();
             s1.hello().unwrap();
             assert!(u.tick(&mut s1, Instant::now()).is_err());
@@ -2389,10 +2848,11 @@ mod tests {
             let staged_path = staging.path().join(&staged_name);
             fs::write(&staged_path, &payload).unwrap();
             fs::set_permissions(&staged_path, fs::Permissions::from_mode(0o700)).unwrap();
-            let st_meta = fs::metadata(&staged_path).unwrap();
+            let st_file = File::open(&staged_path).unwrap();
+            let st_meta = st_file.metadata().unwrap();
             let ident = inspect_install_readonly(&exe, Some(&exe)).unwrap();
             let dir_fd = open_dir_nofollow_checked(exe.parent().unwrap(), false, false).unwrap();
-            let (tmp_name, backup_meta) = install::prepare_backup_tmp(
+            let backup = install::prepare_backup_tmp(
                 &dir_fd,
                 "penatia-agent",
                 &ident.image,
@@ -2400,6 +2860,7 @@ mod tests {
                 true,
             )
             .unwrap();
+            let tmp_name = backup.tmp_name.clone();
 
             let reply_owned = reply.to_owned();
             let (gw, server) = scripted_session(move |r, k, nonces| {
@@ -2419,7 +2880,9 @@ mod tests {
                 None,
                 Duration::from_secs(300),
                 600,
-            );
+                true,
+            )
+            .unwrap();
             if let Some(ref mut st) = u.durable {
                 let _ = st.charge_attempt(Version(9, 0, 2), agent_version(), unix_now_secs());
             }
@@ -2429,10 +2892,14 @@ mod tests {
             u.worker = Some(WorkerJob::Ready(PreparedCandidate {
                 signed: signed.clone(),
                 staged_name,
+                _staged_file: st_file,
                 staged_dev: st_meta.dev(),
                 staged_ino: st_meta.ino(),
-                backup_tmp_name: tmp_name.clone(),
-                backup_meta,
+                backup_tmp_name: backup.tmp_name,
+                _backup_tmp_file: backup.file,
+                backup_tmp_dev: backup.dev,
+                backup_tmp_ino: backup.ino,
+                backup_meta: backup.meta,
                 job_id: 42,
             }));
             let mut s = gw.connect().unwrap();
@@ -2444,8 +2911,9 @@ mod tests {
             server.join().unwrap();
             assert_eq!(sha256_file(&exe).unwrap().0, before);
             assert!(!exe.parent().unwrap().join(&tmp_name).exists());
-            // Critical (Astra B7): `charged_job` MUST be cleared on BOTH hold and busy!
+            // Critical (Astra B7 + R2-7): `charged_job` cleared and `state` reset out of `Staged`!
             assert!(u.charged_job.is_none());
+            assert_eq!(u.state, UpdateState::Idle);
         }
     }
 
@@ -2469,7 +2937,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         assert!(
             u.durable
                 .as_ref()
@@ -2550,7 +3020,9 @@ mod tests {
             None,
             Duration::from_secs(300),
             600,
-        );
+            true,
+        )
+        .unwrap();
         let mut s = gw.connect().unwrap();
         s.hello().unwrap();
         let fake_start = Instant::now() - Duration::from_millis(3750);
@@ -2560,6 +3032,468 @@ mod tests {
             .as_ref()
             .expect("download should pause at 4s cutoff");
         assert!(dl.offset() >= CHUNK_SIZE as u32, "must advance offset");
+        let conol = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
+        assert_eq!(
+            s.report(r#"{"cpu":1}"#, Some(conol)).unwrap(),
+            Reply::Accepted
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn failed_check_invalid_reply_and_timeout_schedule_backoff_across_reconnect() {
+        // Fable R2-1: failed au1 check (both invalid reply AND timeout) must
+        // schedule backoff before returning Err so the next session reports
+        // without immediately checking again!
+        for case in ["invalid_reply", "timeout"] {
+            let (_tmp, home, exe) = setup_home();
+            let mut u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+
+            let case_owned = case.to_owned();
+            let (gw1, srv1) = scripted_session(move |r, k, nonces| {
+                let _ = read_line(r); // metadata
+                writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 1, ".")).unwrap();
+                let req = read_line(r);
+                assert!(req.contains("au1 check"), "{case_owned}: {req}");
+                if case_owned == "invalid_reply" {
+                    writeln!(
+                        r.get_mut(),
+                        "{}",
+                        sign_p1(k, nonces, 'G', 2, "au1 totally-bogus")
+                    )
+                    .unwrap();
+                } else {
+                    // Hold socket open past deadline so client times out.
+                    thread::sleep(Duration::from_millis(250));
+                }
+            });
+            let mut s1 = gw1.connect().unwrap();
+            s1.hello().unwrap();
+            let start = if case == "timeout" {
+                Instant::now() - Duration::from_millis(5880)
+            } else {
+                Instant::now()
+            };
+            assert!(
+                u.tick(&mut s1, start).is_err(),
+                "{case}: check exchange should error"
+            );
+            srv1.join().unwrap();
+            assert!(
+                u.next_check_at > Instant::now() + Duration::from_secs(60),
+                "{case}: next_check_at must be backed off into the future"
+            );
+            assert!(u.backoff_secs >= 600, "{case}: backoff must have doubled");
+
+            // Reconnect: sends metadata + normal report, MUST NOT send au1 check!
+            u.on_new_session();
+            let saw_check = Arc::new(AtomicBool::new(false));
+            let saw_flag = Arc::clone(&saw_check);
+            let (gw2, srv2) = scripted_session(move |r, k, nonces| {
+                let mut seq = 1u32;
+                let line1 = read_line(r);
+                if line1.contains("au1 check") {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+                writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+                seq += 1;
+                let line2 = read_line(r);
+                if line2.contains("au1 check") {
+                    saw_flag.store(true, Ordering::SeqCst);
+                }
+                writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            });
+            let mut s2 = gw2.connect().unwrap();
+            s2.hello().unwrap();
+            u.tick(&mut s2, Instant::now()).unwrap();
+            assert_eq!(s2.report(r#"{"cpu":1}"#, None).unwrap(), Reply::Accepted);
+            srv2.join().unwrap();
+            assert!(
+                !saw_check.load(Ordering::SeqCst),
+                "{case}: reconnect must NOT send au1 check before backoff expires"
+            );
+        }
+    }
+
+    #[test]
+    fn offline_rollback_handles_pending_install_pending_restore_and_missing_live_hash() {
+        // Fable R2-2 + Astra R2-2:
+        let old_bytes = make_valid_elf(128);
+        let mut new_bytes = make_valid_elf(160);
+        new_bytes[80] = 0x42;
+        let old_sha = hex::encode(Sha256::digest(&old_bytes));
+        let new_sha = hex::encode(Sha256::digest(&new_bytes));
+
+        // 1. Pending Install (probation): live has new_bytes, live_sha256 still holds old_sha!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::write(&exe, &new_bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&prev, &old_bytes).unwrap();
+            fs::set_permissions(&prev, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(old_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup = Some(state::BackupMeta {
+                version: agent_version().to_string(),
+                sha256: old_sha.clone(),
+                size: old_bytes.len() as u32,
+            });
+            st.pending = Some(state::PendingMeta {
+                phase: PendingPhase::Install,
+                from: agent_version().to_string(),
+                to: "9.1.0".into(),
+                sha256: new_sha.clone(),
+                abandoned_sha256: None,
+                started_at: unix_now_secs(),
+                deadline: unix_now_secs() + 600,
+                starts: 1,
+                reason: None,
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            offline_rollback(&home, &exe).unwrap();
+            assert_eq!(sha256_file(&exe).unwrap().0, old_sha);
+            assert!(!prev.exists());
+        }
+
+        // 2. Pending Restore with abandoned binary STILL live -> swaps verified backup in!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::write(&exe, &new_bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&prev, &old_bytes).unwrap();
+            fs::set_permissions(&prev, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(old_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup = Some(state::BackupMeta {
+                version: agent_version().to_string(),
+                sha256: old_sha.clone(),
+                size: old_bytes.len() as u32,
+            });
+            st.pending = Some(state::PendingMeta {
+                phase: PendingPhase::Restore,
+                from: agent_version().to_string(),
+                to: "9.1.0".into(),
+                sha256: old_sha.clone(),
+                abandoned_sha256: Some(new_sha.clone()),
+                started_at: unix_now_secs(),
+                deadline: unix_now_secs() + 600,
+                starts: 1,
+                reason: Some("probation".into()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            offline_rollback(&home, &exe).unwrap();
+            assert_eq!(sha256_file(&exe).unwrap().0, old_sha);
+            assert!(!prev.exists());
+        }
+
+        // 3. Pending Restore with backup ALREADY swapped live -> finalizes cleanly!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::write(&exe, &old_bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            let mut st =
+                UpdateStateFile::empty(exe.to_string_lossy().into_owned(), Some(old_sha.clone()));
+            st.charge_attempt(Version(9, 1, 0), agent_version(), unix_now_secs())
+                .unwrap();
+            st.backup = Some(state::BackupMeta {
+                version: agent_version().to_string(),
+                sha256: old_sha.clone(),
+                size: old_bytes.len() as u32,
+            });
+            st.pending = Some(state::PendingMeta {
+                phase: PendingPhase::Restore,
+                from: agent_version().to_string(),
+                to: "9.1.0".into(),
+                sha256: old_sha.clone(),
+                abandoned_sha256: Some(new_sha.clone()),
+                started_at: unix_now_secs(),
+                deadline: unix_now_secs() + 600,
+                starts: 1,
+                reason: Some("probation".into()),
+            });
+            save_state(&cfg_dir, &st).unwrap();
+
+            offline_rollback(&home, &exe).unwrap();
+            assert_eq!(sha256_file(&exe).unwrap().0, old_sha);
+            assert!(!prev.exists());
+            let StateLoad::Loaded(after) = load_state(&cfg_dir, &exe.to_string_lossy()) else {
+                panic!("expected state loaded");
+            };
+            assert!(after.pending.is_none());
+            assert!(after.backup.is_none());
+        }
+
+        // 4. pending == None with missing live_sha256 MUST be rejected (R2-2)!
+        {
+            let (_tmp, home, exe) = setup_home();
+            let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+            fs::write(&exe, &new_bytes).unwrap();
+            fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(&prev, &old_bytes).unwrap();
+            fs::set_permissions(&prev, fs::Permissions::from_mode(0o700)).unwrap();
+
+            let cfg_dir =
+                open_dir_nofollow_checked(&home.join(".config/penatia-agent"), false, true)
+                    .unwrap();
+            // Write a raw state JSON omitting `live_sha256` with `backup` present.
+            let raw = serde_json::json!({
+                "v": 1,
+                "install_path": exe.to_string_lossy(),
+                "backup": { "version": "0.1.0", "sha256": old_sha, "size": old_bytes.len() },
+                "bad": []
+            });
+            fs::write(
+                home.join(".config/penatia-agent")
+                    .join(state::STATE_FILE_NAME),
+                serde_json::to_vec(&raw).unwrap(),
+            )
+            .unwrap();
+            assert!(offline_rollback(&home, &exe).is_err());
+            assert_eq!(sha256_file(&exe).unwrap().0, new_sha);
+            assert!(prev.exists());
+            let _ = cfg_dir;
+        }
+    }
+
+    #[test]
+    fn interrupted_hardlink_backup_reconciles_to_auto_across_boots() {
+        // R2-6: live and .prev are hard-linked (nlink == 2) with backup=None, pending=None.
+        let (_tmp, home, exe) = setup_home();
+        let prev = exe.parent().unwrap().join(install::PREV_FILE_NAME);
+        fs::hard_link(&exe, &prev).unwrap();
+        assert_eq!(fs::metadata(&exe).unwrap().nlink(), 2);
+
+        for boot_idx in 0..2 {
+            let u = Updater::boot_with_options(
+                &home,
+                &exe,
+                Some(&exe),
+                vec![],
+                ReleaseKeys::empty(),
+                None,
+                Duration::from_secs(300),
+                600,
+                true,
+            )
+            .unwrap();
+            assert_eq!(
+                u.mode,
+                Mode::Auto,
+                "boot {boot_idx}: must reconcile redundant hard-linked .prev into Mode::Auto"
+            );
+            assert!(!prev.exists());
+            assert_eq!(fs::metadata(&exe).unwrap().nlink(), 1);
+        }
+    }
+
+    #[test]
+    fn busy_during_refresh_preserves_partial_and_resumes_at_exact_offset() {
+        // R2-7: periodic/transition refresh returning Busy pauses download,
+        // preserves partial bytes on disk, backs off, and resumes at exact offset
+        // after fresh authorization!
+        let (_tmp, home, exe) = setup_home();
+        let signing = SigningKey::from_bytes(&[12u8; 32]);
+        let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
+        let target = Target::current().unwrap();
+        let payload = make_valid_elf(CHUNK_SIZE * 3 + 40);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let m = Manifest::new(Version(9, 0, 6), target, payload.len() as u32, digest).unwrap();
+        let signed = SignedRelease::sign(&signing, m);
+        let offer_s = ControlResponse::Offer(signed.clone()).encode().unwrap();
+
+        // Session 1: fetch 1 chunk, then pause at cutoff.
+        let p1 = payload.clone();
+        let offer1 = offer_s.clone();
+        let (gw1, srv1) = scripted_session(move |r, k, nonces| {
+            let _ = read_line(r);
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 1, ".")).unwrap();
+            let _ = read_line(r);
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 2, &offer1)).unwrap();
+            let _ = read_line(r);
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 3, ".")).unwrap();
+            let get0 = read_line(r);
+            assert!(get0.ends_with(" 0"), "{get0}");
+            thread::sleep(Duration::from_millis(250));
+            let d0 = ControlResponse::Data {
+                offset: 0,
+                bytes: p1[..CHUNK_SIZE].to_vec(),
+            }
+            .encode()
+            .unwrap();
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 4, &d0)).unwrap();
+        });
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            keys,
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        let mut s1 = gw1.connect().unwrap();
+        s1.hello().unwrap();
+        u.tick(&mut s1, Instant::now() - Duration::from_millis(3850))
+            .unwrap();
+        srv1.join().unwrap();
+        assert_eq!(u.download.as_ref().unwrap().offset(), CHUNK_SIZE as u32);
+
+        // Now force a status-only refresh check that returns `au1 busy`.
+        let (gw2, srv2) = scripted_session(move |r, k, nonces| {
+            let _ = read_line(r); // metadata
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 1, ".")).unwrap();
+            let req = read_line(r);
+            assert!(req.contains("au1 check"), "{req}");
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 2, "au1 busy")).unwrap();
+        });
+        u.last_metadata_sent = None;
+        u.last_check_reported = Some((
+            UpdateState::Idle,
+            None,
+            None,
+            Instant::now() - Duration::from_secs(600),
+        ));
+        let mut s2 = gw2.connect().unwrap();
+        s2.hello().unwrap();
+        u.tick(&mut s2, Instant::now()).unwrap();
+        srv2.join().unwrap();
+        // Download paused (no immediate au1 get!), backoff scheduled, partial preserved on disk!
+        assert!(u.download.is_none());
+        let staging = StagingDir::open_existing_in(exe.parent().unwrap()).unwrap();
+        let partial_path = staging.path().join(StagingDir::partial_name(&digest));
+        assert_eq!(
+            fs::metadata(&partial_path).unwrap().len(),
+            CHUNK_SIZE as u64
+        );
+
+        // After backoff expires, a fresh check returning Offer resumes at exact offset CHUNK_SIZE!
+        u.next_check_at = Instant::now() - Duration::from_secs(1);
+        let resumed_offset = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let off_flag = Arc::clone(&resumed_offset);
+        let offer3 = offer_s;
+        let (gw3, srv3) = scripted_session(move |r, k, nonces| {
+            let _ = read_line(r); // metadata
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 1, ".")).unwrap();
+            let _ = read_line(r); // check
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 2, &offer3)).unwrap();
+            let get_line = read_line(r);
+            if let Some(off) = get_line
+                .split_whitespace()
+                .last()
+                .and_then(|s| s.parse().ok())
+            {
+                off_flag.store(off, Ordering::SeqCst);
+            }
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', 3, "au1 busy")).unwrap();
+        });
+        u.last_metadata_sent = None;
+        let mut s3 = gw3.connect().unwrap();
+        s3.hello().unwrap();
+        u.tick(&mut s3, Instant::now()).unwrap();
+        srv3.join().unwrap();
+        assert_eq!(resumed_offset.load(Ordering::SeqCst), CHUNK_SIZE as u32);
+    }
+
+    #[test]
+    fn slow_block_reply_exceeding_cycle_budget_does_not_drop_session() {
+        // R2-8: an `au1 get` admitted before the 4s cutoff whose reply arrives
+        // 2.6 s later (past the 6 s cycle_deadline!) MUST still complete cleanly
+        // without tearing down the session, and host+Conol reports continue.
+        let (_tmp, home, exe) = setup_home();
+        let signing = SigningKey::from_bytes(&[13u8; 32]);
+        let keys = ReleaseKeys::from_verifying_keys(vec![signing.verifying_key()]).unwrap();
+        let target = Target::current().unwrap();
+        let payload = make_valid_elf(CHUNK_SIZE * 2 + 10);
+        let digest: [u8; 32] = Sha256::digest(&payload).into();
+        let m = Manifest::new(Version(9, 0, 7), target, payload.len() as u32, digest).unwrap();
+        let signed = SignedRelease::sign(&signing, m);
+        let offer_s = ControlResponse::Offer(signed).encode().unwrap();
+        let p_clone = payload.clone();
+
+        let (gw, server) = scripted_session(move |r, k, nonces| {
+            let mut seq = 1u32;
+            let _ = read_line(r); // metadata
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let _ = read_line(r); // check
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, &offer_s)).unwrap();
+            seq += 1;
+            let _ = read_line(r); // downloading metadata
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let _ = read_line(r); // au1 get 0
+            // Delay 2.6 s — past `cycle_deadline` (which is only ~2.2 s away)!
+            thread::sleep(Duration::from_millis(2600));
+            let d0 = ControlResponse::Data {
+                offset: 0,
+                bytes: p_clone[..CHUNK_SIZE].to_vec(),
+            }
+            .encode()
+            .unwrap();
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, &d0)).unwrap();
+            seq += 1;
+            // Session must remain alive for the next host + Conol report!
+            let host_line = read_line(r);
+            assert!(host_line.contains(r#""cpu""#));
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+            seq += 1;
+            let conol_line = read_line(r);
+            assert!(conol_line.contains(r#""conol""#));
+            writeln!(r.get_mut(), "{}", sign_p1(k, nonces, 'G', seq, ".")).unwrap();
+        });
+
+        let mut u = Updater::boot_with_options(
+            &home,
+            &exe,
+            Some(&exe),
+            vec![],
+            keys,
+            None,
+            Duration::from_secs(300),
+            600,
+            true,
+        )
+        .unwrap();
+        let mut s = gw.connect().unwrap();
+        s.hello().unwrap();
+        let fake_start = Instant::now() - Duration::from_millis(3800);
+        u.tick(&mut s, fake_start).unwrap();
+        assert_eq!(u.download.as_ref().unwrap().offset(), CHUNK_SIZE as u32);
         let conol = r#"{"conol":{"v":1,"e":[["prod","offline"],null,null]}}"#;
         assert_eq!(
             s.report(r#"{"cpu":1}"#, Some(conol)).unwrap(),
