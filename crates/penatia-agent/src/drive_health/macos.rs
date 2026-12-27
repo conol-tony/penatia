@@ -71,13 +71,31 @@ fn is_whole_bsd_disk(s: &str) -> bool {
     whole_disk_name(s).as_deref() == Some(s)
 }
 
+fn is_physical_disk_entry(obj: &serde_json::Map<String, Value>) -> bool {
+    const DISK_FIELDS: &[&str] = &[
+        "device_model",
+        "device_serial",
+        "size_in_bytes",
+        "size",
+        "smart_status",
+        "spsata_medium_type",
+        "removable_media",
+        "detachable_drive",
+        "volumes",
+        "partition_map_type",
+        "device_revision",
+    ];
+    DISK_FIELDS.iter().any(|k| obj.contains_key(*k))
+}
+
 fn collect_items(val: &Value, bus: Bus, out: &mut Vec<MacDisk>) -> Result<(), Reason> {
     let arr = val.as_array().ok_or(Reason::Invalid)?;
     for item in arr {
         let obj = item.as_object().ok_or(Reason::Invalid)?;
-        if let Some(bsd_val) = obj.get("bsd_name") {
-            let bsd = bsd_val
-                .as_str()
+        if obj.contains_key("bsd_name") || is_physical_disk_entry(obj) {
+            let bsd = obj
+                .get("bsd_name")
+                .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| is_whole_bsd_disk(s))
                 .ok_or(Reason::Invalid)?;
@@ -153,6 +171,11 @@ pub fn parse_system_profiler(json: &[u8]) -> Result<Vec<MacDisk>, Reason> {
         collect_items(v, Bus::Sata, &mut out)?;
     }
     out.sort_by(|a, b| a.bsd_name.cmp(&b.bsd_name));
+    for pair in out.windows(2) {
+        if pair[0].bsd_name == pair[1].bsd_name && pair[0] != pair[1] {
+            return Err(Reason::Invalid);
+        }
+    }
     out.dedup_by(|a, b| a.bsd_name == b.bsd_name);
     Ok(out)
 }
@@ -517,8 +540,36 @@ mod tests {
                 .is_err()
         );
         assert!(parse_system_profiler(br#"{"SPNVMeDataType":[null]}"#).is_err());
+        // Physical disk entry missing `bsd_name` must error rather than returning Ok([]).
+        let mut missing_bsd: Value = serde_json::from_slice(SP_FIXTURE).unwrap();
+        missing_bsd["SPNVMeDataType"][0]["_items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("bsd_name");
+        assert_eq!(
+            parse_system_profiler(&serde_json::to_vec(&missing_bsd).unwrap()),
+            Err(Reason::Invalid)
+        );
+        // Conflicting duplicate BSD entries must error.
+        assert_eq!(
+            parse_system_profiler(
+                br#"{"SPNVMeDataType":[{"_items":[
+                    {"bsd_name":"disk0","device_model":"Model A","device_serial":"SER1"},
+                    {"bsd_name":"disk0","device_model":"Model B","device_serial":"SER2"}
+                ]}],"SPSerialATADataType":[]}"#
+            ),
+            Err(Reason::Invalid)
+        );
+        // Valid empty sections and empty controller containers stay Ok([]).
         assert_eq!(
             parse_system_profiler(br#"{"SPNVMeDataType":[],"SPSerialATADataType":[]}"#).unwrap(),
+            vec![]
+        );
+        assert_eq!(
+            parse_system_profiler(
+                br#"{"SPNVMeDataType":[{"_name":"Apple Fabric","_items":[]}],"SPSerialATADataType":[{"_name":"Apple AHCI Controller"}]}"#
+            )
+            .unwrap(),
             vec![]
         );
     }

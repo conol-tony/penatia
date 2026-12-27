@@ -646,14 +646,24 @@ esac
             src: "smartctl",
             age: 1,
             mounts: [],
-            health: true,
-            temp: 41,
+            m: { pass: true, temp: 41 },
           },
         }),
       );
       assert.equal(await repl.read(), ".");
       repl.send(JSON.stringify({ drives: { v: 1, g: 1, n: 1, more: false, state: "ok" } }));
       assert.equal(await repl.read(), ".");
+
+      // Verify drive A is live via API before polling its persisted history.
+      await until(async () => {
+        const d = (await devices()).find((x) => x.id === buildDev.id && x.availability === "available");
+        const ep4 = d?.endpoints.find((e) => e.number === 4);
+        return (
+          typeof ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-info`)?.value === "string" &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-health`)?.value === true &&
+          ep4?.capabilities.find((c) => c.id === oldTempCap)?.value === 41
+        );
+      }, 120);
 
       await until(async () => {
         const res = await api(
@@ -662,7 +672,9 @@ esac
         return res.series.some((s) => s.capability === oldTempCap && s.points.length > 0);
       }, 120);
 
-      // Sweep 2 on the SAME live session: remove drive A and attach replacement drive B at the same node.
+      // Refresh host liveness and run Sweep 2 on the SAME live session: remove drive A and attach replacement drive B.
+      repl.send(JSON.stringify(metrics));
+      assert.equal(await repl.read(), ".");
       repl.send(
         JSON.stringify({
           drive: {
@@ -678,8 +690,7 @@ esac
             src: "smartctl",
             age: 1,
             mounts: [],
-            health: true,
-            temp: 37,
+            m: { pass: true, temp: 37 },
           },
         }),
       );
@@ -693,8 +704,10 @@ esac
         const ep4 = d?.endpoints.find((e) => e.number === 4);
         return (
           ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-info`)?.value === null &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${oldId}-health`)?.value === null &&
           ep4?.capabilities.find((c) => c.id === oldTempCap)?.value === null &&
-          ep4?.capabilities.find((c) => c.id === `x.host.drive-${newId}-info`)?.value !== null &&
+          typeof ep4?.capabilities.find((c) => c.id === `x.host.drive-${newId}-info`)?.value === "string" &&
+          ep4?.capabilities.find((c) => c.id === `x.host.drive-${newId}-health`)?.value === true &&
           ep4?.capabilities.find((c) => c.id === newTempCap)?.value === 37
         );
       }, 120);

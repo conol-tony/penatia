@@ -562,6 +562,96 @@ mod tests {
         }
     }
 
+    #[test]
+    fn macos_missing_bsd_name_preserves_failing_drive_while_valid_empty_retires() {
+        let now = Instant::now();
+        let fixture: serde_json::Value = serde_json::from_slice(include_bytes!(
+            "../../tests/fixtures/drive_health/macos_system_profiler.json"
+        ))
+        .unwrap();
+
+        // Generation 1: failing macOS disk from real system_profiler fixture.
+        let mut failing_json = fixture.clone();
+        failing_json["SPNVMeDataType"][0]["_items"][0]["smart_status"] =
+            serde_json::json!("Failing");
+        let disks1 =
+            macos::parse_system_profiler(&serde_json::to_vec(&failing_json).unwrap()).unwrap();
+        assert_eq!(disks1.len(), 1);
+        let recs1 = macos::build_records(
+            1,
+            &disks1,
+            &std::collections::HashMap::new(),
+            &std::collections::HashMap::new(),
+        );
+        let drive_id = recs1[0].id.clone();
+
+        let shared = Arc::new(Mutex::new(Some(Arc::new(build_sweep(
+            1,
+            Ok((recs1.into_iter().map(|r| (r, now)).collect(), false)),
+        )))));
+        let monitor = Monitor::from_shared(true, shared.clone());
+        let mut outbox = monitor.outbox();
+        let mut tracker = Tracker::new();
+        tracker.on_host_report();
+
+        let mut published: BTreeMap<String, CapValue> = BTreeMap::new();
+        while let Some(line) = outbox.next_line_at(now) {
+            let frame = Frame::parse(line.as_bytes()).unwrap();
+            for obs in tracker.on_frame(&frame).observations {
+                published.insert(obs.capability, obs.value);
+            }
+        }
+        let info_cap = capability_id(&drive_id, "info");
+        assert!(
+            matches!(published.get(&info_cap), Some(CapValue::Text(s)) if s.contains("\"failing\"")),
+            "gen 1 must publish failing macOS verdict"
+        );
+
+        // Generation 2: delete ONLY `bsd_name`, leaving model/serial/size/failure intact.
+        let mut missing_bsd = failing_json;
+        missing_bsd["SPNVMeDataType"][0]["_items"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("bsd_name");
+        let res2 = macos::parse_system_profiler(&serde_json::to_vec(&missing_bsd).unwrap());
+        assert_eq!(res2, Err(Reason::Invalid));
+        let sweep2 = build_sweep(2, res2.map(|_| (vec![], false)));
+        assert_eq!(sweep2.summary.state, ScanState::Error);
+        assert_eq!(sweep2.summary.reason, Some(Reason::Invalid));
+        *shared.lock().unwrap() = Some(Arc::new(sweep2));
+        while let Some(line) = outbox.next_line_at(now + Duration::from_secs(600)) {
+            let frame = Frame::parse(line.as_bytes()).unwrap();
+            for obs in tracker.on_frame(&frame).observations {
+                published.insert(obs.capability, obs.value);
+            }
+        }
+        assert!(
+            matches!(published.get(&info_cap), Some(CapValue::Text(s)) if s.contains("\"failing\"")),
+            "missing bsd_name must preserve prior failing drive rather than retiring it"
+        );
+
+        // Generation 3 (positive retirement control): valid empty controller inventory retires cleanly.
+        let empty_res = macos::parse_system_profiler(
+            br#"{"SPNVMeDataType":[{"_name":"Apple Fabric","_items":[]}],"SPSerialATADataType":[]}"#,
+        );
+        assert_eq!(empty_res, Ok(vec![]));
+        let sweep3 = build_sweep(3, empty_res.map(|_| (vec![], false)));
+        assert_eq!(sweep3.summary.state, ScanState::Ok);
+        assert_eq!(sweep3.summary.n, 0);
+        *shared.lock().unwrap() = Some(Arc::new(sweep3));
+        while let Some(line) = outbox.next_line_at(now + Duration::from_secs(1200)) {
+            let frame = Frame::parse(line.as_bytes()).unwrap();
+            for obs in tracker.on_frame(&frame).observations {
+                published.insert(obs.capability, obs.value);
+            }
+        }
+        assert_eq!(
+            published.get(&info_cap),
+            Some(&CapValue::Null),
+            "valid empty inventory must retire previously known drive"
+        );
+    }
+
     proptest! {
         #[test]
         fn prop_outbox_to_tracker_converges_across_sweeps_and_reconnects(
