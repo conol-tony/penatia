@@ -4,6 +4,7 @@
 //! carries a host serial port to a gateway in a container; `run` drives one
 //! plugin by hand; the other commands inspect what ships.
 
+mod agent_release;
 mod run;
 mod serial_bridge;
 mod serve;
@@ -44,6 +45,11 @@ enum Command {
     Plugin {
         #[command(subcommand)]
         command: PluginCommand,
+    },
+    /// Signed agent release tooling (keygen, sign, verify).
+    AgentRelease {
+        #[command(subcommand)]
+        command: agent_release::AgentReleaseCommand,
     },
 }
 
@@ -92,6 +98,7 @@ fn main() -> Result<()> {
                     key,
                 },
         } => check_plugin(&manifest, signature.as_deref().zip(key.as_deref())),
+        Command::AgentRelease { command } => agent_release::run(command),
     }
 }
 

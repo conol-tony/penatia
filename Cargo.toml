@@ -15,7 +15,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 authors = ["Tony Huang <tony@conol.ai>"]
@@ -35,11 +35,14 @@ xtask = { path = "xtask" }
 
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+base64 = "0.23"
 deadpool-postgres = "0.15"
 clap = { version = "4", features = ["derive", "env"] }
 ed25519-dalek = "3"
+getrandom = "0.4"
 hex = "0.4"
 hmac = "0.13"
+proptest = { version = "1", default-features = false, features = ["std"] }
 rand = "0.10"
 http-body-util = "0.1"
 # Serial ports: termios, poll, a custom ioctl. Not `serialport` (MPL-2.0).
@@ -47,6 +50,7 @@ rustix = { version = "1", features = ["event", "fs", "pty", "termios"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+tempfile = "3"
 thiserror = "2"
 time = { version = "0.3", default-features = false, features = ["formatting", "parsing", "std"] }
 tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "time"] }

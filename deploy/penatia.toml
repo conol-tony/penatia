@@ -2,6 +2,11 @@
 # Secrets are not in this file: tokens and database passwords come from the
 # environment (.env).
 
+# Optional override of Ed25519 public keys trusted to sign agent releases
+# (64 lowercase hex digits each, max 4). Absent inherits the built-in keys;
+# an explicit empty list disables agent release uploads and offers.
+# agent_release_keys = ["0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"]
+
 # Who may call the API. Seeded into app.principals / app.grants at start.
 [[principal]]
 name = "owner"
