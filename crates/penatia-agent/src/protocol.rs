@@ -199,7 +199,10 @@ fn line(reader: &mut BufReader<TcpStream>) -> Result<String> {
 }
 
 fn read_line(reader: &mut BufReader<TcpStream>, timeout: Duration) -> Result<String> {
-    let until = Instant::now() + timeout;
+    read_line_until(reader, Instant::now() + timeout)
+}
+
+fn read_line_until(reader: &mut BufReader<TcpStream>, until: Instant) -> Result<String> {
     let mut line = Vec::new();
     loop {
         let Some(remaining) = until.checked_duration_since(Instant::now()) else {
@@ -279,8 +282,12 @@ impl<'a> Session<'a> {
     }
 
     pub fn send_record(&mut self, data: &str) -> Result<Reply> {
+        self.send_record_until(data, Instant::now() + TIMEOUT)
+    }
+
+    pub fn send_record_until(&mut self, data: &str, deadline: Instant) -> Result<Reply> {
         ensure!(self.seq > 0, "record before hello");
-        match self.exchange_raw(data)? {
+        match self.exchange_raw_until(data, deadline)? {
             RawReply::Removed => Ok(Reply::Removed),
             RawReply::Frame(body) if body == "." => Ok(Reply::Accepted),
             RawReply::Frame(_) => bail!("Expected acknowledgement"),
@@ -288,9 +295,17 @@ impl<'a> Session<'a> {
     }
 
     pub fn exchange_control(&mut self, req: &ControlRequest) -> Result<ControlOutcome> {
+        self.exchange_control_until(req, Instant::now() + TIMEOUT)
+    }
+
+    pub fn exchange_control_until(
+        &mut self,
+        req: &ControlRequest,
+        deadline: Instant,
+    ) -> Result<ControlOutcome> {
         ensure!(self.seq > 0, "control before hello");
         let encoded = req.encode().context("encoding au1 control request")?;
-        let raw = match self.exchange_raw(&encoded)? {
+        let raw = match self.exchange_raw_until(&encoded, deadline)? {
             RawReply::Removed => return Ok(ControlOutcome::Removed),
             RawReply::Frame(body) => body,
         };
@@ -313,17 +328,27 @@ impl<'a> Session<'a> {
     }
 
     fn exchange_raw(&mut self, data: &str) -> Result<RawReply> {
+        self.exchange_raw_until(data, Instant::now() + TIMEOUT)
+    }
+
+    fn exchange_raw_until(&mut self, data: &str, deadline: Instant) -> Result<RawReply> {
         ensure!(
             data.len() <= MAX_BODY && !data.contains('\n') && !data.contains('\r'),
             "Invalid report size"
         );
+        let until = deadline.min(Instant::now() + TIMEOUT);
+        let write_left = until
+            .checked_duration_since(Instant::now())
+            .context("Gateway timed out")?;
         let key = &self.gateway.key;
         let tag = wire::record(key, &self.nonces, 'D', self.seq, data.as_bytes())
             .finalize()
             .into_bytes();
-        self.reader.get_ref().set_write_timeout(Some(TIMEOUT))?;
+        self.reader
+            .get_ref()
+            .set_write_timeout(Some(write_left.max(Duration::from_millis(1))))?;
         writeln!(self.reader.get_mut(), "{} {data}", hex::encode(tag))?;
-        let response = line(&mut self.reader)?;
+        let response = read_line_until(&mut self.reader, until)?;
         let (tag, body) = response.split_once(' ').context("Invalid gateway reply")?;
         if self.seq == 0 && tag == "removed" {
             ensure!(

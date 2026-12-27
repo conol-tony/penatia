@@ -2,7 +2,7 @@
 //! filesystem as the installed `penatia-agent` executable.
 
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -11,12 +11,23 @@ use penatia_wire::release::{
     CHUNK_SIZE, Manifest, ReasonCode, ReleaseError, verify_artifact_reader,
 };
 use rustix::fs::{self as rfs, AtFlags, FileType, Mode as RMode, OFlags};
-use sha2::{Digest, Sha256};
 
-use super::state::{check_private_file, open_dir_nofollow};
+use super::state::{check_private_file, open_dir_nofollow_checked};
 
 pub const STAGING_DIR_NAME: &str = ".penatia-agent-update";
 const STALE_PARTIAL_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Returns true iff `name` is an exact managed partial filename
+/// (`stage-<64 lowercase hex>.part`).
+pub fn is_managed_partial_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("stage-") else {
+        return false;
+    };
+    let Some(hex_part) = rest.strip_suffix(".part") else {
+        return false;
+    };
+    penatia_wire::is_hex(hex_part, 64)
+}
 
 pub struct StagingDir {
     path: PathBuf,
@@ -24,19 +35,26 @@ pub struct StagingDir {
 }
 
 impl StagingDir {
+    /// Open (or create) the private 0700 staging directory inside `install_dir`.
     pub fn open_in(install_dir: &Path) -> io::Result<Self> {
         let path = install_dir.join(STAGING_DIR_NAME);
-        let dir = open_dir_nofollow(&path, true)?;
-        let meta = dir.metadata()?;
-        let euid = rustix::process::geteuid().as_raw();
-        if meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
+        let dir = open_dir_nofollow_checked(&path, true, true)?;
+        Ok(Self { path, dir })
+    }
+
+    /// Open an existing private 0700 staging directory without creating it.
+    pub fn open_existing_in(install_dir: &Path) -> io::Result<Self> {
+        let path = install_dir.join(STAGING_DIR_NAME);
+        let dir = open_dir_nofollow_checked(&path, false, true)?;
         Ok(Self { path, dir })
     }
 
     pub fn dir_fd(&self) -> &File {
         &self.dir
+    }
+
+    pub fn dev(&self) -> io::Result<u64> {
+        Ok(self.dir.metadata()?.dev())
     }
 
     pub fn path(&self) -> &Path {
@@ -52,8 +70,8 @@ impl StagingDir {
         self.path.join(Self::partial_name(sha256))
     }
 
-    /// Clean up updater-owned `stage-*.part` files that are older than 7 days
-    /// or do not match `keep_sha256`. Never removes unrelated files.
+    /// Clean up updater-owned `stage-<64-hex>.part` files that are older than
+    /// 7 days or do not match `keep_sha256`. Never removes unrelated files.
     pub fn gc(&self, keep_sha256: Option<&[u8; 32]>, now: SystemTime) {
         let keep_name = keep_sha256.map(Self::partial_name);
         let Ok(entries) = std::fs::read_dir(&self.path) else {
@@ -64,7 +82,7 @@ impl StagingDir {
             let Some(name_str) = name.to_str() else {
                 continue;
             };
-            if !name_str.starts_with("stage-") || !name_str.ends_with(".part") {
+            if !is_managed_partial_name(name_str) {
                 continue;
             }
             if keep_name.as_deref() == Some(name_str) {
@@ -83,6 +101,24 @@ impl StagingDir {
         }
     }
 
+    /// Remove all managed `stage-<64-hex>.part` files (used on authenticated
+    /// removal cleanup). Never touches non-managed files.
+    pub fn discard_all_managed(&self) {
+        let Ok(entries) = std::fs::read_dir(&self.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else {
+                continue;
+            };
+            if is_managed_partial_name(name_str) {
+                let _ = rfs::unlinkat(&self.dir, name_str, AtFlags::empty());
+            }
+        }
+        let _ = self.dir.sync_all();
+    }
+
     pub fn discard(&self, sha256: &[u8; 32]) {
         let name = Self::partial_name(sha256);
         let _ = rfs::unlinkat(&self.dir, &name, AtFlags::empty());
@@ -90,21 +126,23 @@ impl StagingDir {
 }
 
 /// Active resumable download of one verified manifest.
+///
+/// Opens or resumes in O(1) without synchronously hashing up to 32 MiB on the
+/// report loop; complete file sync + SHA-256 + executable header verification
+/// runs in a single streaming pass off-thread once all bytes have arrived.
 pub struct DownloadJob {
     manifest: Manifest,
     file_name: String,
     file: File,
     offset: u32,
-    hasher: Sha256,
 }
 
 impl DownloadJob {
-    /// Open or resume a partial file for `manifest`. Rehashes any existing
-    /// bytes on disk so a crash or reconnect resumes cleanly from actual file
-    /// length, and discards corrupt/oversize/unsafe partials.
+    /// Open or resume a partial file for `manifest` in O(1) time. Discards
+    /// unsafe, hard-linked, or oversize partials before creating a fresh 0600
+    /// file.
     pub fn open_or_resume(staging: &StagingDir, manifest: Manifest) -> Result<Self, ReasonCode> {
         let file_name = StagingDir::partial_name(&manifest.sha256);
-        // Check if an existing partial is present and safe.
         match rfs::statat(staging.dir_fd(), &file_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => {
                 let valid_file = FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
@@ -126,33 +164,14 @@ impl DownloadJob {
                         && let Ok(meta) = file.metadata()
                         && meta.nlink() == 1
                         && meta.len() <= u64::from(manifest.size)
+                        && file.seek(SeekFrom::End(0)).ok() == Some(meta.len())
                     {
-                        let mut hasher = Sha256::new();
-                        let mut buf = [0u8; 16 * 1024];
-                        let mut read_total = 0u64;
-                        let mut ok = true;
-                        loop {
-                            match file.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    hasher.update(&buf[..n]);
-                                    read_total = read_total.saturating_add(n as u64);
-                                }
-                                Err(_) => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok && read_total == meta.len() {
-                            return Ok(Self {
-                                manifest,
-                                file_name,
-                                file,
-                                offset: read_total as u32,
-                                hasher,
-                            });
-                        }
+                        return Ok(Self {
+                            manifest,
+                            file_name,
+                            file,
+                            offset: meta.len() as u32,
+                        });
                     }
                     let _ = rfs::unlinkat(staging.dir_fd(), &file_name, AtFlags::empty());
                 }
@@ -174,7 +193,6 @@ impl DownloadJob {
             file_name,
             file: File::from(fd),
             offset: 0,
-            hasher: Sha256::new(),
         })
     }
 
@@ -206,7 +224,6 @@ impl DownloadJob {
             return Err(ReasonCode::Size);
         }
         self.file.write_all(bytes).map_err(|_| ReasonCode::Io)?;
-        self.hasher.update(bytes);
         self.offset = self
             .offset
             .checked_add(expected_len as u32)
@@ -214,31 +231,38 @@ impl DownloadJob {
         Ok(self.offset == self.manifest.size)
     }
 
-    /// Flush & close writable handle, reopen read-only, and verify complete
-    /// size, SHA-256, and executable header on disk.
-    pub fn finalize_and_verify(self, staging: &StagingDir) -> Result<String, ReasonCode> {
+    /// Hand off the completed writable handle to the background worker without
+    /// blocking the report loop on `fsync` or hashing.
+    pub fn into_completed_parts(self) -> Result<(File, String, Manifest), ReasonCode> {
         if self.offset != self.manifest.size {
             return Err(ReasonCode::Size);
         }
-        let running_digest: [u8; 32] = self.hasher.finalize().into();
-        if running_digest != self.manifest.sha256 {
-            staging.discard(&self.manifest.sha256);
-            return Err(ReasonCode::Digest);
-        }
-        self.file.sync_all().map_err(|_| ReasonCode::Io)?;
-        drop(self.file);
+        Ok((self.file, self.file_name, self.manifest))
+    }
+
+    /// Sync and close a completed partial handle, reopen read-only, and verify
+    /// complete size, SHA-256, and executable header on disk. Intended to run
+    /// off the report loop (on the bounded background worker).
+    pub fn sync_and_verify_completed(
+        file: File,
+        file_name: String,
+        manifest: &Manifest,
+        staging: &StagingDir,
+    ) -> Result<String, ReasonCode> {
+        file.sync_all().map_err(|_| ReasonCode::Io)?;
+        drop(file);
 
         let ro_fd = rfs::openat(
             staging.dir_fd(),
-            &self.file_name,
+            &file_name,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NOCTTY,
             RMode::empty(),
         )
         .map_err(|_| ReasonCode::Io)?;
         let ro_file = File::from(ro_fd);
         check_private_file(&ro_file, 0o600).map_err(|_| ReasonCode::Io)?;
-        verify_artifact_reader(&self.manifest, ro_file).map_err(|err| {
-            staging.discard(&self.manifest.sha256);
+        verify_artifact_reader(manifest, ro_file).map_err(|err| {
+            staging.discard(&manifest.sha256);
             match err {
                 ReleaseError::SizeMismatch => ReasonCode::Size,
                 ReleaseError::DigestMismatch => ReasonCode::Digest,
@@ -246,7 +270,7 @@ impl DownloadJob {
                 _ => ReasonCode::Io,
             }
         })?;
-        Ok(self.file_name)
+        Ok(file_name)
     }
 }
 
@@ -255,6 +279,8 @@ mod tests {
     use super::*;
     use penatia_wire::release::{Target, Version};
     use proptest::prelude::*;
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn make_elf_payload(body: &[u8]) -> Vec<u8> {
@@ -269,14 +295,21 @@ mod tests {
         out
     }
 
+    fn canonical_temp() -> (TempDir, PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        (tmp, root)
+    }
+
     proptest! {
         #[test]
         fn resume_across_arbitrary_interruptions_is_exact(
             extra in proptest::collection::vec(any::<u8>(), 0..5000),
             cuts in proptest::collection::vec(1usize..12usize, 1..10),
         ) {
-            let tmp = TempDir::new().unwrap();
-            let staging = StagingDir::open_in(tmp.path()).unwrap();
+            let (_tmp, root) = canonical_temp();
+            let staging = StagingDir::open_in(&root).unwrap();
             let payload = make_elf_payload(&extra);
             let digest: [u8; 32] = Sha256::digest(&payload).into();
             let manifest = Manifest::new(
@@ -300,7 +333,8 @@ mod tests {
                     done = job.append_chunk(off as u32, &payload[off..end]).unwrap();
                 }
                 if done {
-                    let name = job.finalize_and_verify(&staging).unwrap();
+                    let (f, name, m) = job.into_completed_parts().unwrap();
+                    let name = DownloadJob::sync_and_verify_completed(f, name, &m, &staging).unwrap();
                     let on_disk = std::fs::read(staging.path().join(name)).unwrap();
                     prop_assert_eq!(on_disk, payload);
                     break;
@@ -312,10 +346,12 @@ mod tests {
     }
 
     #[test]
-    fn resume_handles_corrupt_partial_and_unaligned_restart() {
-        let tmp = TempDir::new().unwrap();
-        let staging = StagingDir::open_in(tmp.path()).unwrap();
-        let payload = make_elf_payload(&[0x55; 1500]);
+    fn resume_handles_block_boundary_intra_chunk_cuts_corrupt_partial_and_gc() {
+        let (_tmp, root) = canonical_temp();
+        let staging = StagingDir::open_in(&root).unwrap();
+
+        // Cross the 176,640-byte gateway block cache boundary with arbitrary intra-chunk cuts.
+        let payload = make_elf_payload(&vec![0x55u8; 180_000]);
         let digest: [u8; 32] = Sha256::digest(&payload).into();
         let manifest = Manifest::new(
             Version(0, 2, 1),
@@ -325,20 +361,36 @@ mod tests {
         )
         .unwrap();
 
-        // Pre-populate an unaligned partial (100 bytes) -> resumes from 100.
         let p = staging.partial_path(&digest);
-        std::fs::write(&p, &payload[..100]).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        // Simulate an unaligned intra-chunk crash right around 176,640 bytes (176,500 bytes written).
+        std::fs::write(&p, &payload[..176_500]).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Unrelated `stage-notes.part` must NEVER be deleted by gc!
+        let unrelated = staging.path().join("stage-notes.part");
+        std::fs::write(&unrelated, b"keep me").unwrap();
+        let other_digest = [0x99u8; 32];
+        let old_managed = staging.partial_path(&other_digest);
+        std::fs::write(&old_managed, b"stale").unwrap();
+
+        staging.gc(Some(&digest), SystemTime::now());
+        assert!(
+            unrelated.exists(),
+            "gc must not delete non-digest stage-*.part"
+        );
+        assert!(
+            !old_managed.exists(),
+            "gc must clean previous digest partial"
+        );
+
         let mut job = DownloadJob::open_or_resume(&staging, manifest.clone()).unwrap();
-        assert_eq!(job.offset(), 100);
-        // Wrong offset rejected.
+        assert_eq!(job.offset(), 176_500);
         assert_eq!(
             job.append_chunk(0, &payload[..CHUNK_SIZE]),
             Err(ReasonCode::Offset)
         );
-        // Wrong length rejected.
         assert_eq!(
-            job.append_chunk(100, &payload[100..200]),
+            job.append_chunk(176_500, &payload[176_500..176_600]),
             Err(ReasonCode::Size)
         );
         while !job.is_complete() {
@@ -346,16 +398,22 @@ mod tests {
             let end = (off + CHUNK_SIZE).min(payload.len());
             job.append_chunk(off as u32, &payload[off..end]).unwrap();
         }
-        assert!(job.finalize_and_verify(&staging).is_ok());
+        let (f, name, m) = job.into_completed_parts().unwrap();
+        assert!(DownloadJob::sync_and_verify_completed(f, name, &m, &staging).is_ok());
+        assert_eq!(std::fs::read(&p).unwrap(), payload);
 
-        // Corrupt a completed partial on disk -> re-opening and finalizing rejects digest and cleans up.
+        // Corrupt a completed partial on disk -> verify rejects digest and cleans up.
         let mut bad = payload.clone();
         bad[80] ^= 0xff;
         std::fs::write(&p, &bad).unwrap();
-        std::fs::set_permissions(&p, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
         let job2 = DownloadJob::open_or_resume(&staging, manifest).unwrap();
         assert!(job2.is_complete());
-        assert_eq!(job2.finalize_and_verify(&staging), Err(ReasonCode::Digest));
+        let (f2, name2, m2) = job2.into_completed_parts().unwrap();
+        assert_eq!(
+            DownloadJob::sync_and_verify_completed(f2, name2, &m2, &staging),
+            Err(ReasonCode::Digest)
+        );
         assert!(!p.exists());
     }
 }

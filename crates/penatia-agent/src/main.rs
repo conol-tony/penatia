@@ -8,7 +8,7 @@ mod update;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,11 @@ fn enroll(path: &Path, target: Option<&Address>) -> Result<Gateway> {
             file.write_all(&serde_json::to_vec(&gateway)?)?;
             file.sync_all()?;
             fs::rename(tmp, path)?;
+            if let Some(parent) = path.parent()
+                && let Ok(dir_fd) = fs::File::open(parent)
+            {
+                let _ = dir_fd.sync_all();
+            }
             Ok(gateway)
         }
         Err(e) => Err(e.into()),
@@ -67,9 +72,9 @@ fn sample(
 enum SessionEnd {
     Removed,
     ExecRestart {
-        install_path: std::path::PathBuf,
+        install_path: PathBuf,
         args: Vec<String>,
-        fallback_state: Box<(std::path::PathBuf, String, penatia_wire::release::Version)>,
+        fallback_state: Box<(PathBuf, String, penatia_wire::release::Version, String)>,
     },
 }
 
@@ -134,7 +139,33 @@ fn self_test() -> Result<()> {
     Ok(())
 }
 
+/// Acquire the exclusive close-on-exec agent lock. Prefers the symlink-free
+/// verified descriptor path; falls back to standard path locking when the
+/// config directory lives behind a user symlink so monitoring still starts
+/// (while the updater disables itself safely in manual mode).
+fn acquire_agent_lock(dir: &Path) -> Result<fs::File> {
+    let lock = match update::state::open_dir_nofollow_checked(dir, true, true)
+        .and_then(|cfg_fd| update::state::open_lock_nofollow(&cfg_fd))
+    {
+        Ok(file) => file,
+        Err(_) => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(dir.join("lock"))?
+        }
+    };
+    lock.try_lock().context("Another agent is running")?;
+    Ok(lock)
+}
+
 fn main() -> Result<()> {
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
     let orig_args: Vec<String> = std::env::args().skip(1).collect();
     let mut args = orig_args.iter().map(String::as_str);
     let usage = "Usage: penatia-agent [--version | --self-test | --update-status | --rollback | --sample | --gateway HOST:PORT | --setup-conol [SLOT:ROLE:PROFILE[:/absolute/dataDir] ...]]";
@@ -154,17 +185,16 @@ fn main() -> Result<()> {
         Some("--update-status") if args.next().is_none() => {
             let home = std::env::home_dir().context("No home directory")?;
             let exe = std::env::current_exe().context("Could not determine executable path")?;
-            return update::print_update_status(&home, &exe);
+            return update::print_update_status(&home, &exe, argv0.as_deref());
         }
         Some("--rollback") if args.next().is_none() => {
             let home = std::env::home_dir().context("No home directory")?;
             let exe = std::env::current_exe().context("Could not determine executable path")?;
             let dir = home.join(".config/penatia-agent");
-            let lock = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .mode(0o600)
-                .open(dir.join("lock"))?;
+            let cfg_fd = update::state::open_dir_nofollow_checked(&dir, false, true)
+                .with_context(|| format!("opening private config directory {}", dir.display()))?;
+            let lock = update::state::open_lock_nofollow(&cfg_fd)
+                .context("opening agent lock without following symlinks")?;
             lock.try_lock()
                 .context("Stop the penatia-agent service before running --rollback")?;
             return update::offline_rollback(&home, &exe);
@@ -203,17 +233,15 @@ fn main() -> Result<()> {
     let home = std::env::home_dir().context("No home directory")?;
     let exe = std::env::current_exe().context("Could not determine executable path")?;
     let dir = home.join(".config/penatia-agent");
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    let lock = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .open(dir.join("lock"))?;
-    lock.try_lock().context("Another agent is running")?;
-    let mut updater = Updater::boot(&home, &exe, orig_args, update::default_trusted_keys())?;
+    // Keep `_lock` (O_CLOEXEC) alive through exec and every returning path!
+    let _lock = acquire_agent_lock(&dir)?;
+    let mut updater = Updater::boot(
+        &home,
+        &exe,
+        argv0.as_deref(),
+        orig_args,
+        update::default_trusted_keys(),
+    );
     let path = dir.join("gateway.json");
     let mut readers = Readers::load(&home);
     loop {
@@ -223,8 +251,9 @@ fn main() -> Result<()> {
         loop {
             match run(&gateway, &mut delay, &mut readers, &mut updater) {
                 Ok(SessionEnd::Removed) => {
-                    let _ = fs::remove_file(&path);
-                    updater.on_removed();
+                    updater
+                        .on_removed(&dir, "gateway.json")
+                        .context("removing revoked gateway credential")?;
                     break;
                 }
                 Ok(SessionEnd::ExecRestart {
@@ -232,15 +261,29 @@ fn main() -> Result<()> {
                     args,
                     fallback_state,
                 }) => {
-                    // Release lock before exec so the successor process can acquire it.
-                    drop(lock);
+                    // Do NOT drop `_lock` before exec: Rust opens files with O_CLOEXEC,
+                    // so the kernel releases the lock atomically on successful exec and
+                    // keeps it held if exec fails and returns!
                     let err = update::install::exec_installed(&install_path, &args);
                     eprintln!("Exec restart failed ({err}); restoring previous binary");
-                    let (install_dir, exe_name, to_ver) = *fallback_state;
-                    updater.handle_exec_failure(&install_dir, &exe_name, to_ver);
-                    // Re-exec known-good restored image with original arguments.
-                    let err2 = update::install::exec_installed(&install_path, &args);
-                    anyhow::bail!("Could not re-exec restored binary: {err2}");
+                    let (install_dir, exe_name, to_ver, expected_new_sha) = *fallback_state;
+                    match updater.handle_exec_failure(
+                        &install_dir,
+                        &exe_name,
+                        to_ver,
+                        &expected_new_sha,
+                    ) {
+                        Ok(()) => {
+                            // Re-exec ONLY after verified restore & durable journal succeeded!
+                            let err2 = update::install::exec_installed(&install_path, &args);
+                            anyhow::bail!("Could not re-exec verified restored binary: {err2}");
+                        }
+                        Err(code) => {
+                            anyhow::bail!(
+                                "Exec restart failed ({err}) and verified backup restore failed ({code}); manual rescue required"
+                            );
+                        }
+                    }
                 }
                 Err(e) => {
                     eprintln!("{e}. Retrying in {delay}s");

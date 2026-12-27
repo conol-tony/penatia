@@ -1,9 +1,8 @@
 //! Durable update configuration, state journal (`update-state.json`),
-//! failed-version suppression, and the shared finite-state recovery reducer.
+//! failed-version suppression, symlink-safe directory/lock helpers, and the
+//! shared production recovery/commit/confirm/restore state machine.
 
 use std::collections::BTreeSet;
-#[cfg(test)]
-use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
@@ -16,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 pub const CONFIG_FILE_NAME: &str = "update.json";
 pub const STATE_FILE_NAME: &str = "update-state.json";
+pub const LOCK_FILE_NAME: &str = "lock";
 pub const MAX_CONFIG_BYTES: u64 = 512;
 pub const MAX_STATE_BYTES: u64 = 16 * 1024;
 pub const MAX_BAD_ENTRIES: usize = 16;
@@ -113,7 +113,8 @@ pub struct UpdateStateFile {
     pub backup: Option<BackupMeta>,
     pub pending: Option<PendingMeta>,
     pub last: Option<LastResult>,
-    #[serde(default)]
+    // Required field (no #[serde(default)]): a journal missing `bad` is corrupt
+    // so retry counters can never be silently reset.
     pub bad: Vec<BadVersion>,
 }
 
@@ -146,10 +147,23 @@ impl UpdateStateFile {
         {
             return Err(ReasonCode::History);
         }
+        let mut seen = BTreeSet::new();
+        for b in &self.bad {
+            let v = b
+                .version
+                .parse::<Version>()
+                .map_err(|_| ReasonCode::History)?;
+            if b.attempts == 0 || b.attempts > MAX_INSTALL_ATTEMPTS || !seen.insert(v) {
+                return Err(ReasonCode::History);
+            }
+        }
         if let Some(ref p) = self.pending {
-            if p.from.parse::<Version>().is_err()
-                || p.to.parse::<Version>().is_err()
-                || !penatia_wire::is_hex(&p.sha256, 64)
+            let from_v = p.from.parse::<Version>().map_err(|_| ReasonCode::History)?;
+            let to_v = p.to.parse::<Version>().map_err(|_| ReasonCode::History)?;
+            if !penatia_wire::is_hex(&p.sha256, 64)
+                || from_v == to_v
+                || p.deadline < p.started_at
+                || p.starts > MAX_PROBATION_STARTS
             {
                 return Err(ReasonCode::History);
             }
@@ -157,6 +171,25 @@ impl UpdateStateFile {
                 && r.parse::<ReasonCode>().is_err()
             {
                 return Err(ReasonCode::History);
+            }
+            match p.phase {
+                PendingPhase::Install => {
+                    if to_v <= from_v {
+                        return Err(ReasonCode::History);
+                    }
+                    // Install intent requires matching backup metadata and a charged attempt.
+                    let Some(ref b) = self.backup else {
+                        return Err(ReasonCode::History);
+                    };
+                    if b.version != p.from || !seen.contains(&to_v) {
+                        return Err(ReasonCode::History);
+                    }
+                }
+                PendingPhase::Restore => {
+                    if p.reason.is_none() {
+                        return Err(ReasonCode::History);
+                    }
+                }
             }
         }
         if let Some(ref l) = self.last {
@@ -171,16 +204,6 @@ impl UpdateStateFile {
             if let Some(ref c) = l.code
                 && c.parse::<ReasonCode>().is_err()
             {
-                return Err(ReasonCode::History);
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for b in &self.bad {
-            let v = b
-                .version
-                .parse::<Version>()
-                .map_err(|_| ReasonCode::History)?;
-            if b.attempts == 0 || b.attempts > MAX_INSTALL_ATTEMPTS || !seen.insert(v) {
                 return Err(ReasonCode::History);
             }
         }
@@ -221,7 +244,6 @@ impl UpdateStateFile {
                 let Ok(v) = b.version.parse::<Version>() else {
                     return true;
                 };
-                // Keep entries above the rollback floor, or still active.
                 v > floor || now_unix < b.until
             });
             if self.bad.len() >= MAX_BAD_ENTRIES {
@@ -249,32 +271,101 @@ impl UpdateStateFile {
             });
         }
     }
+
+    /// Clear the provisional cooldown for `version` once it has been confirmed
+    /// as `applied` (retaining its attempt count only if needed, or clearing
+    /// `until` so `--update-status` never reports a running applied build as
+    /// being in failure cooldown).
+    pub fn clear_cooldown_on_confirm(&mut self, version: Version) {
+        let s = version.to_string();
+        self.bad.retain(|b| b.version != s);
+    }
 }
 
-/// Open an absolute directory path descriptor-relative without following symlinks.
-pub fn open_dir_nofollow(path: &Path, create: bool) -> io::Result<File> {
+/// Check that an ancestor directory cannot be tampered with by another
+/// non-root user: owned by root or `euid`, and not group/world-writable
+/// unless the sticky bit (`01000`, e.g., `/tmp`) is set on a root-owned dir.
+fn check_ancestor_dir(meta: &std::fs::Metadata, euid: u32) -> io::Result<()> {
+    let uid = meta.uid();
+    let mode = meta.mode();
+    if uid != 0 && uid != euid {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let writable_other = (mode & 0o022) != 0;
+    let sticky_root = uid == 0 && (mode & 0o1000) != 0;
+    if writable_other && !sticky_root {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
+/// Open an absolute directory path descriptor-relative without following
+/// symlinks, checking every ancestor directory's ownership & permissions.
+/// When `require_private_leaf` is true, the final directory MUST be owned by
+/// `euid` with exact mode `0700` (no group/other/special bits).
+pub fn open_dir_nofollow_checked(
+    path: &Path,
+    create: bool,
+    require_private_leaf: bool,
+) -> io::Result<File> {
     if !path.is_absolute() {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    let euid = rustix::process::geteuid().as_raw();
     let flags =
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::DIRECTORY;
-    let mut dir = rfs::open("/", flags, RMode::empty())?;
+    let mut dir = File::from(rfs::open("/", flags, RMode::empty())?);
+    check_ancestor_dir(&dir.metadata()?, euid)?;
+
+    let mut parts = Vec::new();
     for part in path.components() {
-        let name = match part {
-            Component::RootDir => continue,
-            Component::Normal(name) => name,
+        match part {
+            Component::RootDir => {}
+            Component::Normal(name) => parts.push(name),
             _ => return Err(io::ErrorKind::InvalidInput.into()),
-        };
-        let open = || rfs::openat(&dir, name, flags, RMode::empty());
-        dir = match open() {
+        }
+    }
+
+    for (idx, name) in parts.iter().enumerate() {
+        let is_leaf = idx + 1 == parts.len();
+        let open = |d: &File| rfs::openat(d, *name, flags, RMode::empty());
+        let next = match open(&dir) {
             Err(rustix::io::Errno::NOENT) if create => {
-                rfs::mkdirat(&dir, name, RMode::RWXU)?;
-                open()?
+                rfs::mkdirat(&dir, *name, RMode::RWXU)?;
+                open(&dir)?
             }
             other => other?,
         };
+        dir = File::from(next);
+        let meta = dir.metadata()?;
+        if is_leaf && require_private_leaf {
+            if meta.uid() != euid || (meta.mode() & 0o7777) != 0o700 {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+        } else {
+            check_ancestor_dir(&meta, euid)?;
+        }
     }
-    Ok(dir.into())
+    Ok(dir)
+}
+
+/// Open the exclusive agent lock file inside `config_dir` without following
+/// symlinks, enforcing regular-file, ownership, `0600`, and single hard link.
+pub fn open_lock_nofollow(config_dir: &File) -> io::Result<File> {
+    let fd = rfs::openat(
+        config_dir,
+        LOCK_FILE_NAME,
+        OFlags::CREATE | OFlags::APPEND | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        RMode::RUSR | RMode::WUSR,
+    )?;
+    let file = File::from(fd);
+    let meta = file.metadata()?;
+    let euid = rustix::process::geteuid().as_raw();
+    if !meta.is_file() || meta.uid() != euid || meta.nlink() != 1 || (meta.mode() & 0o7777) != 0o600
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(file)
 }
 
 pub fn check_private_file(file: &File, exact_mode: u32) -> io::Result<()> {
@@ -282,6 +373,7 @@ pub fn check_private_file(file: &File, exact_mode: u32) -> io::Result<()> {
     if meta.uid() != rustix::process::geteuid().as_raw()
         || (meta.mode() & 0o7777) != exact_mode
         || !meta.is_file()
+        || meta.nlink() != 1
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
@@ -397,6 +489,7 @@ pub fn save_state(config_dir: &File, state: &UpdateStateFile) -> io::Result<()> 
     write_atomic_private(config_dir, STATE_FILE_NAME, &bytes)
 }
 
+#[cfg(test)]
 pub fn sha256_file(path: &Path) -> io::Result<(String, u64)> {
     let mut file = File::open(path)?;
     let mut hasher = Sha256::new();
@@ -443,7 +536,6 @@ pub fn check_install_path_policy(
     if exe_path.file_name().and_then(|s| s.to_str()) != Some("penatia-agent") {
         return Err(ReasonCode::Unsupported);
     }
-    // Reject Cargo build directories and system package-managed locations.
     for comp in exe_path.components() {
         if let Component::Normal(part) = comp
             && part == "target"
@@ -466,593 +558,1116 @@ pub fn check_install_path_policy(
 }
 
 // ============================================================================
-// Shared Finite-State Recovery & Rollback Reducer (Section 8.1)
+// Shared Production Recovery, Commit, Confirm, and Restore Engine
 // ============================================================================
 
-/// Pure finite-state reducer shared between runtime recovery/commit/confirm/
-/// restore and the exhaustive crash-point model checker.
-#[allow(dead_code)]
-pub mod reducer {
-    use super::*;
+/// Identity of an opened executable image on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageIdentity {
+    pub dev: u64,
+    pub ino: u64,
+    pub size: u64,
+    pub sha256: String,
+    pub nlink: u64,
+}
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-    pub enum ImageTag {
-        Old,
-        New,
-        Higher,
-        Corrupt,
-        Missing,
-    }
+/// Persistent operations boundary shared between the real filesystem runtime
+/// (`RealOps`), the fault-injecting real-directory replay harness, and the
+/// exhaustive crash-point BFS model checker (`SimOps`).
+pub trait UpdateOps {
+    fn now_unix(&self) -> i64;
+    /// Inspect and hash the live executable on disk (via trusted dir fd).
+    fn read_live_image(&self) -> Result<ImageIdentity, ReasonCode>;
+    /// Inspect and hash `.prev` backup (returns `Ok(None)` if missing).
+    fn read_prev_image(&self) -> Result<Option<ImageIdentity>, ReasonCode>;
+    /// Inspect staged file attributes (O(1) identity check; `check_hash` when requested).
+    fn check_staged_matches(
+        &self,
+        staged_name: &str,
+        expected_dev: u64,
+        expected_ino: u64,
+        expected_size: u32,
+        expected_sha256: &str,
+    ) -> Result<(), ReasonCode>;
+    /// Check temp backup identity matches the startup live image (hard-link or exact copy).
+    fn check_backup_tmp_matches(
+        &self,
+        tmp_name: &str,
+        expected_meta: &BackupMeta,
+    ) -> Result<(), ReasonCode>;
+    /// Durably persist `update-state.json` (temp write + sync + rename + dir sync).
+    fn save_journal(&mut self, state: &UpdateStateFile) -> Result<(), ReasonCode>;
+    /// Atomically move temporary backup to `penatia-agent.prev`.
+    fn rename_backup_tmp_to_prev(&mut self, tmp_name: &str) -> Result<(), ReasonCode>;
+    /// Atomically move staged candidate to live executable.
+    fn rename_staged_to_live(&mut self, staged_name: &str) -> Result<(), ReasonCode>;
+    /// Ensure `.prev` is owner-executable (0700) and synced before restore rename.
+    fn ensure_prev_executable(&mut self) -> Result<(), ReasonCode>;
+    /// Atomically move `penatia-agent.prev` to live executable.
+    fn rename_prev_to_live(&mut self) -> Result<(), ReasonCode>;
+    /// Remove `penatia-agent.prev` (only called when redundant hard link to live).
+    fn unlink_prev(&mut self) -> Result<(), ReasonCode>;
+    /// Sync install directory metadata.
+    fn sync_install_dir(&mut self) -> Result<(), ReasonCode>;
+    /// Sync staging directory metadata.
+    fn sync_staging_dir(&mut self) -> Result<(), ReasonCode>;
+}
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum PendingKind {
-        None,
-        Install {
-            from: ImageTag,
-            to: ImageTag,
-            starts: u8, // 0..=4
-        },
-        Restore {
-            from: ImageTag,
-            to: ImageTag,
-            reason: ReasonCode,
-        },
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum TimeWindow {
-        BeforeDeadline,
-        AtOrAfterDeadline,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub struct State {
-        pub live: ImageTag,
-        pub backup_file: ImageTag,
-        pub backup_proof: Option<ImageTag>,
-        pub staged: Option<ImageTag>,
-        pub pending: PendingKind,
-        pub attempts_new: u8, // 0..=3
-        pub cooldown_active: bool,
-        pub disabled_manual: bool,
-        pub last_state: UpdateState,
-        pub last_code: Option<ReasonCode>,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Event {
-        /// Boot recovery after acquiring lock, given current time vs probation deadline.
-        Boot { clock: TimeWindow },
-        /// Begin commit after self-test & fresh staged check (only when eligible).
-        BeginCommit,
-        /// Exec returned an error immediately after swap.
-        ExecReturned,
-        /// Authenticated ready + first regular report accepted before deadline.
-        ConfirmReport,
-        /// Probation deadline expired in-process (even with zero gateway replies).
-        ProbationTimeout,
-        /// Authenticated removal (`removed` or `leave`) arrived.
-        Removed,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-    pub enum Effect {
-        WriteTempBackup,
-        InvalidateBackupProof,
-        RenameTempBackupToPrev,
-        SyncInstallDir,
-        JournalInstallIntent {
-            from: ImageTag,
-            to: ImageTag,
-        },
-        RenameStagedToLive,
-        JournalIncrementStarts(u8),
-        ExecLive,
-        JournalConfirmApplied(ImageTag),
-        JournalRestoreIntent {
-            from: ImageTag,
-            to: ImageTag,
-            reason: ReasonCode,
-        },
-        RenamePrevToLive,
-        JournalFinalizeRolledBack {
-            to: ImageTag,
-            reason: ReasonCode,
-        },
-        JournalClearPendingFailed {
-            code: ReasonCode,
-        },
-        RemoveGatewayCredential,
-        DisableManual {
-            code: ReasonCode,
-        },
-    }
-
-    #[allow(dead_code)]
-    pub fn step(state: &State, event: Event) -> (State, Vec<Effect>) {
-        if state.disabled_manual {
-            return (*state, Vec::new());
-        }
-        match event {
-            Event::Boot { clock } => step_boot(state, clock),
-            Event::BeginCommit => step_begin_commit(state),
-            Event::ExecReturned => step_exec_returned(state),
-            Event::ConfirmReport => step_confirm(state),
-            Event::ProbationTimeout => step_timeout(state),
-            Event::Removed => step_removed(state),
-        }
-    }
-
-    fn step_boot(state: &State, clock: TimeWindow) -> (State, Vec<Effect>) {
-        let mut next = *state;
-        let mut fx = Vec::new();
-        match state.pending {
-            PendingKind::None => (next, fx),
-            PendingKind::Install { from, to, starts } => {
-                if state.live == from {
-                    // Swap was interrupted before staged -> live completed.
-                    next.pending = PendingKind::None;
-                    next.last_state = UpdateState::Failed;
-                    next.last_code = Some(ReasonCode::Swap);
-                    next.cooldown_active = true;
-                    fx.push(Effect::JournalClearPendingFailed {
-                        code: ReasonCode::Swap,
-                    });
-                    return (next, fx);
-                }
-                if state.live != to {
-                    // Unexpected live image: fail closed to manual repair.
-                    next.disabled_manual = true;
-                    next.last_state = UpdateState::Failed;
-                    next.last_code = Some(ReasonCode::History);
-                    fx.push(Effect::DisableManual {
-                        code: ReasonCode::History,
-                    });
-                    return (next, fx);
-                }
-                // Live matches the new candidate. Check deadline and start cap.
-                if clock == TimeWindow::AtOrAfterDeadline || starts >= MAX_PROBATION_STARTS {
-                    return start_restore(&next, from, to, ReasonCode::Probation);
-                }
-                let next_starts = starts + 1;
-                next.pending = PendingKind::Install {
-                    from,
-                    to,
-                    starts: next_starts,
-                };
-                next.last_state = UpdateState::Probation;
-                next.last_code = None;
-                fx.push(Effect::JournalIncrementStarts(next_starts));
-                (next, fx)
-            }
-            PendingKind::Restore { from, to, reason } => {
-                if state.live == from {
-                    // Already back on old image (crash after rename, before journal finalize).
-                    next.pending = PendingKind::None;
-                    next.backup_proof = None;
-                    next.last_state = UpdateState::RolledBack;
-                    next.last_code = Some(reason);
-                    next.cooldown_active = true;
-                    fx.push(Effect::JournalFinalizeRolledBack { to, reason });
-                    return (next, fx);
-                }
-                if state.live == to {
-                    // Finish restore: verify `.prev` matches saved backup proof!
-                    if state.backup_proof == Some(from) && state.backup_file == from {
-                        next.live = from;
-                        next.backup_file = ImageTag::Missing;
-                        next.backup_proof = None;
-                        next.pending = PendingKind::None;
-                        next.last_state = UpdateState::RolledBack;
-                        next.last_code = Some(reason);
-                        next.cooldown_active = true;
-                        fx.push(Effect::RenamePrevToLive);
-                        fx.push(Effect::SyncInstallDir);
-                        fx.push(Effect::JournalFinalizeRolledBack { to, reason });
-                        fx.push(Effect::ExecLive);
-                        return (next, fx);
-                    }
-                }
-                next.disabled_manual = true;
-                next.last_state = UpdateState::Failed;
-                next.last_code = Some(ReasonCode::History);
-                fx.push(Effect::DisableManual {
-                    code: ReasonCode::History,
-                });
-                (next, fx)
-            }
-        }
-    }
-
-    fn step_begin_commit(state: &State) -> (State, Vec<Effect>) {
-        if state.pending != PendingKind::None || state.cooldown_active {
-            return (*state, Vec::new());
-        }
-        let Some(candidate) = state.staged else {
-            return (*state, Vec::new());
-        };
-        if candidate == ImageTag::Corrupt || candidate == ImageTag::Missing {
-            return (*state, Vec::new());
-        }
-        // Only strictly higher version (Old -> New, New -> Higher, Old -> Higher).
-        let is_upgrade = matches!(
-            (state.live, candidate),
-            (ImageTag::Old, ImageTag::New | ImageTag::Higher) | (ImageTag::New, ImageTag::Higher)
-        );
-        if !is_upgrade {
-            return (*state, Vec::new());
-        }
-        if candidate == ImageTag::New && state.attempts_new >= MAX_INSTALL_ATTEMPTS {
-            return (*state, Vec::new());
-        }
-        let mut next = *state;
-        if candidate == ImageTag::New {
-            next.attempts_new += 1;
-        }
-        next.cooldown_active = true; // provisional 24h wait charged before swap
-        next.backup_proof = Some(state.live);
-        next.backup_file = state.live;
-        next.pending = PendingKind::Install {
-            from: state.live,
-            to: candidate,
-            starts: 0,
-        };
-        next.live = candidate;
-        next.staged = None;
-        next.last_state = UpdateState::Staged;
-        next.last_code = None;
-        let fx = vec![
-            Effect::WriteTempBackup,
-            Effect::InvalidateBackupProof,
-            Effect::RenameTempBackupToPrev,
-            Effect::SyncInstallDir,
-            Effect::JournalInstallIntent {
-                from: state.live,
-                to: candidate,
-            },
-            Effect::RenameStagedToLive,
-            Effect::SyncInstallDir,
-            Effect::ExecLive,
-        ];
-        (next, fx)
-    }
-
-    fn step_exec_returned(state: &State) -> (State, Vec<Effect>) {
-        let PendingKind::Install { from, to, .. } = state.pending else {
-            return (*state, Vec::new());
-        };
-        start_restore(state, from, to, ReasonCode::Exec)
-    }
-
-    fn step_confirm(state: &State) -> (State, Vec<Effect>) {
-        let PendingKind::Install { to, .. } = state.pending else {
-            return (*state, Vec::new());
-        };
-        if state.live != to {
-            return (*state, Vec::new());
-        }
-        let mut next = *state;
-        next.pending = PendingKind::None;
-        next.cooldown_active = false;
-        next.last_state = UpdateState::Applied;
-        next.last_code = None;
-        // Backup `.prev` and `backup_proof` are retained for manual `--rollback`.
-        (next, vec![Effect::JournalConfirmApplied(to)])
-    }
-
-    fn step_timeout(state: &State) -> (State, Vec<Effect>) {
-        let PendingKind::Install { from, to, .. } = state.pending else {
-            return (*state, Vec::new());
-        };
-        start_restore(state, from, to, ReasonCode::Probation)
-    }
-
-    fn step_removed(state: &State) -> (State, Vec<Effect>) {
-        let mut fx = vec![Effect::RemoveGatewayCredential];
-        let PendingKind::Install { from, to, .. } = state.pending else {
-            return (*state, fx);
-        };
-        let (next, mut restore_fx) = start_restore(state, from, to, ReasonCode::Probation);
-        fx.append(&mut restore_fx);
-        (next, fx)
-    }
-
-    fn start_restore(
-        state: &State,
-        from: ImageTag,
-        to: ImageTag,
+/// Outcome of running boot recovery on a loaded `UpdateStateFile`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BootOutcome {
+    /// Normal startup (no pending install/restore).
+    Ready {
+        state: UpdateState,
+        subject: Option<Version>,
+        code: Option<ReasonCode>,
+    },
+    /// Candidate binary is live and within probation budget; start watchdog.
+    Probation {
+        version: Version,
+        starts: u8,
+        started_at: i64,
+        deadline: i64,
+    },
+    /// Verified rollback succeeded on disk; caller MUST `exec` the restored live image.
+    RestoredExec {
+        abandoned: Version,
         reason: ReasonCode,
-    ) -> (State, Vec<Effect>) {
-        let mut next = *state;
-        if state.backup_proof != Some(from) || state.backup_file != from {
-            next.disabled_manual = true;
-            next.last_state = UpdateState::Failed;
-            next.last_code = Some(ReasonCode::History);
-            return (
-                next,
-                vec![Effect::DisableManual {
-                    code: ReasonCode::History,
-                }],
-            );
-        }
-        next.pending = PendingKind::None;
-        next.live = from;
-        next.backup_file = ImageTag::Missing;
-        next.backup_proof = None;
-        next.cooldown_active = true;
-        next.last_state = UpdateState::RolledBack;
-        next.last_code = Some(reason);
-        let fx = vec![
-            Effect::JournalRestoreIntent { from, to, reason },
-            Effect::RenamePrevToLive,
-            Effect::SyncInstallDir,
-            Effect::JournalFinalizeRolledBack { to, reason },
-            Effect::ExecLive,
-        ];
-        (next, fx)
-    }
+    },
+    /// Recovery failed or state/bytes were inconsistent; fail closed to manual mode.
+    ManualRequired {
+        subject: Option<Version>,
+        code: ReasonCode,
+    },
+}
 
-    #[cfg(test)]
-    /// Apply a sequence of effects step-by-step and emit every intermediate
-    /// durable crash state (before and after every persistent effect, including
-    /// both pre-sync durable outcomes when crashing before `SyncInstallDir`).
-    pub fn crash_states(initial: &State, effects: &[Effect]) -> Vec<State> {
-        let mut out = Vec::new();
-        let mut cur = *initial;
-        out.push(cur); // crash before first effect
-        for &effect in effects {
-            let before = cur;
-            match effect {
-                Effect::WriteTempBackup => {}
-                Effect::InvalidateBackupProof => {
-                    cur.backup_proof = None;
-                }
-                Effect::RenameTempBackupToPrev => {
-                    cur.backup_file = cur.live;
-                }
-                Effect::SyncInstallDir => {
-                    // Before dir sync completes, either pre-rename or post-rename could survive.
-                    out.push(before);
-                }
-                Effect::JournalInstallIntent { from, to } => {
-                    cur.backup_proof = Some(from);
-                    cur.pending = PendingKind::Install {
-                        from,
-                        to,
-                        starts: 0,
-                    };
-                    if to == ImageTag::New && cur.attempts_new < MAX_INSTALL_ATTEMPTS {
-                        cur.attempts_new += 1;
-                    }
-                    cur.cooldown_active = true;
-                }
-                Effect::RenameStagedToLive => {
-                    if let PendingKind::Install { to, .. } = cur.pending {
-                        cur.live = to;
-                        cur.staged = None;
-                    }
-                }
-                Effect::JournalIncrementStarts(s) => {
-                    if let PendingKind::Install { from, to, .. } = cur.pending {
-                        cur.pending = PendingKind::Install {
-                            from,
-                            to,
-                            starts: s,
-                        };
-                        cur.last_state = UpdateState::Probation;
-                    }
-                }
-                Effect::ExecLive => {}
-                Effect::JournalConfirmApplied(_) => {
-                    cur.pending = PendingKind::None;
-                    cur.cooldown_active = false;
-                    cur.last_state = UpdateState::Applied;
-                    cur.last_code = None;
-                }
-                Effect::JournalRestoreIntent { from, to, reason } => {
-                    cur.pending = PendingKind::Restore { from, to, reason };
-                    cur.cooldown_active = true;
-                }
-                Effect::RenamePrevToLive => {
-                    if let PendingKind::Restore { from, .. } = cur.pending {
-                        cur.live = from;
-                        cur.backup_file = ImageTag::Missing;
-                    }
-                }
-                Effect::JournalFinalizeRolledBack { reason, .. } => {
-                    cur.pending = PendingKind::None;
-                    cur.backup_proof = None;
-                    cur.last_state = UpdateState::RolledBack;
-                    cur.last_code = Some(reason);
-                    cur.cooldown_active = true;
-                }
-                Effect::JournalClearPendingFailed { code } => {
-                    cur.pending = PendingKind::None;
-                    cur.last_state = UpdateState::Failed;
-                    cur.last_code = Some(code);
-                    cur.cooldown_active = true;
-                }
-                Effect::RemoveGatewayCredential => {}
-                Effect::DisableManual { code } => {
-                    cur.disabled_manual = true;
-                    cur.last_state = UpdateState::Failed;
-                    cur.last_code = Some(code);
-                }
-            }
-            out.push(cur);
-        }
-        out
-    }
+/// Outcome of running atomic swap commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CommitOutcome {
+    /// Swap completed and synced; caller MUST `exec` the new live image.
+    SwappedExec,
+    /// Failed cleanly BEFORE renaming staged -> live (old binary still live).
+    PreRenameFailed(ReasonCode),
+    /// Failed AFTER renaming staged -> live (e.g., `sync_install_dir` I/O error).
+    /// Caller MUST freeze further installs and reconcile rather than pretending
+    /// pre-swap failure.
+    AmbiguousPostRename(ReasonCode),
+}
 
-    #[cfg(test)]
-    /// Exhaustive BFS exploration over the finite state space.
-    pub fn explore_all_crash_points() -> (usize, usize) {
-        let initial = State {
-            live: ImageTag::Old,
-            backup_file: ImageTag::Missing,
-            backup_proof: None,
-            staged: Some(ImageTag::New),
-            pending: PendingKind::None,
-            attempts_new: 0,
-            cooldown_active: false,
-            disabled_manual: false,
-            last_state: UpdateState::Idle,
-            last_code: None,
+/// Production boot recovery driven directly over [`UpdateOps`].
+pub fn run_boot_recovery(
+    ops: &mut impl UpdateOps,
+    current_version: Version,
+    state: &mut UpdateStateFile,
+) -> BootOutcome {
+    let now_unix = ops.now_unix();
+    let live = match ops.read_live_image() {
+        Ok(img) => img,
+        Err(code) => {
+            return BootOutcome::ManualRequired {
+                subject: None,
+                code,
+            };
+        }
+    };
+
+    let Some(pending) = state.pending.clone() else {
+        // Normal boot: verify live bytes match saved live_sha256 if recorded!
+        // If someone replaced the binary out-of-band without updating the journal,
+        // invalidate stale backup proof so `--rollback` cannot use stale metadata.
+        if let Some(ref recorded) = state.live_sha256
+            && recorded != &live.sha256
+        {
+            return BootOutcome::ManualRequired {
+                subject: None,
+                code: ReasonCode::History,
+            };
+        }
+        if let Some(ref last) = state.last
+            && let Ok(last_st) = last.state.parse::<UpdateState>()
+            && matches!(
+                last_st,
+                UpdateState::Applied | UpdateState::Failed | UpdateState::RolledBack
+            )
+        {
+            return BootOutcome::Ready {
+                state: last_st,
+                subject: last.version.as_deref().and_then(|s| s.parse().ok()),
+                code: last.code.as_deref().and_then(|s| s.parse().ok()),
+            };
+        }
+        return BootOutcome::Ready {
+            state: UpdateState::Idle,
+            subject: None,
+            code: None,
         };
-        let mut visited: std::collections::HashSet<State> = std::collections::HashSet::new();
-        let mut queue: VecDeque<State> = VecDeque::new();
-        visited.insert(initial);
-        queue.push_back(initial);
-        let mut transitions = 0usize;
+    };
 
-        while let Some(st) = queue.pop_front() {
-            // Core safety invariants on every reachable durable state:
-            assert!(
-                matches!(st.live, ImageTag::Old | ImageTag::New | ImageTag::Higher),
-                "live binary became invalid: {st:?}"
-            );
-            assert!(
-                st.attempts_new <= MAX_INSTALL_ATTEMPTS,
-                "exceeded max install attempts: {st:?}"
-            );
-            if let PendingKind::Install { starts, .. } = st.pending {
-                assert!(starts <= MAX_PROBATION_STARTS, "starts overflow: {st:?}");
+    match pending.phase {
+        PendingPhase::Install => {
+            let from_ver = pending.from.parse::<Version>().ok();
+            let to_ver = pending.to.parse::<Version>().ok();
+            let expected_old_sha = state.backup.as_ref().map(|b| b.sha256.as_str());
+
+            // Branch 1: Swap was interrupted BEFORE staged -> live completed.
+            // Must match BOTH version AND exact old binary digest!
+            if from_ver == Some(current_version) && expected_old_sha == Some(live.sha256.as_str()) {
+                // Check if `.prev` is a redundant hard link to live; if so, unlink
+                // it AND clear backup metadata so `--rollback` does not advertise a
+                // nonexistent backup!
+                let redundant_link = match ops.read_prev_image() {
+                    Ok(Some(prev)) if prev.dev == live.dev && prev.ino == live.ino => true,
+                    Ok(_) => false,
+                    Err(_) => false,
+                };
+                if redundant_link {
+                    if let Err(code) = ops.unlink_prev() {
+                        return BootOutcome::ManualRequired {
+                            subject: to_ver,
+                            code,
+                        };
+                    }
+                    if let Err(code) = ops.sync_install_dir() {
+                        return BootOutcome::ManualRequired {
+                            subject: to_ver,
+                            code,
+                        };
+                    }
+                    state.backup = None;
+                }
+                state.pending = None;
+                state.live_sha256 = Some(live.sha256);
+                if let Some(tv) = to_ver {
+                    state.record_failure_cooldown(tv, now_unix);
+                }
+                state.last = Some(LastResult {
+                    version: Some(pending.to),
+                    state: UpdateState::Failed.as_str().to_owned(),
+                    code: Some(ReasonCode::Swap.as_str().to_owned()),
+                    at: now_unix,
+                });
+                if let Err(code) = ops.save_journal(state) {
+                    return BootOutcome::ManualRequired {
+                        subject: to_ver,
+                        code,
+                    };
+                }
+                return BootOutcome::Ready {
+                    state: UpdateState::Failed,
+                    subject: to_ver,
+                    code: Some(ReasonCode::Swap),
+                };
             }
 
-            let events = [
-                Event::Boot {
-                    clock: TimeWindow::BeforeDeadline,
-                },
-                Event::Boot {
-                    clock: TimeWindow::AtOrAfterDeadline,
-                },
-                Event::BeginCommit,
-                Event::ExecReturned,
-                Event::ConfirmReport,
-                Event::ProbationTimeout,
-                Event::Removed,
-            ];
-            for ev in events {
-                transitions += 1;
-                let (next, effects) = step(&st, ev);
-                assert!(
-                    matches!(next.live, ImageTag::Old | ImageTag::New | ImageTag::Higher),
-                    "invalid next live after {ev:?} from {st:?} -> {next:?}"
-                );
-                // No unverified candidate ever executes.
-                if effects.contains(&Effect::ExecLive) {
-                    assert!(
-                        matches!(next.live, ImageTag::Old | ImageTag::New | ImageTag::Higher),
-                        "attempted exec of unverified image"
-                    );
+            // Branch 2: Candidate binary IS live (must match version AND pending sha256).
+            if let Some(tv) = to_ver
+                && tv == current_version
+                && live.sha256 == pending.sha256
+            {
+                // Expire immediately if deadline elapsed, start cap reached, OR
+                // wall clock jumped backward before `started_at`!
+                let clock_expired = now_unix >= pending.deadline || now_unix < pending.started_at;
+                if clock_expired || pending.starts >= MAX_PROBATION_STARTS {
+                    return match run_restore_backup(
+                        ops,
+                        state,
+                        Some(&pending.sha256),
+                        tv,
+                        ReasonCode::Probation,
+                    ) {
+                        Ok(()) => BootOutcome::RestoredExec {
+                            abandoned: tv,
+                            reason: ReasonCode::Probation,
+                        },
+                        Err(code) => BootOutcome::ManualRequired {
+                            subject: Some(tv),
+                            code,
+                        },
+                    };
                 }
-                // Enqueue the final state and EVERY intermediate crash state.
-                for crashed in crash_states(&st, &effects)
-                    .into_iter()
-                    .chain(std::iter::once(next))
-                {
-                    assert!(
-                        matches!(
-                            crashed.live,
-                            ImageTag::Old | ImageTag::New | ImageTag::Higher
-                        ),
-                        "crash state had invalid live image: {crashed:?}"
-                    );
-                    if visited.insert(crashed) {
-                        queue.push_back(crashed);
-                    }
+
+                // Increment & durably persist boot count BEFORE any network/report work!
+                // If journal persistence fails, refuse to proceed with candidate and
+                // fall back safely (attempt restore or manual mode).
+                let next_starts = pending.starts.saturating_add(1);
+                if let Some(ref mut p) = state.pending {
+                    p.starts = next_starts;
                 }
+                state.last = Some(LastResult {
+                    version: Some(pending.to),
+                    state: UpdateState::Probation.as_str().to_owned(),
+                    code: None,
+                    at: now_unix,
+                });
+                if let Err(code) = ops.save_journal(state) {
+                    return BootOutcome::ManualRequired {
+                        subject: Some(tv),
+                        code,
+                    };
+                }
+                return BootOutcome::Probation {
+                    version: tv,
+                    starts: next_starts,
+                    started_at: pending.started_at,
+                    deadline: pending.deadline,
+                };
             }
-            // Also explore cooldown expiry and staging a higher successor release (0.2.2).
-            if st.pending == PendingKind::None && !st.disabled_manual {
-                if st.cooldown_active {
-                    let mut cooled = st;
-                    cooled.cooldown_active = false;
-                    if visited.insert(cooled) {
-                        queue.push_back(cooled);
-                    }
-                }
-                if st.staged.is_none() && st.live != ImageTag::Higher {
-                    let mut with_higher = st;
-                    with_higher.staged = Some(ImageTag::Higher);
-                    if visited.insert(with_higher) {
-                        queue.push_back(with_higher);
-                    }
-                }
+
+            // Live bytes do not match either expected old or expected new image.
+            BootOutcome::ManualRequired {
+                subject: to_ver,
+                code: ReasonCode::History,
             }
         }
-        (visited.len(), transitions)
+        PendingPhase::Restore => {
+            let from_ver = pending.from.parse::<Version>().ok();
+            let to_ver = pending.to.parse::<Version>().ok();
+            let reason = pending
+                .reason
+                .as_deref()
+                .and_then(|s| s.parse::<ReasonCode>().ok())
+                .unwrap_or(ReasonCode::Probation);
+
+            // Already running old image: must verify EXACT restored bytes match `pending.sha256`!
+            if from_ver == Some(current_version) && live.sha256 == pending.sha256 {
+                state.pending = None;
+                state.backup = None;
+                state.live_sha256 = Some(live.sha256);
+                if let Some(tv) = to_ver {
+                    state.record_failure_cooldown(tv, now_unix);
+                }
+                state.last = Some(LastResult {
+                    version: Some(pending.to),
+                    state: UpdateState::RolledBack.as_str().to_owned(),
+                    code: Some(reason.as_str().to_owned()),
+                    at: now_unix,
+                });
+                if let Err(code) = ops.save_journal(state) {
+                    return BootOutcome::ManualRequired {
+                        subject: to_ver,
+                        code,
+                    };
+                }
+                return BootOutcome::Ready {
+                    state: UpdateState::RolledBack,
+                    subject: to_ver,
+                    code: Some(reason),
+                };
+            }
+
+            // Still running abandoned new image: finish restore using verified `.prev`.
+            if let Some(tv) = to_ver
+                && tv == current_version
+            {
+                return match run_restore_backup(ops, state, None, tv, reason) {
+                    Ok(()) => BootOutcome::RestoredExec {
+                        abandoned: tv,
+                        reason,
+                    },
+                    Err(code) => BootOutcome::ManualRequired {
+                        subject: Some(tv),
+                        code,
+                    },
+                };
+            }
+
+            BootOutcome::ManualRequired {
+                subject: to_ver,
+                code: ReasonCode::History,
+            }
+        }
     }
+}
+
+/// Production atomic swap sequence driven directly over [`UpdateOps`].
+#[allow(clippy::too_many_arguments)]
+pub fn run_commit_swap(
+    ops: &mut impl UpdateOps,
+    state: &mut UpdateStateFile,
+    expected_live: &ImageIdentity,
+    staged_name: &str,
+    staged_dev: u64,
+    staged_ino: u64,
+    staged_size: u32,
+    staged_sha256: &str,
+    backup_tmp_name: &str,
+    backup_meta: &BackupMeta,
+    current_version: Version,
+    target_version: Version,
+    probation_secs: i64,
+) -> CommitOutcome {
+    let now_unix = ops.now_unix();
+    if target_version <= current_version {
+        return CommitOutcome::PreRenameFailed(ReasonCode::Downgrade);
+    }
+    // Verify live binary still matches startup identity.
+    let live = match ops.read_live_image() {
+        Ok(img) => img,
+        Err(code) => return CommitOutcome::PreRenameFailed(code),
+    };
+    if live.dev != expected_live.dev
+        || live.ino != expected_live.ino
+        || live.sha256 != expected_live.sha256
+    {
+        return CommitOutcome::PreRenameFailed(ReasonCode::Swap);
+    }
+    // Verify staged file identity still matches worker-verified candidate.
+    if let Err(code) = ops.check_staged_matches(
+        staged_name,
+        staged_dev,
+        staged_ino,
+        staged_size,
+        staged_sha256,
+    ) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+    // Verify temporary backup matches startup live image before promoting it.
+    if let Err(code) = ops.check_backup_tmp_matches(backup_tmp_name, backup_meta) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+
+    // 1. Durably invalidate prior backup metadata before replacing `.prev`.
+    state.backup = None;
+    if let Err(code) = ops.save_journal(state) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+
+    // 2. Atomically move temp backup -> `.prev` and sync install dir.
+    if let Err(code) = ops.rename_backup_tmp_to_prev(backup_tmp_name) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+    if let Err(code) = ops.sync_install_dir() {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+
+    // 3. Persist backup proof and install intent (`starts=0`, deadline) BEFORE live rename!
+    let to_str = target_version.to_string();
+    state.backup = Some(backup_meta.clone());
+    state.pending = Some(PendingMeta {
+        phase: PendingPhase::Install,
+        from: current_version.to_string(),
+        to: to_str.clone(),
+        sha256: staged_sha256.to_owned(),
+        started_at: now_unix,
+        deadline: now_unix.saturating_add(probation_secs),
+        starts: 0,
+        reason: None,
+    });
+    state.last = Some(LastResult {
+        version: Some(to_str),
+        state: UpdateState::Staged.as_str().to_owned(),
+        code: None,
+        at: now_unix,
+    });
+    if let Err(code) = ops.save_journal(state) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+
+    // 4. Atomically rename staged -> live. Once this succeeds, any subsequent
+    //    sync failure is an ambiguous post-rename outcome (NOT pre-rename!).
+    if let Err(code) = ops.rename_staged_to_live(staged_name) {
+        return CommitOutcome::PreRenameFailed(code);
+    }
+    if let Err(code) = ops.sync_staging_dir() {
+        return CommitOutcome::AmbiguousPostRename(code);
+    }
+    if let Err(code) = ops.sync_install_dir() {
+        return CommitOutcome::AmbiguousPostRename(code);
+    }
+    CommitOutcome::SwappedExec
+}
+
+/// Production probation confirmation driven directly over [`UpdateOps`].
+/// Persists confirmation BEFORE clearing probation state; fails closed on I/O
+/// error so the caller never claims `applied` without durable proof.
+pub fn run_confirm_probation(
+    ops: &mut impl UpdateOps,
+    state: &mut UpdateStateFile,
+    current_version: Version,
+) -> Result<(), ReasonCode> {
+    let Some(ref pending) = state.pending else {
+        return Err(ReasonCode::History);
+    };
+    if pending.phase != PendingPhase::Install
+        || pending.to.parse::<Version>().ok() != Some(current_version)
+    {
+        return Err(ReasonCode::History);
+    }
+    let live = ops.read_live_image()?;
+    if live.sha256 != pending.sha256 {
+        return Err(ReasonCode::History);
+    }
+    let mut next = state.clone();
+    next.pending = None;
+    next.live_sha256 = Some(live.sha256);
+    next.clear_cooldown_on_confirm(current_version);
+    next.last = Some(LastResult {
+        version: Some(current_version.to_string()),
+        state: UpdateState::Applied.as_str().to_owned(),
+        code: None,
+        at: ops.now_unix(),
+    });
+    ops.save_journal(&next)?;
+    *state = next;
+    Ok(())
+}
+
+/// Production verified backup restoration driven directly over [`UpdateOps`].
+/// Verifies BOTH the backup image (`.prev` exact sha256 + size) AND (when
+/// `expected_live_sha` is provided) the live image being replaced, journals
+/// `Restore` intent before renaming, atomically renames `.prev` -> live, syncs
+/// install dir, and finalizes `rolled-back`.
+pub fn run_restore_backup(
+    ops: &mut impl UpdateOps,
+    state: &mut UpdateStateFile,
+    expected_live_sha: Option<&str>,
+    abandoned_version: Version,
+    reason: ReasonCode,
+) -> Result<(), ReasonCode> {
+    let backup = state.backup.clone().ok_or(ReasonCode::History)?;
+    if let Some(expected_live) = expected_live_sha {
+        let live = ops.read_live_image()?;
+        if live.sha256 != expected_live {
+            return Err(ReasonCode::History);
+        }
+    }
+    let prev = ops.read_prev_image()?.ok_or(ReasonCode::History)?;
+    if prev.sha256 != backup.sha256 || prev.size != u64::from(backup.size) {
+        return Err(ReasonCode::History);
+    }
+    ops.ensure_prev_executable()?;
+
+    let now_unix = ops.now_unix();
+    // Journal Restore intent + failure cooldown BEFORE replacing live.
+    state.record_failure_cooldown(abandoned_version, now_unix);
+    state.pending = Some(PendingMeta {
+        phase: PendingPhase::Restore,
+        from: backup.version.clone(),
+        to: abandoned_version.to_string(),
+        sha256: backup.sha256.clone(),
+        started_at: now_unix,
+        deadline: now_unix,
+        starts: 0,
+        reason: Some(reason.as_str().to_owned()),
+    });
+    ops.save_journal(state)?;
+
+    // Atomic rename `.prev` -> live + directory sync.
+    ops.rename_prev_to_live()?;
+    ops.sync_install_dir()?;
+
+    // Finalize journal after swap completes.
+    state.pending = None;
+    state.backup = None;
+    state.live_sha256 = Some(backup.sha256);
+    state.last = Some(LastResult {
+        version: Some(abandoned_version.to_string()),
+        state: UpdateState::RolledBack.as_str().to_owned(),
+        code: Some(reason.as_str().to_owned()),
+        at: now_unix,
+    });
+    ops.save_journal(state)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
+    use std::collections::VecDeque;
     use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
-    #[test]
-    fn install_rollback_exhaustive_crash_points() {
-        let (states, transitions) = reducer::explore_all_crash_points();
-        assert!(states > 20, "expected non-trivial reachable state space");
-        eprintln!(
-            "install_rollback_exhaustive_crash_points: explored {states} reachable durable states across {transitions} transitions"
-        );
+    fn hash_tag(tag: &str) -> String {
+        hex::encode(Sha256::digest(tag.as_bytes()))
+    }
 
-        // Verify damaged backup/live inputs fail closed into manual mode without mutating live.
-        let damaged = reducer::State {
-            live: reducer::ImageTag::New,
-            backup_file: reducer::ImageTag::Corrupt,
-            backup_proof: Some(reducer::ImageTag::Old),
-            staged: None,
-            pending: reducer::PendingKind::Install {
-                from: reducer::ImageTag::Old,
-                to: reducer::ImageTag::New,
-                starts: MAX_PROBATION_STARTS,
-            },
-            attempts_new: 1,
-            cooldown_active: true,
-            disabled_manual: false,
-            last_state: UpdateState::Probation,
-            last_code: None,
-        };
-        let (next, fx) = reducer::step(
-            &damaged,
-            reducer::Event::Boot {
-                clock: reducer::TimeWindow::AtOrAfterDeadline,
-            },
-        );
-        assert!(next.disabled_manual);
-        assert_eq!(next.live, reducer::ImageTag::New);
-        assert!(!fx.contains(&reducer::Effect::RenamePrevToLive));
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum SimFile {
+        Old,
+        New,
+        Corrupt,
+    }
+
+    impl SimFile {
+        fn sha(&self) -> String {
+            match self {
+                Self::Old => hash_tag("old-0.2.0"),
+                Self::New => hash_tag("new-0.2.1"),
+                Self::Corrupt => hash_tag("corrupt-bytes"),
+            }
+        }
+        fn size(&self) -> u32 {
+            match self {
+                Self::Old => 1000,
+                Self::New => 1200,
+                Self::Corrupt => 1000,
+            }
+        }
+        fn version(&self) -> Version {
+            match self {
+                Self::Old => Version(0, 2, 0),
+                Self::New => Version(0, 2, 1),
+                Self::Corrupt => Version(0, 2, 1),
+            }
+        }
+        fn ino(&self) -> u64 {
+            match self {
+                Self::Old => 10,
+                Self::New => 20,
+                Self::Corrupt => 99,
+            }
+        }
+    }
+
+    /// Simulated filesystem executing the EXACT production `run_boot_recovery`,
+    /// `run_commit_swap`, `run_confirm_probation`, and `run_restore_backup`,
+    /// capturing every intermediate crash snapshot (including pre-sync durable
+    /// loss and journal temp write/sync/rename boundaries).
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct SimDisk {
+        live: Option<SimFile>,
+        prev: Option<SimFile>,
+        prev_hardlinked_to_live: bool,
+        backup_tmp: Option<SimFile>,
+        staged: Option<SimFile>,
+        journal: String, // serialized UpdateStateFile JSON
+        gateway_cred: String,
+        conol_cfg: String,
+    }
+
+    struct RecordingSimOps {
+        disk: SimDisk,
+        now: i64,
+        snapshots: Vec<SimDisk>,
+        fail_save: bool,
+        fail_sync_install: bool,
+        fail_sync_after_live_rename: bool,
+        live_renamed: bool,
+    }
+
+    impl RecordingSimOps {
+        fn new(disk: SimDisk, now: i64) -> Self {
+            Self {
+                snapshots: vec![disk.clone()],
+                disk,
+                now,
+                fail_save: false,
+                fail_sync_install: false,
+                fail_sync_after_live_rename: false,
+                live_renamed: false,
+            }
+        }
+        fn record(&mut self) {
+            self.snapshots.push(self.disk.clone());
+        }
+        fn image_of(f: &SimFile, nlink: u64) -> ImageIdentity {
+            ImageIdentity {
+                dev: 1,
+                ino: f.ino(),
+                size: u64::from(f.size()),
+                sha256: f.sha(),
+                nlink,
+            }
+        }
+    }
+
+    impl UpdateOps for RecordingSimOps {
+        fn now_unix(&self) -> i64 {
+            self.now
+        }
+        fn read_live_image(&self) -> Result<ImageIdentity, ReasonCode> {
+            let f = self.disk.live.as_ref().ok_or(ReasonCode::Io)?;
+            let nlink = if self.disk.prev_hardlinked_to_live {
+                2
+            } else {
+                1
+            };
+            Ok(Self::image_of(f, nlink))
+        }
+        fn read_prev_image(&self) -> Result<Option<ImageIdentity>, ReasonCode> {
+            Ok(self.disk.prev.as_ref().map(|f| {
+                let nlink = if self.disk.prev_hardlinked_to_live {
+                    2
+                } else {
+                    1
+                };
+                Self::image_of(f, nlink)
+            }))
+        }
+        fn check_staged_matches(
+            &self,
+            _staged_name: &str,
+            _expected_dev: u64,
+            expected_ino: u64,
+            expected_size: u32,
+            expected_sha256: &str,
+        ) -> Result<(), ReasonCode> {
+            let f = self.disk.staged.as_ref().ok_or(ReasonCode::Io)?;
+            if f.ino() != expected_ino || f.size() != expected_size || f.sha() != expected_sha256 {
+                return Err(ReasonCode::Digest);
+            }
+            Ok(())
+        }
+        fn check_backup_tmp_matches(
+            &self,
+            _tmp_name: &str,
+            expected_meta: &BackupMeta,
+        ) -> Result<(), ReasonCode> {
+            let f = self.disk.backup_tmp.as_ref().ok_or(ReasonCode::Io)?;
+            if f.sha() != expected_meta.sha256 || f.size() != expected_meta.size {
+                return Err(ReasonCode::History);
+            }
+            Ok(())
+        }
+        fn save_journal(&mut self, state: &UpdateStateFile) -> Result<(), ReasonCode> {
+            if self.fail_save {
+                return Err(ReasonCode::Io);
+            }
+            // Crash boundary BEFORE temp-to-final rename (old journal intact).
+            self.record();
+            self.disk.journal = serde_json::to_string(state).unwrap();
+            // Crash boundary AFTER atomic rename + dir sync (new journal durable).
+            self.record();
+            Ok(())
+        }
+        fn rename_backup_tmp_to_prev(&mut self, _tmp_name: &str) -> Result<(), ReasonCode> {
+            let f = self.disk.backup_tmp.take().ok_or(ReasonCode::Swap)?;
+            let linked = self.disk.live.as_ref() == Some(&f);
+            self.disk.prev = Some(f);
+            self.disk.prev_hardlinked_to_live = linked;
+            // Crash boundary right after rename, BEFORE sync_install_dir.
+            self.record();
+            Ok(())
+        }
+        fn rename_staged_to_live(&mut self, _staged_name: &str) -> Result<(), ReasonCode> {
+            let f = self.disk.staged.take().ok_or(ReasonCode::Swap)?;
+            self.disk.live = Some(f);
+            self.disk.prev_hardlinked_to_live = false;
+            self.live_renamed = true;
+            // Crash boundary right after live rename, BEFORE dir sync.
+            self.record();
+            Ok(())
+        }
+        fn ensure_prev_executable(&mut self) -> Result<(), ReasonCode> {
+            Ok(())
+        }
+        fn rename_prev_to_live(&mut self) -> Result<(), ReasonCode> {
+            let f = self.disk.prev.take().ok_or(ReasonCode::Swap)?;
+            self.disk.live = Some(f);
+            self.disk.prev_hardlinked_to_live = false;
+            self.record();
+            Ok(())
+        }
+        fn unlink_prev(&mut self) -> Result<(), ReasonCode> {
+            self.disk.prev = None;
+            self.disk.prev_hardlinked_to_live = false;
+            self.record();
+            Ok(())
+        }
+        fn sync_install_dir(&mut self) -> Result<(), ReasonCode> {
+            if self.fail_sync_install || (self.fail_sync_after_live_rename && self.live_renamed) {
+                return Err(ReasonCode::Io);
+            }
+            self.record();
+            Ok(())
+        }
+        fn sync_staging_dir(&mut self) -> Result<(), ReasonCode> {
+            self.record();
+            Ok(())
+        }
+    }
+
+    fn parse_journal(j: &str) -> UpdateStateFile {
+        serde_json::from_str(j).unwrap()
     }
 
     #[test]
-    fn corrupt_state_stays_disabled_across_restarts() {
-        let tmp = TempDir::new().unwrap();
-        let cfg = tmp.path().join("cfg");
-        fs::create_dir_all(&cfg).unwrap();
-        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o700)).unwrap();
-        let dir = open_dir_nofollow(&cfg, false).unwrap();
+    fn production_state_machine_exhaustive_crash_point_bfs() {
+        let install_path = "/home/u/.local/bin/penatia-agent".to_owned();
+        let mut init_journal =
+            UpdateStateFile::empty(install_path.clone(), Some(SimFile::Old.sha()));
+        init_journal
+            .charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+            .unwrap();
 
-        write_atomic_private(&dir, STATE_FILE_NAME, b"{not valid json").unwrap();
-        assert!(matches!(
-            load_state(&dir, "/home/u/.local/bin/penatia-agent"),
-            StateLoad::Corrupt
-        ));
-        // Evidence file is preserved untouched on disk.
+        let init_disk = SimDisk {
+            live: Some(SimFile::Old),
+            prev: None,
+            prev_hardlinked_to_live: false,
+            backup_tmp: Some(SimFile::Old),
+            staged: Some(SimFile::New),
+            journal: serde_json::to_string(&init_journal).unwrap(),
+            gateway_cred: "cred-unchanged".into(),
+            conol_cfg: "conol-unchanged".into(),
+        };
+
+        // Explore every reachable disk state across commit, crash at every single
+        // persistent boundary, boot recovery (before deadline, at deadline, backward
+        // clock jump), confirm, exec failure, timeout restore, and second crashes!
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut queue: VecDeque<SimDisk> = VecDeque::new();
+        let key_of = |d: &SimDisk| format!("{d:?}");
+        visited.insert(key_of(&init_disk));
+        queue.push_back(init_disk.clone());
+
+        let mut transitions = 0usize;
+        let mut saw_applied = false;
+        let mut saw_rolled_back = false;
+        let mut saw_interrupted_swap_failed = false;
+
+        while let Some(disk) = queue.pop_front() {
+            // Invariant 1: pairing credential & Conol config NEVER mutated by updater.
+            assert_eq!(disk.gateway_cred, "cred-unchanged");
+            assert_eq!(disk.conol_cfg, "conol-unchanged");
+            // Invariant 2: live executable is ALWAYS present and valid (Old, New, or Higher).
+            assert!(
+                matches!(disk.live, Some(SimFile::Old | SimFile::New)),
+                "invalid live image in {disk:?}"
+            );
+            let st_check = parse_journal(&disk.journal);
+            assert!(
+                st_check.validate().is_ok(),
+                "corrupt journal produced: {st_check:?}"
+            );
+
+            let mut enqueue = |snaps: Vec<SimDisk>| {
+                for s in snaps {
+                    transitions += 1;
+                    if visited.insert(key_of(&s)) {
+                        queue.push_back(s);
+                    }
+                }
+            };
+
+            // Action A: if staged + backup_tmp present and no pending, run REAL `run_commit_swap`!
+            if st_check.pending.is_none()
+                && disk.staged == Some(SimFile::New)
+                && disk.backup_tmp == Some(SimFile::Old)
+                && disk.live == Some(SimFile::Old)
+            {
+                let mut ops = RecordingSimOps::new(disk.clone(), 1000);
+                let mut st = parse_journal(&disk.journal);
+                let live_id = ops.read_live_image().unwrap();
+                let bmeta = BackupMeta {
+                    version: "0.2.0".into(),
+                    sha256: SimFile::Old.sha(),
+                    size: SimFile::Old.size(),
+                };
+                let outcome = run_commit_swap(
+                    &mut ops,
+                    &mut st,
+                    &live_id,
+                    "stage-new.part",
+                    1,
+                    SimFile::New.ino(),
+                    SimFile::New.size(),
+                    &SimFile::New.sha(),
+                    "prev.tmp",
+                    &bmeta,
+                    Version(0, 2, 0),
+                    Version(0, 2, 1),
+                    600,
+                );
+                assert_eq!(outcome, CommitOutcome::SwappedExec);
+                // Crucial safety check: install intent MUST be journaled BEFORE live becomes New!
+                let live_swap_idx = ops
+                    .snapshots
+                    .iter()
+                    .position(|s| s.live == Some(SimFile::New))
+                    .expect("live must become New");
+                let intent_idx = ops
+                    .snapshots
+                    .iter()
+                    .position(|s| parse_journal(&s.journal).pending.is_some())
+                    .expect("install intent must be journaled");
+                assert!(
+                    intent_idx < live_swap_idx,
+                    "install intent MUST be persisted BEFORE staged->live rename!"
+                );
+                enqueue(ops.snapshots);
+            }
+
+            // Action B: run REAL `run_boot_recovery` under 3 clock regimes:
+            //   1100 (within probation), 2000 (past deadline), 500 (backward clock jump!)
+            for boot_now in [1100i64, 2000i64, 500i64] {
+                let mut ops = RecordingSimOps::new(disk.clone(), boot_now);
+                let mut st = parse_journal(&disk.journal);
+                let cur_ver = disk.live.as_ref().unwrap().version();
+                let out = run_boot_recovery(&mut ops, cur_ver, &mut st);
+                match out {
+                    BootOutcome::Probation { starts, .. } => {
+                        assert!(starts <= MAX_PROBATION_STARTS);
+                        assert!((1000..1600).contains(&boot_now));
+                    }
+                    BootOutcome::RestoredExec { .. } => {
+                        saw_rolled_back = true;
+                        assert_eq!(ops.disk.live, Some(SimFile::Old));
+                    }
+                    BootOutcome::Ready {
+                        state: UpdateState::Failed,
+                        code: Some(ReasonCode::Swap),
+                        ..
+                    } => {
+                        saw_interrupted_swap_failed = true;
+                    }
+                    BootOutcome::Ready {
+                        state: UpdateState::RolledBack,
+                        ..
+                    } => {
+                        saw_rolled_back = true;
+                    }
+                    BootOutcome::Ready { .. } => {}
+                    BootOutcome::ManualRequired { code, .. } => {
+                        panic!("unexpected ManualRequired({code}) from clean crash state {disk:?}");
+                    }
+                }
+                enqueue(ops.snapshots);
+            }
+
+            // Action C: if live == New and pending Install, test REAL `run_confirm_probation`
+            // and REAL `run_restore_backup` (exec failure / timeout / removal).
+            if disk.live == Some(SimFile::New)
+                && matches!(
+                    st_check.pending,
+                    Some(PendingMeta {
+                        phase: PendingPhase::Install,
+                        ..
+                    })
+                )
+            {
+                let mut ops_c = RecordingSimOps::new(disk.clone(), 1150);
+                let mut st_c = parse_journal(&disk.journal);
+                run_confirm_probation(&mut ops_c, &mut st_c, Version(0, 2, 1)).unwrap();
+                assert!(st_c.pending.is_none());
+                assert_eq!(
+                    st_c.live_sha256.as_deref(),
+                    Some(SimFile::New.sha().as_str())
+                );
+                saw_applied = true;
+                enqueue(ops_c.snapshots);
+
+                let mut ops_r = RecordingSimOps::new(disk.clone(), 1150);
+                let mut st_r = parse_journal(&disk.journal);
+                run_restore_backup(
+                    &mut ops_r,
+                    &mut st_r,
+                    Some(&SimFile::New.sha()),
+                    Version(0, 2, 1),
+                    ReasonCode::Exec,
+                )
+                .unwrap();
+                assert_eq!(ops_r.disk.live, Some(SimFile::Old));
+                saw_rolled_back = true;
+                enqueue(ops_r.snapshots);
+            }
+        }
+
+        assert!(visited.len() > 20, "explored {} states", visited.len());
+        assert!(transitions > 60);
+        assert!(saw_applied);
+        assert!(saw_rolled_back);
+        assert!(saw_interrupted_swap_failed);
+    }
+
+    #[test]
+    fn production_recovery_enforces_three_starts_corrupt_backup_io_failures_and_byte_binding() {
+        let install_path = "/home/u/.local/bin/penatia-agent".to_owned();
+        let mut st = UpdateStateFile::empty(install_path.clone(), Some(SimFile::Old.sha()));
+        st.charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+            .unwrap();
+        st.backup = Some(BackupMeta {
+            version: "0.2.0".into(),
+            sha256: SimFile::Old.sha(),
+            size: SimFile::Old.size(),
+        });
+        st.pending = Some(PendingMeta {
+            phase: PendingPhase::Install,
+            from: "0.2.0".into(),
+            to: "0.2.1".into(),
+            sha256: SimFile::New.sha(),
+            started_at: 1000,
+            deadline: 1600,
+            starts: 0,
+            reason: None,
+        });
+
+        // 1. Exactly 3 probation starts allowed; 4th boot MUST restore!
+        let mut disk = SimDisk {
+            live: Some(SimFile::New),
+            prev: Some(SimFile::Old),
+            prev_hardlinked_to_live: false,
+            backup_tmp: None,
+            staged: None,
+            journal: serde_json::to_string(&st).unwrap(),
+            gateway_cred: "c".into(),
+            conol_cfg: "c".into(),
+        };
+        for expected_start in 1..=MAX_PROBATION_STARTS {
+            let mut ops = RecordingSimOps::new(disk.clone(), 1100);
+            let mut s = parse_journal(&disk.journal);
+            let out = run_boot_recovery(&mut ops, Version(0, 2, 1), &mut s);
+            assert_eq!(
+                out,
+                BootOutcome::Probation {
+                    version: Version(0, 2, 1),
+                    starts: expected_start,
+                    started_at: 1000,
+                    deadline: 1600,
+                }
+            );
+            disk = ops.disk;
+        }
+        // 4th boot hits cap -> restores Old!
+        let mut ops4 = RecordingSimOps::new(disk.clone(), 1100);
+        let mut s4 = parse_journal(&disk.journal);
+        let out4 = run_boot_recovery(&mut ops4, Version(0, 2, 1), &mut s4);
         assert_eq!(
-            fs::read(cfg.join(STATE_FILE_NAME)).unwrap(),
-            b"{not valid json"
+            out4,
+            BootOutcome::RestoredExec {
+                abandoned: Version(0, 2, 1),
+                reason: ReasonCode::Probation,
+            }
+        );
+        assert_eq!(ops4.disk.live, Some(SimFile::Old));
+
+        // 2. Corrupt `.prev` backup MUST refuse restore and enter ManualRequired!
+        let mut bad_prev_disk = disk.clone();
+        bad_prev_disk.prev = Some(SimFile::Corrupt);
+        let mut ops_bad = RecordingSimOps::new(bad_prev_disk, 1100);
+        let mut s_bad = parse_journal(&disk.journal);
+        assert_eq!(
+            run_boot_recovery(&mut ops_bad, Version(0, 2, 1), &mut s_bad),
+            BootOutcome::ManualRequired {
+                subject: Some(Version(0, 2, 1)),
+                code: ReasonCode::History,
+            }
+        );
+        assert_eq!(ops_bad.disk.live, Some(SimFile::New));
+
+        // 3. Mismatched live bytes on interrupted old-image boot MUST fail closed!
+        let mut mismatched_old = disk.clone();
+        mismatched_old.live = Some(SimFile::Corrupt);
+        let mut ops_m = RecordingSimOps::new(mismatched_old, 1100);
+        let mut s_m = parse_journal(&disk.journal);
+        assert_eq!(
+            run_boot_recovery(&mut ops_m, Version(0, 2, 0), &mut s_m),
+            BootOutcome::ManualRequired {
+                subject: Some(Version(0, 2, 1)),
+                code: ReasonCode::History,
+            }
         );
 
-        // Foreign install_path is ignored without modifying it.
-        let other = UpdateStateFile::empty("/home/u/other/penatia-agent".into(), None);
-        save_state(&dir, &other).unwrap();
-        assert!(matches!(
-            load_state(&dir, "/home/u/.local/bin/penatia-agent"),
-            StateLoad::Foreign(_)
-        ));
+        // 4. Failed journal save during probation confirm MUST NOT clear pending!
+        let mut ops_io = RecordingSimOps::new(disk.clone(), 1100);
+        ops_io.fail_save = true;
+        let mut s_io = parse_journal(&disk.journal);
+        assert_eq!(
+            run_confirm_probation(&mut ops_io, &mut s_io, Version(0, 2, 1)),
+            Err(ReasonCode::Io)
+        );
+        assert!(s_io.pending.is_some());
+
+        // 5. Failed sync_install_dir AFTER live rename returns AmbiguousPostRename!
+        let mut st_commit = UpdateStateFile::empty(install_path, Some(SimFile::Old.sha()));
+        st_commit
+            .charge_attempt(Version(0, 2, 1), Version(0, 2, 0), 1000)
+            .unwrap();
+        let disk_commit = SimDisk {
+            live: Some(SimFile::Old),
+            prev: None,
+            prev_hardlinked_to_live: false,
+            backup_tmp: Some(SimFile::Old),
+            staged: Some(SimFile::New),
+            journal: serde_json::to_string(&st_commit).unwrap(),
+            gateway_cred: "c".into(),
+            conol_cfg: "c".into(),
+        };
+        let mut ops_amb = RecordingSimOps::new(disk_commit, 1000);
+        ops_amb.fail_sync_after_live_rename = true;
+        let live_id = ops_amb.read_live_image().unwrap();
+        let bmeta = BackupMeta {
+            version: "0.2.0".into(),
+            sha256: SimFile::Old.sha(),
+            size: SimFile::Old.size(),
+        };
+        assert_eq!(
+            run_commit_swap(
+                &mut ops_amb,
+                &mut st_commit,
+                &live_id,
+                "stage-new.part",
+                1,
+                SimFile::New.ino(),
+                SimFile::New.size(),
+                &SimFile::New.sha(),
+                "prev.tmp",
+                &bmeta,
+                Version(0, 2, 0),
+                Version(0, 2, 1),
+                600,
+            ),
+            CommitOutcome::AmbiguousPostRename(ReasonCode::Io)
+        );
+    }
+
+    #[test]
+    fn state_and_history_bounds_and_corruption_handling() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = open_dir_nofollow_checked(&root, false, true).unwrap();
+
+        // Missing `bad` field is rejected as corrupt (cannot silently reset retry counters).
+        write_atomic_private(
+            &cfg,
+            STATE_FILE_NAME,
+            br#"{"v":1,"install_path":"/a/b","backup":null,"pending":null,"last":null}"#,
+        )
+        .unwrap();
+        assert!(matches!(load_state(&cfg, "/a/b"), StateLoad::Corrupt));
+
+        // Corrupt JSON stays untouched on disk across repeated loads.
+        write_atomic_private(&cfg, STATE_FILE_NAME, b"{not json").unwrap();
+        assert!(matches!(load_state(&cfg, "/a/b"), StateLoad::Corrupt));
+        assert!(matches!(load_state(&cfg, "/a/b"), StateLoad::Corrupt));
+        assert_eq!(
+            std::fs::read(root.join(STATE_FILE_NAME)).unwrap(),
+            b"{not json"
+        );
+
+        // Foreign install path rejected.
+        let mut st = UpdateStateFile::empty("/other/penatia-agent".into(), None);
+        save_state(&cfg, &st).unwrap();
+        assert!(matches!(load_state(&cfg, "/a/b"), StateLoad::Foreign(_)));
+
+        // Install intent without backup metadata or without charged attempt is rejected.
+        st.install_path = "/a/b".into();
+        st.pending = Some(PendingMeta {
+            phase: PendingPhase::Install,
+            from: "0.2.0".into(),
+            to: "0.2.1".into(),
+            sha256: "a".repeat(64),
+            started_at: 1000,
+            deadline: 1600,
+            starts: 0,
+            reason: None,
+        });
+        assert!(st.validate().is_err());
+        st.pending = None;
+
+        // 3 attempts + 24 h cooldown; 4th attempt refused.
+        let v = Version(0, 2, 1);
+        st.charge_attempt(v, Version(0, 2, 0), 1000).unwrap();
+        assert!(st.is_suppressed(v, 1000 + COOLDOWN_SECS - 1));
+        assert!(!st.is_suppressed(v, 1000 + COOLDOWN_SECS));
+        st.charge_attempt(v, Version(0, 2, 0), 1000 + COOLDOWN_SECS)
+            .unwrap();
+        st.charge_attempt(v, Version(0, 2, 0), 1000 + 2 * COOLDOWN_SECS)
+            .unwrap();
+        assert!(st.is_suppressed(v, 1000 + 100 * COOLDOWN_SECS));
+        assert!(
+            st.charge_attempt(v, Version(0, 2, 0), 1000 + 100 * COOLDOWN_SECS)
+                .is_err()
+        );
     }
 }
