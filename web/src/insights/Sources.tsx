@@ -122,7 +122,7 @@ export function TopBarControls(props: {
           </div>
         ) : null}
 
-        {store.sources && (store.sources.errors.review || store.sources.review === null) ? (
+        {store.review?.unavailable ? (
           <div className="ins-box ins-warn ins-between ins-space-sm" role="alert">
             <StatusPill tone="warn">Review queue unavailable</StatusPill>
             <button type="button" className="ins-link" onClick={() => void insightsStore.refreshSources()}>

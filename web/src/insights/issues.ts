@@ -15,7 +15,7 @@ import {
 import { formatMoney, formatPercent } from "./money.ts";
 import { deviceHref, LOCATIONS_HREF, placeLinkForDevice } from "./placeLinks.ts";
 import { INSIGHTS_BASE } from "./routes.ts";
-import type { Attention, DayState, Issue, Source, SourcesResponse, TodayResponse } from "./types.ts";
+import type { Attention, DayState, Issue, ReviewSummary, Source, SourcesResponse, TodayResponse } from "./types.ts";
 
 const CAP_TEMP = "0x0402/0x0000";
 const CAP_HUMIDITY = "0x0405/0x0000";
@@ -318,6 +318,34 @@ export function latestSourceStatus(
   };
 }
 
+export interface ReviewStatus {
+  summary: ReviewSummary | null;
+  /** The ledger could not be read, so nothing is known about the queue; never the same as an empty queue. */
+  unavailable: boolean;
+}
+
+/**
+ * The review queue as the server reported it last. The rail badge, the dialog and Needs attention all read this value.
+ * Undefined while neither /sources nor /today has answered.
+ */
+export function latestReview(
+  sources: SourcesResponse | undefined,
+  today: TodayResponse | undefined,
+): ReviewStatus | undefined {
+  const read = (r: SourcesResponse | TodayResponse): ReviewStatus => {
+    const unavailable = r.review === null || r.errors.review !== undefined;
+    return { summary: unavailable ? null : r.review, unavailable };
+  };
+  if (!sources || !today) {
+    const only = sources ?? today;
+    return only ? read(only) : undefined;
+  }
+  if (sources.as_of !== today.as_of) return read(sources.as_of > today.as_of ? sources : today);
+  // Built in the same moment: a failure in either one leaves the queue unconfirmed.
+  const fromToday = read(today);
+  return fromToday.unavailable ? fromToday : read(sources);
+}
+
 /** True only when all inputs have loaded without error and there is genuinely nothing needing attention. */
 export function canClaimNothingNeedsYou(params: {
   checking: boolean;
@@ -328,6 +356,8 @@ export function canClaimNothingNeedsYou(params: {
   sources: Source[] | undefined;
   /** Today's own list as the server sent it. §2.3: only an empty array allows the claim. */
   attention: readonly unknown[] | null | undefined;
+  /** The latest known review queue, which can be newer than Today's list. */
+  review: ReviewStatus | undefined;
   attentionCount: number;
   issueCount: number;
 }): boolean {
@@ -336,6 +366,7 @@ export function canClaimNothingNeedsYou(params: {
   if (!params.sources) return false;
   if (params.sources.some((s) => s.flags.includes("awaiting") || s.flags.includes("incomplete"))) return false;
   if (!params.attention || params.attention.length > 0) return false;
+  if (!params.review?.summary || params.review.summary.total > 0) return false;
   return params.attentionCount === 0 && params.issueCount === 0;
 }
 
@@ -538,21 +569,8 @@ export function formatAttentionItem(item: Attention, hide: boolean): RenderedAtt
         detail: `${formatMoney(item.spent, item.ccy, { hide })} of ${formatMoney(item.budget, item.ccy, { decimals: 0, hide })}`,
         href: `${INSIGHTS_BASE}/spending/personal?month=${encodeURIComponent(item.month)}`,
       };
-    case "review": {
-      const parts: string[] = [];
-      if (item.uncategorised > 0) parts.push(`${item.uncategorised} uncategorised`);
-      if (item.duplicates > 0) {
-        parts.push(`${item.duplicates} possible ${item.duplicates === 1 ? "duplicate" : "duplicates"}`);
-      }
-      return {
-        key: item.key,
-        level: item.level,
-        icon: "review",
-        title: `${item.total} ${item.total === 1 ? "transaction" : "transactions"} to review`,
-        detail: parts.join(" · "),
-        href: `${INSIGHTS_BASE}/spending/personal?month=${encodeURIComponent(item.month)}&focus=review`,
-      };
-    }
+    case "review":
+      return formatReviewItem({ ...item, first_month: item.month });
     case "budget_watch":
       return {
         key: item.key,
@@ -630,29 +648,58 @@ function attentionMatchesIssue(item: Attention, issue: Issue, current: SourcesRe
   return true;
 }
 
+function formatReviewItem(review: ReviewSummary): RenderedAttention {
+  const parts: string[] = [];
+  if (review.uncategorised > 0) parts.push(`${review.uncategorised} uncategorised`);
+  if (review.duplicates > 0) {
+    parts.push(`${review.duplicates} possible ${review.duplicates === 1 ? "duplicate" : "duplicates"}`);
+  }
+  const month = review.first_month ? `month=${encodeURIComponent(review.first_month)}&` : "";
+  return {
+    key: "review",
+    level: "info",
+    icon: "review",
+    title: `${review.total} ${review.total === 1 ? "transaction" : "transactions"} to review`,
+    detail: parts.join(" · "),
+    href: `${INSIGHTS_BASE}/spending/personal?${month}focus=review`,
+  };
+}
+
 /**
  * Merge server Attention items with authoritative /sources issues and browser issues,
  * ensuring Top-bar, Source status dialog and Today Needs attention always agree on keys.
+ * `review` is the latest known queue: it replaces Today's own review item, which can be older.
  */
 export function mergeAttentionItems(
   serverAttention: Attention[] | null | undefined,
   browserIssues: UnifiedIssue[],
   hide: boolean,
   serverSources?: SourcesResponse,
+  review?: ReviewStatus,
 ): RenderedAttention[] {
   const rank: Record<"crit" | "warn" | "info", number> = { crit: 0, warn: 1, info: 2 };
   const byKey = new Map<string, { item: RenderedAttention; order: number }>();
   let order = 0;
 
   const richByKey = new Map<string, { item: RenderedAttention; source: Attention }>();
+  if (review?.summary && review.summary.total > 0) {
+    // First of its level, where the server puts it (§2.3), unless Today's list already gives it a place.
+    const at = (serverAttention ?? []).findIndex((a) => a.kind === "review");
+    byKey.set("review", { item: formatReviewItem(review.summary), order: at });
+  }
   for (const a of serverAttention ?? []) {
+    if (review && a.kind === "review") {
+      order++;
+      continue;
+    }
     const rendered = formatAttentionItem(a, hide);
     richByKey.set(a.key, { item: rendered, source: a });
-    // Keep non-issue attention items (budget, review, budget_watch) unconditionally;
+    // Keep budget and activity items unconditionally;
     // keep server issue keys if /sources has not yet loaded to supersede them.
     if (!serverSources || !isServerIssueKey(a.key)) {
-      byKey.set(a.key, { item: rendered, order: order++ });
+      byKey.set(a.key, { item: rendered, order });
     }
+    order++;
   }
 
   if (serverSources) {

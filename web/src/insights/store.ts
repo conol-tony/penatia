@@ -4,7 +4,7 @@
 import { useSyncExternalStore } from "react";
 import { insightsApi, isGateGoneError, isUnauthorizedError } from "./api";
 import { clearAllViewMemory, clearSessionPreferences, readHidePreference, writeHidePreference } from "./privacy";
-import { latestSourceStatus } from "./issues";
+import { latestReview, latestSourceStatus, type ReviewStatus } from "./issues";
 import { readSpendingSegment, type SpendingSegment, writeSpendingSegment } from "./routes";
 import type { SourcesResponse, TodayResponse } from "./types";
 
@@ -14,6 +14,8 @@ export interface InsightsStoreSnapshot {
   hide: boolean;
   /** The newest known source status, from /sources or /today, whichever the server built last. */
   sources: SourcesResponse | undefined;
+  /** The newest known review queue, from the same two responses. */
+  review: ReviewStatus | undefined;
   sourcesError: unknown;
   sourcesDialogOpen: boolean;
   toast: string | null;
@@ -62,6 +64,7 @@ class InsightsStore {
       alive: this.alive,
       hide: this.hide,
       sources: latestSourceStatus(this.sources, this.latestToday),
+      review: latestReview(this.sources, this.latestToday),
       sourcesError: this.sourcesError,
       sourcesDialogOpen: this.sourcesDialogOpen,
       toast: this.toast,

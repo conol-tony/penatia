@@ -52,11 +52,8 @@ function RailSlot(props: RailSlotProps) {
     ? parseInsightsRoute(props.hash, { defaultSegment: store.spendingSegment }).route.view
     : null;
 
-  const reviewUnavailable =
-    store.sources?.errors?.review !== undefined ||
-    (store.sources !== undefined && store.sources.review === null) ||
-    store.todayCache?.errors?.review !== undefined;
-  const reviewTotal = store.sources?.review?.total ?? 0;
+  const reviewUnavailable = store.review?.unavailable ?? false;
+  const reviewTotal = store.review?.summary?.total ?? 0;
   const effectiveSegment = insightsStore.ensurePreferencesLoaded().spendingSegment;
   const spendingBase =
     effectiveSegment === "personal"

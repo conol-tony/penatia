@@ -57,9 +57,9 @@ export function AttentionPanel({
   };
   const browserIssues = buildBrowserIssues(browserInput);
   const unified = combineUnifiedIssues(store.sources, browserInput, store.sourcesError);
-  const merged = mergeAttentionItems(attention, browserIssues, hide, store.sources);
+  const merged = mergeAttentionItems(attention, browserIssues, hide, store.sources, store.review);
 
-  const reviewUnavailable = Boolean(todayErrors.review);
+  const reviewUnavailable = store.review?.unavailable ?? false;
   const sourcesUnavailable = unified.failed;
 
   const isClear = canClaimNothingNeedsYou({
@@ -70,11 +70,17 @@ export function AttentionPanel({
     todayErrors,
     sources: store.sources?.sources ?? sources,
     attention,
+    review: store.review,
     attentionCount: merged.length,
     issueCount: unified.count,
   });
 
   const retrySources = () => void insightsStore.refreshSources();
+  /** The latest answer can be from either report, so both are read again. */
+  const retryReview = () => {
+    retrySources();
+    onRetry();
+  };
   const failedParts = Object.keys(todayErrors).some((k) => k !== "attention" && k !== "review");
   const reported = store.sources?.sources ?? sources;
   const unreported = (reported ?? []).filter((s) => s.flags.includes("awaiting") || s.flags.includes("incomplete"));
@@ -132,9 +138,9 @@ export function AttentionPanel({
           <p>Not complete yet · {unreported.map((s) => s.name).join(", ")}</p>
         ) : failedParts || staleSources ? (
           <p>No known items. This is confirmed only after everything has loaded.</p>
-        ) : attention && attention.length > 0 ? (
+        ) : (attention && attention.length > 0) || todayErrors.review ? (
           <>
-            <p>Source status now has no open items, but the rest of Today is older. Refresh it to confirm.</p>
+            <p>The latest source status has nothing open, but the rest of Today is older. Refresh it to confirm.</p>
             <div className="ins-actions ins-space-sm">
               <button type="button" className="ins-btn" onClick={onRetry}>
                 Refresh Today
@@ -157,7 +163,7 @@ export function AttentionPanel({
       {reviewUnavailable ? (
         <div className="ins-box ins-warn ins-between ins-space-bottom" role="alert">
           <StatusPill tone="warn">Review queue unavailable</StatusPill>
-          <button type="button" className="ins-link" onClick={onRetry}>
+          <button type="button" className="ins-link" onClick={retryReview}>
             Retry
           </button>
         </div>

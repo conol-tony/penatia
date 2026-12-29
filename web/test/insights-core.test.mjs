@@ -53,6 +53,7 @@ import {
   formatAttentionItem,
   formatCoverageQualifications,
   formatSourceStatus,
+  latestReview,
   latestSourceStatus,
   mergeAttentionItems,
 } from "../src/insights/issues.ts";
@@ -538,6 +539,7 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
   assert.equal(combined.worst, "crit");
   assert.equal(combined.checking, false);
 
+  const emptyQueue = { summary: { total: 0, uncategorised: 0, duplicates: 0, first_month: null }, unavailable: false };
   const merged = mergeAttentionItems([], browserIssues, false);
   assert.equal(merged[0].level, "crit");
   assert.equal(merged.length, 3);
@@ -562,6 +564,7 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
       todayErrors: {},
       sources: [baseSrc],
       attention: [],
+      review: emptyQueue,
       attentionCount: 0,
       issueCount: 0,
     }),
@@ -572,7 +575,17 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
     assert.equal(
       canClaimNothingNeedsYou({
         checking: false, connected: true, catalogError: undefined, todayErrors: {}, sources: [baseSrc],
-        attention, attentionCount: 0, issueCount: 0,
+        attention, review: emptyQueue, attentionCount: 0, issueCount: 0,
+      }),
+      false,
+    );
+  }
+  // The latest review queue has to be known and empty as well.
+  for (const review of [undefined, { summary: null, unavailable: true }, { summary: { total: 2, uncategorised: 2, duplicates: 0, first_month: "2026-12" }, unavailable: false }]) {
+    assert.equal(
+      canClaimNothingNeedsYou({
+        checking: false, connected: true, catalogError: undefined, todayErrors: {}, sources: [baseSrc],
+        attention: [], review, attentionCount: 0, issueCount: 0,
       }),
       false,
     );
@@ -804,6 +817,33 @@ test("source status: the response the server built last decides, whichever arriv
   }));
   assert.deepEqual(unread.issues.map((i) => `${i.key} ${i.level}`), ["source:aws crit", "balance:cpf warn", "price:qqq warn"]);
   assert.deepEqual([unread.worst, unread.review, unread.errors], ["crit", null, { review: "timeout" }]);
+});
+
+test("review queue: the latest answer replaces Today's own item, in its place", () => {
+  const queue = (total, first_month = "2026-12") => ({ total, uncategorised: total, duplicates: 0, first_month });
+  const at = (as_of, review, errors = {}) => ({ as_of, review, errors });
+  const unknown = { summary: null, unavailable: true };
+  const known = (review) => ({ summary: review, unavailable: false });
+  assert.equal(latestReview(undefined, undefined), undefined);
+  assert.deepEqual(latestReview(at(1, queue(2)), undefined), known(queue(2)));
+  assert.deepEqual(latestReview(undefined, at(1, queue(3))), known(queue(3)));
+  assert.deepEqual(latestReview(at(2, queue(2)), at(1, queue(3))), known(queue(2)));
+  assert.deepEqual(latestReview(at(1, queue(2)), at(2, queue(3))), known(queue(3)));
+  assert.deepEqual(latestReview(at(2, null), at(1, queue(3))), unknown, "a null queue is unknown, with or without an error");
+  assert.deepEqual(latestReview(at(1, queue(2)), at(2, null, { review: "timeout" })), unknown);
+  assert.deepEqual(latestReview(at(2, queue(0, null)), at(1, null, { review: "timeout" })), known(queue(0, null)));
+  assert.deepEqual([latestReview(at(1, null), at(1, queue(0))), latestReview(at(1, queue(0)), at(1, null))], [unknown, unknown], "same moment: unconfirmed");
+
+  const watch = (key) => ({ key, kind: "budget_watch", level: "info", provider: "anthropic", name: "Anthropic", percent: 60, projected_percent: 90, month_end: "2026-12-31" });
+  const own = { key: "review", kind: "review", level: "info", total: 4, uncategorised: 3, duplicates: 1, month: "2026-12" };
+  const merged = (attention, review) => mergeAttentionItems(attention, [], false, undefined, review).map((i) => `${i.key}: ${i.title}`);
+  const W = "Anthropic at 60% of budget";
+  assert.deepEqual(merged([watch("a"), own, watch("b")], known(queue(1))), [`a: ${W}`, "review: 1 transaction to review", `b: ${W}`]);
+  assert.deepEqual(merged([watch("a")], known(queue(2))), ["review: 2 transactions to review", `a: ${W}`]);
+  assert.deepEqual(merged([own, watch("a")], known(queue(0, null))), [`a: ${W}`]);
+  assert.deepEqual(merged([own], unknown), [], "an old number is not shown as if it were known");
+  assert.deepEqual(merged([own], undefined), ["review: 4 transactions to review"]);
+  assert.match(mergeAttentionItems([own], [], false, undefined, known(queue(2, "2026-11")))[0].href, /month=2026-11&focus=review$/);
 });
 
 test("conflict reload: rows are found in the review list too, and a resolved pair is gone", () => {
