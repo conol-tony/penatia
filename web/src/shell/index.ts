@@ -1,0 +1,217 @@
+// Public shell hook and slot component (CONTRACT.md §5.1).
+
+import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { publishShellHost } from "./expose";
+import { claimsForState, type LoaderEnv, type LoaderSnapshot, ModuleSession } from "./loader";
+import type {
+  PageSlotProps,
+  RailSlotProps,
+  ShellModuleHandle,
+  TabsSlotProps,
+  TopBarSlotProps,
+} from "./types";
+
+function browserLoadStyle(styleUrl: string, signal: AbortSignal): Promise<() => void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(new Error("aborted"));
+      return;
+    }
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.href = styleUrl;
+    let settled = false;
+    const remove = () => {
+      link.remove();
+    };
+    const cleanupListeners = () => {
+      link.removeEventListener("load", onLoad);
+      link.removeEventListener("error", onError);
+      signal.removeEventListener("abort", onAbort);
+    };
+    const onLoad = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      resolve(remove);
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      remove();
+      reject(new Error("style load failed"));
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      remove();
+      reject(new Error("aborted"));
+    };
+    // Attach listeners before inserting into the document (CONTRACT.md §5.1).
+    link.addEventListener("load", onLoad);
+    link.addEventListener("error", onError);
+    signal.addEventListener("abort", onAbort, { once: true });
+    document.head.appendChild(link);
+  });
+}
+
+function createBrowserEnv(): LoaderEnv {
+  return {
+    origin: window.location.origin,
+    fetchImpl: window.fetch.bind(window),
+    importModule: (scriptUrl: string) => import(/* @vite-ignore */ scriptUrl),
+    loadStyle: browserLoadStyle,
+    publishHost: publishShellHost,
+  };
+}
+
+interface ActiveEntry {
+  session: ModuleSession;
+  detached: boolean;
+}
+
+const activeByToken = new Map<string, ActiveEntry>();
+
+function invalidateOtherTokens(keepToken: string) {
+  for (const [tok, entry] of [...activeByToken.entries()]) {
+    if (tok !== keepToken) {
+      activeByToken.delete(tok);
+      entry.detached = true;
+      entry.session.invalidate();
+    }
+  }
+}
+
+export function useShellModule(token: string, onUnauthorized: () => void): ShellModuleHandle {
+  const onUnauthRef = useRef(onUnauthorized);
+  onUnauthRef.current = onUnauthorized;
+
+  const sessionRef = useRef<{ token: string; session: ModuleSession } | null>(null);
+  const [snap, setSnap] = useState<LoaderSnapshot>(() => {
+    const existing = activeByToken.get(token);
+    if (existing) {
+      return existing.session.snapshot();
+    }
+    return { state: "pending", module: null, generation: 0 };
+  });
+
+  useEffect(() => {
+    invalidateOtherTokens(token);
+
+    let entry = activeByToken.get(token);
+    if (!entry) {
+      const session = new ModuleSession(token, () => onUnauthRef.current(), createBrowserEnv());
+      entry = { session, detached: false };
+      activeByToken.set(token, entry);
+      void session.start();
+    } else {
+      entry.detached = false;
+    }
+
+    const session = entry.session;
+    sessionRef.current = { token, session };
+    setSnap(session.snapshot());
+    const unsub = session.subscribe(setSnap);
+
+    return () => {
+      unsub();
+      const cur = activeByToken.get(token);
+      if (cur && cur.session === session) {
+        cur.detached = true;
+        // Coalesce StrictMode synchronous effect replay while still disposing
+        // before any macrotask or user event on real unmount/sign-out.
+        queueMicrotask(() => {
+          const latest = activeByToken.get(token);
+          if (latest && latest.session === session && latest.detached) {
+            activeByToken.delete(token);
+            session.invalidate();
+          }
+        });
+      }
+    };
+  }, [token]);
+
+  const onGone = useCallback(() => {
+    const ref = sessionRef.current;
+    if (!ref || ref.token !== token) return;
+    const cur = activeByToken.get(token);
+    if (cur && cur.session === ref.session) {
+      activeByToken.delete(token);
+    }
+    ref.session.invalidate();
+    setSnap(ref.session.snapshot());
+  }, [token]);
+
+  const claims = useCallback(
+    (hash: string) => claimsForState(snap.state, snap.module, hash),
+    [snap.state, snap.module],
+  );
+
+  return {
+    state: snap.state,
+    home: snap.state === "loaded" && snap.module ? snap.module.home : null,
+    claims,
+    module: snap.state === "loaded" ? snap.module : null,
+    generation: snap.generation,
+    onGone,
+  };
+}
+
+type ModuleSlotProps =
+  | ({ shell: ShellModuleHandle; name: "topBar" } & Omit<TopBarSlotProps, "onGone">)
+  | ({ shell: ShellModuleHandle; name: "rail" } & Omit<RailSlotProps, "onGone">)
+  | ({ shell: ShellModuleHandle; name: "page" } & Omit<PageSlotProps, "onGone">)
+  | ({ shell: ShellModuleHandle; name: "tabs" } & Omit<TabsSlotProps, "onGone">);
+
+export function ModuleSlot(props: ModuleSlotProps) {
+  const { shell, name } = props;
+  if (shell.state === "pending") {
+    return name === "page" ? createElement("p", { className: "quiet" }, "Loading…") : null;
+  }
+  if (shell.state !== "loaded" || !shell.module) {
+    return null;
+  }
+  if (name === "page") {
+    return createElement(shell.module.slots.page, {
+      token: props.token,
+      hash: props.hash,
+      devices: props.devices,
+      healthOf: props.healthOf,
+      connected: props.connected,
+      now: props.now,
+      onUnauthorized: props.onUnauthorized,
+      onGone: shell.onGone,
+    });
+  }
+  if (name === "topBar") {
+    const Comp = shell.module.slots.topBar;
+    if (!Comp) return null;
+    return createElement(Comp, {
+      token: props.token,
+      devices: props.devices,
+      healthOf: props.healthOf,
+      connected: props.connected,
+      now: props.now,
+      onGone: shell.onGone,
+    });
+  }
+  if (name === "rail") {
+    const Comp = shell.module.slots.rail;
+    if (!Comp) return null;
+    return createElement(Comp, { hash: props.hash, onGone: shell.onGone });
+  }
+  const Comp = shell.module.slots.tabs;
+  if (!Comp) return null;
+  return createElement(Comp, {
+    hash: props.hash,
+    devices: props.devices,
+    healthOf: props.healthOf,
+    connected: props.connected,
+    updates: props.updates,
+    onGone: shell.onGone,
+  });
+}
+
+export type { ShellModule, ShellModuleHandle, ShellModuleSlots, ShellModuleState } from "./types";
