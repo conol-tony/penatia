@@ -102,6 +102,10 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
       ? bound.snap
       : (activeByToken.get(token)?.session.snapshot() ?? PENDING_SNAPSHOT);
 
+  // Counts the retries of one token; a new token starts again at zero.
+  const [attempt, setAttempt] = useState({ token, count: 0 });
+  const attempts = attempt.token === token ? attempt.count : 0;
+
   useEffect(() => {
     invalidateOtherTokens(token);
 
@@ -140,6 +144,12 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
         });
       }
     };
+  }, [token, attempts]);
+
+  const retry = useCallback(() => {
+    if (activeByToken.get(token)?.session.snapshot().state !== "unavailable") return;
+    activeByToken.delete(token);
+    setAttempt((prev) => ({ token, count: prev.token === token ? prev.count + 1 : 1 }));
   }, [token]);
 
   const onGone = useCallback(() => {
@@ -164,6 +174,8 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     claims,
     module: activeSnap.state === "loaded" ? activeSnap.module : null,
     generation: activeSnap.generation,
+    retrying: activeSnap.state === "pending" && attempts > 0,
+    retry,
     onGone,
   };
 }
@@ -174,8 +186,27 @@ type ModuleSlotProps =
   | ({ shell: ShellModuleHandle; name: "page" } & Omit<PageSlotProps, "onGone">)
   | ({ shell: ShellModuleHandle; name: "tabs" } & Omit<TabsSlotProps, "onGone">);
 
+/** What stands in for the page while the gateway cannot say whether there is one. */
+function UnavailablePage({ shell }: { shell: ShellModuleHandle }) {
+  return createElement(
+    "section",
+    { className: "empty panel", role: "alert" },
+    createElement("h1", null, "This page could not be loaded"),
+    createElement("p", { className: "quiet" }, "The gateway cannot answer this request right now. Device pages still work."),
+    // The button stays in place while the answer is on its way, so it keeps the keyboard focus.
+    createElement(
+      "button",
+      { type: "button", className: "button", "aria-disabled": shell.retrying || undefined, onClick: shell.retry },
+      shell.retrying ? "Retrying…" : "Retry",
+    ),
+  );
+}
+
 export function ModuleSlot(props: ModuleSlotProps) {
   const { shell, name } = props;
+  if (name === "page" && (shell.state === "unavailable" || shell.retrying)) {
+    return createElement(UnavailablePage, { shell });
+  }
   if (shell.state === "pending") {
     return name === "page" ? createElement("p", { className: "quiet" }, "Loading…") : null;
   }

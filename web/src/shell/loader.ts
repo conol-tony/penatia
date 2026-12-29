@@ -92,6 +92,15 @@ export function isValidShellModule(candidate: unknown): candidate is ShellModule
   return true;
 }
 
+/** The gateway's own 503 (CONTRACT.md §2.1), not one of a proxy in front of it. */
+function isUnavailableBody(rawText: string): boolean {
+  try {
+    return (JSON.parse(rawText) as { code?: unknown } | null)?.code === "unavailable";
+  } catch {
+    return false;
+  }
+}
+
 /** Compute whether a hash is claimed in a given loader state. */
 export function claimsForState(state: ShellModuleState, mod: ShellModule | null, hash: string): boolean {
   if (state === "loaded" && mod) {
@@ -101,7 +110,7 @@ export function claimsForState(state: ShellModuleState, mod: ShellModule | null,
       return false;
     }
   }
-  if (state === "pending") return pendingClaimsHash(hash);
+  if (state === "pending" || state === "unavailable") return pendingClaimsHash(hash);
   return false;
 }
 
@@ -220,11 +229,11 @@ export class ModuleSession {
     if (wasActive) this.emit();
   }
 
-  private failToNone() {
+  private failToNone(state: "none" | "unavailable" = "none") {
     if (this.disposed) return;
     this.disposed = true;
     const prevMod = this.mod;
-    this.state = "none";
+    this.state = state;
     this.mod = null;
     this.cleanupAssets();
     this.safeDisposeModule(prevMod);
@@ -277,7 +286,8 @@ export class ModuleSession {
       }
 
       if (response.status !== 200) {
-        this.failToNone();
+        const unavailable = response.status === 503 && isUnavailableBody(await response.text());
+        this.failToNone(unavailable ? "unavailable" : "none");
         return;
       }
 
