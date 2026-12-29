@@ -52,48 +52,76 @@ fn free_loopback_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+/// Takes the login away from the three Insights roles again, if they exist.
+const RESTORE_NOLOGIN: &str = "DO $$
+    DECLARE r text;
+    BEGIN
+      FOR r IN SELECT rolname FROM pg_roles
+               WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector')
+      LOOP
+        EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r);
+      END LOOP;
+    END$$;";
+
 struct RoleLock {
     client: tokio_postgres::Client,
+    url: String,
+    released: bool,
 }
 
 impl RoleLock {
     async fn acquire(base_url: &str) -> Self {
-        let pg_url = replace_db_name(base_url, "postgres");
-        let (client, conn) = tokio_postgres::connect(&pg_url, NoTls).await.unwrap();
+        let url = replace_db_name(base_url, "postgres");
+        let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
         client
             .execute("SELECT pg_advisory_lock($1)", &[&ROLE_LOCK_KEY])
             .await
             .unwrap();
-        Self { client }
+        Self {
+            client,
+            url,
+            released: false,
+        }
     }
 
-    async fn restore_nologin(&self) {
-        let _ = self
-            .client
-            .batch_execute(
-                "DO $$
-                 BEGIN
-                   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'insights_web') THEN
-                     ALTER ROLE insights_web NOLOGIN PASSWORD NULL;
-                   END IF;
-                   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'insights_config') THEN
-                     ALTER ROLE insights_config NOLOGIN PASSWORD NULL;
-                   END IF;
-                   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'insights_collector') THEN
-                     ALTER ROLE insights_collector NOLOGIN PASSWORD NULL;
-                   END IF;
-                 END$$;",
-            )
-            .await;
-    }
-
-    async fn release(self) {
-        self.restore_nologin().await;
+    async fn release(mut self) {
+        self.client.batch_execute(RESTORE_NOLOGIN).await.unwrap();
         let _ = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&ROLE_LOCK_KEY])
             .await;
+        self.released = true;
+    }
+}
+
+impl Drop for RoleLock {
+    /// A panicking test never reaches `release`. Restore the roles from a
+    /// connection of its own while this session still holds the advisory lock;
+    /// closing the session afterwards releases it.
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let url = self.url.clone();
+        let restore = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let (client, conn) = tokio_postgres::connect(&url, NoTls)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                tokio::spawn(conn);
+                client
+                    .batch_execute(RESTORE_NOLOGIN)
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+        });
+        if !matches!(restore.join(), Ok(Ok(()))) {
+            eprintln!("could not restore NOLOGIN after a failed test");
+        }
     }
 }
 
@@ -609,46 +637,56 @@ grant = "admin"
                 assert_eq_fallback(&r_auth, expected, &format!("disabled auth {method} {path}"));
             }
         }
-        // Malformed body & 2 MiB body -> fallback
-        let r_mal = http_request(
-            port,
-            "POST",
-            "/api/v1/insights/ledger/transactions",
-            &[
-                ("Authorization", &auth),
-                ("Origin", &origin),
-                ("Content-Type", "application/json"),
-            ],
-            b"{broken",
-        );
-        assert_eq_fallback(&r_mal, &fallback_get, "disabled malformed");
+        // A malformed and a 2 MiB body change nothing on any path, for any method that
+        // carries a body, with and without the owner token.
         let big = vec![b'x'; 2 * 1024 * 1024];
-        let r_big = http_request(
-            port,
-            "POST",
-            "/api/v1/insights/ledger/transactions",
-            &[
-                ("Authorization", &auth),
-                ("Origin", &origin),
-                ("Content-Type", "application/json"),
-            ],
-            &big,
-        );
-        assert_eq_fallback(&r_big, &fallback_get, "disabled 2MiB");
+        for path in all_20_paths {
+            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+                for (kind, body) in [("malformed", b"{broken".as_slice()), ("2 MiB", &big)] {
+                    for owner in [true, false] {
+                        let mut headers = vec![
+                            ("Origin", origin.as_str()),
+                            ("Content-Type", "application/json"),
+                        ];
+                        if owner {
+                            headers.push(("Authorization", auth.as_str()));
+                        }
+                        let r = http_request(port, method, path, &headers, body);
+                        let label = format!("disabled {kind} {method} {path} owner={owner}");
+                        assert_eq_fallback(&r, &fallback_get, &label);
+                    }
+                }
+            }
+        }
 
-        // No API route or public web root mentions "insights"
+        // No other API route and no public web file mentions "insights".
         for probe in [
             "/",
-            "/api/v1/devices",
-            "/api/v1/locations",
+            "/index.html",
+            "/insights",
+            "/module.js",
+            "/health",
+            "/api/v1",
             "/api/v1/provisioning",
+            "/api/v1/devices",
+            "/api/v1/devices/none",
+            "/api/v1/devices/none/telemetry",
+            "/api/v1/locations",
+            "/api/v1/locations/audit",
+            "/api/v1/agent-releases",
+            "/api/v1/agent-updates",
+            "/api/v1/agent-updates/audit",
+            "/api/v1/commands",
+            "/api/v1/audit",
         ] {
-            let r = http_request(port, "GET", probe, &[("Authorization", &auth)], &[]);
-            let text = String::from_utf8_lossy(&r.body).to_ascii_lowercase();
-            assert!(
-                !text.contains("insights"),
-                "disabled gateway response for {probe} must not mention insights: {text}"
-            );
+            for headers in [vec![("Authorization", auth.as_str())], Vec::new()] {
+                let r = http_request(port, "GET", probe, &headers, &[]);
+                let text = String::from_utf8_lossy(&r.body).to_ascii_lowercase();
+                assert!(
+                    !text.contains("insights"),
+                    "disabled gateway response for {probe} must not mention insights: {text}"
+                );
+            }
         }
         let _ = gw1.stop_and_read_logs();
     }
@@ -1044,6 +1082,7 @@ origin = "http://127.0.0.1:{PORT}"
     for bad_origin in [
         "https://[abc]",
         "https://[::0:1]",
+        "https://[::ffff:192.0.2.128]",
         "https://127.1",
         "https://127.0.0.1:0443",
         "https://example.com:443",

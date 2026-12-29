@@ -98,35 +98,76 @@ fn replace_db_name(url: &str, db: &str) -> String {
     out
 }
 
+/// Takes the login away from the three Insights roles again, if they exist.
+const RESTORE_NOLOGIN: &str = "DO $$
+    DECLARE r text;
+    BEGIN
+      FOR r IN SELECT rolname FROM pg_roles
+               WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector')
+      LOOP
+        EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r);
+      END LOOP;
+    END$$;";
+
 struct RoleLock {
     client: tokio_postgres::Client,
+    url: String,
+    released: bool,
 }
 
 impl RoleLock {
     async fn acquire(base_url: &str) -> Self {
-        let pg_url = replace_db_name(base_url, "postgres");
-        let (client, conn) = tokio_postgres::connect(&pg_url, NoTls).await.unwrap();
+        let url = replace_db_name(base_url, "postgres");
+        let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
         tokio::spawn(conn);
         client
             .execute("SELECT pg_advisory_lock($1)", &[&ROLE_LOCK_KEY])
             .await
             .unwrap();
-        Self { client }
+        Self {
+            client,
+            url,
+            released: false,
+        }
     }
 
-    async fn release(self) {
-        let _ = self
-            .client
-            .batch_execute(
-                "ALTER ROLE insights_web NOLOGIN PASSWORD NULL;
-                 ALTER ROLE insights_config NOLOGIN PASSWORD NULL;
-                 ALTER ROLE insights_collector NOLOGIN PASSWORD NULL;",
-            )
-            .await;
+    async fn release(mut self) {
+        self.client.batch_execute(RESTORE_NOLOGIN).await.unwrap();
         let _ = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&ROLE_LOCK_KEY])
             .await;
+        self.released = true;
+    }
+}
+
+impl Drop for RoleLock {
+    /// A panicking test never reaches `release`. Restore the roles from a
+    /// connection of its own while this session still holds the advisory lock;
+    /// closing the session afterwards releases it.
+    fn drop(&mut self) {
+        if self.released {
+            return;
+        }
+        let url = self.url.clone();
+        let restore = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let (client, conn) = tokio_postgres::connect(&url, NoTls)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                tokio::spawn(conn);
+                client
+                    .batch_execute(RESTORE_NOLOGIN)
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+        });
+        if !matches!(restore.join(), Ok(Ok(()))) {
+            eprintln!("could not restore NOLOGIN after a failed test");
+        }
     }
 }
 
@@ -464,88 +505,155 @@ fn assert_eq_fallback(
     assert_eq!(actual.2, fallback.2, "{label}: body mismatch");
 }
 
-/// Recursively assert that money and rate keys inside JSON responses are NEVER JSON numbers (Finding 17).
-fn assert_no_numeric_money(val: &Value, path: &str) {
-    const STRICT_MONEY_AND_RATE_KEYS: &[&str] = &[
-        "amount",
-        "spent",
-        "budget",
-        "left",
-        "native_value",
-        "cost",
-        "matched",
-        "later",
-        "income",
-        "after_spending",
-        "income_recorded",
-        "converted",
-        "monthly_total",
-        "excluded_illiquid",
-        "rate",
-        "unit_price",
-        "delta",
-    ];
+/// Every money and rate field of the read responses, by endpoint.
+const MONEY_FIELDS: &[(&str, &[&str])] = &[
+    ("ledger/rules/preview", &["matches[].amount"]),
+    (
+        "spending/personal",
+        &[
+            "categories[].matched",
+            "categories[].previous",
+            "categories[].spent",
+            "review.items[].original.amount",
+            "review.items[].tx.amount",
+            "subscriptions.candidate.amount",
+            "subscriptions.items[].amount",
+            "subscriptions.items[].delta",
+            "subscriptions.monthly_total",
+            "summary.after_spending",
+            "summary.budget",
+            "summary.compared.current",
+            "summary.compared.previous",
+            "summary.income",
+            "summary.income_recorded",
+            "summary.later",
+            "summary.spent",
+            "transactions[].amount",
+        ],
+    ),
+    (
+        "spending/work",
+        &[
+            "daily.series[].values[]",
+            "daily.total",
+            "month.budget",
+            "month.cost_per_merged_pr.amount",
+            "month.fx.converted",
+            "month.fx.rate",
+            "month.left",
+            "month.previous.amount",
+            "month.projection.amount",
+            "month.spent",
+            "providers[].budget",
+            "providers[].parts[].due.amount",
+            "providers[].parts[].previous",
+            "providers[].parts[].spent",
+            "providers[].previous.amount",
+            "providers[].projection",
+            "providers[].spent",
+        ],
+    ),
+    (
+        "today",
+        &[
+            "assets.change_day.amount",
+            "assets.change_month.amount",
+            "assets.total",
+            "assets.trend.values[]",
+            "attention[].budget",
+            "attention[].spent",
+            "pace.personal.current.cumulative[]",
+            "pace.personal.delta",
+            "pace.personal.previous.cumulative[]",
+            "pace.work.current.cumulative[]",
+            "pace.work.delta",
+            "pace.work.previous.cumulative[]",
+            "personal.budget",
+            "personal.compared.current",
+            "personal.compared.previous",
+            "personal.daily.values[]",
+            "personal.later",
+            "personal.spent",
+            "work.budget",
+            "work.spent",
+            "work.trend.values[]",
+        ],
+    ),
+    (
+        "wealth",
+        &[
+            "accounts[].holdings[].cost",
+            "accounts[].holdings[].history[].value",
+            "accounts[].holdings[].last_good.unit_price",
+            "accounts[].holdings[].native_value",
+            "accounts[].holdings[].pl.amount",
+            "accounts[].holdings[].unit_price",
+            "accounts[].holdings[].value",
+            "accounts[].value",
+            "allocation[].holdings[].value",
+            "allocation[].value",
+            "changes.day.amount",
+            "changes.month.amount",
+            "changes.year.amount",
+            "excluded_illiquid",
+            "fx.rate",
+            "manual_holdings[].latest.amount",
+            "other_ccy.total",
+            "series.fx[]",
+            "series.values[]",
+            "total",
+        ],
+    ),
+];
+
+/// Assert that every value at `path` below `val` is a decimal string or null.
+/// Returns how many strings were found.
+fn assert_money_at(val: &Value, path: &str, label: &str) -> usize {
+    if path.is_empty() {
+        if val.is_null() {
+            return 0;
+        }
+        let text = val
+            .as_str()
+            .unwrap_or_else(|| panic!("{label}: money must be a string or null, got {val}"));
+        let digits = text.strip_prefix('-').unwrap_or(text);
+        assert!(
+            !digits.is_empty()
+                && digits.split('.').count() <= 2
+                && digits
+                    .split('.')
+                    .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())),
+            "{label}: not a plain decimal: {text}"
+        );
+        return 1;
+    }
+    if let Some(rest) = path.strip_prefix("[]") {
+        let rest = rest.strip_prefix('.').unwrap_or(rest);
+        return match val {
+            Value::Null => 0,
+            Value::Array(items) => items.iter().map(|v| assert_money_at(v, rest, label)).sum(),
+            other => panic!("{label}: expected an array, got {other}"),
+        };
+    }
+    let end = path.find(['.', '[']).unwrap_or(path.len());
+    let (key, rest) = path.split_at(end);
+    let rest = rest.strip_prefix('.').unwrap_or(rest);
     match val {
-        Value::Object(map) => {
-            for (k, v) in map {
-                let next = format!("{path}.{k}");
-                if STRICT_MONEY_AND_RATE_KEYS.contains(&k.as_str()) {
-                    assert!(
-                        !v.is_number(),
-                        "money/rate field {next} must be string or null, got number {v}"
-                    );
-                }
-                if k == "total"
-                    && !path.contains("heatmap")
-                    && !path.contains("review")
-                    && !path.contains("attention")
-                {
-                    assert!(
-                        !v.is_number(),
-                        "money field {next} must be string or null, got number {v}"
-                    );
-                }
-                if k == "value"
-                    && (path.contains("accounts")
-                        || path.contains("holdings")
-                        || path.contains("allocation")
-                        || path.contains("history"))
-                {
-                    assert!(
-                        !v.is_number(),
-                        "wealth value field {next} must be string or null, got number {v}"
-                    );
-                }
-                if (k == "current" || k == "previous") && path.contains("compared") {
-                    assert!(
-                        !v.is_number(),
-                        "compared money field {next} must be string or null, got number {v}"
-                    );
-                }
-                if (k == "values" || k == "cumulative")
-                    && (path.contains("trend")
-                        || path.contains("daily")
-                        || path.contains("series")
-                        || path.contains("pace"))
-                    && !path.contains("/activity")
-                    && let Some(arr) = v.as_array()
-                {
-                    for (i, el) in arr.iter().enumerate() {
-                        assert!(
-                            !el.is_number(),
-                            "series money element {next}[{i}] must be string or null, got {el}"
-                        );
-                    }
-                }
-                assert_no_numeric_money(v, &next);
-            }
+        Value::Null => 0,
+        // Variants of one list, such as attention items, differ in their keys.
+        Value::Object(map) => map.get(key).map_or(0, |v| assert_money_at(v, rest, label)),
+        other => panic!("{label}: expected an object, got {other}"),
+    }
+}
+
+/// Assert the type of every money field in `body`, the response of `path`.
+fn assert_money_fields(body: &Value, path: &str, label: &str, seen: &mut BTreeMap<String, usize>) {
+    let endpoint = path.trim_start_matches("/api/v1/insights/");
+    for (_, fields) in MONEY_FIELDS.iter().filter(|(e, _)| *e == endpoint) {
+        for field in *fields {
+            let found = assert_money_at(body, field, &format!("{label} {field}"));
+            *seen.entry(format!("{endpoint} {field}")).or_default() += found;
         }
-        Value::Array(arr) => {
-            for (i, v) in arr.iter().enumerate() {
-                assert_no_numeric_money(v, &format!("{path}[{i}]"));
-            }
-        }
-        _ => {}
     }
 }
 
@@ -583,6 +691,7 @@ async fn golden_manifest_and_shared_write_scripts() {
 
     let mut recorded_entries: Vec<ManifestEntry> = Vec::new();
     let mut recorded_bodies: BTreeMap<String, Value> = BTreeMap::new();
+    let mut money_seen: BTreeMap<String, usize> = BTreeMap::new();
 
     // Helper closure to execute a GET, assert headers/money, and record or verify golden
     #[allow(clippy::too_many_arguments)]
@@ -596,6 +705,7 @@ async fn golden_manifest_and_shared_write_scripts() {
         root: &Path,
         recorded_entries: &mut Vec<ManifestEntry>,
         recorded_bodies: &mut BTreeMap<String, Value>,
+        money_seen: &mut BTreeMap<String, usize>,
     ) -> Value {
         let q = canonical_query(query_pairs);
         let uri = build_uri(path, &q);
@@ -610,7 +720,7 @@ async fn golden_manifest_and_shared_write_scripts() {
         );
         let body: Value = serde_json::from_slice(&bytes)
             .unwrap_or_else(|e| panic!("invalid JSON from {uri}: {e}"));
-        assert_no_numeric_money(&body, &format!("{overlay}:{step}:{path}"));
+        assert_money_fields(&body, path, &format!("{overlay}:{step}:{path}"), money_seen);
 
         let file = entry_file_name(overlay, "owner", "GET", path, &q, step);
         if let Some(m) = existing_manifest {
@@ -719,6 +829,7 @@ async fn golden_manifest_and_shared_write_scripts() {
                 &root,
                 &mut recorded_entries,
                 &mut recorded_bodies,
+                &mut money_seen,
             )
             .await;
             // Independent literal assertions before freezing goldens (Finding 16):
@@ -953,6 +1064,7 @@ async fn golden_manifest_and_shared_write_scripts() {
                 &root,
                 &mut recorded_entries,
                 &mut recorded_bodies,
+                &mut money_seen,
             )
             .await;
             // Independent literal assertions for Round 1 findings (Finding 16, Fable 9, Orchestrator 1)
@@ -1029,6 +1141,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let body = json!({
@@ -1061,6 +1174,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["summary"]["spent"], "2072.65");
@@ -1128,6 +1242,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["summary"]["spent"], "2072.65");
@@ -1149,6 +1264,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let (st, _, raw) = h
@@ -1172,6 +1288,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         h.teardown().await;
@@ -1192,6 +1309,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let prev = check_get(
@@ -1204,6 +1322,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(prev["pattern"], "SQ *KIOSK");
@@ -1241,6 +1360,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["review"]["total_all_months"], 4);
@@ -1262,6 +1382,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let (st, _, raw) = h
@@ -1288,6 +1409,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["summary"]["spent"], "2066.25");
@@ -1310,6 +1432,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let (st, _, raw) = h
@@ -1333,6 +1456,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         h.teardown().await;
@@ -1353,6 +1477,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let csv_bytes = read_store_fixture_bytes("dbs-savings-dec-clean.csv");
@@ -1393,6 +1518,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["summary"]["spent"], "2122.15");
@@ -1427,6 +1553,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let (st, _, _) = h
@@ -1447,6 +1574,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["total"], "299179.55");
@@ -1468,6 +1596,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         let (st, _, _) = h
@@ -1488,12 +1617,17 @@ async fn golden_manifest_and_shared_write_scripts() {
             &root,
             &mut recorded_entries,
             &mut recorded_bodies,
+            &mut money_seen,
         )
         .await;
         assert_eq!(after["total"], "298179.55");
         assert_eq!(after["partial"], false);
         h.teardown().await;
     }
+
+    // Every listed money field was seen with a value, so no path is misspelt.
+    let unseen: Vec<_> = money_seen.iter().filter(|(_, n)| **n == 0).collect();
+    assert!(unseen.is_empty(), "money fields never seen: {unseen:?}");
 
     let mut manifest_out = Manifest {
         version: 1,
@@ -2699,7 +2833,6 @@ struct Round1HookStore {
     sources_delay: Option<Duration>,
     on_activity_repo: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
     on_set_category: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
-    on_commit_hold: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 impl InsightsStore for Round1HookStore {
@@ -2775,20 +2908,7 @@ impl InsightsStore for Round1HookStore {
         req: CreateTransactionRequest,
         commit_gate: CommitGate,
     ) -> BoxFuture<'_, Result<(bool, TransactionMutationResponse), InsightsError>> {
-        let wrapped_gate: CommitGate = if let Some((entered, release)) = self.on_commit_hold.clone()
-        {
-            Box::new(move || {
-                Box::pin(async move {
-                    let guard = commit_gate().await?;
-                    entered.notify_one();
-                    release.notified().await;
-                    Ok(guard)
-                })
-            })
-        } else {
-            commit_gate
-        };
-        self.inner.create_transaction(now_ms, req, wrapped_gate)
+        self.inner.create_transaction(now_ms, req, commit_gate)
     }
     fn patch_transaction(
         &self,
@@ -2941,6 +3061,7 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
         "http://127.0.0.1:+18080",
         "ftp://127.0.0.1:18080",
         "https://example.com/",
+        "https://[::ffff:192.0.2.128]",
     ] {
         assert!(
             parse_canonical_origin(bad).is_err(),
@@ -2951,6 +3072,7 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
         "http://127.0.0.1:18080",
         "https://[::1]:8443",
         "https://[2001:db8::1]",
+        "https://[::ffff:c000:280]",
         "https://example.com",
         "http://localhost:3000",
     ] {
@@ -3024,7 +3146,6 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
             sources_delay: None,
             on_activity_repo: Some(revoke_hook.clone()),
             on_set_category: Some(revoke_hook),
-            on_commit_hold: None,
         });
         let clock = Arc::new(AtomicI64::new(T_MS));
         let clk_c = clock.clone();
@@ -3336,7 +3457,6 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
             sources_delay: Some(Duration::from_millis(2_300)),
             on_activity_repo: None,
             on_set_category: None,
-            on_commit_hold: None,
         });
         let state = InsightsState::with_clock(
             app.clone(),
@@ -3382,7 +3502,7 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
         assert_eq!(v["code"], "unavailable");
         assert_eq!(cc, "no-store");
         assert!(
-            elapsed < Duration::from_millis(4_800),
+            elapsed < Duration::from_millis(4_500),
             "cumulative 4s deadline should bound total duration, took {elapsed:?}"
         );
 
@@ -3627,6 +3747,62 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
                 r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"spend","category":null,"category":"Dining","note":""}"#,
                 "category",
             ),
+            (
+                "numeric amount",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":5.00,"flow":"spend","category":null,"note":""}"#,
+                "amount",
+            ),
+            (
+                "string expected_version",
+                Method::PATCH,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}"),
+                r#"{"expected_version":"1","note":"x"}"#,
+                "expected_version",
+            ),
+            (
+                "missing expected_version",
+                Method::PATCH,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}"),
+                r#"{"note":"x"}"#,
+                "expected_version",
+            ),
+            (
+                "text in place of a boolean",
+                Method::POST,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}/category"),
+                r#"{"category":"Dining","rule":"no","expected_version":1}"#,
+                "rule",
+            ),
+            (
+                "fractional original version",
+                Method::POST,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}/duplicate"),
+                r#"{"resolution":"same","expected_version":1,"original_expected_version":1.5}"#,
+                "original_expected_version",
+            ),
+            (
+                "null amount",
+                Method::POST,
+                "/api/v1/insights/wealth/balances".to_owned(),
+                r#"{"holding_id":"sgd","amount":null,"day":"2026-12-28"}"#,
+                "amount",
+            ),
+            (
+                "object with a repeated key in place of a price",
+                Method::POST,
+                "/api/v1/insights/wealth/prices".to_owned(),
+                r#"{"holding_id":"qqq","price":{"a":1,"a":2},"day":"2026-12-28"}"#,
+                "price",
+            ),
+            (
+                "a value that quotes another field's error text",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"missing field `day`","category":null,"note":""}"#,
+                "flow",
+            ),
         ] {
             let (st, hdr, raw) = h
                 .send(
@@ -3704,8 +3880,8 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
         assert_eq!(st_re, StatusCode::CONFLICT);
         let v_re: Value = serde_json::from_slice(&raw_re).unwrap();
         assert_eq!(v_re["code"], "rule_exists");
-        assert!(v_re["category"].is_string() || v_re["category"].is_null());
-        assert!(v_re["flow"].is_string() || v_re["flow"].is_null());
+        assert_eq!(v_re["category"], json!(rule_tx_cat), "{v_re}");
+        assert_eq!(v_re["flow"], Value::Null, "{v_re}");
 
         // Debit bank row -> flow: income returns 422 invalid_transition
         let (st_tr, _, raw_tr) = h
@@ -3738,8 +3914,16 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
         assert_eq!(st_ul, StatusCode::UNPROCESSABLE_ENTITY);
         let v_ul: Value = serde_json::from_slice(&raw_ul).unwrap();
         assert_eq!(v_ul["code"], "unknown_layout");
-        assert!(v_ul["columns_found"].is_array());
-        assert!(v_ul["columns_required"].is_array());
+        assert_eq!(v_ul["columns_found"], json!(["Wrong Col 1", "Wrong Col 2"]));
+        assert_eq!(
+            v_ul["columns_required"],
+            json!([
+                "Transaction Date",
+                "Reference",
+                "Debit Amount",
+                "Credit Amount"
+            ])
+        );
         let imports_after: i64 = cli
             .query_one("SELECT COUNT(*) FROM ledger.import_batch", &[])
             .await
@@ -3883,10 +4067,120 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
             let r = h.send(h.owner_req(m.clone(), p)).await;
             assert_eq_fallback(&r, &fallback, &format!("rotated digest {m} {p}"));
         }
+        cli.execute(
+            "UPDATE app.principals SET token_sha256 = $1 WHERE id = $2",
+            &[&Tokens::digest(OWNER_TOKEN).as_slice(), &h.owner_id],
+        )
+        .await
+        .unwrap();
+        let (st_back, _, _) = h
+            .send(h.owner_req(Method::GET, "/api/v1/insights/sources"))
+            .await;
+        assert_eq!(st_back, StatusCode::OK, "restored digest passes again");
+
+        // (iv) Revoked principal across all 19 routes
+        cli.execute(
+            "UPDATE app.principals SET revoked_at = TIMESTAMPTZ '2026-12-28T01:12:00Z' WHERE id = $1",
+            &[&h.owner_id],
+        )
+        .await
+        .unwrap();
+        for (m, p) in &all_bearer_routes {
+            let r = h.send(h.owner_req(m.clone(), p)).await;
+            assert_eq_fallback(&r, &fallback, &format!("revoked principal {m} {p}"));
+        }
 
         drop(cli);
         h.teardown().await;
     }
 
+    lock.release().await;
+}
+
+// ============================================================================
+// 5. A grant without end admits writes; a lock wait that times out refuses the
+//    write but does not count against the owner's tickets
+// ============================================================================
+
+#[tokio::test]
+async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let pdir = TempDir::new("mod_lock");
+    std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    let dir = Some(pdir.path().to_path_buf());
+    let h = Harness::build("r2_lock", true, None, dir, None)
+        .await
+        .unwrap();
+    let mut owner = h.db.connect_owner().await;
+    let add = |n: u32| {
+        let body = json!({
+            "client_id": format!("00000000-0000-4000-8000-0000000077{n:02}"),
+            "merchant": "Endless", "amount": "1.00", "day": "2026-12-28",
+            "flow": "spend", "category": null, "note": "", "account": "dbs-savings"
+        });
+        h.send(h.owner_json(Method::POST, "/api/v1/insights/ledger/transactions", &body))
+    };
+    let update =
+        "UPDATE app.grants SET expires_at = ($2::text)::timestamptz WHERE principal_id = $1";
+
+    owner
+        .execute(update, &[&h.owner_id, &"infinity"])
+        .await
+        .unwrap();
+    assert_eq!(add(1).await.0, StatusCode::CREATED);
+    owner
+        .execute(update, &[&h.owner_id, &"-infinity"])
+        .await
+        .unwrap();
+    assert_eq!(add(2).await.0, StatusCode::NOT_FOUND);
+    owner
+        .execute(update, &[&h.owner_id, &"infinity"])
+        .await
+        .unwrap();
+
+    let (_, _, raw) = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
+    let modules: Value = serde_json::from_slice(&raw).unwrap();
+    let script = modules["modules"][0]["script"].as_str().unwrap().to_owned();
+    let asset = || {
+        h.send(
+            Request::builder()
+                .uri(&script)
+                .header(header::HOST, HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(asset().await.0, StatusCode::OK);
+
+    let tx = owner.transaction().await.unwrap();
+    tx.query(
+        "SELECT id FROM app.grants WHERE principal_id = $1 FOR UPDATE",
+        &[&h.owner_id],
+    )
+    .await
+    .unwrap();
+    let refused = add(3).await.0;
+    tx.rollback().await.unwrap();
+    assert!(!refused.is_success(), "got {refused}");
+    let stored: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM ledger.transaction WHERE merchant = 'Endless'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(stored, 1);
+    assert_eq!(asset().await.0, StatusCode::OK, "the ticket still works");
+
+    drop(owner);
+    h.teardown().await;
     lock.release().await;
 }
