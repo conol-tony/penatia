@@ -106,17 +106,23 @@ export function InspectorDialog({
   );
   const [focusMetric, setFocusMetric] = useState<FocusMetric>(initialMetric ?? view.metric);
 
-  const [loadedGrid, setLoadedGrid] = useState<{
+  // Readings are shown only for the place, catalogue, visible devices and instants they were requested for.
+  const scopeKey = `${place.path}|${catalogKey}|${visibleIdsKey}`;
+  const gridKey = `${scopeKey}|${moments.join(",")}`;
+  const exactKey = `${scopeKey}|${exactOverrideAt ?? ""}`;
+
+  const [gridState, setGridState] = useState<{
+    key: string;
     moments: readonly number[];
     data: PlacePointMoment[];
   } | null>(null);
   const [gridLoading, setGridLoading] = useState(true);
   const [extraState, setExtraState] = useState<{
-    requestedAt: number | null;
+    key: string | null;
     moment: PlacePointMoment | null;
     loading: boolean;
     missing: boolean;
-  }>({ requestedAt: null, moment: null, loading: false, missing: false });
+  }>({ key: null, moment: null, loading: false, missing: false });
   const [error, setError] = useState("");
   const sliderRef = useRef<HTMLInputElement>(null);
   const lastPlaceHoursRef = useRef(`${place.path}|${hours}`);
@@ -131,7 +137,6 @@ export function InspectorDialog({
     if (lastPlaceHoursRef.current !== key) {
       lastPlaceHoursRef.current = key;
       setBaseNow(now);
-      setLoadedGrid(null);
       setExactOverrideAt(null);
       setSliderIdx(hours === 1 ? 12 : 24);
     }
@@ -156,7 +161,7 @@ export function InspectorDialog({
       )
       .then((res) => {
         if (!controller.signal.aborted) {
-          setLoadedGrid({ moments, data: res.moments });
+          setGridState({ key: gridKey, moments, data: res.moments });
           setGridLoading(false);
         }
       })
@@ -167,17 +172,17 @@ export function InspectorDialog({
         else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, moments, refreshNonce, catalogKey, visibleIdsKey, onUnauthorized]);
+  }, [token, place.path, moments, refreshNonce, gridKey, onUnauthorized]);
 
   // Exact single-instant query for peaks and off-grid bucket selections. Never falls back to moments[0].
   useEffect(() => {
     if (exactOverrideAt === null) {
-      setExtraState({ requestedAt: null, moment: null, loading: false, missing: false });
+      setExtraState({ key: null, moment: null, loading: false, missing: false });
       return;
     }
     const controller = new AbortController();
     const targetAt = exactOverrideAt;
-    setExtraState({ requestedAt: targetAt, moment: null, loading: true, missing: false });
+    setExtraState({ key: exactKey, moment: null, loading: true, missing: false });
     api
       .placeTelemetryPoints(
         token,
@@ -194,7 +199,7 @@ export function InspectorDialog({
         if (controller.signal.aborted) return;
         const found = res.moments.find((m) => m.at === targetAt) ?? null;
         setExtraState({
-          requestedAt: targetAt,
+          key: exactKey,
           moment: found,
           loading: false,
           missing: found === null,
@@ -202,42 +207,43 @@ export function InspectorDialog({
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
-        setExtraState({ requestedAt: targetAt, moment: null, loading: false, missing: false });
+        setExtraState({ key: exactKey, moment: null, loading: false, missing: false });
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
         else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, exactOverrideAt, refreshNonce, catalogKey, visibleIdsKey, onUnauthorized]);
+  }, [token, place.path, exactOverrideAt, refreshNonce, exactKey, onUnauthorized]);
+
+  const loadedGrid = gridState?.key === gridKey ? gridState : null;
 
   const matchedGrid = useMemo(
     () => (loadedGrid ? matchMomentsByTimestamp(loadedGrid.moments, loadedGrid.data) : []),
     [loadedGrid],
   );
 
-  const displayMoments = loadedGrid ? loadedGrid.moments : moments;
-  const clampedIdx = Math.max(0, Math.min(displayMoments.length - 1, sliderIdx));
-  const activeAt = exactOverrideAt ?? displayMoments[clampedIdx] ?? baseNow;
+  const clampedIdx = Math.max(0, Math.min(moments.length - 1, sliderIdx));
+  const activeAt = exactOverrideAt ?? moments[clampedIdx] ?? baseNow;
 
   const isExactMode = exactOverrideAt !== null;
   const activeMoment: PlacePointMoment | undefined = isExactMode
-    ? (extraState.requestedAt === exactOverrideAt ? (extraState.moment ?? undefined) : undefined)
+    ? (extraState.key === exactKey ? (extraState.moment ?? undefined) : undefined)
     : matchedGrid[clampedIdx];
   const activeLoading = isExactMode ? extraState.loading : gridLoading;
   const activeMissing = isExactMode
-    ? extraState.requestedAt === exactOverrideAt && !extraState.loading && extraState.missing
+    ? extraState.key === exactKey && !extraState.loading && extraState.missing
     : Boolean(loadedGrid) && !gridLoading && !matchedGrid[clampedIdx];
   const isUpdating = activeLoading && Boolean(activeMoment);
 
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
 
   const stepBy = (delta: -1 | 1) => {
-    const nextIdx = stepMomentIndex(displayMoments, activeAt, delta);
+    const nextIdx = stepMomentIndex(moments, activeAt, delta);
     setExactOverrideAt(null);
     setSliderIdx(nextIdx);
   };
 
-  const canStepEarlier = displayMoments.length > 0 && activeAt > displayMoments[0]!;
-  const canStepLater = displayMoments.length > 0 && activeAt < displayMoments[displayMoments.length - 1]!;
+  const canStepEarlier = moments.length > 0 && activeAt > moments[0]!;
+  const canStepLater = moments.length > 0 && activeAt < moments[moments.length - 1]!;
 
   // Retry reissues the EXACT same grid and exact instant without advancing the clock (A1).
   const handleRetry = () => {
@@ -296,7 +302,7 @@ export function InspectorDialog({
   }, [metricSummary, focusMetric, deviceById]);
 
   // A peak or bucket end can lie between two slider steps; say so, because the thumb rests on the nearest one.
-  const offGrid = !displayMoments.includes(activeAt);
+  const offGrid = !moments.includes(activeAt);
   const stepLabel = hours === 1 ? "Every 5 minutes" : "Every hour";
 
   const renderReadingCell = (devId: number, label: string, r: PlacePointReading, keySuffix: string) => {
@@ -416,7 +422,7 @@ export function InspectorDialog({
             type="range"
             aria-label="Moment time"
             min={0}
-            max={displayMoments.length - 1}
+            max={moments.length - 1}
             step={1}
             value={clampedIdx}
             aria-valuetext={`${formatDayClock(activeAt)}${coverageText ? ` · ${coverageText}` : ""}`}
@@ -442,14 +448,14 @@ export function InspectorDialog({
               } else if (e.key === "End") {
                 e.preventDefault();
                 setExactOverrideAt(null);
-                setSliderIdx(displayMoments.length - 1);
+                setSliderIdx(moments.length - 1);
               }
             }}
           />
           <div className="plc-between">
-            <small className="quiet">{formatDayClock(displayMoments[0]!)}</small>
+            <small className="quiet">{formatDayClock(moments[0]!)}</small>
             <small className="quiet">{offGrid ? "Between steps" : stepLabel}</small>
-            <small className="quiet">{formatDayClock(displayMoments[displayMoments.length - 1]!)}</small>
+            <small className="quiet">{formatDayClock(moments[moments.length - 1]!)}</small>
           </div>
         </div>
 
