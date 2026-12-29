@@ -5033,6 +5033,7 @@ const regressionCases = [
           return { top, bottom };
         }));
         assert.ok(notice.top >= 0 && notice.bottom <= main.top, `the notice covers the page: ${JSON.stringify([notice, main])}`);
+        assert.ok(notice.bottom - notice.top <= 48, `the notice is one low line: ${JSON.stringify(notice)}`);
       }
       await assertNoOverflow(page, `r7-3 ${label} ${width}`);
       await shot(page, `start-${width}-${hash === "#/" ? "overview" : "page"}`);

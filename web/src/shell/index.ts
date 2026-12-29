@@ -266,6 +266,9 @@ function UnavailableNotice({ shell }: { shell: ShellModuleHandle }) {
       style: {
         gridColumn: "1 / -1",
         order: -1,
+        // One low line: on a phone the first screen keeps showing what it is for.
+        padding: "0 14px",
+        marginBottom: -8,
         display: "flex",
         alignItems: "center",
         justifyContent: "space-between",
