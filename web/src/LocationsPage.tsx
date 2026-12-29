@@ -86,6 +86,11 @@ interface LocationsState {
   auditForbidden: () => void;
   busy: boolean;
   dialogError: string;
+  clearDialogError: () => void;
+  rememberedTraces: Record<string, string>;
+  setRememberedTrace: (placePath: string, key: string) => void;
+  requestFocusHeading: () => void;
+  consumeFocusHeading: () => boolean;
   undo: UndoMoveState | null;
   refreshKey: number;
   moveMany: (
@@ -100,7 +105,7 @@ interface LocationsState {
   saveCatalogChange: (
     change: LocationChange,
     expectedRevision?: number,
-  ) => Promise<{ ok: boolean; conflict?: boolean }>;
+  ) => Promise<{ ok: boolean; conflict?: boolean; id?: number }>;
 }
 
 const Context = createContext<LocationsState | null>(null);
@@ -150,6 +155,26 @@ export function LocationProvider({
   const [refreshKey, setRefreshKey] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
+  const [rememberedTraces, setRememberedTraces] = useState<Record<string, string>>({});
+  const pendingHeadingFocusRef = useRef(false);
+
+  const setRememberedTrace = useCallback((placePath: string, key: string) => {
+    setRememberedTraces((prev) => (prev[placePath] === key ? prev : { ...prev, [placePath]: key }));
+  }, []);
+
+  const clearDialogError = useCallback(() => {
+    setActionError("");
+  }, []);
+
+  const requestFocusHeading = useCallback(() => {
+    pendingHeadingFocusRef.current = true;
+  }, []);
+
+  const consumeFocusHeading = useCallback(() => {
+    if (!pendingHeadingFocusRef.current) return false;
+    pendingHeadingFocusRef.current = false;
+    return true;
+  }, []);
 
   const apply = useCallback((action: LocationAction): LocationClientState => {
     const next = reduceLocationState(stateRef.current, action);
@@ -442,7 +467,7 @@ export function LocationProvider({
     async (
       change: LocationChange,
       expectedRevision?: number,
-    ): Promise<{ ok: boolean; conflict?: boolean }> => {
+    ): Promise<{ ok: boolean; conflict?: boolean; id?: number }> => {
       const current = stateRef.current;
       const snapshot = current.draft?.snapshot ?? (current.catalog?.can_manage ? current.catalog : null);
       if (!snapshot || current.busy || actionBusy || current.revalidatingAccess) return { ok: false };
@@ -457,7 +482,7 @@ export function LocationProvider({
         const next = apply({ type: "submit_ok", revision: res.revision, changed: res.changed });
         setRefreshKey((k) => k + 1);
         startFetch(next.fetchEpoch, true);
-        return { ok: true };
+        return { ok: true, id: res.id };
       } catch (e) {
         setUndo(null);
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
@@ -515,6 +540,11 @@ export function LocationProvider({
       auditForbidden,
       busy: state.busy || actionBusy,
       dialogError: state.dialogError || actionError,
+      clearDialogError,
+      rememberedTraces,
+      setRememberedTrace,
+      requestFocusHeading,
+      consumeFocusHeading,
       undo,
       refreshKey,
       moveMany,
@@ -542,6 +572,11 @@ export function LocationProvider({
       actionBusy,
       state.dialogError,
       actionError,
+      clearDialogError,
+      rememberedTraces,
+      setRememberedTrace,
+      requestFocusHeading,
+      consumeFocusHeading,
       undo,
       refreshKey,
       moveMany,
@@ -712,8 +747,7 @@ function LocationDialog({
         if (typeof flag === "boolean") {
           setOccState({ status: "loaded", everOccupied: flag });
         } else {
-          // Graceful fallback for older mocks that omit `place` on 200.
-          setOccState({ status: "loaded", everOccupied: false });
+          setOccState({ status: "error", everOccupied: null });
         }
       })
       .catch((e) => {
@@ -987,7 +1021,7 @@ export function DeviceLocation({
 
   let placedNote = "";
   if (!placement) {
-    placedNote = "Location pending";
+    placedNote = "";
   } else if (placementsErr) {
     placedNote = "";
   } else if (openSpan && spanMatchesPlacement(openSpan)) {
@@ -1021,7 +1055,7 @@ export function DeviceLocation({
       <div className="plc-place-strip">
         <div className="plc-between">
           <div>
-            {resolved ? (
+            {resolved && (
               <nav className="plc-crumbs" aria-label="Device location">
                 <a href={locationsIndexHash(view)}>
                   <PlaceIcon name="locations" size={14} /> Locations
@@ -1035,8 +1069,6 @@ export function DeviceLocation({
                 <PlaceIcon name="next" size={13} />
                 <a href={placeHash(resolved.path, view)}>{resolved.name}</a>
               </nav>
-            ) : (
-              <span className="location-path">{location?.label ?? "Location pending"}</span>
             )}
             <div className="device-location">
               <span className="location-path">{location?.label ?? "Location pending"}</span>
@@ -1519,6 +1551,11 @@ export function LocationsPage({
     auditForbidden,
     busy,
     dialogError,
+    clearDialogError,
+    rememberedTraces,
+    setRememberedTrace,
+    requestFocusHeading,
+    consumeFocusHeading,
     undo,
     refreshKey,
     moveMany,
@@ -1526,6 +1563,15 @@ export function LocationsPage({
     dismissUndo,
     saveCatalogChange,
   } = useLocations();
+
+  const routeKey = route.kind === "place" ? `place:${route.place.path}` : route.kind;
+  // Restore focus to destination main heading after local room/site deletion navigation (A11).
+  useEffect(() => {
+    if (!catalog) return;
+    if (consumeFocusHeading()) {
+      focusMainHeading();
+    }
+  }, [routeKey, catalog, consumeFocusHeading]);
 
   if (!catalog) {
     return (
@@ -1655,6 +1701,10 @@ export function LocationsPage({
         dialogError={dialogError}
         undo={undo}
         refreshKey={refreshKey}
+        rememberedTraceKey={rememberedTraces[route.place.path] ?? ""}
+        onRememberTraceKey={(key) => setRememberedTrace(route.place.path, key)}
+        onClearDialogError={clearDialogError}
+        onRequestFocusHeading={requestFocusHeading}
         onMoveMany={moveMany}
         onUndoMove={() => void undoMove()}
         onDismissUndo={dismissUndo}
@@ -1681,6 +1731,7 @@ export function LocationsPage({
       dialogError={dialogError}
       undo={undo}
       refreshKey={refreshKey}
+      onClearDialogError={clearDialogError}
       onMoveMany={moveMany}
       onUndoMove={() => void undoMove()}
       onDismissUndo={dismissUndo}

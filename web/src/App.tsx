@@ -15,7 +15,7 @@ import {
   type PlaceViewQuery,
 } from "./places/routes";
 import { allCatalogPlaces, resolvePlace } from "./places/placeModel";
-import { PlaceIcon, plural, summarizeDevicePlaceStatus } from "./places/ui";
+import { formatClock, PlaceIcon, plural, summarizeDevicePlaceStatus } from "./places/ui";
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
 import { UpdatesPage } from "./Updates";
 import { describeAgentUpdate } from "./agentUpdates";
@@ -362,7 +362,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                   >
                     <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-hidden="true" />
                     <span>{device.name}</span>
-                    <span className="plc-rail-device-status">{st.label}</span>
+                    <span className="plc-rail-device-status">
+                      {st.offline && st.reportAt ? `Offline · ${formatClock(st.reportAt)}` : st.label}
+                    </span>
                   </a>
                 );
               })}
@@ -430,7 +432,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 {devices.map((device) => {
                   const h = healthOf(device);
                   return (
-                    <a key={device.id} href={deviceHash(device.id, activeView)} aria-current={device === selected ? "page" : undefined}>
+                    <a
+                      key={device.id}
+                      href={deviceHash(device.id, activeView, locationsPage)}
+                      aria-current={device === selected ? "page" : undefined}
+                    >
                       <span className={`link-dot ${dotOf(device, !failed, h)}`} aria-hidden="true" />
                       <span className="switcher-item-text">
                         <span className="switcher-item-name">{device.name}</span>
@@ -507,6 +513,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 now={now}
                 connected={!failed}
                 health={healthOf(selected)}
+                routeHash={hash}
                 routeView={route.kind === "device" ? route.view : DEFAULT_VIEW_QUERY}
                 hasExplicitHours={route.kind === "device" ? route.hasExplicitHours : false}
                 hasPlaceQuery={route.kind === "device" ? route.hasPlaceQuery : false}
@@ -1279,6 +1286,7 @@ function DevicePage(props: {
   now: number;
   connected: boolean;
   health?: HostHealth;
+  routeHash: string;
   routeView: PlaceViewQuery;
   hasExplicitHours: boolean;
   hasPlaceQuery: boolean;
@@ -1288,7 +1296,7 @@ function DevicePage(props: {
   onUnauthorized: () => void;
   settings: ReactNode;
 }) {
-  const { device, devices, token, now, health, routeView, hasExplicitHours, hasPlaceQuery, overviewHref, onReplaceHash } = props;
+  const { device, devices, token, now, health, routeHash, routeView, hasExplicitHours, hasPlaceQuery, overviewHref, onReplaceHash } = props;
   const { sensor, battery, ac, host, other } = presentation(device);
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
@@ -1297,13 +1305,22 @@ function DevicePage(props: {
     if (hasPlaceQuery) return DAY;
     return initialRange(device.id);
   });
+  const toolbarHashRef = useRef<string | null>(null);
   useEffect(() => {
+    if (toolbarHashRef.current !== null && toolbarHashRef.current === routeHash) {
+      toolbarHashRef.current = null;
+      return;
+    }
+    toolbarHashRef.current = null;
     if (hasExplicitHours) {
       setRange((cur) => (cur.key === "1h" ? cur : HOUR));
     } else if (hasPlaceQuery) {
       setRange((cur) => (cur.key === "24h" ? cur : DAY));
+    } else {
+      const stored = initialRange(device.id);
+      setRange((cur) => (cur.key === stored.key ? cur : stored));
     }
-  }, [hasExplicitHours, hasPlaceQuery]);
+  }, [routeHash, hasExplicitHours, hasPlaceQuery, device.id]);
   const [climateCursorState, setClimateCursorState] = useState<{ key: string; cursor: Cursor } | null>(null);
   const [climateLockedState, setClimateLockedState] = useState<{
     key: string;
@@ -1406,12 +1423,18 @@ function DevicePage(props: {
     store(`${RANGE_KEY}.${device.id}`, next.key);
     setRange(next);
     if (next.key === "1h") {
-      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 1 }));
+      const nextHash = deviceHash(device.id, { ...routeView, hours: 1 });
+      toolbarHashRef.current = nextHash;
+      onReplaceHash(nextHash);
     } else if (next.key === "24h") {
-      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 24 }, hasPlaceQuery));
-    } else if (hasExplicitHours) {
-      // Clear contradictory `hours=1` when switching to 15m or 6h (A12).
-      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 24 }, false));
+      const nextHash = deviceHash(device.id, { ...routeView, hours: 24 }, hasPlaceQuery);
+      toolbarHashRef.current = nextHash;
+      onReplaceHash(nextHash);
+    } else if (hasExplicitHours || hasPlaceQuery) {
+      // Strip stale place query params (hours/metric/climate) when picking 15m or 6h so range persists across reload (A12).
+      const nextHash = `#/devices/${device.id}`;
+      toolbarHashRef.current = nextHash;
+      onReplaceHash(nextHash);
     }
   };
   const actions = {
