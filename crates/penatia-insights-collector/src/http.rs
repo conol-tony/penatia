@@ -164,6 +164,7 @@ async fn sleep_or_cancel(delay: Duration, cancel: &mut watch::Receiver<bool>) ->
 ///   carrying `Retry-After` or `X-RateLimit-Remaining: 0` is reported as `ErrorKind::RateLimited`.
 /// - Honors full `Retry-After` / `X-RateLimit-Reset` durations (waits inline if
 ///   `<= max_inline_retry_after`, otherwise returns immediately with full `retry_after_s`).
+///   With an exhausted quota the later of the two counts.
 /// - Never interpolates request URLs or query strings into error messages (uses `endpoint_label`).
 /// - Invokes `configure(attempt, req)` on each attempt so signed requests (e.g. AWS SigV4)
 ///   can refresh signing timestamps on retry.
@@ -310,7 +311,12 @@ where
                     && (retry_after.is_some() || ratelimit_remaining_zero);
 
                 if status == StatusCode::TOO_MANY_REQUESTS || is_rate_limited_403 {
-                    let effective_ra = retry_after.or(ratelimit_reset_s);
+                    // An exhausted quota is only back at its reset, so the later wait counts.
+                    let effective_ra = if ratelimit_remaining_zero {
+                        retry_after.max(ratelimit_reset_s)
+                    } else {
+                        retry_after.or(ratelimit_reset_s)
+                    };
                     let rl_msg = redact_error(
                         &format!("HTTP {code} rate limited on {endpoint_label}"),
                         secrets,
