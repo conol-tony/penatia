@@ -1149,6 +1149,8 @@ async fn github_splits_multi_day_overflow_and_fetches_cached_per_commit_stats() 
     //    so per-commit `GET /commits/{sha}` is exercised and cached!
     let detail_hits = Arc::new(AtomicUsize::new(0));
     let dh_c = detail_hits.clone();
+    let overflow_hits = Arc::new(AtomicUsize::new(0));
+    let oh = overflow_hits.clone();
     let router = Router::new()
         .route(
             "/repos/fixture/penatia/commits",
@@ -1213,29 +1215,35 @@ async fn github_splits_multi_day_overflow_and_fetches_cached_per_commit_stats() 
         .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
         .route(
             "/repos/fixture/penatia/actions/runs",
-            get(|Query(q): Query<HashMap<String, String>>| async move {
-                let created = q.get("created").cloned().unwrap_or_default();
-                // Multi-day query (2026-12-24..2026-12-27) overflows 1000 cap -> forces day split!
-                if created == "2026-12-24..2026-12-27" {
-                    return r#"{"total_count":1500,"workflow_runs":[]}"#.to_owned();
-                }
-                // Per-day query returns 1 run on 2026-12-27.
-                if created.ends_with("..2026-12-27") {
-                    serde_json::to_string(&json!({
-                        "total_count": 1,
-                        "workflow_runs": [{
-                            "id": 7500000001u64,
-                            "run_number": 60001,
-                            "name": "CG-build",
-                            "display_title": "CG-142: fix login redirect",
-                            "conclusion": "success",
-                            "run_started_at": "2026-12-27T08:00:00Z",
-                            "updated_at": "2026-12-27T08:04:00Z"
-                        }]
-                    }))
-                    .unwrap()
-                } else {
-                    r#"{"total_count":0,"workflow_runs":[]}"#.to_owned()
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let oh = oh.clone();
+                async move {
+                    let created = q.get("created").cloned().unwrap_or_default();
+                    // Every range of more than one day that holds 27 December is over GitHub's limit of
+                    // 1000. (An earlier version named a range that is never requested.)
+                    let (from, to) = created.split_once("..").unwrap();
+                    let whole_days = to.len() == 10;
+                    if whole_days && to >= "2026-12-27" && from != "2026-12-27" {
+                        oh.fetch_add(1, Ordering::SeqCst);
+                        return r#"{"total_count":1500,"workflow_runs":[]}"#.to_owned();
+                    }
+                    if created == "2026-12-27..2026-12-27" {
+                        serde_json::to_string(&json!({
+                            "total_count": 1,
+                            "workflow_runs": [{
+                                "id": 7500000001u64,
+                                "run_number": 60001,
+                                "name": "CG-build",
+                                "display_title": "CG-142: fix login redirect",
+                                "conclusion": "success",
+                                "run_started_at": "2026-12-27T08:00:00Z",
+                                "updated_at": "2026-12-27T08:04:00Z"
+                            }]
+                        }))
+                        .unwrap()
+                    } else {
+                        r#"{"total_count":0,"workflow_runs":[]}"#.to_owned()
+                    }
                 }
             }),
         );
@@ -1257,6 +1265,10 @@ async fn github_splits_multi_day_overflow_and_fetches_cached_per_commit_stats() 
         .fetch(&ctx, win, None)
         .await
         .unwrap();
+    assert!(
+        overflow_hits.load(Ordering::SeqCst) >= 1,
+        "the range of runs must really overflow"
+    );
     assert!(
         !batch.incomplete,
         "day-splitting overflowed commits and actions/runs must certify both days"
@@ -2128,4 +2140,319 @@ async fn github_ambiguous_answers_are_never_certified() {
     // An empty object is not an empty list of runs.
     let err = fetch(full, "[]", "{}").await.unwrap_err();
     assert_eq!(err.kind, ErrorKind::Parse);
+}
+
+fn day_window(from: &str, to: &str) -> FetchWindow {
+    FetchWindow {
+        from: parse_date(from).unwrap(),
+        to: parse_date(to).unwrap(),
+        now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+        local_offset_minutes: 480,
+        is_backfill: false,
+    }
+}
+
+/// Every documented spelling of a next-page link is followed, also on a short page (Astra R1.8).
+#[tokio::test]
+async fn github_follows_every_spelling_of_the_next_link() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "secret-gh-links");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let foreign = "https://evil.example/commits?a=1,2;rel=x&page=2";
+    let commits = async |links: Vec<String>| {
+        let router = Router::new()
+            .route(
+                "/repos/fixture/penatia/commits",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let second = q["page"] == "2";
+                    let headers: Vec<_> = links
+                        .iter()
+                        .filter(|_| !second)
+                        .map(|link| ("Link", link.clone()))
+                        .collect();
+                    async move {
+                        let sha = if second { "s2" } else { "s1" };
+                        (
+                            axum::response::AppendHeaders(headers),
+                            format!(r#"[{{"sha":"{sha}","commit":{{"committer":{{"date":"2026-12-26T10:00:00Z"}}}},"stats":{{"additions":1,"deletions":0}}}}]"#),
+                        )
+                    }
+                }),
+            )
+            .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
+            .route(
+                "/repos/fixture/penatia/actions/runs",
+                get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+            );
+        let base = spawn_stub(router).await;
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        ep.set_loopback_override(SourceId::Github, &base).unwrap();
+        let ctx = make_ctx(&http, &cfg, &ep, cancel.clone(), Vec::new());
+        let batch = adapter_for(SourceId::Github)
+            .unwrap()
+            .fetch(&ctx, day_window("2026-12-26", "2026-12-26"), None)
+            .await
+            .unwrap();
+        let DayOutcome::Certified { observations, .. } = &batch.days[0].1 else {
+            panic!("unexpected outcome");
+        };
+        let row = observations.iter().find(|o| o.metric == "commits");
+        row.unwrap().value.clone()
+    };
+    for links in [
+        vec![format!("<{foreign}>; rel=next")],
+        vec![
+            format!("<{foreign}>; rel=\"last\""),
+            format!("<{foreign}>; rel=\"next\""),
+        ],
+        vec![format!("<{foreign}>; rel='next'")],
+        vec![format!(
+            "<{foreign}>;title=\"a, b; rel=prev\" ; REL = \"last Next\""
+        )],
+    ] {
+        assert_eq!(commits(links.clone()).await, "2", "{links:?}");
+    }
+    // Words that only contain `next`, and `next` outside the relation, are no next page.
+    for links in [
+        vec![format!("<{foreign}>; rel=\"nextish\"; title=\"next\"")],
+        vec![format!("<{foreign}>; title=\"rel=next\"; rel=prev")],
+        vec!["<https://evil.example/?rel=next>; rel=first".to_owned()],
+    ] {
+        assert_eq!(commits(links.clone()).await, "1", "{links:?}");
+    }
+}
+
+/// Pages that overlap repeat one run and hide another: the total is compared with the distinct
+/// runs, and smaller ranges recover the hidden one (Astra, new 1).
+#[tokio::test]
+async fn github_counts_distinct_runs_across_pages() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "secret-gh-overlap");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let run = |id: u64| json!({"id":id,"run_number":id,"name":"ci","conclusion":"success","updated_at":"2026-12-26T12:00:00Z"});
+    let router = Router::new()
+        .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
+        .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let created = q["created"].clone();
+                let second = q["page"] == "2";
+                async move {
+                    let (from, to) = created.split_once("..").unwrap();
+                    if from == "2026-12-26" && to == "2026-12-26" {
+                        let runs = [run(1), run(2), run(3)];
+                        return (
+                            axum::response::AppendHeaders(vec![]),
+                            json!({"total_count":3,"workflow_runs":runs}).to_string(),
+                        );
+                    }
+                    if from > "2026-12-26" || to < "2026-12-26" {
+                        return (
+                            axum::response::AppendHeaders(vec![]),
+                            json!({"total_count":0,"workflow_runs":[]}).to_string(),
+                        );
+                    }
+                    // Four entries for three runs, but run 3 is not among them.
+                    let runs = [run(1), run(2)];
+                    let link = if second {
+                        vec![]
+                    } else {
+                        vec![("Link", "<https://x>; rel=\"next\"")]
+                    };
+                    (
+                        axum::response::AppendHeaders(link),
+                        json!({"total_count":3,"workflow_runs":runs}).to_string(),
+                    )
+                }
+            }),
+        );
+    let base = spawn_stub(router).await;
+    let mut ep = ProviderEndpoints::offline_unconfigured();
+    ep.set_loopback_override(SourceId::Github, &base).unwrap();
+    let ctx = make_ctx(&http, &cfg, &ep, cancel.clone(), Vec::new());
+    let batch = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(&ctx, day_window("2026-12-25", "2026-12-27"), None)
+        .await
+        .unwrap();
+    assert!(!batch.incomplete);
+    let DayOutcome::Certified { events, .. } = &batch.days[1].1 else {
+        panic!("unexpected outcome");
+    };
+    assert_eq!(events.len(), 3, "{events:?}");
+}
+
+/// Run lists that did not change are not sent again, and a run that was started again after it had
+/// finished is still seen (Fable R3-4).
+#[tokio::test]
+async fn github_run_lists_are_revalidated_not_downloaded_again() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "secret-gh-etag");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let full = Arc::new(Mutex::new(Vec::<String>::new()));
+    let version = Arc::new(AtomicUsize::new(1));
+    let (f, v) = (full.clone(), version.clone());
+    let router = Router::new()
+        .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
+        .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+                let version = v.load(Ordering::SeqCst);
+                let created = q["created"].clone();
+                let old = created.as_str() < "2026-12-25" && created.contains("2026-12-01") || created.starts_with("2026-11");
+                let etag = if old { format!("W/\"old-{version}\"") } else { "W/\"new\"".to_owned() };
+                let known = headers.get("if-none-match").is_some_and(|h| h.to_str().unwrap() == etag);
+                if !known {
+                    f.lock().unwrap().push(created);
+                }
+                async move {
+                    if known {
+                        return (StatusCode::NOT_MODIFIED, [("ETag", etag)], String::new());
+                    }
+                    // Created on 1 December; the second version finished again on 27 December.
+                    let finished = if version == 1 { "2026-12-01T03:00:00Z" } else { "2026-12-27T03:00:00Z" };
+                    let runs = if old {
+                        vec![json!({"id":5,"run_number":5,"name":"ci","conclusion":"success","updated_at":finished})]
+                    } else {
+                        vec![]
+                    };
+                    (StatusCode::OK, [("ETag", etag)], json!({"total_count":runs.len(),"workflow_runs":runs}).to_string())
+                }
+            }),
+        );
+    let base = spawn_stub(router).await;
+    let mut ep = ProviderEndpoints::offline_unconfigured();
+    ep.set_loopback_override(SourceId::Github, &base).unwrap();
+    let ctx = make_ctx(&http, &cfg, &ep, cancel.clone(), Vec::new());
+    let events = async || {
+        let batch = adapter_for(SourceId::Github)
+            .unwrap()
+            .fetch(&ctx, day_window("2026-12-26", "2026-12-27"), None)
+            .await
+            .unwrap();
+        assert!(!batch.incomplete);
+        let DayOutcome::Certified { events, .. } = &batch.days[1].1 else {
+            panic!("unexpected outcome");
+        };
+        events.len()
+    };
+    assert_eq!(events().await, 0);
+    let first = full.lock().unwrap().len();
+    assert_eq!(events().await, 0);
+    assert_eq!(
+        full.lock().unwrap().len(),
+        first,
+        "nothing changed: no list is sent again"
+    );
+    version.store(2, Ordering::SeqCst);
+    assert_eq!(
+        events().await,
+        1,
+        "the run that finished again belongs to 27 December"
+    );
+    assert_eq!(
+        full.lock().unwrap().len(),
+        first + 1,
+        "only the changed list"
+    );
+}
+
+/// A usage result without one of its documented totals leaves the day open, inside Anthropic's
+/// settling time too. An empty list is a verified zero (Astra R1.3).
+#[test]
+fn usage_results_without_totals_are_never_certified() {
+    use penatia_insights_collector::adapters::{
+        anthropic::build_anthropic_batch, openai::build_openai_batch,
+    };
+    let day = "2026-12-27";
+    let cost =
+        json!({"data":[{"starting_at":"2026-12-27T00:00:00Z","results":[{"amount":"150"}]}]})
+            .to_string();
+    let usage = |results: &str| {
+        format!(r#"{{"data":[{{"starting_at":"2026-12-27T00:00:00Z","results":{results}}}]}}"#)
+    };
+    let whole = r#"{"model":"m","uncached_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":5}}"#;
+    // Two days later the day is settled; one hour later it is not.
+    for now in ["2026-12-29T12:00:00Z", "2026-12-28T01:00:00Z"] {
+        let window = FetchWindow {
+            now_utc: parse_rfc3339(now).unwrap(),
+            ..day_window(day, day)
+        };
+        let build = |results: &str| {
+            build_anthropic_batch(&[cost.clone()], &[usage(results)], window, &[]).unwrap()
+        };
+        assert!(!build("[]").incomplete);
+        assert!(!build(&format!("[{whole}]")).incomplete);
+        for bad in [
+            "{}",
+            r#"{"model":"m"}"#,
+            r#"{"model":"m","uncached_input_tokens":1,"cache_read_input_tokens":2,"cache_creation":{}}"#,
+            r#"{"model":"m","uncached_input_tokens":1,"output_tokens":3,"cache_creation":{}}"#,
+            r#"{"model":"m","cache_read_input_tokens":2,"output_tokens":3,"cache_creation":{}}"#,
+            r#"{"model":"m","uncached_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":null,"cache_creation":{}}"#,
+            r#"{"model":"m","uncached_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":3}"#,
+        ] {
+            let batch = build(&format!("[{whole},{bad}]"));
+            assert!(batch.incomplete, "{now} {bad}");
+            let DayOutcome::Incomplete {
+                certified_observations: rows,
+                ..
+            } = &batch.days[0].1
+            else {
+                panic!("{bad} must leave the day open");
+            };
+            assert!(rows.iter().all(|o| o.metric == "cost"), "{bad}: {rows:?}");
+        }
+    }
+
+    let start = parse_rfc3339("2026-12-27T00:00:00Z")
+        .unwrap()
+        .unix_timestamp();
+    let page =
+        |results: &str| format!(r#"{{"data":[{{"start_time":{start},"results":{results}}}]}}"#);
+    let cost = page(r#"[{"amount":{"value":1.5,"currency":"usd"}}]"#);
+    let build = |completions: &str, embeddings: &str| {
+        build_openai_batch(
+            &[cost.clone()],
+            &[page(completions)],
+            &[page(embeddings)],
+            day_window(day, day),
+            &[],
+        )
+        .unwrap()
+    };
+    // Embeddings have no output tokens.
+    let embedded = r#"[{"model":"e","input_tokens":7}]"#;
+    assert!(!build("[]", "[]").incomplete);
+    assert!(
+        !build(
+            r#"[{"model":"m","input_tokens":1,"output_tokens":2}]"#,
+            embedded
+        )
+        .incomplete
+    );
+    for bad in [
+        r#"[{}]"#,
+        r#"[{"model":"m","input_cached_tokens":20}]"#,
+        r#"[{"model":"m","input_tokens":1}]"#,
+        r#"[{"model":"m","output_tokens":1}]"#,
+    ] {
+        let batch = build(bad, embedded);
+        assert!(batch.incomplete, "{bad}");
+        let DayOutcome::Incomplete {
+            certified_observations: rows,
+            ..
+        } = &batch.days[0].1
+        else {
+            panic!("{bad} must leave the day open");
+        };
+        assert!(rows.iter().all(|o| o.entity != "m"), "{bad}: {rows:?}");
+        assert!(rows.iter().any(|o| o.entity == "e" && o.value == "7"));
+    }
+    assert!(build("[]", r#"[{"model":"e"}]"#).incomplete);
 }

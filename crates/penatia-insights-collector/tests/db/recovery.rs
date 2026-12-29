@@ -6,22 +6,22 @@ use penatia_insights_collector::types::SourceId::{
     Aws, CoinGecko, Fixed, Fx, Github, OpenAi, OpenRouter,
 };
 
-type Params = Query<HashMap<String, String>>;
+pub(crate) type Params = Query<HashMap<String, String>>;
 
 /// One synced installation with an offline client and no provider address.
-struct Rig {
-    cfg: InsightsConfig,
-    http: reqwest::Client,
-    stop: watch::Sender<bool>,
-    cancel: watch::Receiver<bool>,
-    cfg_store: ConfigStore,
-    col: CollectorStore,
-    owner: Client,
-    ep: ProviderEndpoints,
+pub(crate) struct Rig {
+    pub(crate) cfg: InsightsConfig,
+    pub(crate) http: reqwest::Client,
+    pub(crate) stop: watch::Sender<bool>,
+    pub(crate) cancel: watch::Receiver<bool>,
+    pub(crate) cfg_store: ConfigStore,
+    pub(crate) col: CollectorStore,
+    pub(crate) owner: Client,
+    pub(crate) ep: ProviderEndpoints,
 }
 
 impl Rig {
-    async fn new(db: &TestDb, toml: &str) -> Self {
+    pub(crate) async fn new(db: &TestDb, toml: &str) -> Self {
         let mut cfg_store = ConfigStore::connect(&db.config_url(), fast_startup())
             .await
             .unwrap();
@@ -41,12 +41,16 @@ impl Rig {
         }
     }
 
-    async fn serve(&mut self, source: SourceId, router: Router) {
+    pub(crate) async fn serve(&mut self, source: SourceId, router: Router) {
         let base = spawn_stub(router).await;
         self.ep.set_loopback_override(source, &base).unwrap();
     }
 
-    async fn run(&mut self, source: SourceId, at: &str) -> Result<RunOutcome, StoreError> {
+    pub(crate) async fn run(
+        &mut self,
+        source: SourceId,
+        at: &str,
+    ) -> Result<RunOutcome, StoreError> {
         run_once(
             &mut self.col,
             &self.http,
@@ -60,7 +64,7 @@ impl Rig {
         .await
     }
 
-    async fn backfill(
+    pub(crate) async fn backfill(
         &mut self,
         source: SourceId,
         at: &str,
@@ -82,7 +86,7 @@ impl Rig {
         .await
     }
 
-    async fn status(&self, source: SourceId, column: &str) -> Option<String> {
+    pub(crate) async fn status(&self, source: SourceId, column: &str) -> Option<String> {
         text(
             &self.owner,
             &format!("SELECT {column}::text FROM activity.source WHERE id = '{source}'"),
@@ -91,7 +95,7 @@ impl Rig {
     }
 
     /// A timestamp column of `activity.source` in RFC 3339.
-    async fn time(&self, source: SourceId, column: &str) -> Option<String> {
+    pub(crate) async fn time(&self, source: SourceId, column: &str) -> Option<String> {
         text(
             &self.owner,
             &format!(
@@ -102,7 +106,7 @@ impl Rig {
     }
 
     /// `complete`, the reason of a partial day, or `None` without a coverage row.
-    async fn coverage(&self, source: SourceId, day: &str) -> Option<String> {
+    pub(crate) async fn coverage(&self, source: SourceId, day: &str) -> Option<String> {
         text(
             &self.owner,
             &format!("SELECT COALESCE(reason, state) FROM activity.coverage WHERE source = '{source}' AND day = '{day}'"),
@@ -110,7 +114,7 @@ impl Rig {
         .await
     }
 
-    async fn count(&self, rest: &str) -> i64 {
+    pub(crate) async fn count(&self, rest: &str) -> i64 {
         self.owner
             .query_one(&format!("SELECT count(*) FROM {rest}"), &[])
             .await
@@ -119,7 +123,7 @@ impl Rig {
     }
 }
 
-async fn sync(store: &mut ConfigStore, toml: &str, at: &str) -> InsightsConfig {
+pub(crate) async fn sync(store: &mut ConfigStore, toml: &str, at: &str) -> InsightsConfig {
     let cfg = InsightsConfig::parse_and_validate(toml).unwrap().0;
     store
         .sync_config(&cfg, parse_rfc3339(at).unwrap())
@@ -128,26 +132,26 @@ async fn sync(store: &mut ConfigStore, toml: &str, at: &str) -> InsightsConfig {
     cfg
 }
 
-const GITHUB_SECRET: &str = "opaque_github_value_5521";
+pub(crate) const GITHUB_SECRET: &str = "opaque_github_value_5521";
 
-fn github_toml(dir: &TempDir, repos: &str) -> String {
+pub(crate) fn github_toml(dir: &TempDir, repos: &str) -> String {
     let token = write_secret(dir, "gh", GITHUB_SECRET);
     format!(
         "[github]\nenabled = true\nactor = \"fixture\"\n[[github.owner]]\nlogin = \"fixture\"\ntoken_file = \"{token}\"\nrepos = [{repos}]\n"
     )
 }
 
-fn openai_toml(dir: &TempDir) -> String {
+pub(crate) fn openai_toml(dir: &TempDir) -> String {
     let token = write_secret(dir, "oai", "opaque_openai_value_5522");
     format!("[openai]\nenabled = true\ntoken_file = \"{token}\"\n")
 }
 
-fn openrouter_toml(dir: &TempDir) -> String {
+pub(crate) fn openrouter_toml(dir: &TempDir) -> String {
     let token = write_secret(dir, "or", "opaque_openrouter_value_5523");
     format!("[openrouter]\nenabled = true\ntoken_file = \"{token}\"\n")
 }
 
-fn coins_toml(offset: &str, coins: &[&str]) -> String {
+pub(crate) fn coins_toml(offset: &str, coins: &[&str]) -> String {
     let mut out = format!(
         "local_utc_offset = \"{offset}\"\n[coingecko]\nenabled = true\n[[account]]\nid = \"c\"\nname = \"Crypto\"\nsort = 1\n"
     );
@@ -160,16 +164,16 @@ fn coins_toml(offset: &str, coins: &[&str]) -> String {
 }
 
 /// The answer of a provider that is told what to do by the test.
-type Switch = Arc<AtomicUsize>;
+pub(crate) type Switch = Arc<AtomicUsize>;
 
-fn status(code: StatusCode) -> axum::response::Response {
+pub(crate) fn status(code: StatusCode) -> axum::response::Response {
     (code, "refused").into_response()
 }
 
 /// First day of every request, in order.
-type Seen = Arc<Mutex<Vec<String>>>;
+pub(crate) type Seen = Arc<Mutex<Vec<String>>>;
 
-fn openai_costs(q: &HashMap<String, String>, omit: &'static str) -> String {
+pub(crate) fn openai_costs(q: &HashMap<String, String>, omit: &'static str) -> String {
     openai_page(q, |day| {
         (format_date(day) != omit).then(
             || serde_json::json!([{"amount":{"value":1.5,"currency":"usd"},"line_item":"gpt-5, input"}]),
@@ -177,7 +181,7 @@ fn openai_costs(q: &HashMap<String, String>, omit: &'static str) -> String {
     })
 }
 
-fn openai_first_day(q: &HashMap<String, String>) -> String {
+pub(crate) fn openai_first_day(q: &HashMap<String, String>) -> String {
     format_date(
         time::OffsetDateTime::from_unix_timestamp(q["start_time"].parse().unwrap())
             .unwrap()
@@ -185,7 +189,7 @@ fn openai_first_day(q: &HashMap<String, String>) -> String {
     )
 }
 
-fn openai_router(costs: axum::routing::MethodRouter) -> Router {
+pub(crate) fn openai_router(costs: axum::routing::MethodRouter) -> Router {
     Router::new()
         .route("/v1/organization/costs", costs)
         .route(
@@ -196,7 +200,7 @@ fn openai_router(costs: axum::routing::MethodRouter) -> Router {
 }
 
 /// A Frankfurter answer with one rate per requested day.
-fn fx_body(range: &str) -> String {
+pub(crate) fn fx_body(range: &str) -> String {
     let (from, to) = range.split_once("..").unwrap();
     let rates: serde_json::Map<String, serde_json::Value> =
         date_range_inclusive(parse_date(from).unwrap(), parse_date(to).unwrap())
@@ -206,7 +210,7 @@ fn fx_body(range: &str) -> String {
     serde_json::json!({"base": "USD", "rates": rates}).to_string()
 }
 
-fn range_start(range: &str) -> String {
+pub(crate) fn range_start(range: &str) -> String {
     range.split("..").next().unwrap().to_owned()
 }
 

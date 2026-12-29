@@ -18,6 +18,9 @@ mod common {
     pub mod fixture_gen;
 }
 /// Cases for gaps, retries, races and shutdown.
+#[path = "db/outcomes.rs"]
+mod outcomes;
+
 #[path = "db/recovery.rs"]
 mod recovery;
 /// Regression cases of the first version of this suite.
