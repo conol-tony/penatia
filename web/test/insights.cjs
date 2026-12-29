@@ -5,6 +5,7 @@
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const { AsyncLocalStorage } = require("node:async_hooks");
 const { chromium } = require("playwright");
 const { canonicalQuery, loadManifest } = require("./fixtures/insights/manifest.cjs");
 
@@ -19,6 +20,8 @@ const SHOTS_DIR = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const manifestLoader = loadManifest(FIXTURE_DIR);
+/** The fixtures a regression case opened, so that its report can name the requests they could not answer. */
+const caseFixtures = new AsyncLocalStorage();
 
 async function launchBrowser() {
   const channel = process.env.PLAYWRIGHT_CHANNEL;
@@ -253,6 +256,7 @@ function makeFixture(opts = {}) {
     heldByTag: new Map(),
     heldCallbacks: [],
   };
+  caseFixtures.getStore()?.push(state);
 
   function releaseHeld(tag) {
     if (tag !== undefined) {
@@ -290,7 +294,18 @@ function makeFixture(opts = {}) {
     }
   }
 
+  /** A request the fixtures cannot answer fails its own case (assertClean); thrown from here it would end the whole suite. */
   async function handleRoute(routeObj) {
+    try {
+      await answer(routeObj);
+    } catch (err) {
+      const error = String(err?.message ?? err);
+      state.protocolErrors.push(error);
+      await routeObj.fulfill({ status: 500, json: { error } }).catch(() => {});
+    }
+  }
+
+  async function answer(routeObj) {
     const req = routeObj.request();
     const urlStr = req.url();
     let parsed;
@@ -4310,12 +4325,16 @@ async function runRegressionSuite(browser) {
     Array.from({ length: REGRESSION_WORKERS }, async () => {
       for (let next = queue.shift(); next; next = queue.shift()) {
         const [name, fn] = next;
+        const fixtures = [];
+        const unanswered = () => [...new Set(fixtures.flatMap((f) => f.protocolErrors))];
         try {
-          await fn(browser);
+          await caseFixtures.run(fixtures, () => fn(browser));
+          assert.deepEqual(unanswered(), [], "requests the fixtures could not answer");
           console.log(`  ok   ${name}`);
         } catch (err) {
           failures.push(name);
           console.log(`  FAIL ${name}\n       ${String(err?.message ?? err).split("\n").slice(0, 8).join("\n       ")}`);
+          for (const message of unanswered()) console.log(`       request problem: ${message}`);
         }
       }
     }),
