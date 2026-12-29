@@ -32,13 +32,7 @@ pub const DENIAL_LOG_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum accepted POST body size for location operations.
 const MAX_BODY_BYTES: usize = 16 * 1024;
 
-// Same window constants as `/api/v1/devices/{id}/telemetry`.
-const DEFAULT_SPAN_MS: i64 = 60 * 60 * 1000;
 const MEASUREMENTS_DEFAULT_SPAN_MS: i64 = 24 * 60 * 60 * 1000;
-const MAX_SPAN_MS: i64 = 31 * 24 * 60 * 60 * 1000;
-const DEFAULT_BUCKETS: u32 = 120;
-const MAX_BUCKETS: u32 = 500;
-const MIN_BUCKET_MS: i64 = 1_000;
 
 const MAX_CAPABILITIES: usize = 12;
 const MAX_RATIOS: usize = 4;
@@ -374,6 +368,7 @@ pub enum LocationServiceError {
     InvalidName,
     RoomNotInSite,
     InvalidBatch(String),
+    InvalidQuery(String),
     Unavailable,
 }
 
@@ -526,7 +521,7 @@ fn map_service_error(err: LocationServiceError) -> Response {
             "room_not_in_site",
             "room does not belong to the specified site",
         ),
-        LocationServiceError::InvalidBatch(msg) => {
+        LocationServiceError::InvalidBatch(msg) | LocationServiceError::InvalidQuery(msg) => {
             loc_error(StatusCode::BAD_REQUEST, "bad_request", msg)
         }
         LocationServiceError::Unavailable => loc_error(
@@ -651,46 +646,28 @@ fn parse_place(raw: &str) -> Result<PlaceFilter, &'static str> {
     Ok(PlaceFilter::Site(site))
 }
 
-/// Same RFC 3339 or Unix milliseconds parser as `/api/v1/devices/{id}/telemetry`.
-fn parse_time(text: &str) -> Option<UnixMillis> {
-    if let Ok(millis) = text.parse::<i64>() {
-        return Some(millis);
+/// Original legacy `GET /api/v1/locations/audit` query parser, preserved verbatim
+/// so every legacy error case produces the exact pre-existing message.
+fn parse_audit_limit(query: Option<&str>) -> Result<u32, &'static str> {
+    let Some(query) = query else {
+        return Ok(50);
+    };
+    let Some((key, value)) = query.split_once('=') else {
+        return Err("invalid query parameter");
+    };
+    if key != "limit" || value.contains('&') {
+        return Err("only the `limit` query parameter is accepted");
     }
-    let parsed =
-        time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).ok()?;
-    i64::try_from(parsed.unix_timestamp_nanos() / 1_000_000).ok()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct TelemetryWindow {
-    from: UnixMillis,
-    to: UnixMillis,
-    buckets: u32,
-}
-
-impl TelemetryWindow {
-    fn plan(
-        from: Option<UnixMillis>,
-        to: Option<UnixMillis>,
-        buckets: Option<u32>,
-        now: UnixMillis,
-    ) -> Result<Self, &'static str> {
-        let to = to.unwrap_or(now);
-        let from = from.unwrap_or(to.saturating_sub(DEFAULT_SPAN_MS));
-        let span = to.saturating_sub(from);
-        if span <= 0 {
-            return Err("`from` must be before `to`");
-        }
-        if span > MAX_SPAN_MS {
-            return Err("the range is longer than 31 days");
-        }
-        let finest = u32::try_from((span / MIN_BUCKET_MS).max(1)).unwrap_or(MAX_BUCKETS);
-        let buckets = buckets
-            .unwrap_or(DEFAULT_BUCKETS)
-            .clamp(1, MAX_BUCKETS)
-            .min(finest);
-        Ok(Self { from, to, buckets })
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("`limit` must be a decimal integer between 1 and 100");
     }
+    let parsed: u32 = value
+        .parse()
+        .map_err(|_| "`limit` must be a decimal integer between 1 and 100")?;
+    if !(1..=100).contains(&parsed) {
+        return Err("`limit` must be between 1 and 100");
+    }
+    Ok(parsed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -700,37 +677,77 @@ struct ParsedAuditQuery {
 }
 
 fn parse_audit_query(query: Option<&str>) -> Result<ParsedAuditQuery, &'static str> {
-    let pairs = parse_query_pairs(query)?;
+    let Some(raw_query) = query else {
+        return Ok(ParsedAuditQuery {
+            query: LocationAuditQuery {
+                limit: 50,
+                place: None,
+                before: None,
+                after: None,
+            },
+            has_extended_key: false,
+        });
+    };
+
+    // Detect whether any extended key (`place`, `before`, `after`) is present.
+    // When none is present, delegate to the verbatim legacy `parse_audit_limit`
+    // so `?foo=1`, `?limit=10&limit=20`, `?limit=0`, `?limit=101`, `?limit=abc`,
+    // and `?` keep their exact legacy error texts.
+    let uses_extended = raw_query.split('&').any(|seg| {
+        seg.split_once('=').is_some_and(|(k, _)| {
+            matches!(
+                percent_decode(k).as_deref(),
+                Ok("place" | "before" | "after")
+            )
+        })
+    });
+    if !uses_extended {
+        let limit = parse_audit_limit(Some(raw_query))?;
+        return Ok(ParsedAuditQuery {
+            query: LocationAuditQuery {
+                limit,
+                place: None,
+                before: None,
+                after: None,
+            },
+            has_extended_key: false,
+        });
+    }
+
+    let pairs = parse_query_pairs(Some(raw_query))?;
     let mut limit: u32 = 50;
     let mut place: Option<PlaceFilter> = None;
     let mut before: Option<i64> = None;
     let mut after: Option<i64> = None;
-    let mut has_extended_key = false;
 
     for (key, value) in pairs {
         match key.as_str() {
             "limit" => {
-                let parsed = parse_safe_decimal(&value, 1, 100)
-                    .ok_or("`limit` must be a decimal integer between 1 and 100")?;
-                limit = u32::try_from(parsed).unwrap();
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err("`limit` must be a decimal integer between 1 and 100");
+                }
+                let parsed: u32 = value
+                    .parse()
+                    .map_err(|_| "`limit` must be a decimal integer between 1 and 100")?;
+                if !(1..=100).contains(&parsed) {
+                    return Err("`limit` must be between 1 and 100");
+                }
+                limit = parsed;
             }
             "place" => {
                 place = Some(parse_place(&value)?);
-                has_extended_key = true;
             }
             "before" => {
                 before = Some(
                     parse_safe_decimal(&value, 1, MAX_SAFE_INT)
                         .ok_or("`before` must be a positive decimal integer")?,
                 );
-                has_extended_key = true;
             }
             "after" => {
                 after = Some(
                     parse_safe_decimal(&value, 0, MAX_SAFE_INT)
                         .ok_or("`after` must be a non-negative decimal integer")?,
                 );
-                has_extended_key = true;
             }
             _ => return Err("unknown audit query parameter"),
         }
@@ -743,7 +760,7 @@ fn parse_audit_query(query: Option<&str>) -> Result<ParsedAuditQuery, &'static s
             before,
             after,
         },
-        has_extended_key,
+        has_extended_key: true,
     })
 }
 
@@ -771,11 +788,15 @@ fn parse_placements_query(query: Option<&str>) -> Result<ParsedPlacementsQuery, 
                 place = Some(parse_place(&value)?);
             }
             "from" => {
-                from =
-                    Some(parse_time(&value).ok_or("`from` is not RFC 3339 or Unix milliseconds")?);
+                from = Some(
+                    crate::parse_time(&value)
+                        .ok_or("`from` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             "to" => {
-                to = Some(parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?);
+                to = Some(
+                    crate::parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             _ => return Err("unknown placements query parameter"),
         }
@@ -801,7 +822,7 @@ enum ParsedPlaceTelemetry {
         place: PlaceFilter,
         capabilities: Vec<CapabilityId>,
         ratios: Vec<RatioSpec>,
-        window: TelemetryWindow,
+        window: crate::Window,
         after_device: Option<DeviceId>,
     },
     Points {
@@ -896,17 +917,21 @@ fn parse_place_telemetry_query(
             }
             "from" => {
                 has_bucket_key = true;
-                from =
-                    Some(parse_time(&value).ok_or("`from` is not RFC 3339 or Unix milliseconds")?);
+                from = Some(
+                    crate::parse_time(&value)
+                        .ok_or("`from` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             "to" => {
                 has_bucket_key = true;
-                to = Some(parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?);
+                to = Some(
+                    crate::parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             "buckets" => {
                 has_bucket_key = true;
-                let parsed = parse_safe_decimal(&value, 1, i64::from(u32::MAX))
-                    .ok_or("`buckets` must be a positive integer")?;
+                let parsed = parse_safe_decimal(&value, 0, i64::from(u32::MAX))
+                    .ok_or("`buckets` must be a non-negative integer")?;
                 buckets = Some(u32::try_from(parsed).unwrap());
             }
             "at" => {
@@ -945,7 +970,7 @@ fn parse_place_telemetry_query(
             if at.len() >= MAX_MOMENTS {
                 return Err("at most 32 `at` instants may be requested");
             }
-            let ts = parse_time(part.trim())
+            let ts = crate::parse_time(part.trim())
                 .ok_or("`at` holds a value that is not RFC 3339 or Unix milliseconds")?;
             if ts > now {
                 return Err("`at` may not be in the future");
@@ -966,7 +991,7 @@ fn parse_place_telemetry_query(
             after_device,
         })
     } else {
-        let window = TelemetryWindow::plan(from, to, buckets, now)?;
+        let window = crate::Window::plan(from, to, buckets, now)?;
         Ok(ParsedPlaceTelemetry::Buckets {
             place,
             capabilities,
@@ -987,11 +1012,15 @@ fn parse_measurements_query(
     for (key, value) in pairs {
         match key.as_str() {
             "from" => {
-                from =
-                    Some(parse_time(&value).ok_or("`from` is not RFC 3339 or Unix milliseconds")?);
+                from = Some(
+                    crate::parse_time(&value)
+                        .ok_or("`from` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             "to" => {
-                to = Some(parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?);
+                to = Some(
+                    crate::parse_time(&value).ok_or("`to` is not RFC 3339 or Unix milliseconds")?,
+                );
             }
             _ => return Err("unknown measurements query parameter"),
         }
@@ -1000,6 +1029,9 @@ fn parse_measurements_query(
     let from = from.unwrap_or(to.saturating_sub(MEASUREMENTS_DEFAULT_SPAN_MS));
     if from >= to {
         return Err("`from` must be before `to`");
+    }
+    if to.saturating_sub(from) > crate::MAX_SPAN_MS {
+        return Err("the range is longer than 31 days");
     }
     Ok((from, to))
 }
@@ -1766,6 +1798,19 @@ pub(crate) async fn post_locations(
     }
 }
 
+/// Returns true if `after` lost any readable `(device, endpoint, capability)` that was in `before`.
+fn allowed_caps_shrank(
+    before: &BTreeMap<DeviceId, BTreeSet<(u16, String)>>,
+    after: &BTreeMap<DeviceId, BTreeSet<(u16, String)>>,
+) -> bool {
+    before.iter().any(|(dev, caps_before)| {
+        let Some(caps_after) = after.get(dev) else {
+            return !caps_before.is_empty();
+        };
+        !caps_before.is_subset(caps_after)
+    })
+}
+
 /// `GET /api/v1/locations/placements` (C1)
 pub(crate) async fn get_placements(
     State(app): State<App>,
@@ -1779,8 +1824,8 @@ pub(crate) async fn get_placements(
             "a bearer token is required",
         );
     };
-    let ts_before = now();
-    let (access_before, visible_before) = {
+    let ts_req = now();
+    let (mut access_before, mut visible_before) = {
         let Ok(core) = app.core.lock() else {
             return loc_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1788,7 +1833,7 @@ pub(crate) async fn get_placements(
                 "the core is unavailable",
             );
         };
-        let Some(access) = location_access(&core, &principal, ts_before) else {
+        let Some(access) = location_access(&core, &principal, ts_req) else {
             return loc_error(
                 StatusCode::FORBIDDEN,
                 "forbidden",
@@ -1796,7 +1841,7 @@ pub(crate) async fn get_placements(
             );
         };
         let visible: BTreeSet<DeviceId> = core
-            .visible_devices(&principal, ts_before)
+            .visible_devices(&principal, ts_req)
             .into_iter()
             .map(|d| d.id)
             .collect();
@@ -1813,98 +1858,127 @@ pub(crate) async fn get_placements(
         Ok(q) => q,
         Err(msg) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", msg),
     };
-    if let PlacementsTarget::Device(did) = parsed.target
-        && access_before == LocationAccess::Reader
-        && !visible_before.contains(&did)
-    {
-        return loc_error(StatusCode::NOT_FOUND, "not_found", "device not found");
-    }
 
-    let caller = match access_before {
-        LocationAccess::Admin => PlacementCaller::Admin {
-            visible_active_devices: visible_before,
-        },
-        LocationAccess::Reader => PlacementCaller::Reader {
-            visible_active_devices: visible_before,
-        },
-    };
-    let query = PlacementsQuery {
-        target: parsed.target.clone(),
-        from: parsed.from,
-        to: parsed.to,
-        now: ts_before,
-        caller,
-    };
-
-    let result = match tokio::time::timeout(LOCATIONS_TIMEOUT, service.placements(query)).await {
-        Ok(Ok(res)) => res,
-        Ok(Err(err)) => return map_service_error(err),
-        Err(_) => {
-            return loc_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "locations storage is unavailable",
-            );
+    // Bounded retry (at most 2 attempts): if role or visible device set shrinks while
+    // the store read is in flight, discard the stale projection and recompute under the
+    // narrowed projection so hidden places return 404 and hidden visits redact to unknown.
+    for attempt in 0..2 {
+        if let PlacementsTarget::Device(did) = parsed.target
+            && access_before == LocationAccess::Reader
+            && !visible_before.contains(&did)
+        {
+            return loc_error(StatusCode::NOT_FOUND, "not_found", "device not found");
         }
-    };
 
-    // Recheck access and intersect with visible_devices after the read.
-    let (access_after, visible_after) = {
-        let Ok(core) = app.core.lock() else {
-            return loc_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "unavailable",
-                "the core is unavailable",
-            );
+        let caller = match access_before {
+            LocationAccess::Admin => PlacementCaller::Admin {
+                visible_active_devices: visible_before.clone(),
+            },
+            LocationAccess::Reader => PlacementCaller::Reader {
+                visible_active_devices: visible_before.clone(),
+            },
         };
-        let ts_after = now();
-        let Some(access) = location_access(&core, &principal, ts_after) else {
+        let query = PlacementsQuery {
+            target: parsed.target.clone(),
+            from: parsed.from,
+            to: parsed.to,
+            now: ts_req,
+            caller,
+        };
+
+        let result = match tokio::time::timeout(LOCATIONS_TIMEOUT, service.placements(query)).await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(err)) => return map_service_error(err),
+            Err(_) => {
+                return loc_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "locations storage is unavailable",
+                );
+            }
+        };
+
+        // Recheck access and visible_devices after the read.
+        let (access_after, visible_after) = {
+            let Ok(core) = app.core.lock() else {
+                return loc_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    "the core is unavailable",
+                );
+            };
+            let ts_after = now();
+            let Some(access) = location_access(&core, &principal, ts_after) else {
+                return loc_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "global user access required",
+                );
+            };
+            let visible: BTreeSet<DeviceId> = core
+                .visible_devices(&principal, ts_after)
+                .into_iter()
+                .map(|d| d.id)
+                .collect();
+            (access, visible)
+        };
+
+        let role_shrank =
+            access_before == LocationAccess::Admin && access_after != LocationAccess::Admin;
+        let vis_shrank = !visible_before.is_subset(&visible_after);
+        if role_shrank || vis_shrank {
+            if attempt == 0 {
+                access_before = access_after;
+                visible_before = visible_after;
+                continue;
+            }
             return loc_error(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "global user access required",
             );
-        };
-        let visible: BTreeSet<DeviceId> = core
-            .visible_devices(&principal, ts_after)
-            .into_iter()
-            .map(|d| d.id)
-            .collect();
-        (access, visible)
-    };
+        }
 
-    let is_admin = access_after == LocationAccess::Admin;
-    if let PlacementsTarget::Device(did) = parsed.target
-        && !is_admin
-        && !visible_after.contains(&did)
-    {
-        return loc_error(StatusCode::NOT_FOUND, "not_found", "device not found");
+        let is_admin = access_after == LocationAccess::Admin;
+        if let PlacementsTarget::Device(did) = parsed.target
+            && !is_admin
+            && !visible_after.contains(&did)
+        {
+            return loc_error(StatusCode::NOT_FOUND, "not_found", "device not found");
+        }
+
+        let spans: Vec<Json_> = result
+            .spans
+            .iter()
+            .filter(|s| {
+                if s.retired {
+                    is_admin
+                } else {
+                    visible_after.contains(&s.device_id)
+                }
+            })
+            .map(|s| span_to_json(s, is_admin))
+            .collect();
+        let place = if is_admin { result.place } else { None };
+
+        return json_no_store(
+            StatusCode::OK,
+            json!({
+                "known_since": result.known_since,
+                "from": result.from,
+                "to": result.to,
+                "spans": spans,
+                "place": place,
+                "truncated": result.truncated,
+            }),
+        );
     }
 
-    let spans: Vec<Json_> = result
-        .spans
-        .iter()
-        .filter(|s| {
-            if s.retired {
-                is_admin
-            } else {
-                visible_after.contains(&s.device_id)
-            }
-        })
-        .map(|s| span_to_json(s, is_admin))
-        .collect();
-    let place = if is_admin { result.place } else { None };
-
-    json_no_store(
-        StatusCode::OK,
-        json!({
-            "known_since": result.known_since,
-            "from": result.from,
-            "to": result.to,
-            "spans": spans,
-            "place": place,
-            "truncated": result.truncated,
-        }),
+    loc_error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "global user access required",
     )
 }
 
@@ -1921,8 +1995,8 @@ pub(crate) async fn get_place_telemetry(
             "a bearer token is required",
         );
     };
-    let ts_before = now();
-    let (access_before, visible_before, allowed_before) = {
+    let ts_req = now();
+    let (mut access_before, mut visible_before, mut allowed_before) = {
         let Ok(core) = app.core.lock() else {
             return loc_error(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1930,14 +2004,14 @@ pub(crate) async fn get_place_telemetry(
                 "the core is unavailable",
             );
         };
-        let Some(access) = location_access(&core, &principal, ts_before) else {
+        let Some(access) = location_access(&core, &principal, ts_req) else {
             return loc_error(
                 StatusCode::FORBIDDEN,
                 "forbidden",
                 "global user access required",
             );
         };
-        let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_before);
+        let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_req);
         (access, vis, caps)
     };
     let Some(service) = app.locations.as_ref() else {
@@ -1948,173 +2022,201 @@ pub(crate) async fn get_place_telemetry(
         );
     };
 
-    let parsed = match parse_place_telemetry_query(uri.query(), ts_before) {
+    let parsed = match parse_place_telemetry_query(uri.query(), ts_req) {
         Ok(p) => p,
         Err(msg) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", msg),
     };
 
-    let caller = match access_before {
-        LocationAccess::Admin => PlacementCaller::Admin {
-            visible_active_devices: visible_before,
-        },
-        LocationAccess::Reader => PlacementCaller::Reader {
-            visible_active_devices: visible_before,
-        },
-    };
+    // Bounded retry (at most 2 attempts): if role, visible devices, or readable capabilities
+    // shrink while the store read is in flight, discard and recompute under the narrowed
+    // projection so hidden places return 404, hidden spans redact to unknown, cursors stay
+    // accurate, and endpoint-less placeholders never leak for revoked capabilities.
+    for attempt in 0..2 {
+        let caller = match access_before {
+            LocationAccess::Admin => PlacementCaller::Admin {
+                visible_active_devices: visible_before.clone(),
+            },
+            LocationAccess::Reader => PlacementCaller::Reader {
+                visible_active_devices: visible_before.clone(),
+            },
+        };
 
-    match parsed {
-        ParsedPlaceTelemetry::Buckets {
-            place,
-            capabilities,
-            ratios,
-            window,
-            after_device,
-        } => {
-            let query = PlaceBucketsQuery {
+        match &parsed {
+            ParsedPlaceTelemetry::Buckets {
                 place,
                 capabilities,
                 ratios,
-                from: window.from,
-                to: window.to,
-                buckets: window.buckets,
+                window,
                 after_device,
-                caller,
-                allowed_active_caps: allowed_before,
-            };
-            let result =
-                match tokio::time::timeout(LOCATIONS_TIMEOUT, service.place_buckets(query)).await {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(err)) => return map_service_error(err),
-                    Err(_) => {
+            } => {
+                let query = PlaceBucketsQuery {
+                    place: *place,
+                    capabilities: capabilities.clone(),
+                    ratios: ratios.clone(),
+                    from: window.from,
+                    to: window.to,
+                    buckets: window.buckets,
+                    after_device: *after_device,
+                    caller,
+                    allowed_active_caps: allowed_before.clone(),
+                };
+                let result =
+                    match tokio::time::timeout(LOCATIONS_TIMEOUT, service.place_buckets(query))
+                        .await
+                    {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(err)) => return map_service_error(err),
+                        Err(_) => {
+                            return loc_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "unavailable",
+                                "locations storage is unavailable",
+                            );
+                        }
+                    };
+
+                // Recheck access, visible devices, and readable capabilities after the read.
+                let (access_after, visible_after, allowed_after) = {
+                    let Ok(core) = app.core.lock() else {
                         return loc_error(
                             StatusCode::SERVICE_UNAVAILABLE,
                             "unavailable",
-                            "locations storage is unavailable",
+                            "the core is unavailable",
                         );
+                    };
+                    let ts_after = now();
+                    let Some(access) = location_access(&core, &principal, ts_after) else {
+                        return loc_error(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "global user access required",
+                        );
+                    };
+                    let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_after);
+                    (access, vis, caps)
+                };
+                let role_shrank =
+                    access_before == LocationAccess::Admin && access_after != LocationAccess::Admin;
+                let vis_shrank = !visible_before.is_subset(&visible_after);
+                let caps_shrank = allowed_caps_shrank(&allowed_before, &allowed_after);
+                if role_shrank || vis_shrank || caps_shrank {
+                    if attempt == 0 {
+                        access_before = access_after;
+                        visible_before = visible_after;
+                        allowed_before = allowed_after;
+                        continue;
                     }
-                };
-
-            // Recheck access and intersect with visible devices and readable capabilities.
-            let (access_after, visible_after, allowed_after) = {
-                let Ok(core) = app.core.lock() else {
-                    return loc_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "unavailable",
-                        "the core is unavailable",
-                    );
-                };
-                let ts_after = now();
-                let Some(access) = location_access(&core, &principal, ts_after) else {
                     return loc_error(
                         StatusCode::FORBIDDEN,
                         "forbidden",
                         "global user access required",
                     );
-                };
-                let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_after);
-                (access, vis, caps)
-            };
-            let is_admin = access_after == LocationAccess::Admin;
+                }
+                let is_admin = access_after == LocationAccess::Admin;
 
-            let devices: Vec<Json_> = result
-                .devices
-                .into_iter()
-                .filter(|d| {
-                    if d.retired {
-                        is_admin
-                    } else {
-                        visible_after.contains(&d.device)
-                    }
-                })
-                .map(|d| {
-                    let dev_allowed = allowed_after.get(&d.device);
-                    let series: Vec<Json_> = d
-                        .series
-                        .into_iter()
-                        .filter(|s| {
-                            if d.retired {
-                                return true;
-                            }
-                            let Some(caps) = dev_allowed else {
-                                return false;
-                            };
-                            match s.kind {
-                                TelemetrySeriesKind::Capability => {
-                                    caps.contains(&(s.endpoint, s.capability.clone()))
-                                }
-                                TelemetrySeriesKind::Ratio => {
-                                    s.capability.split_once(':').is_some_and(|(n, dn)| {
-                                        caps.contains(&(s.endpoint, n.to_owned()))
-                                            && caps.contains(&(s.endpoint, dn.to_owned()))
-                                    })
-                                }
-                            }
-                        })
-                        .map(|s| {
-                            let points: Vec<Json_> = s
-                                .points
-                                .iter()
-                                .map(|p| json!([p.index, p.avg, p.min, p.max, p.n]))
-                                .collect();
-                            let peak_at: Vec<UnixMillis> =
-                                s.points.iter().map(|p| p.peak_at).collect();
-                            json!({
-                                "kind": s.kind,
-                                "endpoint": s.endpoint,
-                                "capability": s.capability,
-                                "unit": s.unit,
-                                "samples": s.samples,
-                                "last_at": s.last_at,
-                                "points": points,
-                                "peak_at": peak_at,
-                            })
-                        })
-                        .collect();
-                    json!({
-                        "device": d.device.0,
-                        "current": d.current,
-                        "retired": d.retired,
-                        "visits": d.visits,
-                        "unknown": d.unknown,
-                        "series": series,
+                let devices: Vec<Json_> = result
+                    .devices
+                    .into_iter()
+                    .filter(|d| {
+                        if d.retired {
+                            is_admin
+                        } else {
+                            visible_after.contains(&d.device)
+                        }
                     })
-                })
-                .collect();
+                    .map(|d| {
+                        let dev_allowed = allowed_after.get(&d.device);
+                        let series: Vec<Json_> = d
+                            .series
+                            .into_iter()
+                            .filter(|s| {
+                                if d.retired {
+                                    return true;
+                                }
+                                let Some(caps) = dev_allowed else {
+                                    return false;
+                                };
+                                match s.kind {
+                                    TelemetrySeriesKind::Capability => {
+                                        caps.contains(&(s.endpoint, s.capability.clone()))
+                                    }
+                                    TelemetrySeriesKind::Ratio => {
+                                        s.capability.split_once(':').is_some_and(|(n, dn)| {
+                                            caps.contains(&(s.endpoint, n.to_owned()))
+                                                && caps.contains(&(s.endpoint, dn.to_owned()))
+                                        })
+                                    }
+                                }
+                            })
+                            .map(|s| {
+                                let points: Vec<Json_> = s
+                                    .points
+                                    .iter()
+                                    .map(|p| json!([p.index, p.avg, p.min, p.max, p.n]))
+                                    .collect();
+                                let peak_at: Vec<UnixMillis> =
+                                    s.points.iter().map(|p| p.peak_at).collect();
+                                json!({
+                                    "kind": s.kind,
+                                    "endpoint": s.endpoint,
+                                    "capability": s.capability,
+                                    "unit": s.unit,
+                                    "samples": s.samples,
+                                    "last_at": s.last_at,
+                                    "points": points,
+                                    "peak_at": peak_at,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "device": d.device.0,
+                            "current": d.current,
+                            "retired": d.retired,
+                            "visits": d.visits,
+                            "unknown": d.unknown,
+                            "series": series,
+                        })
+                    })
+                    .collect();
 
-            json_no_store(
-                StatusCode::OK,
-                json!({
-                    "mode": "buckets",
-                    "format": "compact-v1",
-                    "place": result.place,
-                    "from": result.from,
-                    "to": result.to,
-                    "bucket_ms": result.bucket_ms,
-                    "devices": devices,
-                    "next_after_device": result.next_after_device.map(|d| d.0),
-                }),
-            )
-        }
-        ParsedPlaceTelemetry::Points {
-            place,
-            capabilities,
-            ratios,
-            at,
-            max_age_ms,
-            after_device,
-        } => {
-            let query = PlacePointsQuery {
+                return json_no_store(
+                    StatusCode::OK,
+                    json!({
+                        "mode": "buckets",
+                        "format": "compact-v1",
+                        "place": result.place,
+                        "from": result.from,
+                        "to": result.to,
+                        "bucket_ms": result.bucket_ms,
+                        "devices": devices,
+                        "next_after_device": result.next_after_device.map(|d| d.0),
+                    }),
+                );
+            }
+            ParsedPlaceTelemetry::Points {
                 place,
                 capabilities,
                 ratios,
                 at,
                 max_age_ms,
                 after_device,
-                caller,
-                allowed_active_caps: allowed_before,
-            };
-            let result =
-                match tokio::time::timeout(LOCATIONS_TIMEOUT, service.place_points(query)).await {
+            } => {
+                let query = PlacePointsQuery {
+                    place: *place,
+                    capabilities: capabilities.clone(),
+                    ratios: ratios.clone(),
+                    at: at.clone(),
+                    max_age_ms: *max_age_ms,
+                    after_device: *after_device,
+                    caller,
+                    allowed_active_caps: allowed_before.clone(),
+                };
+                let result = match tokio::time::timeout(
+                    LOCATIONS_TIMEOUT,
+                    service.place_points(query),
+                )
+                .await
+                {
                     Ok(Ok(res)) => res,
                     Ok(Err(err)) => return map_service_error(err),
                     Err(_) => {
@@ -2126,98 +2228,123 @@ pub(crate) async fn get_place_telemetry(
                     }
                 };
 
-            // Recheck access and intersect with visible devices and readable capabilities.
-            let (access_after, visible_after, allowed_after) = {
-                let Ok(core) = app.core.lock() else {
-                    return loc_error(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "unavailable",
-                        "the core is unavailable",
-                    );
+                // Recheck access, visible devices, and readable capabilities after the read.
+                let (access_after, visible_after, allowed_after) = {
+                    let Ok(core) = app.core.lock() else {
+                        return loc_error(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "unavailable",
+                            "the core is unavailable",
+                        );
+                    };
+                    let ts_after = now();
+                    let Some(access) = location_access(&core, &principal, ts_after) else {
+                        return loc_error(
+                            StatusCode::FORBIDDEN,
+                            "forbidden",
+                            "global user access required",
+                        );
+                    };
+                    let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_after);
+                    (access, vis, caps)
                 };
-                let ts_after = now();
-                let Some(access) = location_access(&core, &principal, ts_after) else {
+                let role_shrank =
+                    access_before == LocationAccess::Admin && access_after != LocationAccess::Admin;
+                let vis_shrank = !visible_before.is_subset(&visible_after);
+                let caps_shrank = allowed_caps_shrank(&allowed_before, &allowed_after);
+                if role_shrank || vis_shrank || caps_shrank {
+                    if attempt == 0 {
+                        access_before = access_after;
+                        visible_before = visible_after;
+                        allowed_before = allowed_after;
+                        continue;
+                    }
                     return loc_error(
                         StatusCode::FORBIDDEN,
                         "forbidden",
                         "global user access required",
                     );
-                };
-                let (vis, caps) = collect_visible_and_readable(&core, &principal, ts_after);
-                (access, vis, caps)
-            };
-            let is_admin = access_after == LocationAccess::Admin;
+                }
+                let is_admin = access_after == LocationAccess::Admin;
 
-            let moments: Vec<Json_> = result
-                .moments
-                .into_iter()
-                .map(|m| {
-                    let devices: Vec<Json_> = m
-                        .devices
-                        .into_iter()
-                        .filter(|d| {
-                            if d.retired {
-                                is_admin
-                            } else {
-                                visible_after.contains(&d.device)
-                            }
-                        })
-                        .map(|d| {
-                            let dev_allowed = allowed_after.get(&d.device);
-                            let readings: Vec<PointReading> = d
-                                .readings
-                                .into_iter()
-                                .filter(|r| {
-                                    if d.retired {
-                                        return true;
-                                    }
-                                    let Some(ep) = r.endpoint else {
-                                        return true;
-                                    };
-                                    let Some(caps) = dev_allowed else {
-                                        return false;
-                                    };
-                                    match r.kind {
-                                        TelemetrySeriesKind::Capability => {
-                                            caps.contains(&(ep, r.capability.clone()))
-                                        }
-                                        TelemetrySeriesKind::Ratio => {
-                                            r.capability.split_once(':').is_some_and(|(n, dn)| {
-                                                caps.contains(&(ep, n.to_owned()))
-                                                    && caps.contains(&(ep, dn.to_owned()))
-                                            })
-                                        }
-                                    }
-                                })
-                                .collect();
-                            json!({
-                                "device": d.device.0,
-                                "retired": d.retired,
-                                "inside": d.inside,
-                                "visit": d.visit,
-                                "readings": readings,
+                let moments: Vec<Json_> = result
+                    .moments
+                    .into_iter()
+                    .map(|m| {
+                        let devices: Vec<Json_> = m
+                            .devices
+                            .into_iter()
+                            .filter(|d| {
+                                if d.retired {
+                                    is_admin
+                                } else {
+                                    visible_after.contains(&d.device)
+                                }
                             })
+                            .map(|d| {
+                                let dev_allowed = allowed_after.get(&d.device);
+                                let readings: Vec<PointReading> = d
+                                    .readings
+                                    .into_iter()
+                                    .filter(|r| {
+                                        if d.retired {
+                                            return true;
+                                        }
+                                        let Some(ep) = r.endpoint else {
+                                            return true;
+                                        };
+                                        let Some(caps) = dev_allowed else {
+                                            return false;
+                                        };
+                                        match r.kind {
+                                            TelemetrySeriesKind::Capability => {
+                                                caps.contains(&(ep, r.capability.clone()))
+                                            }
+                                            TelemetrySeriesKind::Ratio => r
+                                                .capability
+                                                .split_once(':')
+                                                .is_some_and(|(n, dn)| {
+                                                    caps.contains(&(ep, n.to_owned()))
+                                                        && caps.contains(&(ep, dn.to_owned()))
+                                                }),
+                                        }
+                                    })
+                                    .collect();
+                                json!({
+                                    "device": d.device.0,
+                                    "retired": d.retired,
+                                    "inside": d.inside,
+                                    "visit": d.visit,
+                                    "readings": readings,
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "at": m.at,
+                            "devices": devices,
                         })
-                        .collect();
-                    json!({
-                        "at": m.at,
-                        "devices": devices,
                     })
-                })
-                .collect();
+                    .collect();
 
-            json_no_store(
-                StatusCode::OK,
-                json!({
-                    "mode": "points",
-                    "place": result.place,
-                    "max_age_ms": result.max_age_ms,
-                    "moments": moments,
-                    "next_after_device": result.next_after_device.map(|d| d.0),
-                }),
-            )
+                return json_no_store(
+                    StatusCode::OK,
+                    json!({
+                        "mode": "points",
+                        "place": result.place,
+                        "max_age_ms": result.max_age_ms,
+                        "moments": moments,
+                        "next_after_device": result.next_after_device.map(|d| d.0),
+                    }),
+                );
+            }
         }
     }
+
+    loc_error(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "global user access required",
+    )
 }
 
 /// `GET /api/v1/devices/{id}/measurements` (C3)
@@ -2324,11 +2451,22 @@ pub(crate) async fn get_device_measurements(
         };
         match tokio::time::timeout(
             LOCATIONS_TIMEOUT,
-            service.device_measurements(DeviceId(id), reported_series, from, to),
+            service.device_measurements(DeviceId(id), reported_series.clone(), from, to),
         )
         .await
         {
-            Ok(Ok(stats)) => stats.into_iter().map(|s| (s.series, s)).collect(),
+            Ok(Ok(stats)) => {
+                let map: BTreeMap<SeriesId, MeasurementStats> =
+                    stats.into_iter().map(|s| (s.series, s)).collect();
+                if reported_series.iter().any(|s| !map.contains_key(s)) {
+                    return loc_error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "unavailable",
+                        "locations storage is unavailable",
+                    );
+                }
+                map
+            }
             Ok(Err(err)) => return map_service_error(err),
             Err(_) => {
                 return loc_error(
