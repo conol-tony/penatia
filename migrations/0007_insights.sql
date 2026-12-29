@@ -217,6 +217,9 @@ CREATE TABLE IF NOT EXISTS activity.event (
 CREATE INDEX IF NOT EXISTS activity_event_kind_occurred
     ON activity.event (kind, occurred_at DESC);
 
+CREATE INDEX IF NOT EXISTS activity_event_source_kind_occurred
+    ON activity.event (source, kind, occurred_at DESC);
+
 CREATE INDEX IF NOT EXISTS activity_event_entity_occurred
     ON activity.event (entity, occurred_at);
 
@@ -424,7 +427,10 @@ BEGIN
         SELECT b.starts_on, b.ends_on, b.interval, b.day_of_month, b.month_of_year
         FROM activity.bill b
         WHERE b.id = NEW.id
-          AND (TG_OP = 'INSERT' OR b.starts_on <> OLD.starts_on)
+          AND (
+              (TG_OP = 'INSERT' AND b.starts_on <> NEW.starts_on)
+              OR (TG_OP = 'UPDATE' AND b.starts_on <> OLD.starts_on)
+          )
     LOOP
         IF other.interval <> NEW.interval THEN
             RAISE EXCEPTION 'cannot change interval for bill %', NEW.id;
@@ -623,6 +629,14 @@ CREATE INDEX IF NOT EXISTS ledger_transaction_booked_on
 CREATE INDEX IF NOT EXISTS ledger_transaction_category_booked
     ON ledger.transaction (category, booked_on);
 
+CREATE INDEX IF NOT EXISTS ledger_transaction_acct_status_booked
+    ON ledger.transaction (account, status, origin, booked_on);
+
+CREATE INDEX IF NOT EXISTS ledger_transaction_review_partial
+    ON ledger.transaction (booked_on DESC)
+    WHERE status <> 'superseded'
+      AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL));
+
 CREATE TABLE IF NOT EXISTS ledger.duplicate_pair (
     manual_id  bigint NOT NULL REFERENCES ledger.transaction (id),
     bank_id    bigint NOT NULL REFERENCES ledger.transaction (id),
@@ -674,6 +688,29 @@ CREATE TABLE IF NOT EXISTS wealth.position (
     PRIMARY KEY (holding_id, as_of)
 );
 
+CREATE OR REPLACE FUNCTION wealth.position_kind_guard()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = wealth, activity, pg_temp
+AS $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM wealth.holding h
+        WHERE h.id = NEW.holding_id
+          AND h.kind = 'market'
+    ) THEN
+        RAISE EXCEPTION 'invalid: positions apply only to market holdings' USING ERRCODE = '22023';
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER wealth_position_kind
+    BEFORE INSERT OR UPDATE ON wealth.position
+    FOR EACH ROW EXECUTE FUNCTION wealth.position_kind_guard();
+
 CREATE TABLE IF NOT EXISTS wealth.valuation (
     subject    text NOT NULL,
     ccy        char(3) NOT NULL CHECK (ccy IN ('SGD', 'USD')),
@@ -687,6 +724,9 @@ CREATE TABLE IF NOT EXISTS wealth.valuation (
         OR (subject LIKE 'bal:%' AND source = 'manual' AND value >= 0)
     )
 );
+
+CREATE INDEX IF NOT EXISTS wealth_valuation_subj_ccy_day_desc
+    ON wealth.valuation (subject, ccy, day DESC);
 
 CREATE TABLE IF NOT EXISTS wealth.snapshot (
     day          date NOT NULL,
@@ -1054,7 +1094,9 @@ SECURITY DEFINER
 SET search_path = wealth, activity, pg_temp
 AS $$
 DECLARE
-    first_day date;
+    first_holding_day date;
+    first_snap_day    date;
+    first_day         date;
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('wealth.snapshot'));
 
@@ -1062,11 +1104,18 @@ BEGIN
         RETURN;
     END IF;
 
-    SELECT min(opened_on) INTO first_day FROM wealth.holding;
-    IF first_day IS NULL THEN
+    SELECT min(opened_on) INTO first_holding_day FROM wealth.holding;
+    SELECT min(day) INTO first_snap_day FROM wealth.snapshot;
+    first_day := LEAST(first_holding_day, first_snap_day);
+
+    DELETE FROM wealth.snapshot WHERE day > p_today;
+
+    IF first_holding_day IS NULL THEN
         DELETE FROM wealth.snapshot;
-    ELSIF first_day <= p_today THEN
+    ELSIF first_day IS NOT NULL AND first_day <= p_today THEN
         PERFORM wealth.rebuild_snapshots(first_day, p_today);
+    ELSE
+        DELETE FROM wealth.snapshot;
     END IF;
 END;
 $$;

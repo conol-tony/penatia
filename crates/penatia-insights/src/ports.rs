@@ -66,6 +66,9 @@ pub enum InsightsError {
 
     #[error("{0}")]
     Unavailable(String),
+
+    #[error("{0}")]
+    Timeout(String),
 }
 
 /// Guard holding the `app`-pool `FOR SHARE` lock on the owner's principal and

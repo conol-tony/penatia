@@ -8,62 +8,13 @@
 ///   is zero or negative, every entry receives `None`.
 /// - Ties on remainder break in favor of the earliest index.
 pub fn distribute_shares(values: &[Option<i64>], total_tenths: i64) -> Vec<Option<String>> {
-    if total_tenths <= 0 {
-        return vec![None; values.len()];
-    }
-    let overall_sum: i128 = values.iter().flatten().map(|&v| i128::from(v)).sum();
-    if overall_sum <= 0 {
-        return vec![None; values.len()];
-    }
-    let positive_sum: i128 = values
-        .iter()
-        .flatten()
-        .filter(|&&v| v > 0)
-        .map(|&v| i128::from(v))
-        .sum();
-    if positive_sum <= 0 {
-        return vec![None; values.len()];
-    }
-
-    let target = i128::from(total_tenths);
-    let mut floors: Vec<Option<i128>> = vec![None; values.len()];
-    let mut remainders: Vec<(usize, i128)> = Vec::new();
-    let mut floor_sum: i128 = 0;
-
-    for (idx, val) in values.iter().enumerate() {
-        match val {
-            Some(v) if *v > 0 => {
-                let num = i128::from(*v) * target;
-                let fl = num / positive_sum;
-                let rem = num % positive_sum;
-                floors[idx] = Some(fl);
-                floor_sum += fl;
-                remainders.push((idx, rem));
-            }
-            Some(0) => {
-                floors[idx] = Some(0);
-            }
-            _ => {
-                floors[idx] = None;
-            }
-        }
-    }
-
-    let leftover = (target - floor_sum).max(0) as usize;
-    remainders.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    for &(idx, _) in remainders.iter().take(leftover) {
-        if let Some(ref mut fl) = floors[idx] {
-            *fl += 1;
-        }
-    }
-
-    floors
+    distribute_tenths_raw(values, total_tenths)
         .into_iter()
-        .map(|opt| opt.map(format_tenths))
+        .map(|opt| opt.map(|v| format_tenths(i128::from(v))))
         .collect()
 }
 
-/// Same as `distribute_shares` but returns raw integer tenths alongside strings
+/// Same as `distribute_shares` but returns raw integer tenths
 /// (used by Wealth allocation to sub-distribute each class's tenths among its holdings).
 pub fn distribute_tenths_raw(values: &[Option<i64>], total_tenths: i64) -> Vec<Option<i64>> {
     if total_tenths <= 0 {
@@ -130,21 +81,6 @@ pub fn format_tenths(tenths: i128) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn wealth_allocation_matches_contract_8_6() {
-        // Property 120000.00, Cash 71143.29, CPF 51000.00, Equities 29699.90, Crypto 26336.36
-        let vals = [
-            Some(12_000_000),
-            Some(7_114_329),
-            Some(5_100_000),
-            Some(2_969_990),
-            Some(2_633_636),
-        ];
-        let out = distribute_shares(&vals, 1000);
-        let strs: Vec<&str> = out.iter().map(|o| o.as_deref().unwrap()).collect();
-        assert_eq!(strs, ["40.2", "23.9", "17.1", "10.0", "8.8"]);
-    }
 
     #[test]
     fn non_positive_total_gives_all_none() {

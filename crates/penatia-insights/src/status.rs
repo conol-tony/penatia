@@ -148,15 +148,13 @@ pub fn derive_source_status(
     let stale_window_s = i64::from(row.interval_s) * 2 + i64::from(row.lag_s);
     let stale_window_ms = stale_window_s * 1_000;
     let stale_days = (stale_window_s + 86_399) / 86_400; // ceil
-    let is_stale = if let Some(ok_at) = row.last_success_at {
-        let age_stale = now_ms - ok_at > stale_window_ms;
-        let cov_stale = row
-            .covered_through
-            .is_some_and(|ct| source_today.days_since(ct) > stale_days);
-        age_stale || cov_stale
-    } else {
-        false
-    };
+    let age_stale = row
+        .last_success_at
+        .is_some_and(|ok_at| now_ms - ok_at > stale_window_ms);
+    let cov_stale = row
+        .covered_through
+        .is_some_and(|ct| source_today.days_since(ct) > stale_days);
+    let is_stale = age_stale || cov_stale;
     if is_stale {
         return Source {
             id: row.id.clone(),
@@ -203,10 +201,11 @@ pub fn derive_source_status(
         };
     }
 
-    // 4b. incomplete: latest run was incomplete, or newest coverage row is partial/incomplete
+    // 4b. incomplete: latest run was incomplete (`last_success_at` is null or strictly earlier),
+    //     or newest coverage row is partial/incomplete (§2.2 rule 4b)
     let run_incomplete = row
         .last_incomplete_at
-        .is_some_and(|inc_at| row.last_success_at.is_none_or(|ok_at| inc_at >= ok_at));
+        .is_some_and(|inc_at| row.last_success_at.is_none_or(|ok_at| ok_at < inc_at));
     let newest_incomplete = matches!(
         newest_cov.map(|c| c.state),
         Some(CoverageState::Partial(CoverageReason::Incomplete))
@@ -438,21 +437,28 @@ pub fn classify_day(
             include_stored_value: false,
         };
     }
-
-    // Row 1: no coverage row -> missing
-    let Some(cov_row) = cov else {
-        let reason = match source.status {
-            Status::Error if source.covered_through.is_none_or(|ct| day > ct) => {
-                ExcludeReason::Error
-            }
-            Status::Stale if source.covered_through.is_none_or(|ct| day > ct) => {
-                ExcludeReason::Stale
-            }
-            _ => ExcludeReason::Missing,
+    if matches!(source.status, Status::Error | Status::Stale)
+        && source.covered_through.is_none_or(|ct| day > ct)
+    {
+        let reason = if source.status == Status::Error {
+            ExcludeReason::Error
+        } else {
+            ExcludeReason::Stale
         };
         return DayClassification {
             state: DayState::Missing,
             class: DayClass::Gap(reason),
+            absent_is_zero: false,
+            counts_for_activity: false,
+            include_stored_value: false,
+        };
+    }
+
+    // Row 1: no coverage row -> missing
+    let Some(cov_row) = cov else {
+        return DayClassification {
+            state: DayState::Missing,
+            class: DayClass::Gap(ExcludeReason::Missing),
             absent_is_zero: false,
             counts_for_activity: false,
             include_stored_value: false,
@@ -651,7 +657,7 @@ pub fn build_coverage(sources_with_days: &[(&Source, &[(Day, DayClassification)]
                             reason,
                         }),
                         DayClass::Covered { estimated: est } => {
-                            if est || src.flags.contains(&Flag::Estimated) {
+                            if est {
                                 saw_estimated = true;
                             }
                         }

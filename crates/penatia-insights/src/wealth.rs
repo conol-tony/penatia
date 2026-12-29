@@ -149,8 +149,9 @@ pub fn compute_wealth(
     range_token: &str,
     ccy: WealthCcy,
     scope: WealthScope,
-) -> Result<WealthComputed, &'static str> {
-    let range = resolve_wealth_range(range_token, today_local).ok_or("invalid range")?;
+) -> Result<WealthComputed, String> {
+    let range =
+        resolve_wealth_range(range_token, today_local).ok_or_else(|| "invalid range".to_owned())?;
 
     // Check if any active holdings exist at all
     let active_holdings_all: Vec<&HoldingRow> = facts
@@ -233,9 +234,9 @@ pub fn compute_wealth(
     let eval_day = |day: Day,
                     eval_ccy: WealthCcy,
                     eval_scope: WealthScope|
-     -> (bool, bool, Option<Money>, Option<WealthFx>) {
+     -> Result<(bool, bool, Option<Money>, Option<WealthFx>), String> {
         let Some(day_map) = snaps_by_day.get(&day) else {
-            return (false, false, None, None);
+            return Ok((false, false, None, None));
         };
         let mut any_row = false;
         let mut all_ok = true;
@@ -247,6 +248,10 @@ pub fn compute_wealth(
             let Some(&h) = holding_by_id.get(hid) else {
                 continue;
             };
+            // Holding lifetime guard (Finding 15): exclude out-of-scope snapshots.
+            if day < h.opened_on || h.closed_on.is_some_and(|c| day >= c) {
+                continue;
+            }
             if eval_scope == WealthScope::Liquid && !h.liquid {
                 continue;
             }
@@ -265,16 +270,18 @@ pub fn compute_wealth(
                 all_ok = false;
             }
             if let Some(m) = val {
-                sum += m.cents();
+                sum = sum
+                    .checked_add(m.cents())
+                    .ok_or_else(|| "wealth total overflow".to_owned())?;
                 any_val = true;
             }
         }
-        (
+        Ok((
             any_row,
             any_row && all_ok,
             any_val.then_some(Money(sum)),
             fx_out,
-        )
+        ))
     };
 
     // Today's evaluated holdings (in requested scope & ccy)
@@ -381,14 +388,18 @@ pub fn compute_wealth(
             if !h.liquid
                 && let Some(m) = value
             {
-                illiquid_cents += m.cents();
+                illiquid_cents = illiquid_cents
+                    .checked_add(m.cents())
+                    .ok_or_else(|| "illiquid total overflow".to_owned())?;
                 any_illiquid_val = true;
             }
             continue;
         }
 
         if let Some(m) = value {
-            total_cents += m.cents();
+            total_cents = total_cents
+                .checked_add(m.cents())
+                .ok_or_else(|| "wealth total overflow".to_owned())?;
             any_valued = true;
         } else {
             let reason = match state {
@@ -412,7 +423,7 @@ pub fn compute_wealth(
             facts.positions_today.get(&h.id),
             &vals_by_subj,
             today_local,
-        );
+        )?;
         if let Some(ps) = holding.price_source {
             used_price_sources.insert(ps);
         }
@@ -436,10 +447,14 @@ pub fn compute_wealth(
     }
     let mut raw_classes: Vec<RawClass> = Vec::new();
     for (cls, indices) in class_groups {
-        let sum: i64 = indices
-            .iter()
-            .filter_map(|&i| built_holdings[i].1.value.map(Money::cents))
-            .sum();
+        let mut sum: i64 = 0;
+        for &i in &indices {
+            if let Some(m) = built_holdings[i].1.value {
+                sum = sum
+                    .checked_add(m.cents())
+                    .ok_or_else(|| "allocation sum overflow".to_owned())?;
+            }
+        }
         if sum > 0 {
             let (cname, cslot) = class_meta(&cls);
             raw_classes.push(RawClass {
@@ -511,7 +526,14 @@ pub fn compute_wealth(
         }
         let acct_partial = hs.iter().any(|h| h.value.is_none());
         let any_v = hs.iter().any(|h| h.value.is_some());
-        let sum: i64 = hs.iter().filter_map(|h| h.value.map(Money::cents)).sum();
+        let mut sum: i64 = 0;
+        for h in &hs {
+            if let Some(m) = h.value {
+                sum = sum
+                    .checked_add(m.cents())
+                    .ok_or_else(|| "account sum overflow".to_owned())?;
+            }
+        }
         accounts_out.push(WealthAccountGroup {
             name: acct.name.clone(),
             value: any_v.then_some(Money(sum)),
@@ -525,7 +547,7 @@ pub fn compute_wealth(
         None
     } else {
         let other = ccy.other();
-        let (_, other_complete, other_total, _) = eval_day(today_local, other, scope);
+        let (_, other_complete, other_total, _) = eval_day(today_local, other, scope)?;
         if other_complete {
             Some(OtherCcyTotal {
                 ccy: other.as_str().to_owned(),
@@ -541,30 +563,32 @@ pub fn compute_wealth(
                                  cur_total: Money,
                                  eval_ccy: WealthCcy,
                                  eval_scope: WealthScope|
-     -> WealthChange {
+     -> Result<WealthChange, String> {
         for k in 0..=5 {
             let d = target.sub_days(k);
-            let (has_rows, complete, old_total, _) = eval_day(d, eval_ccy, eval_scope);
+            let (has_rows, complete, old_total, _) = eval_day(d, eval_ccy, eval_scope)?;
             if has_rows
                 && complete
                 && let Some(old) = old_total
             {
-                let diff = cur_total - old;
-                return WealthChange {
+                let diff = cur_total
+                    .checked_sub(old)
+                    .ok_or_else(|| "wealth change overflow".to_owned())?;
+                return Ok(WealthChange {
                     since: Some(d),
                     amount: Some(diff),
                     percent: signed_percent_tenths(
                         i128::from(diff.cents()),
                         i128::from(old.cents()),
                     ),
-                };
+                });
             }
         }
-        WealthChange {
+        Ok(WealthChange {
             since: None,
             amount: None,
             percent: None,
-        }
+        })
     };
 
     let target_day = today_local.sub_days(1);
@@ -573,12 +597,14 @@ pub fn compute_wealth(
 
     let changes = if partial {
         None
-    } else {
-        total.map(|cur| WealthChanges {
-            day: compute_change_anchor(target_day, cur, ccy, scope),
-            month: compute_change_anchor(target_month, cur, ccy, scope),
-            year: compute_change_anchor(target_year, cur, ccy, scope),
+    } else if let Some(cur) = total {
+        Some(WealthChanges {
+            day: compute_change_anchor(target_day, cur, ccy, scope)?,
+            month: compute_change_anchor(target_month, cur, ccy, scope)?,
+            year: compute_change_anchor(target_year, cur, ccy, scope)?,
         })
+    } else {
+        None
     };
 
     // Series over requested range
@@ -589,7 +615,7 @@ pub fn compute_wealth(
     let mut series_fx_day = Vec::with_capacity(series_days.len());
 
     for &d in &series_days {
-        let (has_rows, complete, val, fx_d) = eval_day(d, ccy, scope);
+        let (has_rows, complete, val, fx_d) = eval_day(d, ccy, scope)?;
         let (st, out_val) = if !has_rows {
             (SeriesPointState::Missing, None)
         } else if !complete {
@@ -605,7 +631,7 @@ pub fn compute_wealth(
         series_fx_day.push(fx_d.map(|f| f.day));
     }
 
-    // Manual update markers inside series range
+    // Manual update markers inside series range (display names in holding order, deduplicated per day)
     let mut updates_by_day: BTreeMap<Day, Vec<String>> = BTreeMap::new();
     for (h, _) in &built_holdings {
         if h.kind != HoldingKind::Manual {
@@ -615,10 +641,10 @@ pub fn compute_wealth(
         if let Some(entries) = vals_by_subj.get(&(subj.as_str(), h.ccy.as_str())) {
             for v in entries {
                 if v.source == PriceSource::Manual && v.day >= range.from && v.day <= range.to {
-                    updates_by_day
-                        .entry(v.day)
-                        .or_default()
-                        .push(h.name.clone());
+                    let list = updates_by_day.entry(v.day).or_default();
+                    if !list.contains(&h.name) {
+                        list.push(h.name.clone());
+                    }
                 }
             }
         }
@@ -639,33 +665,35 @@ pub fn compute_wealth(
     };
 
     // Manual holdings options for "Update balance" dialog (all active manual holdings)
-    let manual_holdings: Vec<ManualHoldingOption> = ordered_holdings
+    let mut manual_holdings = Vec::new();
+    for h in ordered_holdings
         .iter()
         .filter(|h| h.kind == HoldingKind::Manual)
-        .map(|h| {
-            let subj = format!("bal:{}", h.id);
-            let latest = vals_by_subj
-                .get(&(subj.as_str(), h.ccy.as_str()))
-                .and_then(|entries| {
-                    entries
-                        .iter()
-                        .filter(|v| v.source == PriceSource::Manual && v.day <= today_local)
-                        .max_by_key(|v| v.day)
-                })
-                .and_then(|v| {
-                    Money::parse_sql(&v.value_text)
-                        .ok()
-                        .map(|amount| ManualLatest { day: v.day, amount })
-                });
-            ManualHoldingOption {
-                holding_id: h.id.clone(),
-                name: h.name.clone(),
-                ccy: h.ccy.clone(),
-                min_day: h.opened_on,
-                latest,
+    {
+        let subj = format!("bal:{}", h.id);
+        let latest = match vals_by_subj
+            .get(&(subj.as_str(), h.ccy.as_str()))
+            .and_then(|entries| {
+                entries
+                    .iter()
+                    .filter(|v| v.source == PriceSource::Manual && v.day <= today_local)
+                    .max_by_key(|v| v.day)
+            }) {
+            Some(v) => {
+                let amount = Money::parse_sql(&v.value_text)
+                    .map_err(|e| format!("invalid manual balance for {}: {e}", h.id))?;
+                Some(ManualLatest { day: v.day, amount })
             }
-        })
-        .collect();
+            None => None,
+        };
+        manual_holdings.push(ManualHoldingOption {
+            holding_id: h.id.clone(),
+            name: h.name.clone(),
+            ccy: h.ccy.clone(),
+            min_day: h.opened_on,
+            latest,
+        });
+    }
 
     // Attributions
     let mut attributions = Vec::new();
@@ -678,7 +706,7 @@ pub fn compute_wealth(
 
     // TodayAssets (always SGD, All, 31 local days ending today)
     let (_, all_sgd_complete, all_sgd_total, _) =
-        eval_day(today_local, WealthCcy::Sgd, WealthScope::All);
+        eval_day(today_local, WealthCcy::Sgd, WealthScope::All)?;
     let today_excludes: Vec<HoldingExclude> = all_excludes_for_issues
         .iter()
         .map(|(id, name, reason)| HoldingExclude {
@@ -691,8 +719,8 @@ pub fn compute_wealth(
     let (change_day, change_month) = if today_partial || !all_sgd_complete {
         (None, None)
     } else if let Some(cur) = all_sgd_total {
-        let cd = compute_change_anchor(target_day, cur, WealthCcy::Sgd, WealthScope::All);
-        let cm = compute_change_anchor(target_month, cur, WealthCcy::Sgd, WealthScope::All);
+        let cd = compute_change_anchor(target_day, cur, WealthCcy::Sgd, WealthScope::All)?;
+        let cm = compute_change_anchor(target_month, cur, WealthCcy::Sgd, WealthScope::All)?;
         (
             cd.since
                 .zip(cd.amount)
@@ -705,13 +733,11 @@ pub fn compute_wealth(
         (None, None)
     };
     let trend_from = today_local.sub_days(30);
-    let trend_values: Vec<Option<Money>> = Day::range_inclusive(trend_from, today_local)
-        .into_iter()
-        .map(|d| {
-            let (has_rows, complete, val, _) = eval_day(d, WealthCcy::Sgd, WealthScope::All);
-            if has_rows && complete { val } else { None }
-        })
-        .collect();
+    let mut trend_values = Vec::with_capacity(31);
+    for d in Day::range_inclusive(trend_from, today_local) {
+        let (has_rows, complete, val, _) = eval_day(d, WealthCcy::Sgd, WealthScope::All)?;
+        trend_values.push(if has_rows && complete { val } else { None });
+    }
     let today_assets = Some(TodayAssets {
         ccy: "SGD".to_owned(),
         total: all_sgd_total,
@@ -766,7 +792,7 @@ fn build_single_holding(
     pos_today: Option<&PositionToday>,
     vals_by_subj: &HashMap<(&str, &str), Vec<&ValuationRow>>,
     today_local: Day,
-) -> Holding {
+) -> Result<Holding, String> {
     let native_value = snap.value_native;
     match h.kind {
         HoldingKind::Manual => {
@@ -781,15 +807,16 @@ fn build_single_holding(
                 })
                 .unwrap_or_default();
             entries.sort_by_key(|a| std::cmp::Reverse(a.day));
-            let history = entries
-                .iter()
-                .map(|r| HoldingHistoryEntry {
+            let mut history = Vec::with_capacity(entries.len());
+            for r in &entries {
+                let m = Money::parse_sql(&r.value_text)
+                    .map_err(|e| format!("invalid balance valuation for {}: {e}", h.id))?;
+                history.push(HoldingHistoryEntry {
                     day: r.day,
-                    value: Money::parse_sql(&r.value_text)
-                        .map_or_else(|_| r.value_text.clone(), Money::to_wire),
-                })
-                .collect();
-            Holding {
+                    value: m.to_wire(),
+                });
+            }
+            Ok(Holding {
                 id: h.id.clone(),
                 name: h.name.clone(),
                 class: h.class.clone(),
@@ -811,7 +838,7 @@ fn build_single_holding(
                 overdue,
                 history,
                 last_good: None,
-            }
+            })
         }
         HoldingKind::Market => {
             let sym = h.symbol.as_deref().unwrap_or("");
@@ -837,34 +864,57 @@ fn build_single_holding(
             }
             let winning_today = snap.input_day.and_then(|d| best_by_day.get(&d).copied());
 
-            let unit_price = winning_today.map(|r| normalize_rate_text(&r.value_text));
+            let unit_price = match winning_today {
+                Some(r) => {
+                    Decimal::parse_sql(&r.value_text)
+                        .map_err(|e| format!("invalid market price for {}: {e}", h.id))?;
+                    Some(r.value_text.trim().to_owned())
+                }
+                None => None,
+            };
             let price_source = winning_today.map(|r| r.source);
             let price_day = winning_today.map(|r| r.day);
 
-            let history: Vec<HoldingHistoryEntry> = best_by_day
-                .values()
-                .rev()
-                .take(5)
-                .map(|r| HoldingHistoryEntry {
+            let mut history = Vec::new();
+            for r in best_by_day.values().rev().take(5) {
+                Decimal::parse_sql(&r.value_text)
+                    .map_err(|e| format!("invalid market price history for {}: {e}", h.id))?;
+                history.push(HoldingHistoryEntry {
                     day: r.day,
-                    value: normalize_rate_text(&r.value_text),
-                })
-                .collect();
+                    value: r.value_text.trim().to_owned(),
+                });
+            }
 
             let last_good = if state == HoldingState::PriceMissing {
-                best_by_day.values().next_back().map(|r| LastGoodPrice {
-                    day: r.day,
-                    unit_price: normalize_rate_text(&r.value_text),
-                })
+                match best_by_day.values().next_back() {
+                    Some(r) => {
+                        Decimal::parse_sql(&r.value_text)
+                            .map_err(|e| format!("invalid last_good price for {}: {e}", h.id))?;
+                        Some(LastGoodPrice {
+                            day: r.day,
+                            unit_price: r.value_text.trim().to_owned(),
+                        })
+                    }
+                    None => None,
+                }
             } else {
                 None
             };
 
-            let quantity = pos_today.map(|p| normalize_rate_text(&p.quantity_text));
+            let quantity = match pos_today {
+                Some(p) => {
+                    Decimal::parse_sql(&p.quantity_text)
+                        .map_err(|e| format!("invalid position quantity for {}: {e}", h.id))?;
+                    Some(p.quantity_text.trim().to_owned())
+                }
+                None => None,
+            };
             let cost = pos_today.and_then(|p| p.cost_total);
             let pl = match (native_value, cost) {
                 (Some(nat), Some(c)) => {
-                    let diff = nat - c;
+                    let diff = nat
+                        .checked_sub(c)
+                        .ok_or_else(|| "holding P/L overflow".to_owned())?;
                     Some(HoldingPl {
                         amount: diff,
                         percent: signed_percent_tenths(
@@ -876,7 +926,7 @@ fn build_single_holding(
                 _ => None,
             };
 
-            Holding {
+            Ok(Holding {
                 id: h.id.clone(),
                 name: h.name.clone(),
                 class: h.class.clone(),
@@ -898,11 +948,7 @@ fn build_single_holding(
                 overdue: None,
                 history,
                 last_good,
-            }
+            })
         }
     }
-}
-
-fn normalize_rate_text(raw: &str) -> String {
-    raw.trim().to_owned()
 }

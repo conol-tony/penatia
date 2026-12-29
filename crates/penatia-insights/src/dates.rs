@@ -80,17 +80,35 @@ impl Day {
         out
     }
 
+    pub fn try_from_utc_millis(ms: i64) -> Result<Self, &'static str> {
+        let nanos = i128::from(ms)
+            .checked_mul(1_000_000)
+            .ok_or("timestamp overflow")?;
+        let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+            .map_err(|_| "timestamp out of range")?;
+        Ok(Self(dt.date()))
+    }
+
+    pub fn try_from_local_millis(ms: i64, offset_minutes: i32) -> Result<Self, &'static str> {
+        let nanos = i128::from(ms)
+            .checked_mul(1_000_000)
+            .ok_or("timestamp overflow")?;
+        let dt = OffsetDateTime::from_unix_timestamp_nanos(nanos)
+            .map_err(|_| "timestamp out of range")?;
+        let secs = offset_minutes
+            .checked_mul(60)
+            .ok_or("utc offset overflow")?;
+        let off = UtcOffset::from_whole_seconds(secs).map_err(|_| "invalid utc offset")?;
+        Ok(Self(dt.to_offset(off).date()))
+    }
+
     pub fn from_utc_millis(ms: i64) -> Self {
-        let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        Self(dt.date())
+        Self::try_from_utc_millis(ms).unwrap_or(Self(OffsetDateTime::UNIX_EPOCH.date()))
     }
 
     pub fn from_local_millis(ms: i64, offset_minutes: i32) -> Self {
-        let dt = OffsetDateTime::from_unix_timestamp_nanos(i128::from(ms) * 1_000_000)
-            .unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        let off = UtcOffset::from_whole_seconds(offset_minutes * 60).unwrap_or(UtcOffset::UTC);
-        Self(dt.to_offset(off).date())
+        Self::try_from_local_millis(ms, offset_minutes)
+            .unwrap_or(Self(OffsetDateTime::UNIX_EPOCH.date()))
     }
 }
 
@@ -248,6 +266,9 @@ pub fn parse_dbs_date(s: &str) -> Result<Day, &'static str> {
     if parts.len() != 3 {
         return Err("invalid date");
     }
+    if parts[0].is_empty() || parts[0].len() > 2 || !parts[0].bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid date");
+    }
     let day: u8 = parts[0].parse().map_err(|_| "invalid date")?;
     let month: u8 = match parts[1].to_ascii_lowercase().as_str() {
         "jan" => 1,
@@ -264,6 +285,9 @@ pub fn parse_dbs_date(s: &str) -> Result<Day, &'static str> {
         "dec" => 12,
         _ => return Err("invalid date"),
     };
+    if parts[2].len() != 4 || !parts[2].bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid date");
+    }
     let year: i32 = parts[2].parse().map_err(|_| "invalid date")?;
     if !(1900..=9999).contains(&year) {
         return Err("invalid date");
@@ -296,30 +320,25 @@ mod tests {
     }
 
     #[test]
-    fn fixture_instant_t_dates() {
-        // 2026-12-28T01:12:00Z = 1798420320000 ms
-        let t = parse_rfc3339_millis("2026-12-28T01:12:00Z").unwrap();
-        assert_eq!(Day::from_utc_millis(t).to_string(), "2026-12-28");
-        assert_eq!(Day::from_local_millis(t, 480).to_string(), "2026-12-28");
-        // 2026-12-27T22:30:00Z -> UTC 27 Dec, local (+8h) 28 Dec
-        let fx_run = parse_rfc3339_millis("2026-12-27T22:30:00Z").unwrap();
-        assert_eq!(Day::from_utc_millis(fx_run).to_string(), "2026-12-27");
-        assert_eq!(
-            Day::from_local_millis(fx_run, 480).to_string(),
-            "2026-12-28"
-        );
+    fn utc_and_local_millis_dates() {
+        let t = parse_rfc3339_millis("2025-06-15T18:30:00Z").unwrap();
+        assert_eq!(Day::from_utc_millis(t).to_string(), "2025-06-15");
+        assert_eq!(Day::from_local_millis(t, 480).to_string(), "2025-06-16");
+        assert!(Day::try_from_local_millis(t, 99_999).is_err());
     }
 
     #[test]
     fn dbs_dates() {
         assert_eq!(
-            parse_dbs_date("26 Dec 2026").unwrap().to_string(),
-            "2026-12-26"
+            parse_dbs_date("15 Jun 2025").unwrap().to_string(),
+            "2025-06-15"
         );
         assert_eq!(
-            parse_dbs_date("2026-12-26").unwrap().to_string(),
-            "2026-12-26"
+            parse_dbs_date("2025-06-15").unwrap().to_string(),
+            "2025-06-15"
         );
         assert_eq!(parse_dbs_date("").unwrap_err(), "missing date");
+        assert!(parse_dbs_date("+15 Jun 2025").is_err());
+        assert!(parse_dbs_date("15 Jun +2025").is_err());
     }
 }

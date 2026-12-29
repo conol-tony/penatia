@@ -61,13 +61,25 @@ impl Money {
         Ok(Self(cents))
     }
 
-    /// Parse a decimal string that may come from SQL `numeric::text` (exact up to
-    /// 2 fraction digits, or trailing zeros beyond 2 that are all zero).
+    /// Parse a decimal string that may come from SQL `numeric::text` (handles
+    /// arbitrary trailing zeros beyond 2 fraction digits, rounds half up to cents).
     pub fn parse_sql(s: &str) -> Result<Self, &'static str> {
-        let dec = Decimal::parse_strict(s.trim())?;
+        let dec = Decimal::parse_sql(s.trim())?;
         let cents = dec.round_half_up_to_scale(2)?;
         let cents = i64::try_from(cents).map_err(|_| "amount out of range")?;
         Ok(Self(cents))
+    }
+
+    pub fn checked_add(self, rhs: Self) -> Option<Self> {
+        self.0.checked_add(rhs.0).map(Self)
+    }
+
+    pub fn checked_sub(self, rhs: Self) -> Option<Self> {
+        self.0.checked_sub(rhs.0).map(Self)
+    }
+
+    pub fn checked_neg(self) -> Option<Self> {
+        self.0.checked_neg().map(Self)
     }
 
     /// Format with exactly two fraction digits and ASCII `-` when negative.
@@ -144,8 +156,19 @@ impl Decimal {
     }
 
     /// Strict decimal parser: optional `-`, one or more ASCII digits, optional
-    /// `.` followed by one or more ASCII digits.
+    /// `.` followed by one or more ASCII digits (preserves raw scale up to 18).
     pub fn parse_strict(s: &str) -> Result<Self, &'static str> {
+        Self::parse_inner(s, false)
+    }
+
+    /// SQL `numeric::text` parser: strips redundant trailing fractional zeros
+    /// before checking scale, so values like `"1.2300000000000000000"` parse
+    /// cleanly without loss of precision.
+    pub fn parse_sql(s: &str) -> Result<Self, &'static str> {
+        Self::parse_inner(s.trim(), true)
+    }
+
+    fn parse_inner(s: &str, trim_trailing_zeros: bool) -> Result<Self, &'static str> {
         if s.is_empty() {
             return Err("empty decimal");
         }
@@ -156,7 +179,7 @@ impl Decimal {
         if rest.is_empty() {
             return Err("invalid decimal");
         }
-        let (int_part, frac_part) = match rest.split_once('.') {
+        let (int_part, raw_frac) = match rest.split_once('.') {
             Some((a, b)) => {
                 if a.is_empty() || b.is_empty() {
                     return Err("invalid decimal");
@@ -166,16 +189,22 @@ impl Decimal {
             None => (rest, ""),
         };
         if !int_part.bytes().all(|b| b.is_ascii_digit())
-            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+            || !raw_frac.bytes().all(|b| b.is_ascii_digit())
         {
             return Err("invalid decimal digits");
         }
+        let frac_part = if trim_trailing_zeros {
+            raw_frac.trim_end_matches('0')
+        } else {
+            raw_frac
+        };
         let scale = u8::try_from(frac_part.len()).map_err(|_| "decimal scale too large")?;
         if scale > 18 {
             return Err("decimal scale too large");
         }
+        let int_trimmed = int_part.trim_start_matches('0');
         let mut mag: i128 = 0;
-        for b in int_part.bytes().chain(frac_part.bytes()) {
+        for b in int_trimmed.bytes().chain(frac_part.bytes()) {
             mag = mag
                 .checked_mul(10)
                 .and_then(|v| v.checked_add(i128::from(b - b'0')))
@@ -415,47 +444,5 @@ mod tests {
         assert_eq!(ratio_percent(0, 1000), Some(0));
         // zero denominator is None
         assert_eq!(ratio_percent(10, 0), None);
-        // §8.4 checks
-        assert_eq!(ratio_percent(48829, 70000), Some(70));
-        assert_eq!(ratio_percent(2830, 2500), Some(113));
-    }
-
-    #[test]
-    fn wealth_eth_rounding_order() {
-        // 13.3 * 1522.92 = 20254.836 -> native 20254.84 -> * 1.30025 = 26336.3557 -> 26336.36
-        let qty = Decimal::parse_strict("13.3").unwrap();
-        let px = Decimal::parse_strict("1522.92").unwrap();
-        let native = qty.mul_to_money(px).unwrap();
-        assert_eq!(native.to_wire(), "20254.84");
-        let fx = Decimal::parse_strict("1.30025").unwrap();
-        let sgd = convert_money(native, "USD", "SGD", Some(fx)).unwrap();
-        assert_eq!(sgd.to_wire(), "26336.36");
-    }
-
-    #[test]
-    fn wealth_pl_percents() {
-        assert_eq!(
-            signed_percent_tenths(589200, 1236000).as_deref(),
-            Some("+47.7")
-        );
-        assert_eq!(
-            signed_percent_tenths(232908, 647530).as_deref(),
-            Some("+36.0")
-        );
-        assert_eq!(
-            signed_percent_tenths(-384516, 2410000).as_deref(),
-            Some("-16.0")
-        );
-        assert_eq!(signed_percent_tenths(0, 1000).as_deref(), Some("0.0"));
-        assert_eq!(signed_percent_tenths(100, 0), None);
-    }
-
-    #[test]
-    fn work_indicative_fx() {
-        // 488.29 * 1.30025 = 634.8990725 -> 634.90
-        let usd = Money::parse_strict("488.29").unwrap();
-        let fx = Decimal::parse_strict("1.30025").unwrap();
-        let sgd = convert_money(usd, "USD", "SGD", Some(fx)).unwrap();
-        assert_eq!(sgd.to_wire(), "634.90");
     }
 }

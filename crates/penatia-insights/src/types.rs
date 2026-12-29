@@ -124,7 +124,7 @@ pub enum DayState {
     Missing,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExcludeReason {
     NotConfigured,
@@ -1128,6 +1128,26 @@ pub struct PersonalResponse {
 
 // Ledger write request/response types
 
+fn deserialize_required_nullable<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(deserializer)
+}
+
+fn deserialize_non_null_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let opt = Option::<T>::deserialize(deserializer)?;
+    match opt {
+        Some(v) => Ok(Some(v)),
+        None => Err(serde::de::Error::custom("field cannot be null")),
+    }
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreateTransactionRequest {
@@ -1136,9 +1156,10 @@ pub struct CreateTransactionRequest {
     pub amount: String,
     pub day: String,
     pub flow: TxFlow,
+    #[serde(deserialize_with = "deserialize_required_nullable")]
     pub category: Option<String>,
     pub note: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub account: Option<String>,
 }
 
@@ -1171,17 +1192,17 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for PatchField<T> {
 #[serde(deny_unknown_fields)]
 pub struct PatchTransactionRequest {
     pub expected_version: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub flow: Option<TxFlow>,
     #[serde(default)]
     pub category: PatchField<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub note: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub merchant: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub amount: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_non_null_opt")]
     pub day: Option<String>,
 }
 

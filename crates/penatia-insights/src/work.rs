@@ -128,14 +128,19 @@ pub struct WorkComputed {
     pub budget_attentions: Vec<Attention>,
 }
 
+fn checked_add_cents(a: i64, b: i64) -> Result<i64, String> {
+    a.checked_add(b).ok_or_else(|| "money overflow".to_owned())
+}
+
 pub fn compute_work(
     facts: &WorkFacts,
     envelope: Envelope,
     today_utc: Day,
     daily_range_token: &str,
     include_fixed: bool,
-) -> Result<WorkComputed, &'static str> {
-    let daily_range = resolve_work_range(daily_range_token, today_utc).ok_or("invalid range")?;
+) -> Result<WorkComputed, String> {
+    let daily_range = resolve_work_range(daily_range_token, today_utc)
+        .ok_or_else(|| "invalid range".to_owned())?;
 
     let cur_month = today_utc.month();
     let m_first = cur_month.first_day();
@@ -146,42 +151,41 @@ pub fn compute_work(
     let prev_month = cur_month.prev();
     let prev_first = prev_month.first_day();
     let prev_dom = today_utc.day().min(prev_month.days_in_month());
-    let prev_to = Day::from_ymd(prev_month.year, prev_month.month, prev_dom).expect("valid day");
+    let prev_to =
+        Day::from_ymd(prev_month.year, prev_month.month, prev_dom).map_err(|e| e.to_owned())?;
     let prev_days = Day::range_inclusive(prev_first, prev_to);
 
-    // Index sources
+    // Index sources and ensure all five work sources exist without panicking (Fable minor 19)
     let mut source_map: HashMap<&str, (&Source, i32)> = HashMap::new();
     for (s, lag) in &facts.sources {
         source_map.insert(s.id.as_str(), (s, *lag));
     }
+    for &(pid, _, _, _) in &WORK_PROVIDERS {
+        if !source_map.contains_key(pid) {
+            return Err(format!("missing work source {pid}"));
+        }
+    }
 
-    // Index cost observations: (source, day) -> Vec<(&entity, Money, estimated)>
+    // Index cost observations strictly: parse errors propagate instead of silently dropping (Finding 10)
     type CostObsList<'a> = Vec<(&'a str, Money, bool)>;
     let mut costs_by_src_day: HashMap<(&str, Day), CostObsList<'_>> = HashMap::new();
     let mut posted_fixed: HashMap<(&str, Day), Money> = HashMap::new();
-    // Usage/level observations in current month: (source, entity) -> Vec<&WorkObsRow>
-    let mut usage_cur_month: HashMap<(&str, &str), Vec<&WorkObsRow>> = HashMap::new();
 
     for obs in &facts.observations {
-        match obs.metric.as_str() {
-            "cost" => {
-                if let Ok(m) = Money::parse_sql(&obs.value_text) {
-                    costs_by_src_day
-                        .entry((obs.source.as_str(), obs.day))
-                        .or_default()
-                        .push((obs.entity.as_str(), m, obs.estimated));
-                    if obs.source == "fixed" {
-                        posted_fixed.insert((obs.entity.as_str(), obs.day), m);
-                    }
-                }
+        if obs.metric == "cost" {
+            let m = Money::parse_sql(&obs.value_text).map_err(|e| {
+                format!(
+                    "invalid cost observation for {}/{}: {e}",
+                    obs.source, obs.entity
+                )
+            })?;
+            costs_by_src_day
+                .entry((obs.source.as_str(), obs.day))
+                .or_default()
+                .push((obs.entity.as_str(), m, obs.estimated));
+            if obs.source == "fixed" {
+                posted_fixed.insert((obs.entity.as_str(), obs.day), m);
             }
-            "usage" | "level" if obs.day >= m_first && obs.day <= today_utc => {
-                usage_cur_month
-                    .entry((obs.source.as_str(), obs.entity.as_str()))
-                    .or_default()
-                    .push(obs);
-            }
-            _ => {}
         }
     }
 
@@ -192,15 +196,15 @@ pub fn compute_work(
     }
 
     // Helper: classify (source_id, day) respecting fixed schedule completeness (§2.2)
-    let classify_work_day = |src_id: &str, day: Day| -> DayClassification {
-        let Some(&(src, lag_s)) = source_map.get(src_id) else {
-            panic!("missing work source {src_id}");
-        };
+    // Derive obs_estimated strictly from that day's stored observations (Finding 9 / Fable 7).
+    let classify_work_day = |src_id: &str, day: Day| -> Result<DayClassification, String> {
+        let &(src, lag_s) = source_map
+            .get(src_id)
+            .ok_or_else(|| format!("missing work source {src_id}"))?;
         let cov = facts.coverage.get(&(src_id.to_owned(), day)).copied();
         let obs_estimated = costs_by_src_day
             .get(&(src_id, day))
-            .is_some_and(|v| v.iter().any(|(_, _, est)| *est))
-            || src.flags.contains(&crate::types::Flag::Estimated);
+            .is_some_and(|v| v.iter().any(|(_, _, est)| *est));
         let mut effective_incomplete = false;
         if src_id == "fixed"
             && day <= today_utc
@@ -212,7 +216,7 @@ pub fn compute_work(
         {
             effective_incomplete = true;
         }
-        classify_day(
+        Ok(classify_day(
             src,
             lag_s,
             today_utc,
@@ -220,27 +224,48 @@ pub fn compute_work(
             cov,
             obs_estimated,
             effective_incomplete,
-        )
+        ))
     };
 
-    // Helper: day total for (src_id, day) under precedence rules
-    let day_cost = |src_id: &str, day: Day, cls: DayClassification| -> Option<Money> {
-        if !cls.include_stored_value {
-            return None;
+    // Index usage/level observations in current month ONLY for included days (Finding 9)
+    let mut usage_cur_month: HashMap<(&str, &str), Vec<&WorkObsRow>> = HashMap::new();
+    for obs in &facts.observations {
+        if matches!(obs.metric.as_str(), "usage" | "level")
+            && obs.day >= m_first
+            && obs.day <= today_utc
+            && source_map.contains_key(obs.source.as_str())
+            && classify_work_day(&obs.source, obs.day)?.include_stored_value
+        {
+            usage_cur_month
+                .entry((obs.source.as_str(), obs.entity.as_str()))
+                .or_default()
+                .push(obs);
         }
-        match costs_by_src_day.get(&(src_id, day)) {
-            Some(rows) if !rows.is_empty() => {
-                let sum: i64 = rows.iter().map(|(_, m, _)| m.cents()).sum();
-                Some(Money(sum))
+    }
+
+    // Helper: day total for (src_id, day) under precedence rules with checked arithmetic
+    let day_cost =
+        |src_id: &str, day: Day, cls: DayClassification| -> Result<Option<Money>, String> {
+            if !cls.include_stored_value {
+                return Ok(None);
             }
-            _ => cls.absent_is_zero.then_some(Money::ZERO),
-        }
-    };
+            match costs_by_src_day.get(&(src_id, day)) {
+                Some(rows) if !rows.is_empty() => {
+                    let mut sum: i64 = 0;
+                    for &(_, m, _) in rows {
+                        sum = checked_add_cents(sum, m.cents())?;
+                    }
+                    Ok(Some(Money(sum)))
+                }
+                _ => Ok(cls.absent_is_zero.then_some(Money::ZERO)),
+            }
+        };
 
     // Build per-provider MTD, previous, projection, parts
     let mut providers = Vec::with_capacity(WORK_PROVIDERS.len());
     let mut month_cov_inputs: Vec<(&Source, Vec<(Day, DayClassification)>)> = Vec::new();
     let mut prev_has_any_gap = false;
+    let mut any_prev_measured = false;
     let mut any_configured = false;
     let mut all_configured_have_budget = true;
     let mut total_budget_cents: i64 = 0;
@@ -260,7 +285,7 @@ pub fn compute_work(
     for &(pid, slot, part_label, usage_label) in &WORK_PROVIDERS {
         let &(src, _) = source_map
             .get(pid)
-            .expect("all five work sources exist in catalogue");
+            .ok_or_else(|| format!("missing work source {pid}"))?;
         let configured = src.status != Status::NotConfigured;
         if configured {
             any_configured = true;
@@ -268,19 +293,23 @@ pub fn compute_work(
         let budget = facts.budgets.get(pid).copied().flatten();
         if configured {
             match budget {
-                Some(b) => total_budget_cents += b.cents(),
+                Some(b) => total_budget_cents = checked_add_cents(total_budget_cents, b.cents())?,
                 None => all_configured_have_budget = false,
             }
         }
 
-        let cur_day_classes: Vec<(Day, DayClassification)> = mtd_days
-            .iter()
-            .map(|&d| (d, classify_work_day(pid, d)))
-            .collect();
-        let prev_day_classes: Vec<(Day, DayClassification)> = prev_days
-            .iter()
-            .map(|&d| (d, classify_work_day(pid, d)))
-            .collect();
+        let mut cur_day_classes = Vec::with_capacity(mtd_days.len());
+        for &d in &mtd_days {
+            cur_day_classes.push((d, classify_work_day(pid, d)?));
+        }
+        let mut prev_day_classes = Vec::with_capacity(prev_days.len());
+        for &d in &prev_days {
+            let cls = classify_work_day(pid, d)?;
+            if day_cost(pid, d, cls)?.is_some() {
+                any_prev_measured = true;
+            }
+            prev_day_classes.push((d, cls));
+        }
 
         let cur_has_gap = cur_day_classes
             .iter()
@@ -299,15 +328,15 @@ pub fn compute_work(
             let mut s = 0_i64;
             let mut any = false;
             for &(d, c) in &prev_day_classes {
-                if let Some(m) = day_cost(pid, d, c) {
-                    s += m.cents();
+                if let Some(m) = day_cost(pid, d, c)? {
+                    s = checked_add_cents(s, m.cents())?;
                     any = true;
                 }
             }
             any.then_some(Money(s))
         };
         if let Some(pa) = prev_amount {
-            prev_month_total_cents += pa.cents();
+            prev_month_total_cents = checked_add_cents(prev_month_total_cents, pa.cents())?;
             any_prev_month_spent = true;
         }
 
@@ -327,7 +356,8 @@ pub fn compute_work(
                         && let Some(rows) = costs_by_src_day.get(&("fixed", d))
                     {
                         for (ent, m, _) in rows {
-                            *prev_by_bill.entry(*ent).or_default() += m.cents();
+                            let entry = prev_by_bill.entry(*ent).or_default();
+                            *entry = checked_add_cents(*entry, m.cents())?;
                         }
                     }
                 }
@@ -340,14 +370,10 @@ pub fn compute_work(
             let mut all_null = true;
 
             for sb in &month_bills {
-                let posted = posted_fixed.get(&(sb.bill_id.as_str(), sb.day)).copied();
-                let (p_spent, charged_on, due) = if let Some(amt) = posted {
-                    // Case 1: posted this month
-                    posted_sum += amt.cents();
-                    any_posted = true;
+                // Respect source configured flag and day classification (Finding 9)
+                let (p_spent, charged_on, due) = if !configured {
                     all_future = false;
-                    all_null = false;
-                    (Some(amt), Some(sb.day), None)
+                    (None, None, None)
                 } else if sb.day > today_utc {
                     // Case 2: future charge date
                     all_null = false;
@@ -360,9 +386,24 @@ pub fn compute_work(
                         }),
                     )
                 } else {
-                    // Case 3: due today or earlier, unposted, no complete coverage
-                    all_future = false;
-                    (None, None, None)
+                    let cls = classify_work_day("fixed", sb.day)?;
+                    let posted = if cls.include_stored_value {
+                        posted_fixed.get(&(sb.bill_id.as_str(), sb.day)).copied()
+                    } else {
+                        None
+                    };
+                    if let Some(amt) = posted {
+                        // Case 1: posted this month on an included day
+                        posted_sum = checked_add_cents(posted_sum, amt.cents())?;
+                        any_posted = true;
+                        all_future = false;
+                        all_null = false;
+                        (Some(amt), Some(sb.day), None)
+                    } else {
+                        // Case 3: due today or earlier, unposted or excluded
+                        all_future = false;
+                        (None, None, None)
+                    }
                 };
 
                 let prev_bill_amt = if !configured || cur_has_gap || prev_has_gap {
@@ -430,8 +471,8 @@ pub fn compute_work(
                 let mut s = 0_i64;
                 let mut any = false;
                 for &(d, c) in &cur_day_classes {
-                    if let Some(m) = day_cost("fixed", d, c) {
-                        s += m.cents();
+                    if let Some(m) = day_cost("fixed", d, c)? {
+                        s = checked_add_cents(s, m.cents())?;
                         any = true;
                     }
                 }
@@ -444,7 +485,10 @@ pub fn compute_work(
                 .count() as u8;
 
             let f_proj = if configured && today_utc.day() > 5 {
-                let total_sched: i64 = month_bills.iter().map(|b| b.amount.cents()).sum();
+                let mut total_sched: i64 = 0;
+                for b in &month_bills {
+                    total_sched = checked_add_cents(total_sched, b.amount.cents())?;
+                }
                 fixed_proj_cents = Some(total_sched);
                 Some(Money(total_sched))
             } else {
@@ -466,11 +510,11 @@ pub fn compute_work(
             let mut settled: u8 = 0;
 
             for &(d, c) in &cur_day_classes {
-                if let Some(m) = day_cost(pid, d, c) {
-                    sum_cents += m.cents();
+                if let Some(m) = day_cost(pid, d, c)? {
+                    sum_cents = checked_add_cents(sum_cents, m.cents())?;
                     any_val = true;
                     if d < today_utc && matches!(c.class, DayClass::Covered { .. }) {
-                        closed_sum += m.cents();
+                        closed_sum = checked_add_cents(closed_sum, m.cents())?;
                         settled += 1;
                     }
                 }
@@ -478,7 +522,8 @@ pub fn compute_work(
                     && let Some(rows) = costs_by_src_day.get(&(pid, d))
                 {
                     for &(ent, m, _) in rows {
-                        *cur_by_entity.entry(ent.to_owned()).or_default() += m.cents();
+                        let entry = cur_by_entity.entry(ent.to_owned()).or_default();
+                        *entry = checked_add_cents(*entry, m.cents())?;
                     }
                 }
             }
@@ -489,7 +534,8 @@ pub fn compute_work(
                         && let Some(rows) = costs_by_src_day.get(&(pid, d))
                     {
                         for &(ent, m, _) in rows {
-                            *prev_by_entity.entry(ent.to_owned()).or_default() += m.cents();
+                            let entry = prev_by_entity.entry(ent.to_owned()).or_default();
+                            *entry = checked_add_cents(*entry, m.cents())?;
                         }
                     }
                 }
@@ -502,11 +548,13 @@ pub fn compute_work(
             };
 
             let prov_proj = if configured && today_utc.day() > 5 && settled > 0 {
-                let p_cents = div_round_half_up(
+                let p_raw = div_round_half_up(
                     i128::from(closed_sum) * i128::from(days_in_month),
                     i128::from(settled),
-                ) as i64;
-                usage_proj_sum_cents += p_cents;
+                );
+                let p_cents =
+                    i64::try_from(p_raw).map_err(|_| "projection money overflow".to_owned())?;
+                usage_proj_sum_cents = checked_add_cents(usage_proj_sum_cents, p_cents)?;
                 any_usage_proj = true;
                 Some(Money(p_cents))
             } else {
@@ -527,37 +575,34 @@ pub fn compute_work(
                 part_entries.iter().map(|(_, m)| Some(m.cents())).collect();
             let shares = distribute_shares(&vals_for_share, 1000);
 
-            let parts: Vec<ProviderPart> = part_entries
-                .into_iter()
-                .zip(shares)
-                .map(|((ent, m), sh)| {
-                    let usage = compute_part_usage(usage_cur_month.get(&(pid, ent.as_str())));
-                    let prev_ent = if !configured || cur_has_gap || prev_has_gap {
-                        None
-                    } else {
-                        Some(Money(prev_by_entity.get(&ent).copied().unwrap_or(0)))
-                    };
-                    let chg = prev_ent
-                        .and_then(|p| change_percent(i128::from(m.cents()), i128::from(p.cents())));
-                    ProviderPart {
-                        id: ent.clone(),
-                        name: ent,
-                        spent: Some(m),
-                        share: sh,
-                        usage,
-                        charged_on: None,
-                        due: None,
-                        previous: prev_ent,
-                        change_percent: chg,
-                    }
-                })
-                .collect();
+            let mut parts = Vec::with_capacity(part_entries.len());
+            for ((ent, m), sh) in part_entries.into_iter().zip(shares) {
+                let usage = compute_part_usage(usage_cur_month.get(&(pid, ent.as_str())))?;
+                let prev_ent = if !configured || cur_has_gap || prev_has_gap {
+                    None
+                } else {
+                    Some(Money(prev_by_entity.get(&ent).copied().unwrap_or(0)))
+                };
+                let chg = prev_ent
+                    .and_then(|p| change_percent(i128::from(m.cents()), i128::from(p.cents())));
+                parts.push(ProviderPart {
+                    id: ent.clone(),
+                    name: ent,
+                    spent: Some(m),
+                    share: sh,
+                    usage,
+                    charged_on: None,
+                    due: None,
+                    previous: prev_ent,
+                    change_percent: chg,
+                });
+            }
 
             (prov_spent, settled, prov_proj, parts)
         };
 
         if let Some(ps) = prov_spent {
-            month_spent_cents += ps.cents();
+            month_spent_cents = checked_add_cents(month_spent_cents, ps.cents())?;
             any_month_spent = true;
         }
 
@@ -658,11 +703,17 @@ pub fn compute_work(
         _ => None,
     };
     let month_left = match (month_spent, month_budget) {
-        (Some(s), Some(b)) => Some(b - s),
+        (Some(s), Some(b)) => Some(
+            b.checked_sub(s)
+                .ok_or_else(|| "budget remaining overflow".to_owned())?,
+        ),
         _ => None,
     };
     let month_projection = if any_usage_proj {
-        let amt = Money(usage_proj_sum_cents + fixed_proj_cents.unwrap_or(0));
+        let amt = Money(checked_add_cents(
+            usage_proj_sum_cents,
+            fixed_proj_cents.unwrap_or(0),
+        )?);
         let pct = month_budget
             .and_then(|b| ratio_percent(i128::from(amt.cents()), i128::from(b.cents())));
         Some(WorkProjection {
@@ -742,17 +793,19 @@ pub fn compute_work(
         if pid == "fixed" && !include_fixed {
             continue;
         }
-        let &(src, _) = source_map.get(pid).expect("work source exists");
-        let classes: Vec<(Day, DayClassification)> = daily_days
-            .iter()
-            .map(|&d| (d, classify_work_day(pid, d)))
-            .collect();
+        let &(src, _) = source_map
+            .get(pid)
+            .ok_or_else(|| format!("missing work source {pid}"))?;
+        let mut classes = Vec::with_capacity(daily_days.len());
+        for &d in &daily_days {
+            classes.push((d, classify_work_day(pid, d)?));
+        }
         let mut values = Vec::with_capacity(daily_days.len());
         let mut states = Vec::with_capacity(daily_days.len());
         for &(d, c) in &classes {
-            let val = day_cost(pid, d, c);
+            let val = day_cost(pid, d, c)?;
             if let Some(m) = val {
-                daily_total_cents += m.cents();
+                daily_total_cents = checked_add_cents(daily_total_cents, m.cents())?;
                 any_daily_val = true;
             }
             values.push(val);
@@ -790,13 +843,13 @@ pub fn compute_work(
         let mut any_on_day = false;
         for (i, &(pid, _, _, _)) in WORK_PROVIDERS.iter().enumerate() {
             let cls = month_cov_inputs[i].1[idx].1;
-            if let Some(m) = day_cost(pid, d, cls) {
-                day_sum += m.cents();
+            if let Some(m) = day_cost(pid, d, cls)? {
+                day_sum = checked_add_cents(day_sum, m.cents())?;
                 any_on_day = true;
             }
         }
         if any_on_day {
-            running_cents += day_sum;
+            running_cents = checked_add_cents(running_cents, day_sum)?;
             trend_values.push(Some(Money(running_cents)));
         } else {
             trend_values.push(None);
@@ -821,11 +874,13 @@ pub fn compute_work(
         cur_month,
         prev_month,
         today_utc,
+        any_month_spent,
+        any_prev_measured,
         &month_cov_inputs,
         &month_coverage,
         &classify_work_day,
         &day_cost,
-    );
+    )?;
 
     let month = WorkMonth {
         id: cur_month,
@@ -861,15 +916,18 @@ pub fn compute_work(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn build_work_pace(
     cur_month: Month,
     prev_month: Month,
     today_utc: Day,
+    any_month_spent: bool,
+    any_prev_measured: bool,
     month_cov_inputs: &[(&Source, Vec<(Day, DayClassification)>)],
     month_coverage: &crate::types::Coverage,
-    classify_work_day: &dyn Fn(&str, Day) -> DayClassification,
-    day_cost: &dyn Fn(&str, Day, DayClassification) -> Option<Money>,
-) -> Option<Pace> {
+    classify_work_day: &dyn Fn(&str, Day) -> Result<DayClassification, String>,
+    day_cost: &dyn Fn(&str, Day, DayClassification) -> Result<Option<Money>, String>,
+) -> Result<Option<Pace>, String> {
     let limit = today_utc.day();
     let cur_first = cur_month.first_day();
     let prev_first = prev_month.first_day();
@@ -894,15 +952,15 @@ fn build_work_pace(
             if matches!(cls.class, DayClass::Gap(_)) {
                 day_gap = true;
             }
-            if let Some(m) = day_cost(pid, d, cls) {
-                day_sum += m.cents();
+            if let Some(m) = day_cost(pid, d, cls)? {
+                day_sum = checked_add_cents(day_sum, m.cents())?;
                 any_day = true;
             }
         }
         if day_gap || !any_day {
             cur_broken = true;
         } else {
-            cur_running += day_sum;
+            cur_running = checked_add_cents(cur_running, day_sum)?;
             any_cur = true;
             cur_cum[idx] = Some(Money(cur_running));
         }
@@ -912,46 +970,51 @@ fn build_work_pace(
     let mut prev_running: i64 = 0;
     let mut any_prev = false;
     let mut prev_broken = false;
+    let mut prev_measured_any = any_prev_measured;
     for dom in 1..=prev_days_in_month {
-        if prev_broken {
-            break;
-        }
         let d = prev_first.add_days(i64::from(dom - 1));
         let idx = usize::from(dom - 1);
         let mut day_sum = 0_i64;
         let mut any_day = false;
         let mut day_gap = false;
         for &(pid, _, _, _) in &WORK_PROVIDERS {
-            let cls = classify_work_day(pid, d);
+            let cls = classify_work_day(pid, d)?;
             if matches!(cls.class, DayClass::Gap(_)) {
                 day_gap = true;
             }
-            if let Some(m) = day_cost(pid, d, cls) {
-                day_sum += m.cents();
+            if let Some(m) = day_cost(pid, d, cls)? {
+                day_sum = checked_add_cents(day_sum, m.cents())?;
                 any_day = true;
+                prev_measured_any = true;
             }
         }
-        if day_gap || !any_day {
-            prev_broken = true;
-        } else {
-            prev_running += day_sum;
-            any_prev = true;
-            prev_cum[idx] = Some(Money(prev_running));
+        if !prev_broken {
+            if day_gap || !any_day {
+                prev_broken = true;
+            } else {
+                prev_running = checked_add_cents(prev_running, day_sum)?;
+                any_prev = true;
+                prev_cum[idx] = Some(Money(prev_running));
+            }
         }
     }
 
-    if !any_cur && !any_prev {
-        return None;
+    // §2.3: pace.work is null only when nothing was measured in either month (Finding 16).
+    if !any_cur && !any_prev && !any_month_spent && !prev_measured_any {
+        return Ok(None);
     }
 
     let prev_idx = usize::from(limit.min(prev_days_in_month) - 1);
     let cur_idx = usize::from(limit - 1);
     let delta = match (cur_cum[cur_idx], prev_cum[prev_idx]) {
-        (Some(c), Some(p)) if month_coverage.excludes.is_empty() => Some(c - p),
+        (Some(c), Some(p)) if month_coverage.excludes.is_empty() => Some(
+            c.checked_sub(p)
+                .ok_or_else(|| "work pace delta overflow".to_owned())?,
+        ),
         _ => None,
     };
 
-    Some(Pace {
+    Ok(Some(Pace {
         ccy: "USD".to_owned(),
         basis: DayBasis::Utc,
         limit,
@@ -966,13 +1029,15 @@ fn build_work_pace(
         delta,
         coverage: month_coverage.clone(),
         later_excluded: false,
-    })
+    }))
 }
 
-fn compute_part_usage(rows: Option<&Vec<&WorkObsRow>>) -> Option<PartUsage> {
-    let rows = rows?;
+fn compute_part_usage(rows: Option<&Vec<&WorkObsRow>>) -> Result<Option<PartUsage>, String> {
+    let Some(rows) = rows else {
+        return Ok(None);
+    };
     if rows.is_empty() {
-        return None;
+        return Ok(None);
     }
     let first_metric = rows[0].metric.as_str();
     let first_unit = rows[0].unit.as_str();
@@ -981,7 +1046,7 @@ fn compute_part_usage(rows: Option<&Vec<&WorkObsRow>>) -> Option<PartUsage> {
         .iter()
         .any(|r| r.metric != first_metric || r.unit != first_unit)
     {
-        return None;
+        return Ok(None);
     }
     match first_metric {
         "usage" => {
@@ -989,32 +1054,51 @@ fn compute_part_usage(rows: Option<&Vec<&WorkObsRow>>) -> Option<PartUsage> {
             let mut max_scale = 0_u8;
             let mut parsed = Vec::with_capacity(rows.len());
             for r in rows {
-                let d = Decimal::parse_strict(r.value_text.trim()).ok()?;
+                let d = Decimal::parse_sql(r.value_text.trim()).map_err(|e| {
+                    format!(
+                        "invalid usage observation for {}/{}: {e}",
+                        r.source, r.entity
+                    )
+                })?;
                 max_scale = max_scale.max(d.scale);
                 parsed.push(d);
             }
             let mut total: i128 = 0;
             for d in parsed {
-                let factor = crate::money::pow10(u32::from(max_scale - d.scale)).ok()?;
-                total = total.checked_add(d.mantissa.checked_mul(factor)?)?;
+                let factor = crate::money::pow10(u32::from(max_scale - d.scale))
+                    .map_err(|e| e.to_owned())?;
+                let scaled = d
+                    .mantissa
+                    .checked_mul(factor)
+                    .ok_or_else(|| "usage sum overflow".to_owned())?;
+                total = total
+                    .checked_add(scaled)
+                    .ok_or_else(|| "usage sum overflow".to_owned())?;
             }
-            Some(PartUsage {
+            Ok(Some(PartUsage {
                 value: Decimal::new(total, max_scale).to_trimmed_string(),
                 unit: first_unit.to_owned(),
                 kind: UsageKind::Sum,
-            })
+            }))
         }
         "level" => {
             // Latest stored value, never a sum
-            let latest = rows.iter().max_by_key(|r| r.day)?;
-            let d = Decimal::parse_strict(latest.value_text.trim()).ok()?;
-            Some(PartUsage {
+            let Some(latest) = rows.iter().max_by_key(|r| r.day) else {
+                return Ok(None);
+            };
+            let d = Decimal::parse_sql(latest.value_text.trim()).map_err(|e| {
+                format!(
+                    "invalid level observation for {}/{}: {e}",
+                    latest.source, latest.entity
+                )
+            })?;
+            Ok(Some(PartUsage {
                 value: d.to_trimmed_string(),
                 unit: first_unit.to_owned(),
                 kind: UsageKind::Level,
-            })
+            }))
         }
-        _ => None,
+        _ => Ok(None),
     }
 }
 

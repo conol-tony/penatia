@@ -1,7 +1,7 @@
 //! Pure Activity view calculations, canonical GitHub event link construction,
 //! streaks, PR funnel, CI pass rate, and Shipped summary (Contract §2.3 & §3.3).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
@@ -216,7 +216,9 @@ pub struct GithubIndex<'a> {
 }
 
 impl<'a> GithubIndex<'a> {
-    pub fn new(facts: &'a GithubFacts, today_utc: Day) -> Self {
+    /// Validate and index GitHub facts strictly, returning an error if any
+    /// stored event `attrs` are malformed (Finding 10).
+    pub fn try_new(facts: &'a GithubFacts, today_utc: Day) -> Result<Self, String> {
         let visible_repos: Vec<&RepoRow> = facts.repos.iter().filter(|r| !r.hidden).collect();
         let mut repo_names = HashMap::new();
         for r in &facts.repos {
@@ -244,36 +246,48 @@ impl<'a> GithubIndex<'a> {
             );
             match ev.kind.as_str() {
                 "pull_request" => {
-                    let Some(number) = ev.attrs.get("number").and_then(Value::as_i64) else {
-                        continue;
-                    };
+                    let number = ev
+                        .attrs
+                        .get("number")
+                        .and_then(Value::as_i64)
+                        .filter(|&n| n > 0)
+                        .ok_or_else(|| {
+                            format!("malformed PR number on event {}", ev.external_id)
+                        })?;
                     let state = match ev.attrs.get("state").and_then(Value::as_str) {
                         Some("open") => PrState::Open,
                         Some("merged") => PrState::Merged,
                         Some("closed") => PrState::Closed,
-                        _ => continue,
+                        _ => {
+                            return Err(format!("malformed PR state on event {}", ev.external_id));
+                        }
                     };
-                    let opened_at_ms = ev
-                        .attrs
-                        .get("opened_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339_millis)
-                        .unwrap_or(ev.occurred_at);
-                    let merged_at_ms = ev
-                        .attrs
-                        .get("merged_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339_millis);
-                    let closed_at_ms = ev
-                        .attrs
-                        .get("closed_at")
-                        .and_then(Value::as_str)
-                        .and_then(parse_rfc3339_millis);
-                    let reviewed = ev
-                        .attrs
-                        .get("reviewed")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    let opened_at_ms = match ev.attrs.get("opened_at") {
+                        Some(v) => v.as_str().and_then(parse_rfc3339_millis).ok_or_else(|| {
+                            format!("malformed PR opened_at on event {}", ev.external_id)
+                        })?,
+                        None => ev.occurred_at,
+                    };
+                    let merged_at_ms =
+                        match ev.attrs.get("merged_at") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(v.as_str().and_then(parse_rfc3339_millis).ok_or_else(
+                                || format!("malformed PR merged_at on event {}", ev.external_id),
+                            )?),
+                        };
+                    let closed_at_ms =
+                        match ev.attrs.get("closed_at") {
+                            None | Some(Value::Null) => None,
+                            Some(v) => Some(v.as_str().and_then(parse_rfc3339_millis).ok_or_else(
+                                || format!("malformed PR closed_at on event {}", ev.external_id),
+                            )?),
+                        };
+                    let reviewed = match ev.attrs.get("reviewed") {
+                        Some(v) => v.as_bool().ok_or_else(|| {
+                            format!("malformed PR reviewed flag on event {}", ev.external_id)
+                        })?,
+                        None => false,
+                    };
                     prs.push(ParsedPr {
                         pr: PullRequest {
                             id: ev.external_id.clone(),
@@ -282,9 +296,20 @@ impl<'a> GithubIndex<'a> {
                             number,
                             title: ev.title.clone(),
                             state,
-                            opened_on: Day::from_utc_millis(opened_at_ms),
-                            merged_on: merged_at_ms.map(Day::from_utc_millis),
-                            closed_on: closed_at_ms.map(Day::from_utc_millis),
+                            opened_on: Day::try_from_utc_millis(opened_at_ms)
+                                .map_err(|e| e.to_owned())?,
+                            merged_on: match merged_at_ms {
+                                Some(ms) => {
+                                    Some(Day::try_from_utc_millis(ms).map_err(|e| e.to_owned())?)
+                                }
+                                None => None,
+                            },
+                            closed_on: match closed_at_ms {
+                                Some(ms) => {
+                                    Some(Day::try_from_utc_millis(ms).map_err(|e| e.to_owned())?)
+                                }
+                                None => None,
+                            },
                             reviewed,
                             url,
                         },
@@ -298,32 +323,48 @@ impl<'a> GithubIndex<'a> {
                         .attrs
                         .get("conclusion")
                         .and_then(Value::as_str)
-                        .unwrap_or("");
+                        .ok_or_else(|| {
+                            format!("malformed CI conclusion on event {}", ev.external_id)
+                        })?;
                     let (result, timed_out) = match conclusion {
                         "success" => (RunResult::Passed, false),
                         "failure" => (RunResult::Failed, false),
                         "timed_out" => (RunResult::Failed, true),
                         "cancelled" => (RunResult::Cancelled, false),
                         "skipped" => continue, // Skipped runs are neither counted nor listed
-                        _ => continue,
+                        _ => {
+                            return Err(format!(
+                                "unknown CI conclusion {conclusion:?} on event {}",
+                                ev.external_id
+                            ));
+                        }
                     };
                     let workflow = ev
                         .attrs
                         .get("workflow")
                         .and_then(Value::as_str)
-                        .unwrap_or("")
+                        .ok_or_else(|| {
+                            format!("malformed CI workflow on event {}", ev.external_id)
+                        })?
                         .to_owned();
                     let run_number = ev
                         .attrs
                         .get("run_number")
                         .and_then(Value::as_i64)
-                        .unwrap_or(0);
-                    let duration_s = ev.attrs.get("duration_s").and_then(Value::as_i64);
+                        .ok_or_else(|| {
+                            format!("malformed CI run_number on event {}", ev.external_id)
+                        })?;
+                    let duration_s = match ev.attrs.get("duration_s") {
+                        None | Some(Value::Null) => None,
+                        Some(v) => Some(v.as_i64().ok_or_else(|| {
+                            format!("malformed CI duration_s on event {}", ev.external_id)
+                        })?),
+                    };
                     let run_id_num = ev
                         .external_id
                         .strip_prefix("run:")
                         .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
+                        .ok_or_else(|| format!("malformed CI run id {}", ev.external_id))?;
                     runs.push(ParsedRun {
                         run: Run {
                             id: ev.external_id.clone(),
@@ -337,7 +378,7 @@ impl<'a> GithubIndex<'a> {
                             finished_at: ev.occurred_at,
                             url,
                         },
-                        day: Day::from_utc_millis(ev.occurred_at),
+                        day: Day::try_from_utc_millis(ev.occurred_at).map_err(|e| e.to_owned())?,
                         run_id_num,
                     });
                 }
@@ -360,14 +401,19 @@ impl<'a> GithubIndex<'a> {
             tb.cmp(&ta).then_with(|| b.pr.number.cmp(&a.pr.number))
         });
 
-        Self {
+        Ok(Self {
             facts,
             today_utc,
             visible_repos,
             obs_map,
             prs,
             runs,
-        }
+        })
+    }
+
+    /// Convenience wrapper for tests with known-valid fixtures.
+    pub fn new(facts: &'a GithubFacts, today_utc: Day) -> Self {
+        Self::try_new(facts, today_utc).expect("valid GitHub facts")
     }
 
     /// Classify a single UTC day for GitHub according to §2.2 + §3.3.
@@ -465,7 +511,7 @@ impl<'a> GithubIndex<'a> {
         let mut any_stored = false;
         for r in repos {
             if let Some(&v) = self.obs_map.get(&(metric, r.id.as_str(), day)) {
-                sum += v;
+                sum = sum.checked_add(v)?;
                 any_stored = true;
             }
         }
@@ -1252,142 +1298,9 @@ fn median_i64(values: &mut [i64]) -> Option<i64> {
     }
 }
 
-/// Group per-day repo commits for testing/summary helpers (unused publicly).
-#[allow(dead_code)]
-pub fn group_by_day<T>(items: impl Iterator<Item = (Day, T)>) -> BTreeMap<Day, Vec<T>> {
-    let mut map: BTreeMap<Day, Vec<T>> = BTreeMap::new();
-    for (d, v) in items {
-        map.entry(d).or_default().push(v);
-    }
-    map
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn canonical_event_link_accepts_valid_and_rejects_malformed() {
-        // Positive cases
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia",
-                "pull_request",
-                "pr:F101",
-                &json!({"number": 101})
-            )
-            .as_deref(),
-            Some("https://github.com/fixture/penatia/pull/101")
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia",
-                "ci_run",
-                "run:7300000000",
-                &json!({"run_number": 41000})
-            )
-            .as_deref(),
-            Some("https://github.com/fixture/penatia/actions/runs/7300000000")
-        );
-
-        // Negative cases (§3.3: wrong host/source, path kind, repo, ID, zero, dot segment, userinfo, query, fragment)
-        assert_eq!(
-            event_link("gitlab", "fixture/penatia", "ci_run", "run:1", &json!({})),
-            None
-        );
-        assert_eq!(
-            event_link("github", "../penatia", "ci_run", "run:1", &json!({})),
-            None
-        );
-        assert_eq!(
-            event_link("github", "fixture/.", "ci_run", "run:1", &json!({})),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "user@github.com/repo",
-                "ci_run",
-                "run:1",
-                &json!({})
-            ),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia?x=1",
-                "ci_run",
-                "run:1",
-                &json!({})
-            ),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia#frag",
-                "ci_run",
-                "run:1",
-                &json!({})
-            ),
-            None
-        );
-        assert_eq!(
-            event_link("github", "fixture/penatia", "ci_run", "run:0", &json!({})),
-            None
-        );
-        assert_eq!(
-            event_link("github", "fixture/penatia", "ci_run", "run:01", &json!({})),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia",
-                "pull_request",
-                "pr:",
-                &json!({"number": 1})
-            ),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia",
-                "pull_request",
-                "pr:F0",
-                &json!({"number": 0})
-            ),
-            None
-        );
-        assert_eq!(
-            event_link(
-                "github",
-                "fixture/penatia",
-                "pull_request",
-                "pr:F1",
-                &json!({"number": "1"})
-            ),
-            None
-        );
-
-        // Stored URL mismatch returns None
-        assert_eq!(
-            validated_event_url(
-                "github",
-                "fixture/penatia",
-                "ci_run",
-                "run:7300000000",
-                &json!({}),
-                Some("https://evil.example/fixture/penatia/actions/runs/7300000000")
-            ),
-            None
-        );
-    }
 
     #[test]
     fn streak_handles_open_day_and_gaps() {

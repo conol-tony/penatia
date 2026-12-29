@@ -16,9 +16,12 @@ pub const REQUIRED_COLUMNS: [&str; 4] = [
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct UnknownLayoutError {
-    pub columns_found: Vec<String>,
-    pub columns_required: Vec<String>,
+pub enum CsvParseError {
+    InvalidUtf8,
+    UnknownLayout {
+        columns_found: Vec<String>,
+        columns_required: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,16 +43,8 @@ pub enum ParsedRow {
 }
 
 /// Parse UTF-8 CSV bytes (optional BOM, LF or CRLF, RFC 4180 quoting) as `dbs-v1`.
-pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, UnknownLayoutError> {
-    let text = match std::str::from_utf8(bytes) {
-        Ok(t) => t,
-        Err(_) => {
-            return Err(UnknownLayoutError {
-                columns_found: Vec::new(),
-                columns_required: REQUIRED_COLUMNS.iter().map(|s| (*s).to_owned()).collect(),
-            });
-        }
-    };
+pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, CsvParseError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| CsvParseError::InvalidUtf8)?;
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let raw_rows = parse_csv_records(text);
 
@@ -63,7 +58,10 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
     let mut col_ref3 = None;
     let mut first_nonempty_cols: Vec<String> = Vec::new();
 
-    for (idx, (_, fields)) in raw_rows.iter().enumerate() {
+    for (idx, (_, fields_res)) in raw_rows.iter().enumerate() {
+        let Ok(fields) = fields_res else {
+            continue;
+        };
         let non_empty_any = fields.iter().any(|f| !f.trim().is_empty());
         if non_empty_any && first_nonempty_cols.is_empty() {
             first_nonempty_cols = fields.iter().map(|f| f.trim().to_owned()).collect();
@@ -75,20 +73,50 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
         let mut f_ref1 = None;
         let mut f_ref2 = None;
         let mut f_ref3 = None;
+        let mut dup_col = false;
         for (c, field) in fields.iter().enumerate() {
             match field.trim().to_ascii_lowercase().as_str() {
-                "transaction date" => found_date = Some(c),
-                "reference" => found_ref = Some(c),
-                "debit amount" => found_debit = Some(c),
-                "credit amount" => found_credit = Some(c),
-                "transaction ref1" => f_ref1 = Some(c),
-                "transaction ref2" => f_ref2 = Some(c),
-                "transaction ref3" => f_ref3 = Some(c),
+                "transaction date" => {
+                    if found_date.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "reference" => {
+                    if found_ref.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "debit amount" => {
+                    if found_debit.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "credit amount" => {
+                    if found_credit.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "transaction ref1" => {
+                    if f_ref1.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "transaction ref2" => {
+                    if f_ref2.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
+                "transaction ref3" => {
+                    if f_ref3.replace(c).is_some() {
+                        dup_col = true;
+                    }
+                }
                 _ => {}
             }
         }
-        if let (Some(d), Some(r), Some(db), Some(cr)) =
-            (found_date, found_ref, found_debit, found_credit)
+        if !dup_col
+            && let (Some(d), Some(r), Some(db), Some(cr)) =
+                (found_date, found_ref, found_debit, found_credit)
         {
             header_idx = Some(idx);
             col_date = d;
@@ -103,7 +131,7 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
     }
 
     let Some(h_idx) = header_idx else {
-        return Err(UnknownLayoutError {
+        return Err(CsvParseError::UnknownLayout {
             columns_found: first_nonempty_cols,
             columns_required: REQUIRED_COLUMNS.iter().map(|s| (*s).to_owned()).collect(),
         });
@@ -112,14 +140,24 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
     let mut out = Vec::new();
     let mut occurrences: HashMap<(Day, Money, String, String), u32> = HashMap::new();
 
-    for (line, fields) in raw_rows.into_iter().skip(h_idx + 1) {
+    for (line, fields_res) in raw_rows.into_iter().skip(h_idx + 1) {
+        let fields = match fields_res {
+            Ok(f) => f,
+            Err(reason) => {
+                out.push(ParsedRow::Rejected {
+                    line,
+                    reason: reason.to_owned(),
+                });
+                continue;
+            }
+        };
         // Ignore completely blank trailing lines
         if fields.iter().all(|f| f.trim().is_empty()) {
             continue;
         }
         let get = |idx: usize| fields.get(idx).map(|s| s.trim()).unwrap_or("");
         let date_str = get(col_date);
-        let ref_str = get(col_ref);
+        let raw_ref = get(col_ref);
         let debit_str = get(col_debit);
         let credit_str = get(col_credit);
 
@@ -182,15 +220,28 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
             }
         };
 
+        let normalize_breaks = |s: &str| -> String {
+            let mut res = String::with_capacity(s.len());
+            for ch in s.chars() {
+                if ch == '\r' || ch == '\n' {
+                    res.push(' ');
+                } else {
+                    res.push(ch);
+                }
+            }
+            res.trim().to_owned()
+        };
+        let ref_str = normalize_breaks(raw_ref);
+
         let mut desc_parts = Vec::new();
         for c in [col_ref1, col_ref2, col_ref3].into_iter().flatten() {
-            let v = get(c);
+            let v = normalize_breaks(get(c));
             if !v.is_empty() {
                 desc_parts.push(v);
             }
         }
         let description = if desc_parts.is_empty() {
-            ref_str.to_owned()
+            ref_str.clone()
         } else {
             desc_parts.join(" ")
         };
@@ -218,7 +269,7 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
         }
 
         let norm_desc = normalize_for_fingerprint(&description);
-        let norm_ref = normalize_for_fingerprint(ref_str);
+        let norm_ref = normalize_for_fingerprint(&ref_str);
         let key = (day, signed_amount, norm_desc.clone(), norm_ref.clone());
         let occ = occurrences.entry(key).and_modify(|n| *n += 1).or_insert(1);
         let fingerprint = csv_fingerprint(
@@ -235,7 +286,7 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
             line,
             day,
             description,
-            reference: ref_str.to_owned(),
+            reference: ref_str,
             merchant,
             amount: signed_amount,
             fingerprint,
@@ -246,7 +297,7 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, Unkn
 }
 
 /// Parse a positive amount from CSV, allowing optional thousands commas and up
-/// to 2 decimal places.
+/// to 2 decimal places, bounded to PostgreSQL `numeric(14,2)`.
 fn parse_csv_positive_amount(raw: &str) -> Result<Money, &'static str> {
     let s = raw.trim();
     if s.is_empty() || s.starts_with('-') || s.starts_with('+') {
@@ -281,18 +332,32 @@ fn parse_csv_positive_amount(raw: &str) -> Result<Money, &'static str> {
     if !m.is_positive() {
         return Err("amount must be positive");
     }
-    if m.cents() > 999_999_900 {
+    // PostgreSQL `numeric(14,2)` max magnitude is 999,999,999,999.99 (12 integer digits).
+    if m.cents() > 99_999_999_999_999 {
         return Err("amount out of range");
     }
     Ok(m)
 }
 
-/// Minimal RFC 4180 CSV parser returning `(1-based start line, fields)`.
-fn parse_csv_records(text: &str) -> Vec<(usize, Vec<String>)> {
+/// Strict RFC 4180 CSV parser returning `(1-based start line, Result<fields, reason>)`.
+///
+/// Rejects unclosed quotes at EOF, unexpected quotes inside unquoted fields,
+/// and stray characters after a closing quote so malformed input can never
+/// silently pass and certify a statement period (Finding 13).
+fn parse_csv_records(text: &str) -> Vec<(usize, Result<Vec<String>, &'static str>)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum FieldState {
+        Start,
+        Unquoted,
+        InQuotes,
+        AfterCloseQuote,
+    }
+
     let mut records = Vec::new();
     let mut fields = Vec::new();
     let mut cur = String::new();
-    let mut in_quotes = false;
+    let mut state = FieldState::Start;
+    let mut record_err: Option<&'static str> = None;
     let mut line = 1_usize;
     let mut record_start_line = 1_usize;
     let mut chars = text.chars().peekable();
@@ -303,16 +368,16 @@ fn parse_csv_records(text: &str) -> Vec<(usize, Vec<String>)> {
             record_start_line = line;
             at_record_start = false;
         }
-        if in_quotes {
-            if ch == '"' {
-                if chars.peek() == Some(&'"') {
-                    chars.next();
-                    cur.push('"');
-                } else {
-                    in_quotes = false;
-                }
-            } else {
-                if ch == '\r' {
+        match state {
+            FieldState::InQuotes => {
+                if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        cur.push('"');
+                    } else {
+                        state = FieldState::AfterCloseQuote;
+                    }
+                } else if ch == '\r' {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
@@ -325,37 +390,103 @@ fn parse_csv_records(text: &str) -> Vec<(usize, Vec<String>)> {
                     cur.push(ch);
                 }
             }
-        } else {
-            match ch {
-                '"' if cur.is_empty() => {
-                    in_quotes = true;
-                }
+            FieldState::AfterCloseQuote => match ch {
                 ',' => {
                     fields.push(std::mem::take(&mut cur));
+                    state = FieldState::Start;
                 }
                 '\r' => {
                     if chars.peek() == Some(&'\n') {
                         chars.next();
                     }
                     fields.push(std::mem::take(&mut cur));
-                    records.push((record_start_line, std::mem::take(&mut fields)));
+                    let res = match record_err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(std::mem::take(&mut fields)),
+                    };
+                    fields.clear();
+                    records.push((record_start_line, res));
                     line += 1;
                     at_record_start = true;
+                    state = FieldState::Start;
                 }
                 '\n' => {
                     fields.push(std::mem::take(&mut cur));
-                    records.push((record_start_line, std::mem::take(&mut fields)));
+                    let res = match record_err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(std::mem::take(&mut fields)),
+                    };
+                    fields.clear();
+                    records.push((record_start_line, res));
                     line += 1;
                     at_record_start = true;
+                    state = FieldState::Start;
                 }
-                other => cur.push(other),
-            }
+                _ => {
+                    if record_err.is_none() {
+                        record_err = Some("stray characters after closing quote");
+                    }
+                }
+            },
+            FieldState::Start | FieldState::Unquoted => match ch {
+                '"' if state == FieldState::Start => {
+                    state = FieldState::InQuotes;
+                }
+                '"' => {
+                    if record_err.is_none() {
+                        record_err = Some("unexpected quote in unquoted field");
+                    }
+                    cur.push(ch);
+                }
+                ',' => {
+                    fields.push(std::mem::take(&mut cur));
+                    state = FieldState::Start;
+                }
+                '\r' => {
+                    if chars.peek() == Some(&'\n') {
+                        chars.next();
+                    }
+                    fields.push(std::mem::take(&mut cur));
+                    let res = match record_err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(std::mem::take(&mut fields)),
+                    };
+                    fields.clear();
+                    records.push((record_start_line, res));
+                    line += 1;
+                    at_record_start = true;
+                    state = FieldState::Start;
+                }
+                '\n' => {
+                    fields.push(std::mem::take(&mut cur));
+                    let res = match record_err.take() {
+                        Some(e) => Err(e),
+                        None => Ok(std::mem::take(&mut fields)),
+                    };
+                    fields.clear();
+                    records.push((record_start_line, res));
+                    line += 1;
+                    at_record_start = true;
+                    state = FieldState::Start;
+                }
+                other => {
+                    state = FieldState::Unquoted;
+                    cur.push(other);
+                }
+            },
         }
     }
 
     if !at_record_start || !fields.is_empty() || !cur.is_empty() {
+        if state == FieldState::InQuotes && record_err.is_none() {
+            record_err = Some("unclosed quoted field");
+        }
         fields.push(cur);
-        records.push((record_start_line, fields));
+        let res = match record_err {
+            Some(e) => Err(e),
+            None => Ok(fields),
+        };
+        records.push((record_start_line, res));
     }
 
     records

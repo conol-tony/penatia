@@ -1,17 +1,21 @@
 //! Comprehensive pure unit tests covering every bullet of Contract §6.1.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use penatia_insights::activity::{
     GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow, event_link,
+    validated_event_url,
 };
-use penatia_insights::csv_dbs::{ParsedRow, parse_dbs_csv};
+use penatia_insights::csv_dbs::{CsvParseError, ParsedRow, parse_dbs_csv};
 use penatia_insights::dates::{Day, Month};
 use penatia_insights::digest::{ImportDigestRow, import_preview_digest, rule_preview_digest};
-use penatia_insights::money::{Decimal, Money};
-use penatia_insights::personal::{BatchRow, LedgerFacts, TxRow, compute_personal};
+use penatia_insights::money::{Decimal, Money, convert_money, signed_percent_tenths};
+use penatia_insights::personal::{
+    BatchRow, LedgerFacts, TxRow, compute_personal, dbs_csv_coverage_info,
+};
 use penatia_insights::rules::{
-    RuleMatchType, StoredRule, find_matching_rule, pattern_from_merchant,
+    DupBank, DupBankKey, DupManual, RuleMatchType, StoredRule, find_matching_rule,
+    pattern_from_merchant, plan_duplicates,
 };
 use penatia_insights::shares::distribute_shares;
 use penatia_insights::status::{
@@ -19,8 +23,9 @@ use penatia_insights::status::{
     derive_source_status,
 };
 use penatia_insights::types::{
-    BudgetState, CiState, DayBasis, DayState, Envelope, ErrorKind, ExcludeReason, Flag,
-    HoldingKind, ProvisionalReason, SourceKind, Status, TodayClock, WealthCcy, WealthScope,
+    BudgetState, CiState, CreateTransactionRequest, DayBasis, DayState, Envelope, ErrorKind,
+    ExcludeReason, Flag, HoldingKind, PatchField, PatchTransactionRequest, ProvisionalReason,
+    RunResult, SourceKind, Status, TodayClock, WealthCcy, WealthScope,
 };
 use penatia_insights::wealth::{AccountRow, HoldingRow, SnapshotRow, WealthFacts, compute_wealth};
 use penatia_insights::work::{
@@ -460,12 +465,9 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
     assert!(!out.summary.as_ref().unwrap().streak.current_unconfirmed);
     assert_eq!(out.ci.as_ref().unwrap().state, CiState::NoRuns);
 
-    // Case B: timed_out CI run counts as failed; gap on d26 makes commits null & CI PartialCoverage & streak unconfirmed
-    let mut cov_gap = cov_map.clone();
-    cov_gap.remove(&d26);
-    let mut facts_gap = facts.clone();
-    facts_gap.coverage = cov_gap;
-    facts_gap.events.push(GithubEventRow {
+    // Case B1: fully covered span with 1 passed + 1 timed_out -> timed_out counts as failed (50%)
+    let mut facts_to = facts.clone();
+    facts_to.events.push(GithubEventRow {
         external_id: "run:2".to_owned(),
         kind: "ci_run".to_owned(),
         entity: "fixture/a".to_owned(),
@@ -474,6 +476,34 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
         url: Some("https://github.com/fixture/a/actions/runs/2".to_owned()),
         attrs: serde_json::json!({"conclusion":"timed_out","workflow":"ci","run_number":2,"duration_s":60}),
     });
+    facts_to.events.push(GithubEventRow {
+        external_id: "run:3".to_owned(),
+        kind: "ci_run".to_owned(),
+        entity: "fixture/a".to_owned(),
+        occurred_at: T_MS - 86_400_000 - 1_000,
+        title: String::new(),
+        url: Some("https://github.com/fixture/a/actions/runs/3".to_owned()),
+        attrs: serde_json::json!({"conclusion":"success","workflow":"ci","run_number":3,"duration_s":30}),
+    });
+    let out_to = GithubIndex::try_new(&facts_to, today)
+        .unwrap()
+        .build_activity(empty_envelope(today_t()), "7d", None)
+        .unwrap();
+    let ci_to = out_to.ci.as_ref().unwrap();
+    assert_eq!(ci_to.state, CiState::Ok);
+    assert_eq!(ci_to.passed, Some(1));
+    assert_eq!(ci_to.failed, Some(1));
+    assert_eq!(ci_to.pass_rate, Some(50));
+    let runs_to = out_to.latest_runs.as_ref().unwrap();
+    assert_eq!(runs_to.len(), 2);
+    assert_eq!(runs_to[0].result, RunResult::Failed);
+    assert!(runs_to[0].timed_out);
+
+    // Case B2: gap on d26 makes commits null & CI PartialCoverage & streak unconfirmed
+    let mut cov_gap = cov_map.clone();
+    cov_gap.remove(&d26);
+    let mut facts_gap = facts_to.clone();
+    facts_gap.coverage = cov_gap;
     let out_gap = GithubIndex::new(&facts_gap, today)
         .build_activity(empty_envelope(today_t()), "7d", None)
         .unwrap();
@@ -568,17 +598,8 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
 
 #[test]
 fn work_projection_days_credits_subcent_and_usage() {
-    // Sub-cent split: three entities of 0.004 on one day round per entity-day to 0.00 each
-    let d_004 = Decimal::parse_strict("0.004").unwrap();
-    assert_eq!(d_004.round_half_up_to_scale(2), Ok(0));
-    assert_eq!(
-        Money(0) + Money(0) + Money(0),
-        Money(0),
-        "each 0.004 entity rounds independently to 0.00"
-    );
-
     // Helper to build minimal WorkFacts for a given day of month
-    let make_work = |today_str: &str, credit_only: bool| {
+    let make_work = |today_str: &str, mode: &str| {
         let today = Day::parse(today_str).unwrap();
         let clock = TodayClock {
             utc: today,
@@ -615,7 +636,7 @@ fn work_projection_days_credits_subcent_and_usage() {
         }
         let mut observations = Vec::new();
         let d1 = today.month().first_day();
-        if credit_only {
+        if mode == "credit" {
             observations.push(WorkObsRow {
                 source: "anthropic".to_owned(),
                 metric: "cost".to_owned(),
@@ -625,6 +646,19 @@ fn work_projection_days_credits_subcent_and_usage() {
                 unit: "USD".to_owned(),
                 estimated: false,
             });
+        } else if mode == "subcent" {
+            // Real sub-cent split through compute_work: three entities at 0.004 on d1
+            for ent in ["ent-a", "ent-b", "ent-c"] {
+                observations.push(WorkObsRow {
+                    source: "openai".to_owned(),
+                    metric: "cost".to_owned(),
+                    entity: ent.to_owned(),
+                    day: d1,
+                    value_text: "0.004".to_owned(),
+                    unit: "USD".to_owned(),
+                    estimated: false,
+                });
+            }
         } else {
             for d in Day::range_inclusive(d1, today.sub_days(1)) {
                 observations.push(WorkObsRow {
@@ -684,19 +718,37 @@ fn work_projection_days_credits_subcent_and_usage() {
         compute_work(&facts, empty_envelope(clock), today, "mtd", true).unwrap()
     };
 
+    // Real sub-cent split through production compute_work path (Finding 17 / Fable 11)
+    let sub = make_work("2026-12-10", "subcent");
+    let oai = sub
+        .response
+        .providers
+        .iter()
+        .find(|p| p.id == "openai")
+        .unwrap();
+    assert_eq!(oai.parts.len(), 3);
+    for p in &oai.parts {
+        assert_eq!(p.spent, Some(Money::ZERO));
+    }
+    assert_eq!(oai.spent, Some(Money::ZERO));
+
     // Projection hidden on day 5
-    let day5 = make_work("2026-12-05", false);
+    let day5 = make_work("2026-12-05", "normal");
     assert_eq!(day5.response.month.projection, None);
 
-    // Projection shown on day 6; Lightsail usage summed (5*24=120), S3 level latest (412, never summed!)
-    let day6 = make_work("2026-12-06", false);
-    assert!(day6.response.month.projection.is_some());
+    // Projection shown on day 6 with exact arithmetic:
+    // 5 settled days * $1.50/day = $7.50 -> 750 * 31 / 5 = 4650 cents + $10.00 scheduled bill = 5650 cents.
+    let day6 = make_work("2026-12-06", "normal");
+    let proj = day6.response.month.projection.as_ref().unwrap();
+    assert_eq!(proj.amount, Money(5650));
+    assert!(!proj.partial);
     let aws = day6
         .response
         .providers
         .iter()
         .find(|p| p.id == "aws")
         .unwrap();
+    assert_eq!(aws.projection, Some(Money(4650)));
     assert_eq!(aws.budget_state, BudgetState::NoBudget);
     let ls = aws.parts.iter().find(|p| p.id == "Lightsail").unwrap();
     assert_eq!(ls.usage.as_ref().unwrap().value, "120");
@@ -704,7 +756,7 @@ fn work_projection_days_credits_subcent_and_usage() {
     assert_eq!(s3.usage.as_ref().unwrap().value, "412");
 
     // Credit gives share: None when total is not positive
-    let cred = make_work("2026-12-10", true);
+    let cred = make_work("2026-12-10", "credit");
     let anth = cred
         .response
         .providers
@@ -777,7 +829,18 @@ fn shares_csv_rules_personal_and_digest_drift() {
 
     // Unknown layout lists columns found
     let err = parse_dbs_csv("dbs-savings", b"ColA,ColB,ColC\n1,2,3\n").unwrap_err();
-    assert_eq!(err.columns_found, vec!["ColA", "ColB", "ColC"]);
+    assert_eq!(
+        err,
+        CsvParseError::UnknownLayout {
+            columns_found: vec!["ColA".to_owned(), "ColB".to_owned(), "ColC".to_owned()],
+            columns_required: vec![
+                "Transaction Date".to_owned(),
+                "Reference".to_owned(),
+                "Debit Amount".to_owned(),
+                "Credit Amount".to_owned(),
+            ],
+        }
+    );
 
     // Rule precedence: lowest priority wins; pattern derivation strips trailing number
     assert_eq!(pattern_from_merchant("SQ *KIOSK 0174"), "SQ *KIOSK");
@@ -917,18 +980,42 @@ fn shares_csv_rules_personal_and_digest_drift() {
         decisions: Vec::new(),
         categories: vec!["Shopping".to_owned()],
         budget: None,
+        meta: None,
     };
     let pers = compute_personal(
         &facts,
         empty_envelope(today_t()),
         today,
         Month::parse("2026-12").unwrap(),
-    );
+    )
+    .unwrap();
     assert_eq!(pers.response.summary.spent, Some(Money(7500))); // 100 - 25 refund; transfer & work excluded
     assert_eq!(pers.response.summary.income, None); // through 26 Dec < 28 Dec
     assert_eq!(pers.response.summary.after_spending, None);
     assert_eq!(pers.response.summary.income_recorded, Some(Money(500000)));
     assert_eq!(pers.response.categories[0].matched, None); // no previous month -> matched is None
+    // Income row has counted = true per §2.3 while transfer/work have counted = false
+    let salary_wire = pers
+        .response
+        .transactions
+        .iter()
+        .find(|t| t.merchant == "Salary")
+        .unwrap();
+    assert!(salary_wire.counted);
+    let transfer_wire = pers
+        .response
+        .transactions
+        .iter()
+        .find(|t| t.merchant == "Card")
+        .unwrap();
+    assert!(!transfer_wire.counted);
+    let work_wire = pers
+        .response
+        .transactions
+        .iter()
+        .find(|t| t.merchant == "API")
+        .unwrap();
+    assert!(!work_wire.counted);
 
     // Preview digest changes on version change, rule/flow/category change, duplicate pairing change, coverage change
     let rd1 = rule_preview_digest("CAFE", "Dining", None, &[(10, 1)]);
@@ -1196,4 +1283,996 @@ fn pattern_and_merchant_key_normalization() {
     assert_eq!(pattern_from_merchant("PAYNOW 8841 LIM"), "PAYNOW 8841 LIM");
     assert_eq!(merchant_key("  Simply   Fitness "), "SIMPLY FITNESS");
     assert_eq!(merchant_key("SQ *KIOSK 0174"), "SQ *KIOSK 0174");
+}
+
+// ============================================================================
+// 8. Moved sample-bearing tests (Finding 20 / Fable 26)
+// ============================================================================
+
+#[test]
+fn wealth_eth_rounding_order_and_pl_and_work_fx() {
+    // ETH: 13.3 * 1522.92 = 20254.836 -> native US$20254.84 -> * 1.30025 = 26336.3557 -> S$26336.36
+    let qty = Decimal::parse_strict("13.3").unwrap();
+    let price = Decimal::parse_strict("1522.92").unwrap();
+    let native_raw = Decimal::new(qty.mantissa * price.mantissa, qty.scale + price.scale);
+    let native = Money(
+        native_raw
+            .round_half_up_to_scale(2)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(native.to_wire(), "20254.84");
+    let fx = Decimal::parse_strict("1.30025").unwrap();
+    let sgd = convert_money(native, "USD", "SGD", Some(fx)).unwrap();
+    assert_eq!(sgd.to_wire(), "26336.36");
+
+    // P/L percentages
+    assert_eq!(
+        signed_percent_tenths(589_200, 1_236_000).as_deref(),
+        Some("+47.7")
+    );
+    assert_eq!(
+        signed_percent_tenths(232_908, 647_530).as_deref(),
+        Some("+36.0")
+    );
+    assert_eq!(
+        signed_percent_tenths(-384_516, 2_410_000).as_deref(),
+        Some("-16.0")
+    );
+
+    // Work indicative FX: 488.29 * 1.30025 = 634.8990725 -> 634.90
+    let work_sgd = convert_money(Money(48_829), "USD", "SGD", Some(fx)).unwrap();
+    assert_eq!(work_sgd.to_wire(), "634.90");
+}
+
+#[test]
+fn canonical_event_link_accepts_valid_and_rejects_malformed() {
+    use serde_json::json;
+    assert_eq!(
+        event_link(
+            "github",
+            "fixture/penatia",
+            "pull_request",
+            "pr:F101",
+            &json!({"number": 101})
+        )
+        .as_deref(),
+        Some("https://github.com/fixture/penatia/pull/101")
+    );
+    assert_eq!(
+        event_link(
+            "github",
+            "fixture/penatia",
+            "ci_run",
+            "run:7300000000",
+            &json!({"run_number": 41000})
+        )
+        .as_deref(),
+        Some("https://github.com/fixture/penatia/actions/runs/7300000000")
+    );
+    for (src, ent, kind, ext, attrs) in [
+        ("gitlab", "fixture/penatia", "ci_run", "run:1", json!({})),
+        ("github", "../penatia", "ci_run", "run:1", json!({})),
+        ("github", "fixture/.", "ci_run", "run:1", json!({})),
+        (
+            "github",
+            "user@github.com/repo",
+            "ci_run",
+            "run:1",
+            json!({}),
+        ),
+        (
+            "github",
+            "fixture/penatia?x=1",
+            "ci_run",
+            "run:1",
+            json!({}),
+        ),
+        (
+            "github",
+            "fixture/penatia#frag",
+            "ci_run",
+            "run:1",
+            json!({}),
+        ),
+        ("github", "fixture/penatia", "ci_run", "run:0", json!({})),
+        ("github", "fixture/penatia", "ci_run", "run:01", json!({})),
+        (
+            "github",
+            "fixture/penatia",
+            "pull_request",
+            "pr:",
+            json!({"number": 1}),
+        ),
+        (
+            "github",
+            "fixture/penatia",
+            "pull_request",
+            "pr:F0",
+            json!({"number": 0}),
+        ),
+        (
+            "github",
+            "fixture/penatia",
+            "pull_request",
+            "pr:F1",
+            json!({"number": "1"}),
+        ),
+    ] {
+        assert_eq!(event_link(src, ent, kind, ext, &attrs), None);
+    }
+    assert_eq!(
+        validated_event_url(
+            "github",
+            "fixture/penatia",
+            "ci_run",
+            "run:7300000000",
+            &json!({}),
+            Some("https://evil.example/fixture/penatia/actions/runs/7300000000")
+        ),
+        None
+    );
+}
+
+#[test]
+fn shorter_previous_month_comparison_march_vs_february() {
+    let batches = vec![
+        BatchRow {
+            id: 1,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-02-01").unwrap()),
+            period_to: Some(Day::parse("2026-02-28").unwrap()),
+            imported_at: 1000,
+        },
+        BatchRow {
+            id: 2,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-03-01").unwrap()),
+            period_to: Some(Day::parse("2026-03-31").unwrap()),
+            imported_at: 2000,
+        },
+    ];
+    let txs = vec![
+        TxRow {
+            id: 1,
+            version: 1,
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-02-15").unwrap(),
+            amount: Money(-10000),
+            ccy: "SGD".to_owned(),
+            description: "Cafe".to_owned(),
+            merchant: "Cafe".to_owned(),
+            category: Some("Dining".to_owned()),
+            category_by: Some("manual".to_owned()),
+            rule_pattern: None,
+            flow: "spend".to_owned(),
+            origin: "csv".to_owned(),
+            status: "posted".to_owned(),
+            duplicate_of: None,
+            note: String::new(),
+        },
+        TxRow {
+            id: 2,
+            version: 1,
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-03-31").unwrap(),
+            amount: Money(-15000),
+            ccy: "SGD".to_owned(),
+            description: "Cafe".to_owned(),
+            merchant: "Cafe".to_owned(),
+            category: Some("Dining".to_owned()),
+            category_by: Some("manual".to_owned()),
+            rule_pattern: None,
+            flow: "spend".to_owned(),
+            origin: "csv".to_owned(),
+            status: "posted".to_owned(),
+            duplicate_of: None,
+            note: String::new(),
+        },
+    ];
+    let facts = LedgerFacts {
+        batches,
+        transactions: txs,
+        decisions: Vec::new(),
+        categories: vec!["Dining".to_owned()],
+        budget: None,
+        meta: None,
+    };
+    let clock = TodayClock {
+        utc: Day::parse("2026-03-31").unwrap(),
+        local: Day::parse("2026-03-31").unwrap(),
+        utc_offset_minutes: 480,
+    };
+    let res = compute_personal(
+        &facts,
+        empty_envelope(clock),
+        Day::parse("2026-03-31").unwrap(),
+        Month::parse("2026-03").unwrap(),
+    )
+    .unwrap();
+    let cmp = res.response.summary.compared.unwrap();
+    assert_eq!(cmp.days, 31);
+    assert_eq!(cmp.current, Money(15000));
+    assert_eq!(cmp.previous, Money(10000));
+    assert_eq!(cmp.previous_month, Month::parse("2026-02").unwrap());
+}
+
+// ============================================================================
+// 9. Review Round 1 regression tests (Findings 2, 9, 10, 12, 13, 15, 16; Fable 3, 4, 7, 8, 11, 16, 17, 27)
+// ============================================================================
+
+#[test]
+fn coverage_precedence_overlaps_ties_lag_and_estimated_aws() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let d27 = Day::parse("2026-12-27").unwrap();
+    let d26 = Day::parse("2026-12-26").unwrap();
+    let d25 = Day::parse("2026-12-25").unwrap();
+    let clock = today_t();
+
+    // Tie: last_incomplete_at == last_success_at -> NOT incomplete (rule 4b requires ok_at < inc_at)
+    let mut r = base_source_row("github", SourceKind::Activity);
+    r.last_success_at = Some(T_MS - 60_000);
+    r.last_incomplete_at = Some(T_MS - 60_000);
+    let s = derive_source_status(&r, None, clock, T_MS);
+    assert_eq!(s.status, Status::Current);
+    assert!(!s.flags.contains(&Flag::Incomplete));
+
+    // Lagging covered_through WITHOUT prior last_success_at -> Stale (Finding 9)
+    let mut r = base_source_row("aws", SourceKind::Work);
+    r.interval_s = 86_400;
+    r.lag_s = 0;
+    r.last_success_at = None;
+    r.last_incomplete_at = Some(T_MS - 60_000);
+    r.covered_through = Some(Day::parse("2026-12-20").unwrap());
+    let s = derive_source_status(&r, None, clock, T_MS);
+    assert_eq!(s.status, Status::Stale);
+
+    // Retained coverage row beyond covered_through under Error / Stale -> overridden to Gap(Error/Stale)
+    let mut err_row = base_source_row("openai", SourceKind::Work);
+    err_row.last_failure_at = Some(T_MS - 1_000);
+    err_row.covered_through = Some(d26);
+    let err_src = derive_source_status(&err_row, None, clock, T_MS);
+    assert_eq!(err_src.status, Status::Error);
+    let retained_cov = Some(CoverageRow {
+        day: d27,
+        state: CoverageState::Complete,
+        fetched_at: T_MS - 2_000,
+    });
+    let cls = classify_day(&err_src, 0, today, d27, retained_cov, false, false);
+    assert_eq!(cls.state, DayState::Missing);
+    assert_eq!(cls.class, DayClass::Gap(ExcludeReason::Error));
+    assert!(!cls.include_stored_value);
+
+    // Null covered_through under Stale overrides retained coverage row on any day
+    let mut stale_null = base_source_row("aws", SourceKind::Work);
+    stale_null.interval_s = 3600;
+    stale_null.last_success_at = Some(T_MS - 10 * 3600 * 1000);
+    stale_null.covered_through = None;
+    let stale_src = derive_source_status(&stale_null, None, clock, T_MS);
+    assert_eq!(stale_src.status, Status::Stale);
+    let cls2 = classify_day(&stale_src, 0, today, d25, retained_cov, false, false);
+    assert_eq!(cls2.class, DayClass::Gap(ExcludeReason::Stale));
+
+    // Lag window boundary: lag_s = 0 -> at least 1 day (today and yesterday ordinary; 2 days ago incomplete)
+    let ok_src = derive_source_status(
+        &base_source_row("openrouter", SourceKind::Work),
+        None,
+        clock,
+        T_MS,
+    );
+    let c_yest = classify_day(
+        &ok_src,
+        0,
+        today,
+        d27,
+        Some(CoverageRow {
+            day: d27,
+            state: CoverageState::Partial(CoverageReason::Pending),
+            fetched_at: T_MS,
+        }),
+        false,
+        false,
+    );
+    assert_eq!(c_yest.state, DayState::Pending);
+    let c_d26 = classify_day(
+        &ok_src,
+        0,
+        today,
+        d26,
+        Some(CoverageRow {
+            day: d26,
+            state: CoverageState::Partial(CoverageReason::Pending),
+            fetched_at: T_MS,
+        }),
+        false,
+        false,
+    );
+    assert_eq!(c_d26.state, DayState::Incomplete);
+
+    // lag_s = 86_401 -> ceil(86401/86400) = 2 days (d26 ordinary, d25 incomplete)
+    let c_d26_lag = classify_day(
+        &ok_src,
+        86_401,
+        today,
+        d26,
+        Some(CoverageRow {
+            day: d26,
+            state: CoverageState::Partial(CoverageReason::Settling),
+            fetched_at: T_MS,
+        }),
+        false,
+        false,
+    );
+    assert_eq!(c_d26_lag.state, DayState::Settling);
+    let c_d25_lag = classify_day(
+        &ok_src,
+        86_401,
+        today,
+        d25,
+        Some(CoverageRow {
+            day: d25,
+            state: CoverageState::Partial(CoverageReason::Settling),
+            fetched_at: T_MS,
+        }),
+        false,
+        false,
+    );
+    assert_eq!(c_d25_lag.state, DayState::Incomplete);
+
+    // GitHub open day missing an explicit zero metric for one visible repo -> falls to Row 2 (Incomplete)
+    let gh_src = derive_source_status(
+        &base_source_row("github", SourceKind::Activity),
+        Some(CoverageRow {
+            day: today,
+            state: CoverageState::Partial(CoverageReason::Open),
+            fetched_at: T_MS,
+        }),
+        clock,
+        T_MS,
+    );
+    let mut gh_cov = HashMap::new();
+    gh_cov.insert(
+        today,
+        CoverageRow {
+            day: today,
+            state: CoverageState::Partial(CoverageReason::Open),
+            fetched_at: T_MS,
+        },
+    );
+    let gh_facts = GithubFacts {
+        source: gh_src,
+        lag_s: 0,
+        repos: vec![RepoRow {
+            id: "fixture/a".to_owned(),
+            name: "a".to_owned(),
+            slot: Some(1),
+            hidden: false,
+            added_at: T_MS - 10_000,
+        }],
+        coverage: gh_cov,
+        observations: vec![
+            // Missing `reviews` metric on open today!
+            GithubObsRow {
+                metric: "commits".to_owned(),
+                entity: "fixture/a".to_owned(),
+                day: today,
+                value: 1,
+            },
+            GithubObsRow {
+                metric: "additions".to_owned(),
+                entity: "fixture/a".to_owned(),
+                day: today,
+                value: 5,
+            },
+            GithubObsRow {
+                metric: "deletions".to_owned(),
+                entity: "fixture/a".to_owned(),
+                day: today,
+                value: 0,
+            },
+        ],
+        events: Vec::new(),
+        last_commit_by_repo: HashMap::new(),
+    };
+    let idx = GithubIndex::try_new(&gh_facts, today).unwrap();
+    assert_eq!(idx.classify(today).state, DayState::Incomplete);
+}
+
+#[test]
+fn aws_complete_empty_days_measure_zero_and_fixed_completeness_and_pace() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let clock = today_t();
+    let mut sources = Vec::new();
+    let mut coverage = HashMap::new();
+    for id in ["anthropic", "openai", "openrouter", "aws", "fixed"] {
+        let mut sr = base_source_row(id, SourceKind::Work);
+        sr.estimated = id == "aws";
+        sr.covered_through = Some(today);
+        if id == "openrouter" {
+            sr.configured = false;
+        }
+        let s = derive_source_status(
+            &sr,
+            Some(CoverageRow {
+                day: today,
+                state: CoverageState::Complete,
+                fetched_at: T_MS,
+            }),
+            clock,
+            T_MS,
+        );
+        sources.push((s, 0));
+        if id != "openrouter" {
+            for d in Day::range_inclusive(Day::parse("2026-12-01").unwrap(), today) {
+                coverage.insert(
+                    (id.to_owned(), d),
+                    CoverageRow {
+                        day: d,
+                        state: CoverageState::Complete,
+                        fetched_at: T_MS,
+                    },
+                );
+            }
+        }
+    }
+
+    // AWS: 10 days with $1.00 final (estimated = false) observations; days 11..=28 complete empty -> $0.00!
+    // Fixed: scheduled bill due Dec 10 with NO posted row -> Dec 10 effectively incomplete, daily value None!
+    let mut observations = Vec::new();
+    for dom in 1..=10 {
+        let d = Day::from_ymd(2026, 12, dom).unwrap();
+        observations.push(WorkObsRow {
+            source: "aws".to_owned(),
+            metric: "cost".to_owned(),
+            entity: "EC2".to_owned(),
+            day: d,
+            value_text: "1.0000000000000000000".to_owned(), // 19 trailing frac digits (Finding 10!)
+            unit: "USD".to_owned(),
+            estimated: false,
+        });
+    }
+    let scheduled_bills = vec![ScheduledBill {
+        bill_id: "new-bill".to_owned(),
+        name: "New Bill".to_owned(),
+        day: Day::parse("2026-12-10").unwrap(),
+        amount: Money(2000),
+    }];
+
+    let facts = WorkFacts {
+        sources,
+        coverage,
+        observations,
+        budgets: HashMap::new(),
+        scheduled_bills,
+        latest_fx: None,
+        github_configured: false,
+        github_month_merged_prs: None,
+    };
+    let out = compute_work(&facts, empty_envelope(clock), today, "mtd", true).unwrap();
+
+    // AWS: settled_days = 27 (NOT 10!), projection = round(1000 * 31 / 27) = 1148 cents, NOT in coverage.estimated!
+    let aws = out
+        .response
+        .providers
+        .iter()
+        .find(|p| p.id == "aws")
+        .unwrap();
+    assert_eq!(aws.spent, Some(Money(1000)));
+    assert_eq!(aws.settled_days, 27);
+    assert_eq!(aws.projection, Some(Money(1148)));
+    assert!(out.response.month.coverage.estimated.is_empty());
+    let aws_series = out
+        .response
+        .daily
+        .series
+        .iter()
+        .find(|s| s.provider == "aws")
+        .unwrap();
+    assert_eq!(aws_series.values[15], Some(Money::ZERO));
+    assert_eq!(aws_series.states[15], DayState::Complete);
+
+    // Fixed: Dec 10 is effectively Incomplete with value None (never 0.00!)
+    let fixed_series = out
+        .response
+        .daily
+        .series
+        .iter()
+        .find(|s| s.provider == "fixed")
+        .unwrap();
+    assert_eq!(fixed_series.states[9], DayState::Incomplete);
+    assert_eq!(fixed_series.values[9], None);
+
+    // Work pace is Some(...) even though openrouter is not_configured (Finding 16)
+    let pace = out
+        .pace
+        .as_ref()
+        .expect("pace.work must be Some when spend measured");
+    assert_eq!(pace.delta, None);
+    assert!(!pace.coverage.excludes.is_empty());
+}
+
+#[test]
+fn numeric_parsing_overflow_and_malformed_events_propagate_errors() {
+    // 19 trailing fractional zeros parse cleanly via parse_sql (Finding 10)
+    assert_eq!(
+        Money::parse_sql("1.2300000000000000000").unwrap(),
+        Money(123)
+    );
+
+    // Malformed cost observation in Work returns Err instead of silently 0.00
+    let today = Day::parse("2026-12-28").unwrap();
+    let clock = today_t();
+    let sources: Vec<_> = ["anthropic", "openai", "openrouter", "aws", "fixed"]
+        .into_iter()
+        .map(|id| {
+            (
+                derive_source_status(&base_source_row(id, SourceKind::Work), None, clock, T_MS),
+                0,
+            )
+        })
+        .collect();
+    let bad_facts = WorkFacts {
+        sources,
+        coverage: HashMap::new(),
+        observations: vec![WorkObsRow {
+            source: "aws".to_owned(),
+            metric: "cost".to_owned(),
+            entity: "S3".to_owned(),
+            day: today,
+            value_text: "not-a-number".to_owned(),
+            unit: "USD".to_owned(),
+            estimated: false,
+        }],
+        budgets: HashMap::new(),
+        scheduled_bills: Vec::new(),
+        latest_fx: None,
+        github_configured: false,
+        github_month_merged_prs: None,
+    };
+    assert!(compute_work(&bad_facts, empty_envelope(clock), today, "mtd", true).is_err());
+
+    // Malformed GitHub event attrs returns Err from GithubIndex::try_new
+    let gh_facts = GithubFacts {
+        source: derive_source_status(
+            &base_source_row("github", SourceKind::Activity),
+            None,
+            clock,
+            T_MS,
+        ),
+        lag_s: 0,
+        repos: Vec::new(),
+        coverage: HashMap::new(),
+        observations: Vec::new(),
+        events: vec![GithubEventRow {
+            external_id: "pr:F1".to_owned(),
+            kind: "pull_request".to_owned(),
+            entity: "fixture/a".to_owned(),
+            occurred_at: T_MS,
+            title: "Bad PR".to_owned(),
+            url: None,
+            attrs: serde_json::json!({"number": "not-int", "state": "open"}),
+        }],
+        last_commit_by_repo: HashMap::new(),
+    };
+    assert!(GithubIndex::try_new(&gh_facts, today).is_err());
+}
+
+#[test]
+fn personal_past_full_month_oct31_split_period_daily_and_subscription_candidate() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let batches = vec![
+        BatchRow {
+            id: 1,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-10-01").unwrap()),
+            period_to: Some(Day::parse("2026-10-31").unwrap()),
+            imported_at: 1000,
+        },
+        BatchRow {
+            id: 2,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-11-01").unwrap()),
+            period_to: Some(Day::parse("2026-11-30").unwrap()),
+            imported_at: 2000,
+        },
+        // Split December period: 1..10 and 20..26 (gap 11..19)
+        BatchRow {
+            id: 3,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-12-01").unwrap()),
+            period_to: Some(Day::parse("2026-12-10").unwrap()),
+            imported_at: 3000,
+        },
+        BatchRow {
+            id: 4,
+            account: "dbs-savings".to_owned(),
+            period_from: Some(Day::parse("2026-12-20").unwrap()),
+            period_to: Some(Day::parse("2026-12-26").unwrap()),
+            imported_at: 4000,
+        },
+    ];
+    let mk_tx =
+        |id, day: &str, cents, merchant: &str, cat: Option<&str>, flow: &str, origin: &str| TxRow {
+            id,
+            version: 1,
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse(day).unwrap(),
+            amount: Money(cents),
+            ccy: "SGD".to_owned(),
+            description: merchant.to_owned(),
+            merchant: merchant.to_owned(),
+            category: cat.map(str::to_owned),
+            category_by: cat.map(|_| "manual".to_owned()),
+            rule_pattern: None,
+            flow: flow.to_owned(),
+            origin: origin.to_owned(),
+            status: if origin == "manual" {
+                "provisional"
+            } else {
+                "posted"
+            }
+            .to_owned(),
+            duplicate_of: None,
+            note: String::new(),
+        };
+    let txs = vec![
+        // Oct 31 charge (31st day of longer previous month!)
+        mk_tx(
+            1,
+            "2026-10-31",
+            -5000,
+            "Oct31Shop",
+            Some("Shopping"),
+            "spend",
+            "csv",
+        ),
+        mk_tx(
+            2,
+            "2026-11-15",
+            -3000,
+            "NovShop",
+            Some("Shopping"),
+            "spend",
+            "csv",
+        ),
+        // Regular subscription on 11th across Oct, Nov, Dec + unrelated larger purchase on Dec 20!
+        mk_tx(
+            3,
+            "2026-10-11",
+            -2990,
+            "Gym Club",
+            Some("Health"),
+            "spend",
+            "csv",
+        ),
+        mk_tx(
+            4,
+            "2026-11-11",
+            -2990,
+            "Gym Club",
+            Some("Health"),
+            "spend",
+            "csv",
+        ),
+        mk_tx(
+            5,
+            "2026-12-11",
+            -2990,
+            "Gym Club",
+            Some("Health"),
+            "spend",
+            "csv",
+        ),
+        mk_tx(
+            6,
+            "2026-12-20",
+            -19900,
+            "Gym Club",
+            Some("Health"),
+            "spend",
+            "csv",
+        ),
+        // Uncovered Dec 15 bank-only row -> TodayPersonal.daily[14] MUST be None!
+        mk_tx(
+            7,
+            "2026-12-15",
+            -1200,
+            "BankOnly",
+            Some("Dining"),
+            "spend",
+            "csv",
+        ),
+        // Uncovered Dec 16 manual transfer row -> TodayPersonal.daily[15] MUST be Some(0.00)!
+        mk_tx(
+            8,
+            "2026-12-16",
+            -4000,
+            "ManualXfer",
+            None,
+            "transfer",
+            "manual",
+        ),
+    ];
+    let facts = LedgerFacts {
+        batches: batches.clone(),
+        transactions: txs.clone(),
+        decisions: Vec::new(),
+        categories: vec![
+            "Shopping".to_owned(),
+            "Health".to_owned(),
+            "Dining".to_owned(),
+        ],
+        budget: None,
+        meta: None,
+    };
+
+    // Full Nov vs full Oct includes Oct 31 in compared AND categories[].previous (Finding 12 / Fable 8)
+    let nov = compute_personal(
+        &facts,
+        empty_envelope(today_t()),
+        today,
+        Month::parse("2026-11").unwrap(),
+    )
+    .unwrap();
+    let cmp = nov.response.summary.compared.unwrap();
+    assert_eq!(cmp.days, 30);
+    assert_eq!(cmp.current, Money(5990));
+    assert_eq!(cmp.previous, Money(7990)); // 50.00 (Oct 31) + 29.90 (Oct 11)
+    let shop = nov
+        .response
+        .categories
+        .iter()
+        .find(|c| c.name == "Shopping")
+        .unwrap();
+    assert_eq!(shop.previous, Some(Money(5000)));
+
+    // Split December coverage: dbs_csv covered_through reaches Dec 26 (latest verified range)
+    let (_, has_prefix, ct, _) = dbs_csv_coverage_info(&batches, &txs, today);
+    assert!(has_prefix);
+    assert_eq!(ct, Some(Day::parse("2026-12-26").unwrap()));
+
+    // December view: TodayPersonal.daily and subscription candidate despite Dec 20 unrelated charge
+    let dec = compute_personal(
+        &facts,
+        empty_envelope(today_t()),
+        today,
+        Month::parse("2026-12").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        dec.today_personal.daily.values[14], None,
+        "uncovered bank-only day must be None"
+    );
+    assert_eq!(
+        dec.today_personal.daily.values[15],
+        Some(Money::ZERO),
+        "uncovered day with manual transfer -> Some(0.00)"
+    );
+    let cand = dec
+        .response
+        .subscriptions
+        .candidate
+        .expect("Gym Club candidate must not be hidden by Dec 20 purchase");
+    assert_eq!(cand.merchant_key, "GYM CLUB");
+    assert_eq!(cand.amount, Money(2990));
+    assert_eq!(
+        cand.charges,
+        vec![
+            Day::parse("2026-10-11").unwrap(),
+            Day::parse("2026-11-11").unwrap(),
+            Day::parse("2026-12-11").unwrap(),
+        ]
+    );
+}
+
+#[test]
+fn csv_strict_quoting_multiline_large_bank_amount_and_serde_validation() {
+    // Multiline quoted description + large bank amount (> manual 9,999,999 cap) + bad quoting cases
+    let csv = concat!(
+        "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+        "20 Dec 2026,POS,15000000.00,,\"Cafe\nOrchard\",,\n",
+        "21 Dec 2026,POS,10.00,,\"Stray\"after,,\n",
+        "22 Dec 2026,POS,10.00,,Unquoted\"Quote,,\n",
+        "23 Dec 2026,POS,10.00,,\"Unclosed EOF,,\n",
+    );
+    let rows = parse_dbs_csv("dbs-savings", csv.as_bytes()).unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(matches!(
+        &rows[0],
+        ParsedRow::Valid { merchant, amount, .. } if merchant == "Cafe Orchard" && *amount == Money(-1_500_000_000)
+    ));
+    assert!(matches!(&rows[1], ParsedRow::Rejected { line: 4, .. }));
+    assert!(matches!(&rows[2], ParsedRow::Rejected { line: 5, .. }));
+    assert!(matches!(&rows[3], ParsedRow::Rejected { line: 6, .. }));
+
+    // Non-UTF-8 -> InvalidUtf8 (not UnknownLayout)
+    assert_eq!(
+        parse_dbs_csv("dbs-savings", &[0xff, 0xfe]),
+        Err(CsvParseError::InvalidUtf8)
+    );
+
+    // Duplicate required header column rejected
+    let dup_hdr = b"Transaction Date,Transaction Date,Reference,Debit Amount,Credit Amount\n";
+    assert!(matches!(
+        parse_dbs_csv("dbs-savings", dup_hdr),
+        Err(CsvParseError::UnknownLayout { .. })
+    ));
+
+    // CreateTransactionRequest: missing `category` fails; explicit `null` succeeds; `"account": null` fails
+    let missing_cat = r#"{"client_id":"00000000-0000-4000-8000-000000000001","merchant":"X","amount":"1.00","day":"2026-12-28","flow":"spend","note":""}"#;
+    assert!(serde_json::from_str::<CreateTransactionRequest>(missing_cat).is_err());
+    let null_cat = r#"{"client_id":"00000000-0000-4000-8000-000000000001","merchant":"X","amount":"1.00","day":"2026-12-28","flow":"spend","category":null,"note":""}"#;
+    assert!(serde_json::from_str::<CreateTransactionRequest>(null_cat).is_ok());
+    let null_acct = r#"{"client_id":"00000000-0000-4000-8000-000000000001","merchant":"X","amount":"1.00","day":"2026-12-28","flow":"spend","category":null,"note":"","account":null}"#;
+    assert!(serde_json::from_str::<CreateTransactionRequest>(null_acct).is_err());
+
+    // PatchTransactionRequest: explicit null on flow/note/merchant/amount/day fails; category: null succeeds
+    for bad in [
+        r#"{"expected_version":1,"flow":null}"#,
+        r#"{"expected_version":1,"note":null}"#,
+        r#"{"expected_version":1,"merchant":null}"#,
+        r#"{"expected_version":1,"amount":null}"#,
+        r#"{"expected_version":1,"day":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<PatchTransactionRequest>(bad).is_err(),
+            "expected err for {bad}"
+        );
+    }
+    let ok_patch: PatchTransactionRequest =
+        serde_json::from_str(r#"{"expected_version":1,"category":null}"#).unwrap();
+    assert!(matches!(ok_patch.category, PatchField::Null));
+}
+
+#[test]
+fn deterministic_duplicate_planner_handles_order_ties_and_income() {
+    let m_spend = DupManual {
+        id: 10,
+        account: "dbs-savings".to_owned(),
+        booked_on: Day::parse("2026-12-24").unwrap(),
+        amount: Money(-2000),
+        merchant_key: "CAFE".to_owned(),
+        current_duplicate_of: None,
+    };
+    let m_income = DupManual {
+        id: 11,
+        account: "dbs-savings".to_owned(),
+        booked_on: Day::parse("2026-12-24").unwrap(),
+        amount: Money(500_000),
+        merchant_key: "SALARY".to_owned(),
+        current_duplicate_of: None,
+    };
+    // Competing CSV rows in worst order (26th line 2, 24th line 3) -> MUST pick 24th (line 3)!
+    let banks_rev = vec![
+        DupBank {
+            key: DupBankKey::PendingLine(2),
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-12-26").unwrap(),
+            amount: Money(-2000),
+            merchant_key: "CAFE".to_owned(),
+        },
+        DupBank {
+            key: DupBankKey::PendingLine(3),
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-12-24").unwrap(),
+            amount: Money(-2000),
+            merchant_key: "CAFE".to_owned(),
+        },
+        DupBank {
+            key: DupBankKey::PendingLine(4),
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-12-24").unwrap(),
+            amount: Money(500_000),
+            merchant_key: "SALARY".to_owned(),
+        },
+    ];
+    let plan = plan_duplicates(&[m_spend.clone(), m_income], &banks_rev, &HashSet::new());
+    assert_eq!(plan.get(&10), Some(&Some(DupBankKey::PendingLine(3))));
+    assert_eq!(plan.get(&11), Some(&Some(DupBankKey::PendingLine(4))));
+
+    // Excluded pair skips Existing(100) and matches Existing(101)
+    let banks_ex = vec![
+        DupBank {
+            key: DupBankKey::Existing(100),
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-12-24").unwrap(),
+            amount: Money(-2000),
+            merchant_key: "CAFE".to_owned(),
+        },
+        DupBank {
+            key: DupBankKey::Existing(101),
+            account: "dbs-savings".to_owned(),
+            booked_on: Day::parse("2026-12-25").unwrap(),
+            amount: Money(-2000),
+            merchant_key: "CAFE".to_owned(),
+        },
+    ];
+    let mut excluded = HashSet::new();
+    excluded.insert((10, 100));
+    let plan2 = plan_duplicates(&[m_spend], &banks_ex, &excluded);
+    assert_eq!(plan2.get(&10), Some(&Some(DupBankKey::Existing(101))));
+}
+
+#[test]
+fn wealth_excludes_snapshots_outside_holding_lifetime() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let before_open = Day::parse("2026-12-20").unwrap();
+    let opened = Day::parse("2026-12-25").unwrap();
+    let facts = WealthFacts {
+        accounts: vec![AccountRow {
+            id: "a1".to_owned(),
+            name: "Cash".to_owned(),
+            sort: 1,
+        }],
+        holdings: vec![HoldingRow {
+            id: "sgd".to_owned(),
+            account_id: "a1".to_owned(),
+            name: "SGD".to_owned(),
+            class: "cash".to_owned(),
+            ccy: "SGD".to_owned(),
+            liquid: true,
+            kind: HoldingKind::Manual,
+            symbol: None,
+            price_source: None,
+            sort: 1,
+            opened_on: opened,
+            closed_on: None,
+        }],
+        snapshots: vec![
+            // Stale snapshot before opened_on MUST be ignored!
+            SnapshotRow {
+                day: before_open,
+                holding_id: "sgd".to_owned(),
+                value_native: Some(Money(50000)),
+                ccy: "SGD".to_owned(),
+                usd_sgd: None,
+                fx_day: None,
+                input_day: Some(before_open),
+                state: "ok".to_owned(),
+            },
+            SnapshotRow {
+                day: today,
+                holding_id: "sgd".to_owned(),
+                value_native: Some(Money(100000)),
+                ccy: "SGD".to_owned(),
+                usd_sgd: None,
+                fx_day: None,
+                input_day: Some(today),
+                state: "ok".to_owned(),
+            },
+        ],
+        positions_today: HashMap::new(),
+        valuations: Vec::new(),
+    };
+    let res = compute_wealth(
+        &facts,
+        empty_envelope(today_t()),
+        today,
+        "30d",
+        WealthCcy::Sgd,
+        WealthScope::All,
+    )
+    .unwrap();
+    let series = res.response.series.unwrap();
+    let idx = before_open.days_since(series.range.from) as usize;
+    assert_eq!(
+        series.values[idx], None,
+        "snapshot before opened_on must be excluded"
+    );
+}
+
+#[test]
+fn wealth_allocation_matches_contract_8_6() {
+    // Property 120000.00, Cash 71143.29, CPF 51000.00, Equities 29699.90, Crypto 26336.36
+    let vals = [
+        Some(12_000_000),
+        Some(7_114_329),
+        Some(5_100_000),
+        Some(2_969_990),
+        Some(2_633_636),
+    ];
+    let out = penatia_insights::shares::distribute_shares(&vals, 1000);
+    let strs: Vec<&str> = out.iter().map(|o| o.as_deref().unwrap()).collect();
+    assert_eq!(strs, ["40.2", "23.9", "17.1", "10.0", "8.8"]);
 }

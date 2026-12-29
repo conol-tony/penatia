@@ -92,7 +92,7 @@ impl TxRow {
         } else {
             TxOrigin::Csv
         };
-        let counted = !self.is_superseded() && self.duplicate_of.is_none() && self.flow == "spend";
+        let counted = self.is_counted();
         Tx {
             id: self.id.to_string(),
             version: self.version,
@@ -122,6 +122,18 @@ pub struct SubscriptionDecisionRow {
     pub decided_at: i64,
 }
 
+/// Optional SQL-precomputed global ledger metadata so bounded monthly reads
+/// do not need to scan the full transaction table (Finding 6 / Fable 2).
+#[derive(Clone, Debug)]
+pub struct LedgerMeta {
+    pub months: Vec<Month>,
+    pub accounts: Vec<String>,
+    pub merchants_recent: Vec<String>,
+    pub review_summary: ReviewSummary,
+    pub next_review_month: Option<Month>,
+    pub has_two_history_months: bool,
+}
+
 /// All ledger facts needed to build Personal, TodayPersonal, Personal Pace,
 /// ReviewSummary, and synthetic `dbs_csv` status.
 #[derive(Clone, Debug)]
@@ -132,6 +144,8 @@ pub struct LedgerFacts {
     pub categories: Vec<String>,
     /// Personal budget effective for the requested month (or current month), if any.
     pub budget: Option<Money>,
+    /// Optional SQL-computed global aggregates; when `None`, derived from `transactions` and `batches`.
+    pub meta: Option<LedgerMeta>,
 }
 
 /// Determine contributing account aliases for month `m` (§2.3 Personal):
@@ -408,14 +422,12 @@ pub fn dbs_csv_coverage_info(
             }
         }
     }
-    let covered_through = if cur_cov.through.is_some() {
-        cur_cov.through
-    } else {
-        verified_months.into_iter().rev().find_map(|m| {
-            let c = compute_month_coverage(batches, txs, m);
-            c.ranges.last().map(|r| r.to)
-        })
-    };
+    // §2.2: covered_through is the end of the contiguous verified coverage
+    // that includes the latest verified day (Finding 12 / Fable minor 27).
+    let covered_through = verified_months.into_iter().rev().find_map(|m| {
+        let c = compute_month_coverage(batches, txs, m);
+        c.ranges.last().map(|r| r.to)
+    });
 
     (
         has_batches,
@@ -431,6 +443,17 @@ pub fn compute_subscriptions(
     decisions: &[SubscriptionDecisionRow],
     viewing_month: Month,
     explicit_decided: Option<SubscriptionDecided>,
+) -> SubscriptionsBlock {
+    compute_subscriptions_with_history(txs, decisions, viewing_month, explicit_decided, None)
+}
+
+/// Compute `SubscriptionsBlock`, optionally using a SQL-computed `has_two_history_months` flag.
+pub fn compute_subscriptions_with_history(
+    txs: &[TxRow],
+    decisions: &[SubscriptionDecisionRow],
+    viewing_month: Month,
+    explicit_decided: Option<SubscriptionDecided>,
+    has_two_history_months: Option<bool>,
 ) -> SubscriptionsBlock {
     let cutoff = viewing_month.last_day();
     let mut decision_map: HashMap<&str, SubscriptionDecisionKind> = HashMap::new();
@@ -512,7 +535,8 @@ pub fn compute_subscriptions(
         }
     }
 
-    let state = if distinct_months.len() < 2 && items.is_empty() {
+    let enough_history = has_two_history_months.unwrap_or(distinct_months.len() >= 2);
+    let state = if !enough_history && items.is_empty() {
         SubscriptionsState::NeedHistory
     } else {
         SubscriptionsState::Ok
@@ -570,54 +594,58 @@ fn has_consecutive_months(sorted_unique: &[Month], needed: usize) -> bool {
 }
 
 fn check_subscription_candidate(key: &str, charges: &[&TxRow]) -> Option<SubscriptionCandidate> {
-    // Take the latest charge in each calendar month
-    let mut by_month: BTreeMap<Month, &TxRow> = BTreeMap::new();
+    // Keep ALL charges per calendar month so an unrelated later purchase in the
+    // same month does not hide a qualifying recurring charge (Finding 12 / Fable minor 17).
+    let mut by_month: BTreeMap<Month, Vec<&TxRow>> = BTreeMap::new();
     for &c in charges {
-        by_month.insert(c.booked_on.month(), c);
+        by_month.entry(c.booked_on.month()).or_default().push(c);
     }
-    let monthly: Vec<&TxRow> = by_month.into_values().collect();
+    let monthly: Vec<(Month, Vec<&TxRow>)> = by_month.into_iter().collect();
     if monthly.len() < 3 {
         return None;
     }
-    // Check windows of 3 consecutive months, newest first
+    // Check windows of 3 consecutive months, newest first; within each window check
+    // all combinations (newest qualifying occurrence first).
     for w in monthly.windows(3).rev() {
-        let m0 = w[0].booked_on.month();
-        let m1 = w[1].booked_on.month();
-        let m2 = w[2].booked_on.month();
-        if m1.months_since(m0) != 1 || m2.months_since(m1) != 1 {
+        let (m0, list0) = (&w[0].0, &w[0].1);
+        let (m1, list1) = (&w[1].0, &w[1].1);
+        let (m2, list2) = (&w[2].0, &w[2].1);
+        if m1.months_since(*m0) != 1 || m2.months_since(*m1) != 1 {
             continue;
         }
-        // Amounts within 10% of median
-        let mut amts = [
-            -w[0].amount.cents(),
-            -w[1].amount.cents(),
-            -w[2].amount.cents(),
-        ];
-        amts.sort_unstable();
-        let median_amt = i128::from(amts[1]);
-        if amts
-            .iter()
-            .any(|&a| (i128::from(a) - median_amt).abs() * 10 > median_amt)
-        {
-            continue;
+        for &c2 in list2.iter().rev() {
+            for &c1 in list1.iter().rev() {
+                for &c0 in list0.iter().rev() {
+                    // Amounts within 10% of median
+                    let mut amts = [-c0.amount.cents(), -c1.amount.cents(), -c2.amount.cents()];
+                    amts.sort_unstable();
+                    let median_amt = i128::from(amts[1]);
+                    if amts
+                        .iter()
+                        .any(|&a| (i128::from(a) - median_amt).abs() * 10 > median_amt)
+                    {
+                        continue;
+                    }
+                    // Days of month within ±3 days of median day-of-month
+                    let mut doms = [
+                        i32::from(c0.booked_on.day()),
+                        i32::from(c1.booked_on.day()),
+                        i32::from(c2.booked_on.day()),
+                    ];
+                    doms.sort_unstable();
+                    let median_dom = doms[1];
+                    if doms.iter().any(|&d| (d - median_dom).abs() > 3) {
+                        continue;
+                    }
+                    return Some(SubscriptionCandidate {
+                        merchant: c2.merchant.clone(),
+                        merchant_key: key.to_owned(),
+                        amount: -c2.amount,
+                        charges: vec![c0.booked_on, c1.booked_on, c2.booked_on],
+                    });
+                }
+            }
         }
-        // Days of month within ±3 days of median day-of-month
-        let mut doms = [
-            i32::from(w[0].booked_on.day()),
-            i32::from(w[1].booked_on.day()),
-            i32::from(w[2].booked_on.day()),
-        ];
-        doms.sort_unstable();
-        let median_dom = doms[1];
-        if doms.iter().any(|&d| (d - median_dom).abs() > 3) {
-            continue;
-        }
-        return Some(SubscriptionCandidate {
-            merchant: w[2].merchant.clone(),
-            merchant_key: key.to_owned(),
-            amount: -w[2].amount,
-            charges: vec![w[0].booked_on, w[1].booked_on, w[2].booked_on],
-        });
     }
     None
 }
@@ -631,46 +659,78 @@ pub struct PersonalComputed {
     pub attentions: Vec<Attention>,
 }
 
+fn checked_add_spend(acc: i64, amount: Money) -> Result<i64, String> {
+    let neg = amount
+        .checked_neg()
+        .ok_or_else(|| "personal money overflow".to_owned())?;
+    acc.checked_add(neg.cents())
+        .ok_or_else(|| "personal money overflow".to_owned())
+}
+
 pub fn compute_personal(
     facts: &LedgerFacts,
     envelope: Envelope,
     today_local: Day,
     requested_month: Month,
-) -> PersonalComputed {
+) -> Result<PersonalComputed, String> {
     let cur_month = today_local.month();
     let first = requested_month.first_day();
     let last = requested_month.last_day();
 
     // Available months: months with non-superseded rows or touched by a verified
     // period, plus current month; newest first.
-    let mut month_set: BTreeSet<Month> = BTreeSet::new();
-    month_set.insert(cur_month);
-    for tx in &facts.transactions {
-        if !tx.is_superseded() {
-            month_set.insert(tx.booked_on.month());
-        }
-    }
-    for b in &facts.batches {
-        if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
-            let mut m = pf.month();
-            let end = pt.month();
-            while m <= end {
-                month_set.insert(m);
-                m = m.next();
+    let months: Vec<Month> = if let Some(meta) = &facts.meta {
+        let mut month_set: BTreeSet<Month> = meta.months.iter().copied().collect();
+        month_set.insert(cur_month);
+        for b in &facts.batches {
+            if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
+                let mut m = pf.month();
+                let end = pt.month();
+                while m <= end {
+                    month_set.insert(m);
+                    m = m.next();
+                }
             }
         }
-    }
-    let months: Vec<Month> = month_set.into_iter().rev().collect();
+        month_set.into_iter().rev().collect()
+    } else {
+        let mut month_set: BTreeSet<Month> = BTreeSet::new();
+        month_set.insert(cur_month);
+        for tx in &facts.transactions {
+            if !tx.is_superseded() {
+                month_set.insert(tx.booked_on.month());
+            }
+        }
+        for b in &facts.batches {
+            if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
+                let mut m = pf.month();
+                let end = pt.month();
+                while m <= end {
+                    month_set.insert(m);
+                    m = m.next();
+                }
+            }
+        }
+        month_set.into_iter().rev().collect()
+    };
 
     // Known account aliases, ascending
-    let mut acct_set: BTreeSet<String> = BTreeSet::new();
-    for tx in &facts.transactions {
-        acct_set.insert(tx.account.clone());
-    }
-    for b in &facts.batches {
-        acct_set.insert(b.account.clone());
-    }
-    let accounts: Vec<String> = acct_set.into_iter().collect();
+    let accounts: Vec<String> = if let Some(meta) = &facts.meta {
+        let mut acct_set: BTreeSet<String> = meta.accounts.iter().cloned().collect();
+        for b in &facts.batches {
+            acct_set.insert(b.account.clone());
+        }
+        acct_set.into_iter().collect()
+    } else {
+        let mut acct_set: BTreeSet<String> = BTreeSet::new();
+        for tx in &facts.transactions {
+            acct_set.insert(tx.account.clone());
+        }
+        for b in &facts.batches {
+            acct_set.insert(b.account.clone());
+        }
+        acct_set.into_iter().collect()
+    };
 
     // Coverage for requested month
     let coverage = compute_month_coverage(&facts.batches, &facts.transactions, requested_month);
@@ -699,11 +759,10 @@ pub fn compute_personal(
     let spent: Option<Money> = if state == PersonalState::Empty {
         None
     } else {
-        let sum: i64 = month_txs
-            .iter()
-            .filter(|t| t.is_counted_spend())
-            .map(|t| -t.amount.cents())
-            .sum();
+        let mut sum = 0_i64;
+        for t in month_txs.iter().filter(|t| t.is_counted_spend()) {
+            sum = checked_add_spend(sum, t.amount)?;
+        }
         Some(Money(sum))
     };
 
@@ -752,28 +811,30 @@ pub fn compute_personal(
                     pt.day() >= needed_prev_dom
                 };
                 if eligible {
-                    let cur_dom = if requested_month < cur_month {
-                        requested_month.days_in_month()
+                    // Finding 12 / Fable 8: a fully verified past month compares whole month
+                    // against whole previous month (never dropping day 31 of a longer previous month).
+                    let (cur_dom, prev_dom) = if requested_month < cur_month {
+                        (requested_month.days_in_month(), prev_month.days_in_month())
                     } else {
-                        ct.day()
+                        let cd = ct.day();
+                        (cd, cd.min(prev_month.days_in_month()))
                     };
-                    let prev_dom = cur_dom.min(prev_month.days_in_month());
-                    let cur_matched: i64 = month_txs
+                    let mut cur_matched = 0_i64;
+                    for t in month_txs
                         .iter()
                         .filter(|t| t.is_counted_spend() && t.booked_on.day() <= cur_dom)
-                        .map(|t| -t.amount.cents())
-                        .sum();
-                    let prev_matched: i64 = facts
-                        .transactions
-                        .iter()
-                        .filter(|t| {
-                            t.is_counted_spend()
-                                && t.booked_on >= prev_first
-                                && t.booked_on <= prev_last
-                                && t.booked_on.day() <= prev_dom
-                        })
-                        .map(|t| -t.amount.cents())
-                        .sum();
+                    {
+                        cur_matched = checked_add_spend(cur_matched, t.amount)?;
+                    }
+                    let mut prev_matched = 0_i64;
+                    for t in facts.transactions.iter().filter(|t| {
+                        t.is_counted_spend()
+                            && t.booked_on >= prev_first
+                            && t.booked_on <= prev_last
+                            && t.booked_on.day() <= prev_dom
+                    }) {
+                        prev_matched = checked_add_spend(prev_matched, t.amount)?;
+                    }
                     (
                         Some(PersonalCompared {
                             days: cur_dom,
@@ -792,14 +853,19 @@ pub fn compute_personal(
         }
     };
 
-    let later: Option<Money> = coverage.through.map(|th| {
-        let sum: i64 = month_txs
-            .iter()
-            .filter(|t| t.is_counted_spend() && t.booked_on > th)
-            .map(|t| -t.amount.cents())
-            .sum();
-        Money(sum)
-    });
+    let later: Option<Money> = match coverage.through {
+        Some(th) => {
+            let mut sum = 0_i64;
+            for t in month_txs
+                .iter()
+                .filter(|t| t.is_counted_spend() && t.booked_on > th)
+            {
+                sum = checked_add_spend(sum, t.amount)?;
+            }
+            Some(Money(sum))
+        }
+        None => None,
+    };
 
     // Income: verified through last day (past month) or through today (current month)
     let income_verified = coverage.through.is_some_and(|th| {
@@ -814,20 +880,30 @@ pub fn compute_personal(
     let income_rows_exist = month_txs
         .iter()
         .any(|t| !t.is_superseded() && t.duplicate_of.is_none() && t.flow == "income");
-    let income_sum_cents: i64 = month_txs
+    let mut income_sum_cents: i64 = 0;
+    for t in month_txs
         .iter()
         .filter(|t| !t.is_superseded() && t.duplicate_of.is_none() && t.flow == "income")
-        .map(|t| t.amount.cents())
-        .sum();
+    {
+        income_sum_cents = income_sum_cents
+            .checked_add(t.amount.cents())
+            .ok_or_else(|| "income sum overflow".to_owned())?;
+    }
     let income_recorded = income_rows_exist.then_some(Money(income_sum_cents));
     let income = income_verified.then_some(Money(income_sum_cents));
     let after_spending = match (income, spent) {
-        (Some(inc), Some(sp)) => Some(inc - sp),
+        (Some(inc), Some(sp)) => Some(
+            inc.checked_sub(sp)
+                .ok_or_else(|| "after_spending overflow".to_owned())?,
+        ),
         _ => None,
     };
 
     // Review queue
-    let review_summary = compute_review_summary(&facts.transactions);
+    let review_summary = facts.meta.as_ref().map_or_else(
+        || compute_review_summary(&facts.transactions),
+        |m| m.review_summary.clone(),
+    );
     let tx_by_id: HashMap<i64, &TxRow> = facts.transactions.iter().map(|t| (t.id, t)).collect();
     let mut review_items = Vec::new();
     for tx in &month_txs {
@@ -842,16 +918,19 @@ pub fn compute_personal(
             review_items.push(ReviewItem::Uncategorised { tx: tx.to_wire() });
         }
     }
-    let next_month = facts
-        .transactions
-        .iter()
-        .filter(|t| {
-            !t.is_superseded()
-                && t.booked_on.month() != requested_month
-                && (t.duplicate_of.is_some() || (t.flow == "spend" && t.category.is_none()))
-        })
-        .map(|t| t.booked_on.month())
-        .max();
+    let next_month = match &facts.meta {
+        Some(meta) => meta.next_review_month,
+        None => facts
+            .transactions
+            .iter()
+            .filter(|t| {
+                !t.is_superseded()
+                    && t.booked_on.month() != requested_month
+                    && (t.duplicate_of.is_some() || (t.flow == "spend" && t.category.is_none()))
+            })
+            .map(|t| t.booked_on.month())
+            .max(),
+    };
     let review = PersonalReview {
         total_all_months: review_summary.total,
         in_month: review_items.len() as i64,
@@ -870,29 +949,28 @@ pub fn compute_personal(
                 && t.category.as_deref().unwrap_or("Uncategorised") == cname.as_str()
         };
         let has_rows = month_txs.iter().any(&match_cat);
-        let cat_spent: i64 = month_txs
-            .iter()
-            .filter(|t| match_cat(t))
-            .map(|t| -t.amount.cents())
-            .sum();
+        let mut cat_spent: i64 = 0;
+        for t in month_txs.iter().filter(|t| match_cat(t)) {
+            cat_spent = checked_add_spend(cat_spent, t.amount)?;
+        }
         let (prev_val, matched_val) = match (compare_limit_cur, compare_limit_prev) {
             (Some(cd), Some(pd)) => {
-                let m_sum: i64 = month_txs
+                let mut m_sum: i64 = 0;
+                for t in month_txs
                     .iter()
                     .filter(|t| match_cat(t) && t.booked_on.day() <= cd)
-                    .map(|t| -t.amount.cents())
-                    .sum();
-                let p_sum: i64 = facts
-                    .transactions
-                    .iter()
-                    .filter(|t| {
-                        match_cat(t)
-                            && t.booked_on >= prev_first
-                            && t.booked_on <= prev_last
-                            && t.booked_on.day() <= pd
-                    })
-                    .map(|t| -t.amount.cents())
-                    .sum();
+                {
+                    m_sum = checked_add_spend(m_sum, t.amount)?;
+                }
+                let mut p_sum: i64 = 0;
+                for t in facts.transactions.iter().filter(|t| {
+                    match_cat(t)
+                        && t.booked_on >= prev_first
+                        && t.booked_on <= prev_last
+                        && t.booked_on.day() <= pd
+                }) {
+                    p_sum = checked_add_spend(p_sum, t.amount)?;
+                }
                 (Some(Money(p_sum)), Some(Money(m_sum)))
             }
             _ => (None, None),
@@ -911,28 +989,38 @@ pub fn compute_personal(
     categories.sort_by(|a, b| b.spent.cmp(&a.spent).then_with(|| a.name.cmp(&b.name)));
 
     // Subscriptions
-    let subscriptions =
-        compute_subscriptions(&facts.transactions, &facts.decisions, requested_month, None);
+    let subscriptions = compute_subscriptions_with_history(
+        &facts.transactions,
+        &facts.decisions,
+        requested_month,
+        None,
+        facts.meta.as_ref().map(|m| m.has_two_history_months),
+    );
 
     // Recent merchants (up to 14, newest first, distinct)
-    let mut seen_m = BTreeSet::new();
-    let mut merchants_recent = Vec::new();
-    let mut all_txs_desc: Vec<&TxRow> = facts
-        .transactions
-        .iter()
-        .filter(|t| !t.is_superseded() && t.flow == "spend")
-        .collect();
-    all_txs_desc.sort_by(|a, b| b.booked_on.cmp(&a.booked_on).then_with(|| b.id.cmp(&a.id)));
-    for tx in all_txs_desc {
-        if seen_m.insert(tx.merchant.clone()) {
-            merchants_recent.push(tx.merchant.clone());
-            if merchants_recent.len() >= 14 {
-                break;
+    let merchants_recent: Vec<String> = if let Some(meta) = &facts.meta {
+        meta.merchants_recent.clone()
+    } else {
+        let mut seen_m = BTreeSet::new();
+        let mut rec = Vec::new();
+        let mut all_txs_desc: Vec<&TxRow> = facts
+            .transactions
+            .iter()
+            .filter(|t| !t.is_superseded() && t.flow == "spend")
+            .collect();
+        all_txs_desc.sort_by(|a, b| b.booked_on.cmp(&a.booked_on).then_with(|| b.id.cmp(&a.id)));
+        for tx in all_txs_desc {
+            if seen_m.insert(tx.merchant.clone()) {
+                rec.push(tx.merchant.clone());
+                if rec.len() >= 14 {
+                    break;
+                }
             }
         }
-    }
+        rec
+    };
 
-    // Daily spend trend for TodayPersonal
+    // Daily spend trend for TodayPersonal (§2.3: null = day outside verified coverage with no manual row)
     let daily_end = if requested_month == cur_month {
         today_local
     } else {
@@ -945,21 +1033,24 @@ pub fn compute_personal(
         }
     }
     let daily_days = Day::range_inclusive(first, daily_end);
-    let daily_values: Vec<Option<Money>> = daily_days
-        .iter()
-        .map(|&d| {
-            let day_rows: Vec<&&TxRow> = month_txs
+    let mut daily_values = Vec::with_capacity(daily_days.len());
+    for &d in &daily_days {
+        let has_manual = month_txs
+            .iter()
+            .any(|t| t.origin == "manual" && t.booked_on == d);
+        if verified_day_set.contains(&d) || has_manual {
+            let mut s: i64 = 0;
+            for t in month_txs
                 .iter()
                 .filter(|t| t.is_counted_spend() && t.booked_on == d)
-                .collect();
-            if verified_day_set.contains(&d) || !day_rows.is_empty() {
-                let s: i64 = day_rows.iter().map(|t| -t.amount.cents()).sum();
-                Some(Money(s))
-            } else {
-                None
+            {
+                s = checked_add_spend(s, t.amount)?;
             }
-        })
-        .collect();
+            daily_values.push(Some(Money(s)));
+        } else {
+            daily_values.push(None);
+        }
+    }
 
     let today_personal = TodayPersonal {
         ccy: "SGD".to_owned(),
@@ -982,63 +1073,74 @@ pub fn compute_personal(
     };
 
     // Personal pace (only when both months are covered and comparable)
-    let pace = compared.as_ref().map(|cmp| {
-        let limit = cmp.days;
-        let mut cur_cum = vec![None; 31];
-        let mut run = 0_i64;
-        for dom in 1..=limit {
-            let s: i64 = month_txs
-                .iter()
-                .filter(|t| t.is_counted_spend() && t.booked_on.day() == dom)
-                .map(|t| -t.amount.cents())
-                .sum();
-            run += s;
-            cur_cum[usize::from(dom - 1)] = Some(Money(run));
-        }
+    let pace = match compared.as_ref() {
+        Some(cmp) => {
+            let limit = cmp.days;
+            let mut cur_cum = vec![None; 31];
+            let mut run = 0_i64;
+            for dom in 1..=limit {
+                let mut s = 0_i64;
+                for t in month_txs
+                    .iter()
+                    .filter(|t| t.is_counted_spend() && t.booked_on.day() == dom)
+                {
+                    s = checked_add_spend(s, t.amount)?;
+                }
+                run = run
+                    .checked_add(s)
+                    .ok_or_else(|| "personal pace overflow".to_owned())?;
+                cur_cum[usize::from(dom - 1)] = Some(Money(run));
+            }
 
-        let prev_dim = prev_month.days_in_month();
-        let prev_verified_limit = combined_through(prev_month)
-            .map(|d| d.day())
-            .unwrap_or(0)
-            .min(prev_dim);
-        let mut prev_cum = vec![None; 31];
-        let mut prun = 0_i64;
-        for dom in 1..=prev_verified_limit {
-            let s: i64 = facts
-                .transactions
-                .iter()
-                .filter(|t| {
+            let prev_dim = prev_month.days_in_month();
+            let prev_verified_limit = combined_through(prev_month)
+                .map(|d| d.day())
+                .unwrap_or(0)
+                .min(prev_dim);
+            let mut prev_cum = vec![None; 31];
+            let mut prun = 0_i64;
+            for dom in 1..=prev_verified_limit {
+                let mut s = 0_i64;
+                for t in facts.transactions.iter().filter(|t| {
                     t.is_counted_spend()
                         && t.booked_on >= prev_first
                         && t.booked_on <= prev_last
                         && t.booked_on.day() == dom
-                })
-                .map(|t| -t.amount.cents())
-                .sum();
-            prun += s;
-            prev_cum[usize::from(dom - 1)] = Some(Money(prun));
-        }
+                }) {
+                    s = checked_add_spend(s, t.amount)?;
+                }
+                prun = prun
+                    .checked_add(s)
+                    .ok_or_else(|| "personal pace overflow".to_owned())?;
+                prev_cum[usize::from(dom - 1)] = Some(Money(prun));
+            }
 
-        let delta = Some(cmp.current - cmp.previous);
-        let later_excluded = later.is_some_and(|l| !l.is_zero());
+            let delta = Some(
+                cmp.current
+                    .checked_sub(cmp.previous)
+                    .ok_or_else(|| "personal pace delta overflow".to_owned())?,
+            );
+            let later_excluded = later.is_some_and(|l| !l.is_zero());
 
-        Pace {
-            ccy: "SGD".to_owned(),
-            basis: DayBasis::Local,
-            limit,
-            current: PaceMonth {
-                month: requested_month,
-                cumulative: cur_cum,
-            },
-            previous: PaceMonth {
-                month: prev_month,
-                cumulative: prev_cum,
-            },
-            delta,
-            coverage: Coverage::default(),
-            later_excluded,
+            Some(Pace {
+                ccy: "SGD".to_owned(),
+                basis: DayBasis::Local,
+                limit,
+                current: PaceMonth {
+                    month: requested_month,
+                    cumulative: cur_cum,
+                },
+                previous: PaceMonth {
+                    month: prev_month,
+                    cumulative: prev_cum,
+                },
+                delta,
+                coverage: Coverage::default(),
+                later_excluded,
+            })
         }
-    });
+        None => None,
+    };
 
     // Attention items from personal budget and review queue
     let mut attentions = Vec::new();
@@ -1100,102 +1202,11 @@ pub fn compute_personal(
         transactions,
     };
 
-    PersonalComputed {
+    Ok(PersonalComputed {
         response,
         today_personal,
         pace,
         review_summary,
         attentions,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn shorter_previous_month_comparison_march_vs_february() {
-        let batches = vec![
-            BatchRow {
-                id: 1,
-                account: "dbs-savings".to_owned(),
-                period_from: Some(Day::parse("2026-02-01").unwrap()),
-                period_to: Some(Day::parse("2026-02-28").unwrap()),
-                imported_at: 1000,
-            },
-            BatchRow {
-                id: 2,
-                account: "dbs-savings".to_owned(),
-                period_from: Some(Day::parse("2026-03-01").unwrap()),
-                period_to: Some(Day::parse("2026-03-31").unwrap()),
-                imported_at: 2000,
-            },
-        ];
-        let txs = vec![
-            TxRow {
-                id: 1,
-                version: 1,
-                account: "dbs-savings".to_owned(),
-                booked_on: Day::parse("2026-02-15").unwrap(),
-                amount: Money(-10000),
-                ccy: "SGD".to_owned(),
-                description: "Cafe".to_owned(),
-                merchant: "Cafe".to_owned(),
-                category: Some("Dining".to_owned()),
-                category_by: Some("manual".to_owned()),
-                rule_pattern: None,
-                flow: "spend".to_owned(),
-                origin: "csv".to_owned(),
-                status: "posted".to_owned(),
-                duplicate_of: None,
-                note: String::new(),
-            },
-            TxRow {
-                id: 2,
-                version: 1,
-                account: "dbs-savings".to_owned(),
-                booked_on: Day::parse("2026-03-31").unwrap(),
-                amount: Money(-15000),
-                ccy: "SGD".to_owned(),
-                description: "Cafe".to_owned(),
-                merchant: "Cafe".to_owned(),
-                category: Some("Dining".to_owned()),
-                category_by: Some("manual".to_owned()),
-                rule_pattern: None,
-                flow: "spend".to_owned(),
-                origin: "csv".to_owned(),
-                status: "posted".to_owned(),
-                duplicate_of: None,
-                note: String::new(),
-            },
-        ];
-        let facts = LedgerFacts {
-            batches,
-            transactions: txs,
-            decisions: Vec::new(),
-            categories: vec!["Dining".to_owned()],
-            budget: None,
-        };
-        let env = Envelope {
-            as_of: 0,
-            today: crate::types::TodayClock {
-                utc: Day::parse("2026-03-31").unwrap(),
-                local: Day::parse("2026-03-31").unwrap(),
-                utc_offset_minutes: 480,
-            },
-            sources: Vec::new(),
-            errors: BTreeMap::new(),
-        };
-        let res = compute_personal(
-            &facts,
-            env,
-            Day::parse("2026-03-31").unwrap(),
-            Month::parse("2026-03").unwrap(),
-        );
-        let cmp = res.response.summary.compared.unwrap();
-        assert_eq!(cmp.days, 31);
-        assert_eq!(cmp.current, Money(15000));
-        assert_eq!(cmp.previous, Money(10000));
-        assert_eq!(cmp.previous_month, Month::parse("2026-02").unwrap());
-    }
+    })
 }

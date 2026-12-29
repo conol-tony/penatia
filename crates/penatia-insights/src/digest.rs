@@ -207,20 +207,26 @@ pub fn csv_fingerprint(
 }
 
 /// Hash of a validated `POST /ledger/transactions` request body for `client_id`
-/// idempotency comparison.
+/// idempotency comparison (Contract §2.3 & Finding 11).
+///
+/// Preserves `client_id` and whether `account` was omitted (`None` -> `null`)
+/// vs explicitly supplied, independent of mutable account-defaulting state.
+#[allow(clippy::too_many_arguments)]
 pub fn client_request_hash(
+    client_id: &str,
     merchant: &str,
     amount: Money,
     day: Day,
     flow: &str,
     category: Option<&str>,
     note: &str,
-    account: &str,
+    account: Option<&str>,
 ) -> [u8; 32] {
     let payload = serde_json::json!({
         "account": account,
         "amount": amount.to_wire(),
         "category": category,
+        "client_id": client_id,
         "day": day.to_string(),
         "flow": flow,
         "merchant": merchant,
