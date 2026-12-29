@@ -40,6 +40,41 @@ SELECT t.device_id,
        t.metric_id,
        LEAST(
            GREATEST(
+               round((extract(epoch FROM (date_bin($5::bigint * interval '1 microsecond', t.ts, $6::timestamptz) - $6::timestamptz)) * 1000000.0) / $5::float8)::int4,
+               0
+           ),
+           $7::int4 - 1
+       ) AS bucket_idx,
+       avg(t.value) AS avg_val,
+       min(t.value) AS min_val,
+       max(t.value) AS max_val,
+       count(*) AS n,
+       round((max(ARRAY[t.value, extract(epoch FROM t.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
+       (extract(epoch FROM max(t.ts)) * 1000)::bigint AS last_ts_ms
+FROM intervals iv
+JOIN telemetry.telemetry t
+  ON t.device_id = iv.device_id
+ AND t.metric_id = iv.metric_id
+ AND t.ts >= $8
+ AND t.ts <  $9
+ AND t.ts >= iv.from_ts
+ AND t.ts <  iv.to_ts
+WHERE t.metric_id = ANY($10::int8[])
+GROUP BY t.device_id, t.metric_id, date_bin($5::bigint * interval '1 microsecond', t.ts, $6::timestamptz)";
+
+const SQL_PLACE_BUCKETS_CAP_GENERIC: &str = "\
+WITH intervals AS (
+    SELECT d AS device_id,
+           m AS metric_id,
+           vf AS from_ts,
+           vt AS to_ts
+    FROM unnest($1::int8[], $2::int8[], $3::timestamptz[], $4::timestamptz[])
+         AS iv(d, m, vf, vt)
+)
+SELECT t.device_id,
+       t.metric_id,
+       LEAST(
+           GREATEST(
                ((((extract(epoch FROM t.ts) * 1000)::bigint - $5::bigint) * $7::bigint)
                 / ($6::bigint - $5::bigint))::int4,
                0
@@ -50,7 +85,7 @@ SELECT t.device_id,
        min(t.value) AS min_val,
        max(t.value) AS max_val,
        count(*) AS n,
-       (max(ARRAY[t.value, ((extract(epoch FROM t.ts) * 1000)::bigint)::float8]))[2]::bigint AS peak_at,
+       round((max(ARRAY[t.value, extract(epoch FROM t.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
        (extract(epoch FROM max(t.ts)) * 1000)::bigint AS last_ts_ms
 FROM intervals iv
 JOIN telemetry.telemetry t
@@ -79,6 +114,51 @@ SELECT tn.device_id,
        td.metric_id AS den_metric_id,
        LEAST(
            GREATEST(
+               round((extract(epoch FROM (date_bin($6::bigint * interval '1 microsecond', tn.ts, $7::timestamptz) - $7::timestamptz)) * 1000000.0) / $6::float8)::int4,
+               0
+           ),
+           $8::int4 - 1
+       ) AS bucket_idx,
+       avg(tn.value / td.value) AS avg_val,
+       min(tn.value / td.value) AS min_val,
+       max(tn.value / td.value) AS max_val,
+       count(*) AS n,
+       round((max(ARRAY[tn.value / td.value, extract(epoch FROM tn.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
+       (extract(epoch FROM max(tn.ts)) * 1000)::bigint AS last_ts_ms
+FROM telemetry.telemetry tn
+JOIN telemetry.telemetry td
+  ON td.device_id = tn.device_id
+ AND td.ts = tn.ts
+ AND td.value > 0
+ AND td.ts >= $9
+ AND td.ts <  $10
+ AND td.metric_id = ANY($12::int8[])
+JOIN intervals iv
+  ON iv.device_id = tn.device_id
+ AND iv.num_metric_id = tn.metric_id
+ AND iv.den_metric_id = td.metric_id
+ AND tn.ts >= iv.from_ts
+ AND tn.ts <  iv.to_ts
+WHERE tn.ts >= $9
+  AND tn.ts <  $10
+  AND tn.metric_id = ANY($11::int8[])
+GROUP BY tn.device_id, tn.metric_id, td.metric_id, date_bin($6::bigint * interval '1 microsecond', tn.ts, $7::timestamptz)";
+
+const SQL_PLACE_BUCKETS_RATIO_GENERIC: &str = "\
+WITH intervals AS (
+    SELECT d AS device_id,
+           nm AS num_metric_id,
+           dm AS den_metric_id,
+           vf AS from_ts,
+           vt AS to_ts
+    FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
+         AS iv(d, nm, dm, vf, vt)
+)
+SELECT tn.device_id,
+       tn.metric_id AS num_metric_id,
+       td.metric_id AS den_metric_id,
+       LEAST(
+           GREATEST(
                ((((extract(epoch FROM tn.ts) * 1000)::bigint - $6::bigint) * $8::bigint)
                 / ($7::bigint - $6::bigint))::int4,
                0
@@ -89,7 +169,7 @@ SELECT tn.device_id,
        min(tn.value / td.value) AS min_val,
        max(tn.value / td.value) AS max_val,
        count(*) AS n,
-       (max(ARRAY[tn.value / td.value, ((extract(epoch FROM tn.ts) * 1000)::bigint)::float8]))[2]::bigint AS peak_at,
+       round((max(ARRAY[tn.value / td.value, extract(epoch FROM tn.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
        (extract(epoch FROM max(tn.ts)) * 1000)::bigint AS last_ts_ms
 FROM telemetry.telemetry tn
 JOIN telemetry.telemetry td
@@ -2908,6 +2988,17 @@ impl Store {
             .await?;
         }
 
+        // Use integer-microsecond `date_bin` (zero per-row `numeric` allocation) whenever
+        // `(to - from)` divides evenly by `buckets` in microseconds, falling back to exact
+        // integer bucket arithmetic otherwise.
+        let exact_stride_us: Option<i64> =
+            (query.to - query.from)
+                .checked_mul(1_000)
+                .and_then(|span_us| {
+                    (span_us > 0 && span_us % buckets_i64 == 0).then_some(span_us / buckets_i64)
+                });
+        let win_from_ts = ms_to_system_time(query.from);
+
         let mut cap_points: BTreeMap<(i64, i64), SeriesAccum> = BTreeMap::new();
         if !cap_iv_dev.is_empty() {
             let cap_iv_from_ts: Vec<std::time::SystemTime> = cap_iv_from
@@ -2924,9 +3015,26 @@ impl Store {
                 .collect::<BTreeSet<i64>>()
                 .into_iter()
                 .collect();
-            let rows = tx
-                .query(
+            let rows = if let Some(stride_us) = exact_stride_us {
+                tx.query(
                     SQL_PLACE_BUCKETS_CAP,
+                    &[
+                        &cap_iv_dev,
+                        &cap_iv_met,
+                        &cap_iv_from_ts,
+                        &cap_iv_to_ts,
+                        &stride_us,
+                        &win_from_ts,
+                        &buckets_i32,
+                        &cap_min_from_ts,
+                        &cap_max_to_ts,
+                        &cap_unique_metrics,
+                    ],
+                )
+                .await?
+            } else {
+                tx.query(
+                    SQL_PLACE_BUCKETS_CAP_GENERIC,
                     &[
                         &cap_iv_dev,
                         &cap_iv_met,
@@ -2941,7 +3049,8 @@ impl Store {
                         &cap_unique_metrics,
                     ],
                 )
-                .await?;
+                .await?
+            };
 
             for row in rows {
                 let did: i64 = row.get(0);
@@ -2997,9 +3106,28 @@ impl Store {
                 .collect::<BTreeSet<i64>>()
                 .into_iter()
                 .collect();
-            let rows = tx
-                .query(
+            let rows = if let Some(stride_us) = exact_stride_us {
+                tx.query(
                     SQL_PLACE_BUCKETS_RATIO,
+                    &[
+                        &rat_iv_dev,
+                        &rat_iv_num,
+                        &rat_iv_den,
+                        &rat_iv_from_ts,
+                        &rat_iv_to_ts,
+                        &stride_us,
+                        &win_from_ts,
+                        &buckets_i32,
+                        &rat_min_from_ts,
+                        &rat_max_to_ts,
+                        &rat_unique_nums,
+                        &rat_unique_dens,
+                    ],
+                )
+                .await?
+            } else {
+                tx.query(
+                    SQL_PLACE_BUCKETS_RATIO_GENERIC,
                     &[
                         &rat_iv_dev,
                         &rat_iv_num,
@@ -3016,7 +3144,8 @@ impl Store {
                         &rat_unique_dens,
                     ],
                 )
-                .await?;
+                .await?
+            };
 
             for row in rows {
                 let did: i64 = row.get(0);
@@ -3491,13 +3620,7 @@ impl Store {
                         .query(
                             SQL_PLACE_POINTS_CAP_FALLBACK,
                             &[
-                                &g_idx,
-                                &g_dev,
-                                &g_met,
-                                &g_lo_ts,
-                                &g_hi_ts,
-                                &g_min_lo,
-                                &g_max_hi,
+                                &g_idx, &g_dev, &g_met, &g_lo_ts, &g_hi_ts, &g_min_lo, &g_max_hi,
                             ],
                         )
                         .await?;
@@ -3609,13 +3732,7 @@ impl Store {
                         .query(
                             SQL_PLACE_POINTS_RATIO_FALLBACK_ALIGNED,
                             &[
-                                &g_idx,
-                                &g_dev,
-                                &g_num,
-                                &g_den,
-                                &g_lo_ts,
-                                &g_hi_ts,
-                                &g_min_lo,
+                                &g_idx, &g_dev, &g_num, &g_den, &g_lo_ts, &g_hi_ts, &g_min_lo,
                                 &g_max_hi,
                             ],
                         )
@@ -3658,13 +3775,7 @@ impl Store {
                             .query(
                                 SQL_PLACE_POINTS_RATIO_FALLBACK_JOIN,
                                 &[
-                                    &u_idx,
-                                    &u_dev,
-                                    &u_num,
-                                    &u_den,
-                                    &u_lo_ts,
-                                    &u_hi_ts,
-                                    &u_min_lo,
+                                    &u_idx, &u_dev, &u_num, &u_den, &u_lo_ts, &u_hi_ts, &u_min_lo,
                                     &u_max_hi,
                                 ],
                             )
