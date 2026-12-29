@@ -12,18 +12,45 @@ const PRIVATE_ENTRY = path.join(WEB_ROOT, "src/insights/module.tsx");
 // CONTRACT.md §5.1 Bundle acceptance rules:
 // Scan public bytes case-insensitively for Insights, ledger, wealth, spending, budget,
 // Money & work, Hide amounts, /api/v1/insights and class pattern \bins-[a-z].
-// Left-boundary matching catches both standalone words and camelCase identifiers (e.g. insightsToday, spendingWork).
+// A term counts at the start of a word and inside camelCase or snake_case names (insightsToday, showInsights, my_ledger).
+function termPattern(word) {
+  const cap = word[0].toUpperCase() + word.slice(1);
+  return new RegExp(`(?<![A-Za-z])(?:${word}|${cap}|${word.toUpperCase()})|(?<=[a-z0-9])${cap}`);
+}
+
 const FORBIDDEN_PUBLIC_PATTERNS = [
-  { name: "word/prefix insights", re: /\binsights/i },
-  { name: "word/prefix ledger", re: /\bledger/i },
-  { name: "word/prefix wealth", re: /\bwealth/i },
-  { name: "word/prefix spending", re: /\bspending/i },
-  { name: "word/prefix budget", re: /\bbudget/i },
+  { name: "word insights", re: termPattern("insights") },
+  { name: "word ledger", re: termPattern("ledger") },
+  { name: "word wealth", re: termPattern("wealth") },
+  { name: "word spending", re: termPattern("spending") },
+  { name: "word budget", re: termPattern("budget") },
   { name: "label Money & work", re: /Money\s*&\s*work/i },
   { name: "label Hide amounts", re: /Hide\s+amounts/i },
   { name: "path /api/v1/insights", re: /\/api\/v1\/insights/i },
   { name: "class prefix ins-", re: /\bins-[a-z]/i },
+  { name: "label Net worth", re: /\bnet\s+worth\b/i },
+  // An amount of money needs its cents or a thousands group: bundlers also produce identifiers such as `S$1`.
+  { name: "formatted money amount", re: /\b(?:S|US)\$\s?(?:\d{1,3}(?:,\d{3})+|\d+\.\d{2}\b)/ },
 ];
+
+// Every §8 merchant, as the ledger or a rule spells it, and every holding symbol. They are matched as whole string
+// literals or rendered labels only: several are ordinary words, and short ones hide inside others (ETH in method).
+const FIXTURE_LABELS = [
+  "AMZN MKTP SG", "Anthropic", "Burnt Ends", "Card repayment", "Challenger", "Cold Storage", "Din Tai Fung", "Disney",
+  "Disney+", "Grab", "GRAB 123", "Grab ride", "Guardian", "Hawker", "Hawker centre", "HNH TRADING PL", "iCloud", "iCloud+",
+  "Muji", "Netflix", "NTUC", "NTUC FairPrice", "PAYNOW 8841 LIM", "PS.Cafe", "Raffles Medical", "Salary", "Scoot",
+  "Sheng Siong", "Shopee", "SHOPEE SG", "Simply Fitness", "SimplyGo", "Singtel", "SP Group", "Spotify", "SQ *KIOSK",
+  "SQ *KIOSK 0174", "SQ *KIOSK 0291", "Strava", "Toast Box", "Uniqlo", "Uniqlo Orchard", "Ya Kun", "Ya Kun Kaya Toast",
+  "YouTube", "YouTube Premium", "D05.SI", "QQQ", "ETH",
+];
+
+// Provider names are product copy in the private module (Work spending by provider), never in the public shell.
+const PRIVATE_PRODUCT_LABELS = new Set(["Anthropic"]);
+
+function labelPattern(label) {
+  const text = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`["'\`>]\\s*${text}\\s*["'\`<]`, "i");
+}
 
 // Full §8 fixture merchant names, account aliases, symbols (as whole string literals/labels) and distinctive amounts.
 const FORBIDDEN_FIXTURE_LITERALS = [
@@ -80,18 +107,35 @@ function scanPublicText(text, label) {
   for (const pat of FORBIDDEN_PUBLIC_PATTERNS) {
     if (pat.re.test(text)) hits.push(`${label}: matched ${pat.name}`);
   }
-  for (const pat of FORBIDDEN_FIXTURE_LITERALS) {
-    if (pat.re.test(text)) hits.push(`${label}: matched ${pat.name}`);
-  }
-  return hits;
+  return [...hits, ...scanFixtureLeakage(text, label)];
 }
 
-function scanFixtureLeakage(text, label) {
+function scanFixtureLeakage(text, label, allowed = new Set()) {
   const hits = [];
   for (const pat of FORBIDDEN_FIXTURE_LITERALS) {
     if (pat.re.test(text)) hits.push(`${label}: matched ${pat.name}`);
   }
+  for (const name of FIXTURE_LABELS) {
+    if (!allowed.has(name) && labelPattern(name).test(text)) hits.push(`${label}: matched fixture label ${name}`);
+  }
   return hits;
+}
+
+/** Every merchant, rule pattern and symbol the fixtures really contain. */
+function fixtureLabelsInUse() {
+  const found = new Set();
+  const visit = (value) => {
+    if (Array.isArray(value)) value.forEach(visit);
+    else if (value && typeof value === "object") {
+      for (const [key, v] of Object.entries(value)) {
+        if (["merchant", "merchant_key", "pattern", "symbol"].includes(key) && typeof v === "string" && v) found.add(v);
+        visit(v);
+      }
+    }
+  };
+  const dir = path.join(WEB_ROOT, "test/fixtures/insights/bodies");
+  for (const file of fs.readdirSync(dir)) visit(JSON.parse(fs.readFileSync(path.join(dir, file), "utf8")));
+  return found;
 }
 
 function normalizeId(id) {
@@ -137,7 +181,7 @@ function assertEmittedDirectories(publicDir, privateDir, requirePrivate) {
     );
     const js = fs.readFileSync(path.join(privateDir, "module.js"), "utf8");
     assert.equal(hasPrivateImportStatement(js), false, "emitted dist-private/module.js must have no import statements");
-    assert.deepEqual(scanFixtureLeakage(js, "dist-private/module.js"), []);
+    assert.deepEqual(scanFixtureLeakage(js, "dist-private/module.js", PRIVATE_PRODUCT_LABELS), []);
   }
 }
 
@@ -269,7 +313,7 @@ test("in-memory Vite builds enforce module graph isolation, zero Rollup imports,
 
   const moduleJs = privateFiles.get("module.js") ?? "";
   assert.equal(hasPrivateImportStatement(moduleJs), false, "private module.js must contain no remaining import statements");
-  const fixtureHits = scanFixtureLeakage(moduleJs, "module.js");
+  const fixtureHits = scanFixtureLeakage(moduleJs, "module.js", PRIVATE_PRODUCT_LABELS);
   assert.deepEqual(fixtureHits, [], `private module.js must not contain fixture sample data: ${fixtureHits.join("; ")}`);
 });
 
@@ -389,3 +433,41 @@ test("deliberate violations are caught by the Vite graph and scanner probes", as
 test("emitted dist/ and dist-private/ directories satisfy exact file and content boundaries", () => {
   assertEmittedDirectories(PUBLIC_DIST, PRIVATE_DIST, fs.existsSync(PRIVATE_ENTRY));
 });
+
+test("every fixture label is caught as a literal or a rendered label, and ordinary text is not", () => {
+  const known = new Set(FIXTURE_LABELS.map((x) => x.toUpperCase()));
+  const used = [...fixtureLabelsInUse()];
+  assert.ok(used.length >= 40, `the fixtures must be read: ${used.length}`);
+  assert.deepEqual(used.filter((x) => !known.has(x.toUpperCase())), [], "add these fixture labels to FIXTURE_LABELS");
+
+  for (const label of FIXTURE_LABELS) {
+    for (const code of [`const x="${label}";`, `const x='${label}';`, `const x=\`${label}\`;`, `<td>${label}</td>`, `<b> ${label} </b>`, `x("${label.toUpperCase()}")`]) {
+      assert.ok(scanPublicText(code, "probe").some((hit) => hit.endsWith(`fixture label ${label}`)), `missed ${code}`);
+    }
+  }
+  assert.deepEqual(scanFixtureLeakage('const p="Anthropic";', "private", PRIVATE_PRODUCT_LABELS), []);
+  assert.ok(scanPublicText('const p="Anthropic";', "public").length > 0, "the exception is for the private module only");
+
+  for (const [code, why] of [
+    ['x("showInsights")', "term inside camelCase"],
+    ['x("myLedger total")', "term inside camelCase"],
+    ["const net_wealth=1", "term inside snake_case"],
+    ['x("SPENDING")', "upper case"],
+    ['x("Net worth S$1,234.56")', "net worth and money"],
+    ["<b>US$12.40</b>", "money"],
+    ["<b>S$7,200</b>", "money without cents"],
+  ]) assert.ok(scanPublicText(code, "probe").length > 0, `${why}: ${code}`);
+
+  for (const code of [
+    'const method="GET",ethernet=1,S$1=2,US$12=3;',
+    'x("a challenger appears"),x("Youtube-nocookie"),x("grabbing"),x("Guardian mode off")',
+    "<p>Save your salary slip</p>",
+  ]) assert.deepEqual(scanPublicText(code, "ordinary"), [], code);
+});
+
+// CONTRACT.md §5.1: run the public-only checks on a build of the untouched base by naming its dist/ folder.
+if (process.env.PUBLIC_BUNDLE_SCAN_DIR) {
+  test("the public build in PUBLIC_BUNDLE_SCAN_DIR passes the same scan", () => {
+    assertEmittedDirectories(process.env.PUBLIC_BUNDLE_SCAN_DIR, "", false);
+  });
+}

@@ -18,7 +18,9 @@ import {
   formatSignedPercentString,
   formatUnitPrice,
   formatUsage,
+  looksLikeAmount,
   MASK,
+  matchesSearch,
   parseMoneyCents,
   parseUserMoneyInput,
   parseUserPriceInput,
@@ -53,6 +55,7 @@ import {
   formatSourceStatus,
   mergeAttentionItems,
 } from "../src/insights/issues.ts";
+import { findDuplicatePair, findTransaction } from "../src/insights/dialogs/outcome.ts";
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const { canonicalQuery } = require("./fixtures/insights/manifest.cjs");
@@ -662,7 +665,7 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
   );
   assert.deepEqual(reconciled.map((r) => r.key), ["source:aws", "price:qqq", "review"]);
 
-  // Coverage qualification formatter deduplicates repeated source excludes and merges dates
+  // Coverage qualification formatter keeps separate intervals and reasons of one source (§2.2)
   const qual = formatCoverageQualifications({
     excludes: [
       { source: "aws", name: "AWS", reason: "incomplete", from: "2026-12-26", to: "2026-12-26" },
@@ -672,7 +675,7 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
     provisional: [{ source: "anthropic", name: "Anthropic", day: "2026-12-28", reason: "settling" }],
     estimated: [{ source: "aws", name: "AWS" }],
   });
-  assert.equal(qual.excludesText, "Partial · excludes AWS for 26–28 Dec");
+  assert.equal(qual.excludesText, "Partial · excludes AWS for 26 Dec (incomplete) and 27–28 Dec (stale)");
   assert.equal(qual.pendingText, "OpenRouter 28 Dec pending");
   assert.equal(qual.provisionalText, "Anthropic 28 Dec settling");
   assert.equal(qual.provisionalOnly, false);
@@ -709,4 +712,76 @@ test("charts/scale: niceTicks, regularTicks, heatmapIntensity and Monday-first g
   assert.equal(grid.cells[0].row, 6); // Sunday
   assert.equal(grid.cells[1].row, 0); // Monday
   assert.equal(grid.weeks, 2);
+});
+
+test("search while amounts are hidden reveals no figure and still finds names", () => {
+  for (const text of ["S$2,066.25", "2066.25", "US$14", "€9", "sgd 128", "128", "47.80", "1.2k", "−39.90", "１２８.００", "owes 25"]) {
+    assert.equal(looksLikeAmount(text), true, text);
+  }
+  for (const text of ["7-Eleven", "Grab", "PS.Cafe", "", "dining"]) assert.equal(looksLikeAmount(text), false, text);
+
+  const row = { merchant: "7-Eleven", note: "Split 47.80 with Kai", label: "Dining", amount: "128.00" };
+  for (const q of ["128", "128.00", "47.80", "47", "8 with"]) assert.equal(matchesSearch(row, q, true), false, q);
+  for (const q of ["7-eleven", "kai", "dining", "", "  "]) assert.equal(matchesSearch(row, q, true), true, q);
+  assert.equal(matchesSearch(row, "128", false), true);
+  assert.equal(matchesSearch(row, "47.80", false), true);
+  // A merchant that carries a figure cannot be used to confirm it either.
+  assert.equal(matchesSearch({ ...row, merchant: "Refund 35.20" }, "35.20", true), false);
+});
+
+test("coverage: only touching spans with one reason are joined", () => {
+  const text = (...spans) =>
+    formatCoverageQualifications({
+      excludes: spans.map(([from, to, reason = "missing", source = "aws", name = "AWS"]) => ({ source, name, reason, from, to })),
+      pending: [], provisional: [], estimated: [],
+    }).excludesText;
+  assert.equal(text(["2026-12-03", "2026-12-03"], ["2026-12-17", "2026-12-17"]), "Partial · excludes AWS for 3 Dec and 17 Dec");
+  assert.equal(text(["2026-12-17", "2026-12-18"], ["2026-12-03", "2026-12-04"], ["2026-12-05", "2026-12-05"]), "Partial · excludes AWS for 3–5 Dec and 17–18 Dec");
+  assert.equal(text(["2026-12-03", "2026-12-09"], ["2026-12-05", "2026-12-06"]), "Partial · excludes AWS for 3–9 Dec");
+  assert.equal(
+    text(["2026-12-03", "2026-12-04"], ["2026-12-05", "2026-12-05", "stale"]),
+    "Partial · excludes AWS for 3–4 Dec (missing) and 5 Dec (stale)",
+  );
+  assert.equal(
+    text(["2026-12-03", "2026-12-03"], ["2026-12-04", "2026-12-04", "missing", "openai", "OpenAI"]),
+    "Partial · excludes AWS for 3 Dec, OpenAI for 4 Dec",
+  );
+});
+
+test("attention: an older Today item takes the severity and reason of the newer source status", () => {
+  const older = [{ key: "source:aws", kind: "source", level: "warn", source: "aws", name: "AWS", reason: "stale", since: null, views: ["work"] }];
+  const sources = {
+    as_of: 0, today: {}, errors: {}, review: null, to_check: 1, worst: "crit", sources: [],
+    issues: [{ key: "source:aws", level: "crit", reason: "AWS fetch failed" }],
+  };
+  const [item] = mergeAttentionItems(older, [], false, sources);
+  assert.equal(item.level, "crit");
+  assert.equal(item.title, "AWS fetch failed");
+  assert.ok(!/stale/i.test(`${item.title} ${item.detail}`), JSON.stringify(item));
+});
+
+test("conflict reload: rows are found in the review list too, and a resolved pair is gone", () => {
+  const tx = { id: "116", duplicate_of: "70", version: 1 };
+  const original = { id: "70", duplicate_of: null, version: 3 };
+  const other = { id: "71", duplicate_of: null };
+  const page = { transactions: [tx, other], review: { items: [{ kind: "duplicate", tx, original }] } };
+  assert.equal(findTransaction(page, "70"), original, "the original lies in another month");
+  assert.equal(findTransaction(page, "71"), other);
+  assert.equal(findTransaction(page, "999"), null);
+  assert.deepEqual(findDuplicatePair(page, "116"), { tx, original });
+  assert.equal(findDuplicatePair({ transactions: [{ ...tx, duplicate_of: null }], review: { items: [] } }, "116"), null);
+  assert.equal(findDuplicatePair({ transactions: [], review: { items: [] } }, "116"), null);
+});
+
+test("device issues are the ones the contract counts: offline, host and climate warnings", () => {
+  const T = Date.parse("2026-12-28T01:12:00Z");
+  const cap = (id, value, extra = {}) => ({ id, label: id, value, min: null, max: null, choices: [], reported_at: T, ...extra });
+  const issue = (...capabilities) =>
+    evaluateDeviceIssue(
+      { id: 9, name: "Unit", availability: "available", endpoints: [{ id: "e", capabilities }] },
+      { healthOf: () => undefined, catalog: undefined, catalogError: undefined, now: T, offsetMinutes: 480 },
+    );
+  assert.equal(issue(cap("x.daikin.battery-percent", 5)), null, "a low battery is shown on the device page, not counted");
+  assert.equal(issue(cap("x.vendor.pressure", 900, { min: 0, max: 100 })), null);
+  assert.equal(issue(cap("0x0402/0x0000", 45, { min: 0, max: 40 }))?.level, "warn");
 });

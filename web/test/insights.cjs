@@ -10,8 +10,10 @@ const { canonicalQuery, loadManifest } = require("./fixtures/insights/manifest.c
 
 const ORIGIN = "http://127.0.0.1";
 const CLOCK_T = new Date("2026-12-28T01:12:00Z");
-const DIST_DIR = path.join(__dirname, "../dist");
-const PRIVATE_DIR = path.join(__dirname, "../dist-private");
+// INSIGHTS_BUILD_ROOT points the suite at another build (a folder with dist/ and dist-private/).
+const BUILD_ROOT = process.env.INSIGHTS_BUILD_ROOT ? path.resolve(process.env.INSIGHTS_BUILD_ROOT) : path.join(__dirname, "..");
+const DIST_DIR = path.join(BUILD_ROOT, "dist");
+const PRIVATE_DIR = path.join(BUILD_ROOT, "dist-private");
 const FIXTURE_DIR = path.join(__dirname, "fixtures/insights");
 const SHOTS_DIR = process.argv[2] ? path.resolve(process.argv[2]) : null;
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -227,7 +229,6 @@ function makeFixture(opts = {}) {
     cssStatus: opts.cssStatus ?? 200,
     cssDelayMs: opts.cssDelayMs ?? 0,
     jsStatus: opts.jsStatus ?? 200,
-    jsDelayMs: opts.jsDelayMs ?? 0,
     holdJsTickets: new Set(opts.holdJsTickets ?? []),
     devices: opts.devices !== undefined ? opts.devices : makeBaseDevices({ staleClimate: opts.staleClimate, noDataOnFirst: opts.noDataOnFirst }),
     devicesStatus: opts.devicesStatus ?? 200,
@@ -237,7 +238,6 @@ function makeFixture(opts = {}) {
     emptyTelemetry: opts.emptyTelemetry ?? false,
     updatesEnabled: opts.updatesEnabled ?? true,
     gone: opts.gone ?? false,
-    todayDelayMs: opts.todayDelayMs ?? 0,
     holdToday: opts.holdToday ?? false,
     // Strictly ordered script queue for writes (and explicitly queued GETs).
     stepQueue: [...(opts.stepQueue ?? [])],
@@ -410,7 +410,6 @@ function makeFixture(opts = {}) {
           state.holdJsTickets.delete(reqTicket);
           await waitIfHeld(`js:${reqTicket}`);
         }
-        if (state.jsDelayMs > 0) await new Promise((r) => setTimeout(r, state.jsDelayMs));
         if (state.jsStatus !== 200) {
           state.orderLog.push(`m2:js:${state.jsStatus}`);
           return routeObj.fulfill({ status: state.jsStatus, body: "missing" });
@@ -483,8 +482,6 @@ function makeFixture(opts = {}) {
       if (pathname === "/api/v1/insights/today" && state.holdToday) {
         state.holdToday = false;
         await waitIfHeld("today");
-      } else if (pathname === "/api/v1/insights/today" && state.todayDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, state.todayDelayMs));
       }
 
       const canonQ = canonicalQuery(pathname, rawQuery, { materialiseDefaults: method === "GET" });
@@ -606,6 +603,7 @@ async function openApp(browser, fixture, opts = {}) {
     viewport: { width, height },
     colorScheme,
     reducedMotion,
+    hasTouch: Boolean(opts.hasTouch),
   });
 
   await context.addInitScript(
@@ -626,6 +624,7 @@ async function openApp(browser, fixture, opts = {}) {
   );
 
   const page = await context.newPage();
+  page.setDefaultTimeout(10_000);
   await page.clock.install({ time: CLOCK_T });
 
   const consoleErrors = [];
@@ -1087,7 +1086,7 @@ async function runBaseAndResponsiveSuite(browser) {
   }
 
   // Responsive width matrix: 360, 390, 768, 1024 (dark + light!), 1920
-  for (const [w, h, scheme] of [
+  const matrix = [
     [360, 780, "dark"],
     [360, 780, "light"],
     [390, 844, "dark"],
@@ -1098,7 +1097,8 @@ async function runBaseAndResponsiveSuite(browser) {
     [1024, 900, "light"],
     [1920, 1080, "dark"],
     [1920, 1080, "light"],
-  ]) {
+  ];
+  const runViewport = async ([w, h, scheme]) => {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: w, height: h, colorScheme: scheme });
     for (const [slug, hash, marker] of [
@@ -1125,7 +1125,7 @@ async function runBaseAndResponsiveSuite(browser) {
         });
         assert.deepEqual(tooSmall, [], `${slug}-390px: touch targets under 44px: ${tooSmall.join(", ")}`);
       }
-      if ((w === 360 && slug === "today") || (w === 390 && (slug === "today" || slug === "personal")) || (w === 768 && slug === "today")) {
+      if ([390, 768, 1024].includes(w) || (w === 360 && slug === "today")) {
         await shot(page, `${slug}-${w}-${scheme}`);
       }
     }
@@ -1147,7 +1147,13 @@ async function runBaseAndResponsiveSuite(browser) {
 
     await assertClean(`responsive-${w}-${scheme}`);
     await context.close();
-  }
+  };
+  // Each viewport has its own browser context, so four run at a time.
+  await Promise.all(
+    Array.from({ length: 4 }, async () => {
+      for (let next = matrix.shift(); next; next = matrix.shift()) await runViewport(next);
+    }),
+  );
 }
 
 // ---- SUITE 3: Hide amounts everywhere (including inside open dialogs & search digits) ----
@@ -1471,9 +1477,11 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     const attKeys = await page.evaluate(() =>
       [...document.querySelectorAll("[data-attention-key]")].map((el) => el.getAttribute("data-attention-key")),
     );
-    for (const k of sc.expectedKeys) {
-      assert.ok(attKeys.includes(k), `${sc.name}: Today Needs attention missing issue key "${k}" (has: ${attKeys.join(",")})`);
-    }
+    assert.deepEqual(
+      attKeys.filter((k) => !/^(budget|review)\b/.test(k)).sort(),
+      [...sc.expectedKeys].sort(),
+      `${sc.name}: Needs attention must list exactly the same issues (budget and review items aside)`,
+    );
 
     const mainText = await page.locator("main").innerText();
     if (sc.expectClear) {
@@ -1636,7 +1644,7 @@ async function runOverlaysSuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights" });
     await page.waitForFunction(() => document.body.innerText.includes("US$486.25"), null, { timeout: 5000 });
     const txt = await page.locator(".ins-trio").innerText();
-    assert.ok(txt.includes("Excludes AWS for 26–28 Dec") || txt.includes("excludes AWS for 26–28 Dec"), `Today Work tile must merge AWS range: ${txt}`);
+    assert.ok(txt.includes("excludes AWS for 26 Dec (incomplete) and 27–28 Dec (stale)"), `Today Work tile must keep both AWS gaps and their reasons: ${txt}`);
     assert.ok(!/AWS,\s*AWS/i.test(txt), `Today Work tile must not repeat AWS: ${txt}`);
     await assertClean("overlay:stale-aws-today");
     await context.close();
@@ -2398,9 +2406,8 @@ async function runAccessLossAndRacesSuite(browser) {
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForTimeout(100);
 
-    // Close dialog & navigate to Activity BEFORE save finishes
-    await page.keyboard.press("Escape");
-    await page.locator('.rail a[href^="#/insights/activity"]').click();
+    // Leave through the browser BEFORE the save finishes (the dialog itself stays open while saving)
+    await page.evaluate(() => { location.hash = "#/insights/activity"; });
     await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
 
     // Release held CPF save
@@ -2514,9 +2521,8 @@ async function runAccessLossAndRacesSuite(browser) {
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForTimeout(100);
 
-    await page.keyboard.press("Escape");
-    await page.locator("details.menu summary").click();
-    await page.getByRole("button", { name: /Sign out/i }).click();
+    // The dialog stays open while saving and covers the menu, so end the session from script, as another tab or a 401 would.
+    await page.evaluate(() => [...document.querySelectorAll("details.menu button")].find((b) => /Sign out/i.test(b.textContent)).click());
     await page.waitForSelector('input[type="password"], form', { timeout: 5000 });
 
     fix.releaseHeld("signout-write");
@@ -2583,6 +2589,14 @@ async function runAccessLossAndRacesSuite(browser) {
     fix.releaseHeld("today");
     await page.waitForTimeout(200);
     assert.equal(await page.locator(".ins-page h1").textContent(), "Activity");
+    assert.equal(fix.state.requests.filter((q) => q.pathname === "/api/v1/insights/today").length, 1, "the held report was requested");
+    const late = await page.locator("main").innerText();
+    assert.ok(late.includes("CI pass rate") && !late.includes("Spending pace") && !late.includes("US$488.29"), "Late Today data must not be drawn on Activity");
+    assert.equal(await page.title(), "Activity · Penatia");
+    // It was dropped, not kept for later: Today reads again.
+    await page.evaluate(() => { location.hash = "#/insights"; });
+    await waitText(page, "US$488.29");
+    assert.equal(fix.state.requests.filter((q) => q.pathname === "/api/v1/insights/today").length, 2, "Today must not reuse the discarded response");
     await assertClean("race:late-response");
     await context.close();
   }
@@ -2746,6 +2760,1196 @@ async function runBackendInteropSuite(browser) {
   }
 }
 
+// ---- SUITE 10: Round 2 regressions. Every case runs, then all failures are reported together ----
+const PERSONAL = "/api/v1/insights/spending/personal";
+const PERSONAL_DEC = "GET /api/v1/insights/spending/personal?month=2026-12";
+const LEDGER = "/api/v1/insights/ledger";
+
+function fixtureBody(pathname, query = "", { overlay = "base", step = "" } = {}) {
+  return structuredClone(manifestLoader.lookup({ overlay, method: "GET", path: pathname, query, step }).body);
+}
+
+async function waitText(page, text, timeout = 5000) {
+  await page.waitForFunction((t) => document.body.innerText.includes(t), text, { timeout });
+}
+
+async function dialogText(page) {
+  return page.locator(".ins-dialog").innerText();
+}
+
+async function openPersonal(browser, fix, opts = {}) {
+  const app = await openApp(browser, fix, { width: 1440, height: 900, hash: "#/insights/spending/personal?all=1", ...opts });
+  await waitText(app.page, "Bank data covered");
+  return app;
+}
+
+/** Text a person or a screen reader could read from the search field: visible value and accessible value. */
+async function searchExposure(page) {
+  const input = page.getByLabel("Search transactions");
+  const shown = await input.evaluate((el) => (el.type === "password" ? "" : `${el.value} ${el.getAttribute("title") ?? ""}`));
+  const cdp = await page.context().newCDPSession(page);
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+  await cdp.detach();
+  const ax = nodes.map((n) => `${n.name?.value ?? ""} ${n.value?.value ?? ""}`).join("\n");
+  const main = await page.locator("main").innerText();
+  return `${shown}\n${ax}\n${main}`;
+}
+
+/** Hold File.arrayBuffer() per file name until the test releases it. */
+async function holdFileReads(page) {
+  await page.evaluate(() => {
+    const original = Blob.prototype.arrayBuffer;
+    window.__reads = {};
+    window.__holdNames = new Set();
+    window.__failNames = new Set();
+    Blob.prototype.arrayBuffer = async function patched() {
+      const name = this.name;
+      if (window.__holdNames.has(name)) await new Promise((resolve) => { window.__reads[name] = resolve; });
+      if (window.__failNames.has(name)) throw new DOMException("unreadable", "NotReadableError");
+      return original.call(this);
+    };
+  });
+}
+
+const CLEAN_FILE = path.join(FIXTURE_DIR, "requests/dbs-savings-dec-clean.csv");
+const DIRTY_FILE = path.join(FIXTURE_DIR, "requests/dbs-savings-dec.csv");
+
+async function openImport(page, { period = true } = {}) {
+  await page.getByRole("button", { name: "Import CSV" }).first().click();
+  await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+  if (period) {
+    await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
+    await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
+  } else {
+    await page.locator('.ins-dialog input[type="checkbox"]').uncheck();
+  }
+}
+
+const regressionCases = [
+  ["new-1 search never shows or finds an amount while hidden", async (browser) => {
+    const p = fixtureBody(PERSONAL, "month=2026-12");
+    p.transactions.find((t) => t.id === "108").note = "Split 47.80 with Kai, owes 25 dollars";
+    p.transactions.find((t) => t.id === "93").merchant = "7-Eleven";
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body: p } : null) });
+    const { context, page, assertClean } = await openPersonal(browser, fix, { width: 390, height: 844 });
+    await page.locator(".ins-privacy-btn").click();
+    const input = page.getByLabel("Search transactions");
+    for (const text of ["S$2,066.25", "2066.25", "US$14", "€9", "sgd 128", "128", "47.80", "25", "1.2k", "−39.90", "１２８.００", "owes 25"]) {
+      await input.fill("");
+      await input.click();
+      if (text.length % 2) await page.keyboard.insertText(text);
+      else await page.keyboard.type(text);
+      const seen = await searchExposure(page);
+      assert.ok(!seen.includes(text), `"${text}" is readable in the page or accessibility tree while hidden`);
+      assert.equal(await input.inputValue(), text, "the query itself must not be replaced by mask characters");
+      assert.equal(await page.locator('table[aria-label="Transactions"] tbody tr').count(), 0, `"${text}" must match nothing while hidden`);
+      assert.ok((await page.locator("main").innerText()).includes("Amounts cannot be searched while they are hidden"), `"${text}" needs the hint`);
+    }
+    // Digits probe nothing in a hidden note, even without a currency.
+    await input.fill("5 dollars");
+    assert.equal(await page.locator('table[aria-label="Transactions"] tbody tr').count(), 0, "digits must not probe hidden notes");
+    // Ordinary names keep working, typed one key at a time through the amount-like prefix "7".
+    await input.fill("");
+    await input.click();
+    await page.keyboard.type("7-Eleven");
+    assert.equal(await input.inputValue(), "7-Eleven");
+    assert.equal(await input.getAttribute("type"), "search");
+    assert.equal(await input.evaluate((el) => el === document.activeElement), true, "typing must keep focus");
+    assert.equal(await page.locator('table[aria-label="Transactions"] tbody tr').count(), 1);
+    // Showing amounts again clears the text, as in the mockup.
+    await input.fill("2,066.25");
+    await page.locator(".ins-privacy-btn").click();
+    await page.waitForTimeout(100);
+    assert.equal(await input.inputValue(), "");
+    await input.fill("428.00");
+    assert.equal(await page.locator('table[aria-label="Transactions"] tbody tr').count(), 1, "amounts are searchable while shown");
+    await assertClean("r2:search");
+    await context.close();
+  }],
+
+  ["new-1 search text survives Show all and Back", async (browser) => {
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openPersonal(browser, fix, { hash: "#/insights/spending/personal" });
+    const input = page.getByLabel("Search transactions");
+    await input.fill("r");
+    await page.getByRole("button", { name: /^Show all/ }).click();
+    await page.waitForFunction(() => location.hash.includes("all=1"));
+    await page.waitForTimeout(100);
+    assert.equal(await input.inputValue(), "r");
+    await page.goBack();
+    await page.waitForTimeout(100);
+    assert.equal(await input.inputValue(), "r");
+    await assertClean("r2:search-history");
+    await context.close();
+  }],
+
+  ["new-2 a replacement CSV is never previewed or imported with the previous bytes", async (browser) => {
+    const sent = [];
+    const record = (name) => (rec, buf) => sent.push({ name, query: rec.rawQuery, bytes: Buffer.from(buf) });
+    const fix = makeFixture({
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/imports/preview`, step: "browser-dirty-import/001", validateRequest: record("preview") },
+        { method: "POST", path: `${LEDGER}/imports`, step: "browser-dirty-import/002", validateRequest: record("import") },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await holdFileReads(page);
+    await openImport(page);
+    const file = page.locator('.ins-dialog input[type="file"]');
+    const previewBtn = page.locator('.ins-dialog button[type="submit"]');
+    await file.setInputFiles(CLEAN_FILE);
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await page.evaluate(() => window.__holdNames.add("dbs-savings-dec.csv"));
+    await file.setInputFiles(DIRTY_FILE);
+    await page.waitForTimeout(100);
+    assert.equal(await previewBtn.isDisabled(), true, "Preview must be off while the replacement is being read");
+    await page.locator('.ins-dialog input[name="period_to"]').press("Enter");
+    await page.waitForTimeout(100);
+    assert.equal(sent.length, 0, "nothing may be sent while the replacement is being read");
+    await page.evaluate(() => window.__reads["dbs-savings-dec.csv"]());
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await previewBtn.click();
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Resulting coverage"));
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/ }).click();
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+    const dirty = fs.readFileSync(DIRTY_FILE);
+    assert.deepEqual(sent.map((s) => s.name), ["preview", "import"]);
+    for (const s of sent) {
+      assert.ok(s.query.includes("name=dbs-savings-dec.csv"));
+      assert.equal(Buffer.compare(s.bytes, dirty), 0, `${s.name} must carry the bytes of the named file`);
+    }
+    await assertClean("r2:csv-replace");
+    await context.close();
+  }],
+
+  ["new-2 out-of-order, failed and abandoned file reads never win", async (browser) => {
+    const fix = makeFixture({
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/imports/preview`, step: "a15-success/002" },
+        { method: "POST", path: `${LEDGER}/imports`, step: "a15-success/003" },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await holdFileReads(page);
+    await openImport(page);
+    const file = page.locator('.ins-dialog input[type="file"]');
+    const submitOff = () => page.locator('.ins-dialog button[type="submit"]').isDisabled();
+    // A read that fails after a good file leaves nothing usable.
+    await file.setInputFiles(CLEAN_FILE);
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await page.evaluate(() => window.__failNames.add("dbs-savings-dec.csv"));
+    await file.setInputFiles(DIRTY_FILE);
+    await page.waitForFunction(() => /could not be read/i.test(document.querySelector(".ins-dialog").innerText));
+    assert.equal(await submitOff(), true);
+    // The older read finishes last and is ignored.
+    await page.evaluate(() => { window.__failNames.clear(); window.__holdNames.add("dbs-savings-dec.csv"); });
+    // The same file can be picked again, and a cancelled picker leaves the dialog and its draft alone.
+    const pick = async (files) => {
+      const chooser = page.waitForEvent("filechooser");
+      await file.click();
+      await (await chooser).setFiles(files);
+    };
+    await pick(DIRTY_FILE);
+    await page.waitForFunction(() => window.__reads["dbs-savings-dec.csv"]);
+    await file.evaluate((el) => el.dispatchEvent(new Event("cancel", { bubbles: true })));
+    assert.equal(await page.locator(".ins-dialog").count(), 1, "a cancelled file picker must not close the dialog");
+    assert.equal(await page.locator('.ins-dialog input[name="period_from"]').inputValue(), "2026-12-24");
+    await pick(CLEAN_FILE);
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await page.evaluate(() => window.__reads["dbs-savings-dec.csv"]());
+    await page.waitForTimeout(100);
+    await page.locator('.ins-dialog button[type="submit"]').click();
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Resulting coverage"));
+    // Back keeps naming the file the remounted native input no longer shows.
+    await page.locator(".ins-dialog").getByRole("button", { name: "Back" }).click();
+    assert.ok((await dialogText(page)).includes("dbs-savings-dec-clean.csv"), "Back must name the file still selected");
+    // Close during a read, reopen: the late read must not fill the new dialog.
+    await page.evaluate(() => { window.__reads = {}; });
+    await file.setInputFiles(DIRTY_FILE);
+    await page.keyboard.press("Escape");
+    await openImport(page);
+    await page.evaluate(() => window.__reads["dbs-savings-dec.csv"]());
+    await page.waitForTimeout(100);
+    assert.equal(await submitOff(), true, "a read from a closed dialog must not select a file");
+    fix.state.stepQueue.length = 0;
+    await assertClean("r2:csv-order");
+    await context.close();
+  }],
+
+  ["11 changing any import input discards a held preview", async (browser) => {
+    const preview = manifestLoader.lookup({ overlay: "base", method: "POST", path: `${LEDGER}/imports/preview`, query: "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28", step: "a15-success/002" }).body;
+    const fix = makeFixture({
+      customInsightsHandler: ({ pathname, rawQuery }) =>
+        pathname === `${LEDGER}/imports/preview`
+          ? { hold: "preview", body: { ...preview, account: new URLSearchParams(rawQuery).get("account") } }
+          : null,
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await openImport(page);
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(CLEAN_FILE);
+    const changes = [
+      () => page.locator('.ins-dialog input[name="account"]').fill("new-bank"),
+      () => page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-25"),
+      () => page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-27"),
+      () => page.locator('.ins-dialog input[type="checkbox"]').uncheck(),
+      () => page.locator('.ins-dialog input[type="file"]').setInputFiles(DIRTY_FILE),
+    ];
+    for (const [i, change] of changes.entries()) {
+      await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+      await page.locator('.ins-dialog button[type="submit"]').click();
+      await page.waitForTimeout(80);
+      await change();
+      fix.releaseHeld("preview");
+      await page.waitForTimeout(120);
+      assert.ok(!(await dialogText(page)).includes("Resulting coverage"), `change ${i} must discard the pending preview`);
+    }
+    await assertClean("r2:csv-stale-preview");
+    await context.close();
+  }],
+
+  ["2 a failed reload after a conflict keeps the draft and offers Retry in all three dialogs", async (browser) => {
+    const conflict = { statusOverride: 409, bodyOverride: { error: "Transaction was modified elsewhere", code: "conflict" } };
+    let down = false;
+    const v2 = fixtureBody(PERSONAL, "month=2026-12");
+    for (const id of ["93", "108", "116", "117"]) v2.transactions.find((t) => t.id === id).version = 2;
+    for (const item of v2.review.items) {
+      item.tx.version = 2;
+      if (item.original) item.original.version = 2;
+    }
+    let changed = false;
+    const fail = { validateRequest: () => { down = true; changed = true; } };
+    const fix = makeFixture({
+      expectedFailPaths: [PERSONAL, `${LEDGER}/transactions/108`, `${LEDGER}/transactions/93/category`, `${LEDGER}/transactions/116/duplicate`],
+      stepQueue: [
+        { method: "PATCH", path: `${LEDGER}/transactions/108`, ...conflict, ...fail },
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, ...conflict, ...fail },
+        { method: "POST", path: `${LEDGER}/transactions/116/duplicate`, ...conflict, ...fail },
+      ],
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname !== PERSONAL) return null;
+        return down ? { status: 503, body: { error: "try again" } } : { body: changed ? v2 : fixtureBody(PERSONAL, "month=2026-12") };
+      },
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    const dlg = page.locator(".ins-dialog");
+    const recover = async (expected, submit) => {
+      await page.waitForFunction(() => /could not be loaded/.test(document.querySelector(".ins-dialog")?.innerText ?? ""));
+      assert.ok(!/no longer|already resolved/.test(await dlg.innerText()), "a failed read must not claim the row is gone");
+      assert.equal(await submit.isDisabled(), true, "saving stays blocked");
+      down = false;
+      await dlg.getByRole("button", { name: "Retry", exact: true }).click();
+      await dlg.getByRole("button", { name: expected }).click();
+      assert.equal(await submit.isDisabled(), false);
+      changed = false;
+    };
+    await page.locator("tr", { hasText: "AMZN MKTP SG" }).locator("button.ins-expand").click();
+    await dlg.locator('input[name="note"]').fill("Kept draft");
+    await dlg.locator('button[type="submit"]').click();
+    await recover(/Apply my draft to latest \(v2\)/, dlg.locator('button[type="submit"]'));
+    assert.equal(await dlg.locator('input[name="note"]').inputValue(), "Kept draft");
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await waitText(page, "Bank data covered");
+    await page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button").click();
+    await dlg.locator("select").selectOption("Dining");
+    await dlg.locator('button[type="submit"]').click();
+    await recover(/Apply choice to latest \(v2\)/, dlg.locator('button[type="submit"]'));
+    assert.equal(await dlg.locator("select").inputValue(), "Dining");
+    await page.keyboard.press("Escape");
+    await page.reload();
+    await waitText(page, "Bank data covered");
+    await page.getByRole("button", { name: "Compare" }).click();
+    await dlg.getByRole("button", { name: "Keep both" }).click();
+    await recover(/Use latest versions/, dlg.getByRole("button", { name: "Keep both" }));
+    await assertClean("r2:conflict-reload");
+    await context.close();
+  }],
+
+  ["new-3 separate missing days stay separate on Today and Work", async (browser) => {
+    const excludes = [
+      { source: "aws", name: "AWS", reason: "missing", from: "2026-12-03", to: "2026-12-03" },
+      { source: "aws", name: "AWS", reason: "missing", from: "2026-12-17", to: "2026-12-17" },
+      { source: "openai", name: "OpenAI", reason: "incomplete", from: "2026-12-20", to: "2026-12-20" },
+      { source: "openai", name: "OpenAI", reason: "error", from: "2026-12-21", to: "2026-12-22" },
+      { source: "openai", name: "OpenAI", reason: "error", from: "2026-12-23", to: "2026-12-24" },
+    ];
+    const today = fixtureBody("/api/v1/insights/today");
+    today.work.coverage.excludes = excludes;
+    today.pace.work.coverage.excludes = excludes;
+    const work = fixtureBody("/api/v1/insights/spending/work", "fixed=1&range=mtd");
+    work.month.coverage.excludes = excludes;
+    const fix = makeFixture({
+      customInsightsHandler: ({ pathname }) =>
+        pathname === "/api/v1/insights/today" ? { body: today } : pathname === "/api/v1/insights/spending/work" ? { body: work } : null,
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
+    const expected = "excludes AWS for 3 Dec and 17 Dec, OpenAI for 20 Dec (incomplete) and 21–24 Dec (fetch failed)";
+    await waitText(page, "US$488.29");
+    await page.getByRole("button", { name: "Work", exact: true }).click();
+    const text = await page.locator("main").innerText();
+    assert.equal(text.split(expected).length - 1, 2, `Work tile and pace must list each gap: ${text.slice(0, 900)}`);
+    await page.evaluate(() => { location.hash = "#/insights/spending/work"; });
+    await waitText(page, expected);
+    await assertClean("r2:gaps");
+    await context.close();
+  }],
+
+  ["new-4 closing an allocation returns focus to its slice", async (browser) => {
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+    await waitText(page, "S$298,179.55");
+    const ring = page.locator("svg.ins-ring");
+    const center = () => ring.locator(".ins-ring-name").textContent();
+    await ring.focus();
+    const names = [];
+    await page.keyboard.press("Home");
+    const count = await ring.locator("circle").count();
+    for (let i = 0; i < count; i++) {
+      names.push(await center());
+      await page.keyboard.press("ArrowRight");
+    }
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".ins-dialog");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+    assert.equal(await ring.evaluate((el) => el === document.activeElement), true, "focus must return to the ring");
+    assert.equal(await center(), names.at(-1), "the opened slice must be selected again");
+    await page.keyboard.press("ArrowLeft");
+    assert.equal(await center(), names.at(-2), "arrows continue from the opened slice");
+    await assertClean("r2:ring-focus");
+    await context.close();
+  }],
+
+  ["new-5 a changed category keeps the conflict and never reloads an old preview", async (browser) => {
+    const base = fixtureBody(`${LEDGER}/rules/preview`, "category=Dining&transaction_id=93", { step: "a11-success/002" });
+    const v2 = fixtureBody(PERSONAL, "month=2026-12");
+    v2.transactions.find((t) => t.id === "93").version = 2;
+    v2.review.items.find((i) => i.tx.id === "93").tx.version = 2;
+    let row = fixtureBody(PERSONAL, "month=2026-12");
+    const previews = [];
+    const fix = makeFixture({
+      expectedFailPaths: [`${LEDGER}/transactions/93/category`],
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, statusOverride: 409, bodyOverride: { error: "changed", code: "conflict" }, validateRequest: () => { row = v2; } },
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, statusOverride: 409, bodyOverride: { error: "changed", code: "preview_changed" }, hold: "late", validateRequest: (rec) => {
+          const body = JSON.parse(rec.postText);
+          assert.equal(body.expected_version, 2);
+          assert.equal(body.preview, `Groceries-${previews.length}`.padEnd(64, "0"), "the preview must belong to the current draft and version");
+        } },
+      ],
+      customInsightsHandler: ({ pathname, rawQuery }) => {
+        if (pathname === PERSONAL) return { body: row };
+        if (pathname !== `${LEDGER}/rules/preview`) return null;
+        const category = new URLSearchParams(rawQuery).get("category");
+        previews.push(category);
+        return { body: { ...base, preview: `${category}-${previews.length}`.padEnd(64, "0") } };
+      },
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    const dlg = page.locator(".ins-dialog");
+    const save = dlg.locator('button[type="submit"]');
+    await page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button").click();
+    await dlg.locator("select").selectOption("Dining");
+    await dlg.locator('input[type="checkbox"]').check();
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await save.click();
+    await dlg.getByRole("button", { name: /Apply choice to latest \(v2\)/ }).waitFor();
+    await dlg.locator("select").selectOption("Groceries");
+    await page.waitForTimeout(150);
+    await dlg.getByRole("button", { name: /Apply choice to latest \(v2\)/ }).click();
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    await save.click();
+    await page.waitForTimeout(100);
+    // While the save is in flight the draft cannot move, so the late answer always belongs to it.
+    assert.equal(await dlg.locator("select").isDisabled(), true);
+    assert.equal(await dlg.locator('input[type="checkbox"]').isDisabled(), true);
+    const before = previews.length;
+    fix.releaseHeld("late");
+    await page.waitForFunction(() => /changed since preview/.test(document.querySelector(".ins-dialog").innerText));
+    await page.waitForFunction(() => !document.querySelector('.ins-dialog button[type="submit"]').disabled);
+    assert.deepEqual(previews.slice(before), ["Groceries"], "only the current category may be previewed again");
+    assert.equal(await dlg.locator("select").inputValue(), "Groceries");
+    await assertClean("r2:category-conflict");
+    await context.close();
+  }],
+
+  ["new-6 fallback banners give the time of the data shown", async (browser) => {
+    let fail = false;
+    const early = Date.parse("2026-12-27T23:12:00Z"); // 07:12 SGT, received at 09:12
+    const pages = [
+      ["/api/v1/insights/wealth", "#/insights/wealth", "#/insights/wealth?scope=liquid", "ccy=SGD&range=12m&scope=all"],
+      [PERSONAL, "#/insights/spending/personal", "#/insights/spending/personal?month=2026-11", "month=2026-12"],
+      ["/api/v1/insights/activity", "#/insights/activity", "#/insights/activity?range=7d", "range=30d"],
+      ["/api/v1/insights/spending/work", "#/insights/spending/work", "#/insights/spending/work?range=7d", "fixed=1&range=mtd"],
+      ["/api/v1/insights/today", "#/insights", null, ""],
+    ];
+    const fix = makeFixture({
+      expectedFailPaths: [...pages.map((p) => p[0]), "/api/v1/insights/sources"],
+      customInsightsHandler: ({ pathname }) => {
+        const hit = pages.find((p) => p[0] === pathname);
+        if (pathname === "/api/v1/insights/sources") return fail ? { status: 503, body: { error: "x" } } : { body: { ...fixtureBody(pathname), as_of: early } };
+        if (!hit) return null;
+        return fail ? { status: 503, body: { error: "x" } } : { body: { ...fixtureBody(pathname, hit[3]), as_of: early } };
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
+    for (const [pathname, hash, change] of pages) {
+      fail = false;
+      await page.evaluate((h) => { location.hash = "#/insights/activity?range=90d"; location.hash = h; }, hash);
+      await page.waitForFunction(() => document.querySelector(".ins-page")?.getAttribute("aria-busy") === "false");
+      fail = true;
+      if (change) await page.evaluate((h) => { location.hash = h; }, change);
+      else await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      const banner = page.locator('main [role="alert"]', { hasText: /showing/ }).first();
+      await banner.waitFor();
+      const text = await banner.innerText();
+      assert.ok(text.includes("07:12") && !text.includes("09:12"), `${pathname}: ${text}`);
+    }
+    await page.locator(".ins-sources-btn").click();
+    await page.locator(".ins-dialog").getByRole("button", { name: "Refresh" }).click();
+    await page.waitForFunction(() => /Could not refresh sources · showing data from 07:12/.test(document.querySelector(".ins-dialog").innerText));
+    await assertClean("r2:banner-time");
+    await context.close();
+  }],
+
+  ["new-7 a repeated import names the ledger's local day", async (browser) => {
+    const fix = makeFixture({
+      expectedFailPaths: [`${LEDGER}/imports`],
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/imports/preview`, step: "a15-success/002" },
+        { method: "POST", path: `${LEDGER}/imports`, statusOverride: 409, bodyOverride: { error: "already imported", code: "already_imported", imported_at: Date.parse("2026-12-27T17:30:00Z") } },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await openImport(page);
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(CLEAN_FILE);
+    await page.locator('.ins-dialog button[type="submit"]:enabled').click();
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/ }).click();
+    await page.waitForFunction(() => /already imported/.test(document.querySelector(".ins-dialog")?.innerText ?? ""));
+    const text = await dialogText(page);
+    assert.ok(text.includes("28 Dec.") && !text.includes("27 Dec."), text.slice(-300));
+    await assertClean("r2:import-day");
+    await context.close();
+  }],
+
+  ["4 Source status says when the review queue is unavailable, also on phones", async (browser) => {
+    for (const width of [1280, 390]) {
+      let broken = true;
+      const fix = makeFixture({
+        customInsightsHandler: ({ pathname }) =>
+          pathname === "/api/v1/insights/sources" && broken
+            ? { body: { ...fixtureBody(pathname), review: null, errors: { review: "unavailable" } } }
+            : null,
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { width, height: 844, hash: "#/insights/activity" });
+      await page.waitForSelector(".ins-page h1");
+      await page.locator(".ins-sources-btn").click();
+      const alert = page.locator(".ins-dialog [role='alert']", { hasText: "Review queue unavailable" });
+      await alert.waitFor();
+      broken = false;
+      await alert.getByRole("button", { name: "Retry" }).click();
+      await alert.waitFor({ state: "detached" });
+      await assertClean(`r2:sources-review-${width}`);
+      await context.close();
+    }
+  }],
+
+  ["6 a dialog stays open until its save is answered, and the page then shows the result", async (browser) => {
+    const WEALTH = "/api/v1/insights/wealth";
+    const wealthAfter = { path: WEALTH, query: "ccy=SGD&range=12m&scope=all" };
+    /** Everything a person can do to close a dialog. The second Escape in a row cannot be prevented by script. */
+    const tryToClose = async (page, label) => {
+      await page.waitForTimeout(80);
+      await page.keyboard.press("Escape");
+      await page.keyboard.press("Escape");
+      await page.mouse.click(5, 5);
+      await page.locator(".ins-dialog .ins-iconbtn").click({ force: true });
+      await page.waitForTimeout(80);
+      assert.equal(await page.locator(".ins-dialog[open]").count(), 1, `${label}: must stay open while saving`);
+      assert.ok(await page.evaluate(() => document.querySelector(".ins-dialog").contains(document.activeElement)), `${label}: focus must stay in the dialog`);
+    };
+    const finished = async (page, text, toast) => {
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      await waitText(page, text);
+      await page.locator(".ins-toast", { hasText: toast }).waitFor();
+    };
+    for (const [overlay, open, field, value, path_, steps, total, toast] of [
+      ["base", /Update CPF/i, 'input[name="amount"]', "52000.00", `${WEALTH}/balances`, "a17-success", "S$299,179.55", "CPF saved"],
+      ["partial-qqq", "Set price", 'input[inputmode="decimal"]', "677.26", `${WEALTH}/prices`, "a18-success", "S$298,179.55", "price saved"],
+    ]) {
+      let holdRead = false;
+      const fix = makeFixture({
+        overlay,
+        stepQueue: [{ method: "POST", overlay, path: path_, step: `${steps}/002`, hold: "post", validateRequest: () => { holdRead = true; }, stickyAfter: { ...wealthAfter, overlay, step: `${steps}/003` } }],
+        customInsightsHandler: async ({ pathname, waitIfHeld }) => {
+          if (pathname === WEALTH && holdRead) {
+            holdRead = false;
+            await waitIfHeld("read");
+          }
+          return null;
+        },
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: overlay === "base" ? "#/insights/wealth" : "#/insights/wealth?holding=qqq" });
+      await page.getByRole("button", { name: open }).first().click();
+      await page.locator(`.ins-dialog ${field}`).fill(value);
+      await page.locator('.ins-dialog button[type="submit"]').click();
+      await tryToClose(page, `${steps} POST`);
+      fix.releaseHeld("post");
+      await tryToClose(page, `${steps} read`);
+      fix.releaseHeld("read");
+      await finished(page, total, toast);
+      await assertClean(`r2:held-${steps}`);
+      await context.close();
+    }
+    for (const [step, path_, extra, open, submit, total, toast] of [
+      ["a09-success", `${LEDGER}/transactions`, { ignoreFields: ["client_id"] }, async (page) => {
+        await page.getByRole("button", { name: "Add transaction" }).click();
+        await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
+        await page.locator('.ins-dialog input[name="amount"]').fill("6.40");
+      }, "Save transaction", "S$2,072.65", ""],
+      ["a12-success", `${LEDGER}/transactions/116/duplicate`, {}, (page) => page.getByRole("button", { name: "Compare" }).click(), "Same purchase", "5 in December", ""],
+    ]) {
+      const fix = makeFixture({ stepQueue: [{ method: "POST", path: path_, step: `${step}/002`, ...extra, hold: "post", stickyAfter: { path: PERSONAL, query: "month=2026-12", step: `${step}/003` } }] });
+      const { context, page, assertClean } = await openPersonal(browser, fix);
+      await open(page);
+      await page.locator(".ins-dialog").getByRole("button", { name: submit }).click();
+      await tryToClose(page, step);
+      fix.releaseHeld("post");
+      await finished(page, total, toast);
+      await assertClean(`r2:held-${step}`);
+      await context.close();
+    }
+    // A failed save gives the dialog, the draft and the focus back, and Escape works again.
+    {
+      const fix = makeFixture({ expectedFailPaths: [`${WEALTH}/balances`], stepQueue: [{ method: "POST", path: `${WEALTH}/balances`, statusOverride: 503, bodyOverride: { error: "Try again" } }] });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+      await page.getByRole("button", { name: /Update CPF/i }).first().click();
+      await page.locator('.ins-dialog input[name="amount"]').fill("52000.00");
+      await page.locator('.ins-dialog button[type="submit"]').click();
+      await page.locator(".ins-dialog [role='alert']").waitFor();
+      assert.equal(await page.locator('.ins-dialog input[name="amount"]').inputValue(), "52000.00");
+      assert.ok(await page.evaluate(() => document.activeElement?.matches('.ins-dialog button[type="submit"]')), "focus returns to Save");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      await assertClean("r2:held-failed");
+      await context.close();
+    }
+  }],
+
+  ["7 attention shows the current severity and reason of a source", async (browser) => {
+    const today = fixtureBody("/api/v1/insights/today", "", { overlay: "stale-aws" });
+    const sources = fixtureBody("/api/v1/insights/sources", "", { overlay: "stale-aws" });
+    const aws = sources.sources.find((s) => s.id === "aws");
+    Object.assign(aws, { status: "error", last_failure_at: Date.parse("2026-12-28T01:02:00Z"), error: { kind: "auth", http_status: 401, message: "Unauthorized" } });
+    Object.assign(sources.issues.find((i) => i.key === "source:aws"), { level: "crit", reason: "AWS fetch failed" });
+    sources.worst = "crit";
+    const fix = makeFixture({
+      customInsightsHandler: ({ pathname }) =>
+        pathname === "/api/v1/insights/today" ? { body: today } : pathname === "/api/v1/insights/sources" ? { body: sources } : null,
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
+    await waitText(page, "Needs attention");
+    const panel = page.locator("section", { has: page.locator("h2", { hasText: "Needs attention" }) });
+    await page.waitForFunction(() => document.body.innerText.includes("AWS fetch failed"));
+    const text = await panel.innerText();
+    assert.ok(!text.includes("AWS data is stale") && text.includes("401"), text);
+    assert.ok(text.indexOf("AWS fetch failed") < text.indexOf("CPF"), "a critical item leads the list");
+    await assertClean("r2:attention");
+    await context.close();
+  }],
+
+  ["8 an out-of-range day is dropped before any request when the calendar failed", async (browser) => {
+    const act = fixtureBody("/api/v1/insights/activity", "range=30d");
+    act.heatmap = null;
+    act.errors = { heatmap: "unavailable" };
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/activity" ? { body: act } : null) });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/activity?day=2021-01-01" });
+    await waitText(page, "Contributions");
+    await page.waitForFunction(() => !location.hash.includes("2021"));
+    await page.waitForTimeout(100);
+    assert.equal(fix.state.requests.filter((r) => r.pathname.endsWith("/activity/day")).length, 0);
+    await page.evaluate(() => { location.hash = "#/insights/activity?day=2026-12-28"; });
+    await page.waitForFunction(() => document.querySelector("#ins-events")?.innerText.includes("5 commits"));
+    await assertClean("r2:bad-day");
+    await context.close();
+  }],
+
+  ["9 Today clamps the previous month and labels estimates", async (browser) => {
+    const today = fixtureBody("/api/v1/insights/today");
+    today.today = { utc: "2026-03-31", local: "2026-03-31", utc_offset_minutes: 480 };
+    today.personal.month = "2026-03";
+    today.personal.compared.days = 31;
+    Object.assign(today.pace.personal, { limit: 31, delta: "12.00" });
+    today.pace.personal.current.month = "2026-03";
+    today.pace.personal.previous.month = "2026-02";
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/today" ? { body: today } : null) });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
+    await waitText(page, "US$488.29");
+    const text = await page.locator("main").innerText();
+    assert.equal(text.split("vs 1–28 Feb").length - 1, 2, text.slice(0, 900));
+    assert.ok(!text.includes("1–31 Feb"));
+    assert.ok((await page.locator("a.ins-tile", { hasText: "Work spend" }).innerText()).includes("AWS estimated until invoiced"));
+    await page.getByRole("button", { name: "Work", exact: true }).click();
+    const pace = page.locator("section", { has: page.locator("h2", { hasText: "Spending pace" }) });
+    assert.ok((await pace.innerText()).includes("AWS estimated until invoiced"));
+    await assertClean("r2:march");
+    await context.close();
+  }],
+
+  ["10 failed CI coverage and incomplete days are never stated as fact", async (browser) => {
+    const act = fixtureBody("/api/v1/insights/activity", "range=30d");
+    Object.assign(act, { ci: null, latest_runs: [], errors: { ci: "unavailable" } });
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/activity" ? { body: act } : null) });
+    const first = await openApp(browser, fix, { hash: "#/insights/activity" });
+    await waitText(first.page, "Latest runs");
+    const text = await first.page.locator("main").innerText();
+    assert.ok(!text.includes("No runs in this period") && text.includes("runs in this period are unknown"));
+    await first.assertClean("r2:ci-error");
+    await first.context.close();
+    const second = await openApp(browser, makeFixture({ overlay: "new-repo" }), { hash: "#/insights/activity" });
+    await waitText(second.page, "Contributions");
+    const label = `${await second.page.locator("main").innerText()}\n${await second.page.locator(".ins-heat").getAttribute("aria-label")}`;
+    assert.ok(!label.includes("across covered days"));
+    assert.equal(label.match(/at least 1,141 [a-z -]*commits known so far/gi)?.length, 2, label.slice(0, 600));
+    await second.assertClean("r2:new-repo");
+    await second.context.close();
+  }],
+
+  ["13 top bar targets, tile charts and the week chart", async (browser) => {
+    for (const width of [360, 390]) {
+      const { context, page, assertClean } = await openApp(browser, makeFixture(), { width, height: 800, hash: "#/insights" });
+      for (const hash of ["#/insights", "#/insights/activity", "#/insights/spending/work", "#/insights/spending/personal", "#/insights/wealth"]) {
+        await page.evaluate((h) => { location.hash = h; }, hash);
+        await page.waitForFunction(() => document.querySelector(".ins-page")?.getAttribute("aria-busy") === "false");
+        for (const cls of [".ins-sources-btn", ".ins-privacy-btn"]) {
+          const box = await page.locator(cls).boundingBox();
+          assert.ok(box.width >= 44 && box.height >= 44, `${width} ${hash} ${cls}: ${box.width}×${box.height}`);
+          assert.ok(box.x >= 0 && box.x + box.width <= width, `${width} ${hash} ${cls} leaves the screen`);
+        }
+        await assertNoOverflow(page, `${hash}-${width}`);
+      }
+      await assertClean(`r2:targets-${width}`);
+      await context.close();
+    }
+    // The longest status label must fit the narrowest bar as well.
+    {
+      const fix = makeFixture({ expectedFailPaths: ["/api/v1/insights/sources"], customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/sources" ? { status: 503, body: { error: "Unavailable" } } : null) });
+      const { context, page, assertClean } = await openApp(browser, fix, { width: 360, height: 800, hash: "#/insights/wealth" });
+      await page.waitForFunction(() => /unavailable/i.test(document.querySelector(".ins-sources-btn")?.innerText ?? ""));
+      await assertNoOverflow(page, "sources-unavailable-360");
+      await assertClean("r2:targets-unavailable");
+      await context.close();
+    }
+    const { context, page, assertClean } = await openApp(browser, makeFixture(), { hash: "#/insights" });
+    await waitText(page, "US$488.29");
+    const sparks = page.locator(".ins-trio .ins-mini svg");
+    assert.equal(await sparks.count(), 3);
+    for (const label of await sparks.evaluateAll((els) => els.map((e) => e.getAttribute("aria-label")))) {
+      assert.match(label, /first .*\d.* on .*latest .* on .*lowest .* highest .*unknown/, label);
+    }
+    const assets = page.locator(".ins-tile-card", { hasText: "Total assets" });
+    await assets.locator("summary").click();
+    assert.equal(await page.evaluate(() => location.hash), "#/insights", "the table is not part of the tile link");
+    assert.equal(await assets.locator("tbody tr").count(), 31);
+    await page.locator(".ins-privacy-btn").click();
+    const hidden = await page.locator(".ins-trio").evaluate((el) => `${el.innerText} ${[...el.querySelectorAll("[aria-label]")].map((e) => e.getAttribute("aria-label")).join(" ")}`);
+    assert.ok(!/\d[.,]\d/.test(hidden), `tile charts must hide amounts: ${hidden.slice(0, 400)}`);
+    const week = page.locator('section[aria-label="Shipped"] .ins-week svg');
+    assert.equal(await page.locator('section[aria-label="Shipped"] .ins-week [tabindex="0"], section[aria-label="Shipped"] .ins-week a').count(), 1, "one tab stop");
+    await week.focus();
+    await page.keyboard.press("Home");
+    const readout = page.locator(".ins-week-readout");
+    const firstDay = await readout.innerText();
+    await page.keyboard.press("ArrowRight");
+    assert.notEqual(await readout.innerText(), firstDay);
+    await page.keyboard.press("End");
+    assert.ok((await readout.innerText()).includes("28 Dec 2026"), await readout.innerText());
+    await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => location.hash === "#/insights/activity?range=7d&day=2026-12-27&focus=events");
+    await assertClean("r2:tile-charts");
+    await context.close();
+  }],
+
+  ["16 rule conflict saved without a rule, and Keep both", async (browser) => {
+    const fix = makeFixture({
+      expectedFailPaths: [`${LEDGER}/transactions/93/category`],
+      stepQueue: [
+        { method: "GET", path: `${LEDGER}/rules/preview`, step: "a11-success/002" },
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, step: "browser-rule-exists-flow/001" },
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, statusOverride: 200, bodyOverride: { tx: null, rule_applied_to: 0, review_total: 5 }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { category: "Dining", rule: false, expected_version: 1 }) },
+        { method: "POST", path: `${LEDGER}/transactions/116/duplicate`, statusOverride: 200, bodyOverride: { kept: [], review_total: 4 }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { resolution: "both", expected_version: 1, original_expected_version: 1 }) },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    const dlg = page.locator(".ins-dialog");
+    await page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button").click();
+    await dlg.locator("select").selectOption("Dining");
+    await dlg.locator('input[type="checkbox"]').check();
+    await dlg.locator('button[type="submit"]:enabled').click();
+    await dlg.getByRole("button", { name: "Save category without a rule" }).click();
+    await waitText(page, "Category saved · 5 left to review");
+    await dlg.waitFor({ state: "detached" });
+    const both = fixtureBody(PERSONAL, "month=2026-12");
+    both.transactions.find((t) => t.id === "116").duplicate_of = null;
+    both.review.items = both.review.items.filter((i) => i.kind !== "duplicate");
+    both.summary.spent = "2252.45";
+    fix.state.stickyGets.set(PERSONAL_DEC, { status: 200, body: both });
+    await page.getByRole("button", { name: "Compare" }).click();
+    await dlg.getByRole("button", { name: "Keep both" }).click();
+    await waitText(page, "Both purchases counted");
+    await waitText(page, "S$2,252.45");
+    assert.equal(await page.getByRole("button", { name: "Compare" }).count(), 0);
+    await assertClean("r2:no-rule-keep-both");
+    await context.close();
+  }],
+
+  ["16 dismissing a subscription suggestion can be undone", async (browser) => {
+    const base = fixtureBody(PERSONAL, "month=2026-12");
+    const dismissed = structuredClone(base);
+    dismissed.subscriptions.candidate = { merchant: "Singtel", merchant_key: "SINGTEL", amount: "57.80", charges: ["2026-10-06", "2026-11-06", "2026-12-06"] };
+    dismissed.subscriptions.decided = { merchant: "Simply Fitness", merchant_key: "SIMPLY FITNESS", decision: "dismissed" };
+    let now = base;
+    const decisions = [];
+    const fix = makeFixture({
+      customInsightsHandler: ({ method, pathname, rawQuery, rec }) => {
+        if (pathname === PERSONAL) return { body: now };
+        if (method !== "PUT") return null;
+        const { decision } = JSON.parse(rec.postText);
+        decisions.push(`${pathname.split("/").at(-1)}?${rawQuery} ${decision}`);
+        now = decision === "undo" ? base : dismissed;
+        return { body: { subscriptions: now.subscriptions, review_total: 6 } };
+      },
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await waitText(page, "Is Simply Fitness recurring?");
+    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+    await waitText(page, "Is Singtel recurring?");
+    await waitText(page, "Simply Fitness dismissed.");
+    await page.getByRole("button", { name: "Undo" }).click();
+    await waitText(page, "Is Simply Fitness recurring?");
+    assert.deepEqual(decisions, ["SIMPLY%20FITNESS?month=2026-12 dismissed", "SIMPLY%20FITNESS?month=2026-12 undo"]);
+    await assertClean("r2:dismiss-undo");
+    await context.close();
+  }],
+
+  ["16 every import shows the ledger it produced", async (browser) => {
+    for (const [overlay, slug, file, checks, absent] of [
+      ["base", "browser-dirty-import", DIRTY_FILE, ["S$2,122.15", "Income recorded", "S$55.90", "Bank data covered through 26 Dec", "not recorded", "SHOPEE SG"], ["after spending"]],
+      ["no-csv", "browser-empty-clean", CLEAN_FILE, ["S$473.25", "Partial bank coverage: 24–28 Dec", "No comparable verified coverage", "SHOPEE SG"], ["covered through", "after spending"]],
+      ["no-csv", "browser-empty-dirty", DIRTY_FILE, ["S$473.25", "Partial · unverified bank rows", "Unverified rows on dbs-savings", "not recorded"], ["24–28 Dec", "covered through", "after spending"]],
+    ]) {
+      const fix = makeFixture({
+        overlay,
+        stepQueue: [
+          { method: "POST", path: `${LEDGER}/imports/preview`, step: `${slug}/001` },
+          { method: "POST", path: `${LEDGER}/imports`, step: `${slug}/002`, stickyAfter: { path: PERSONAL, query: "month=2026-12", step: `${slug}/003` } },
+        ],
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal?all=1" });
+      await page.waitForSelector("#ins-month-select");
+      await openImport(page);
+      await page.locator('.ins-dialog input[name="account"]').fill("dbs-savings");
+      await page.locator('.ins-dialog input[type="file"]').setInputFiles(file);
+      await page.locator('.ins-dialog button[type="submit"]:enabled').click();
+      await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/ }).click();
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      for (const text of checks) await waitText(page, text);
+      const main = await page.locator("main").innerText();
+      for (const text of absent) assert.ok(!main.includes(text), `${slug}: must not say "${text}"`);
+      await assertClean(`r2:${slug}`);
+      await context.close();
+    }
+  }],
+
+  ["16 an import whose preview drifted is previewed again with the same bytes", async (browser) => {
+    const query = "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28";
+    const first = manifestLoader.lookup({ overlay: "base", method: "POST", path: `${LEDGER}/imports/preview`, query, step: "a15-success/002" }).body;
+    const second = structuredClone(first);
+    second.preview = "9".repeat(64);
+    Object.assign(second.items.find((i) => i.merchant === "SHOPEE SG"), { category: "Shopping", rule: { id: "29", pattern: "SHOPEE" } });
+    const clean = fs.readFileSync(CLEAN_FILE);
+    const same = (rec, buf) => assert.equal(Buffer.compare(buf, clean), 0);
+    const confirmWith = (digest) => (rec, buf) => {
+      same(rec, buf);
+      assert.equal(new URLSearchParams(rec.rawQuery).get("preview"), digest);
+    };
+    const fix = makeFixture({
+      expectedFailPaths: [`${LEDGER}/imports`],
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/imports/preview`, step: "a15-success/002" },
+        { method: "POST", path: `${LEDGER}/imports`, statusOverride: 409, bodyOverride: { error: "changed", code: "preview_changed" }, validateRequest: confirmWith(first.preview) },
+        { method: "POST", path: `${LEDGER}/imports/preview`, statusOverride: 200, bodyOverride: second, validateRequest: same },
+        { method: "POST", path: `${LEDGER}/imports`, statusOverride: 201, bodyOverride: { batch_id: 4, rows_new: 3, rows_duplicate: 5, rows_rejected: 0, period_certified: true, warning: null, coverage: null, review_total: 6 }, validateRequest: confirmWith(second.preview) },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await openImport(page);
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(CLEAN_FILE);
+    await page.locator('.ins-dialog button[type="submit"]:enabled').click();
+    const confirm = page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/ });
+    await confirm.click();
+    await page.waitForFunction(() => /changed since preview/.test(document.querySelector(".ins-dialog").innerText) && document.querySelector(".ins-dialog").innerText.includes("SHOPEE”"));
+    await confirm.click();
+    await waitText(page, "3 transactions imported");
+    await assertClean("r2:import-drift");
+    await context.close();
+  }],
+
+  ["16 backdated entries land in their own month and day", async (browser) => {
+    const tx = { ...fixtureBody(PERSONAL, "month=2026-12").transactions.find((t) => t.id === "108"), id: "1001", version: 1, day: "2026-11-15", merchant: "Toast Box", description: "Toast Box", amount: "-6.40", origin: "manual", provisional: true, note: "" };
+    const nov = fixtureBody(PERSONAL, "month=2026-11");
+    nov.transactions.unshift(tx);
+    const fix = makeFixture({
+      stepQueue: [
+        { method: "POST", path: `${LEDGER}/transactions`, statusOverride: 201, bodyOverride: { tx, possible_duplicate: false, review_total: 7 }, validateRequest: (rec) => assert.equal(JSON.parse(rec.postText).day, "2026-11-15") },
+        { method: "POST", path: "/api/v1/insights/wealth/balances", statusOverride: 200, bodyOverride: { holding: null }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { holding_id: "cpf", amount: "51500.00", day: "2026-11-30" }) },
+      ],
+    });
+    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-11", { status: 200, body: nov });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    await page.getByRole("button", { name: "Add transaction" }).click();
+    await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
+    await page.locator('.ins-dialog input[name="amount"]').fill("6.40");
+    await page.locator('.ins-dialog input[name="day"]').fill("2026-11-15");
+    await page.locator('.ins-dialog button[type="submit"]').click();
+    await page.waitForFunction(() => location.hash.includes("month=2026-11") && !document.querySelector(".ins-dialog"));
+    await page.locator('table[aria-label="Transactions"] tr', { hasText: "Toast Box" }).waitFor();
+    await page.evaluate(() => { location.hash = "#/insights/wealth"; });
+    await page.getByRole("button", { name: /Update CPF/i }).first().click();
+    await page.locator('.ins-dialog input[name="amount"]').fill("51500.00");
+    await page.locator('.ins-dialog input[name="day"]').fill("2026-11-30");
+    await page.locator('.ins-dialog button[type="submit"]').click();
+    await waitText(page, "saved for 30 Nov");
+    await assertClean("r2:backdated");
+    await context.close();
+  }],
+
+  ["16 a style sheet that takes longer than ten seconds leaves the public shell", async (browser) => {
+    const fix = makeFixture({ cssDelayMs: 11_000 });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
+    await page.waitForSelector("header.page-title h1", { timeout: 14_000 });
+    await page.waitForTimeout(1_500);
+    assert.equal(await page.locator(".ins-page, .ins-top-tools").count(), 0);
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0);
+    assert.equal(fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/")).length, 0);
+    await assertClean("r2:css-timeout");
+    await context.close();
+  }],
+  ["f15 no chart readout ever moves the page, with a mouse or a finger", async (browser) => {
+    const height = (page) => page.evaluate(() => document.documentElement.scrollHeight);
+    for (const touch of [false, true]) {
+      const { context, page, assertClean } = await openApp(browser, makeFixture(), { width: touch ? 390 : 1440, height: 844, hasTouch: touch, hash: "#/insights" });
+      for (const [hash, marker] of [["#/insights/spending/work", "US$535.15"], ["#/insights/wealth", "S$298,179.55"], ["#/insights/activity", "CI pass rate"], ["#/insights", "Spending pace"]]) {
+        await page.evaluate((h) => { location.hash = h; }, hash);
+        await waitText(page, marker);
+        const charts = page.locator('main svg[aria-roledescription="interactive chart"]');
+        for (let i = 0; i < (await charts.count()); i++) {
+          const chart = charts.nth(i);
+          // Choosing a day on Daily commits opens that day's events, which is meant to change the page.
+          if (/^Daily commits/.test(await chart.getAttribute("aria-label"))) continue;
+          await chart.evaluate((el) => el.scrollIntoView({ block: "center" }));
+          await page.waitForTimeout(60);
+          const before = [await height(page), await page.evaluate(() => scrollY)];
+          const box = await chart.boundingBox();
+          const at = [box.x + box.width / 2, box.y + box.height / 2];
+          if (touch) await page.touchscreen.tap(...at);
+          else await page.mouse.click(...at);
+          await page.waitForTimeout(80);
+          const label = `${hash} chart ${i} ${touch ? "tap" : "click"}`;
+          assert.deepEqual([await height(page), await page.evaluate(() => scrollY)], before, `${label} moved the page`);
+          const readout = page.locator(".ins-readout");
+          assert.equal(await readout.count(), 1, `${label}: readout`);
+          if (touch) {
+            const r = await readout.boundingBox();
+            const tabs = await page.locator(".ins-tabs").boundingBox();
+            assert.ok(r.y >= 0 && r.y + r.height <= tabs.y && r.x >= 0 && r.x + r.width <= 390, `${label}: readout must stay on the screen, above the tabs`);
+            assert.ok(at[1] < r.y || at[1] > r.y + r.height, `${label}: the readout must not cover the tapped point`);
+            await page.touchscreen.tap(195, 200 > at[1] - 120 && 200 < at[1] + 120 ? 90 : 200);
+            assert.equal(await readout.count(), 0, `${label}: a tap elsewhere dismisses it`);
+            if ((await page.evaluate(() => location.hash.split("?")[0])) !== hash.split("?")[0] || (await page.locator(".ins-dialog").count())) {
+              throw new Error(`${label}: the dismissing tap hit a control`);
+            }
+          } else await page.mouse.move(2, 2);
+        }
+      }
+      await assertClean(`r2:readout-${touch}`);
+      await context.close();
+    }
+  }],
+
+  ["f16 every control on a phone is at least 44 by 44, also in dialogs", async (browser) => {
+    const small = (page, scope) => page.evaluate((root) => {
+      const out = [];
+      for (const el of document.querySelectorAll(`:is(${root}) :is(button, a, select, summary, input)`)) {
+        // A checkbox is pressed through its label.
+        const target = el.matches('input[type="checkbox"]') ? el.closest("label") ?? el : el;
+        const r = target.getBoundingClientRect();
+        if (!r.width || !r.height) continue;
+        if (r.width < 43.5 || r.height < 43.5) out.push(`${el.tagName}.${el.className} "${(el.textContent || el.name || "").trim().slice(0, 24)}" ${Math.round(r.width)}×${Math.round(r.height)}`);
+      }
+      return [...new Set(out)];
+    }, scope);
+    for (const width of [360, 680, 859]) {
+      const { context, page, assertClean } = await openApp(browser, makeFixture(), { width, height: 844, hash: "#/insights" });
+      for (const [hash, marker] of [["#/insights", "Spending pace"], ["#/insights/activity?range=30d&day=2026-12-27", "CI pass rate"], ["#/insights/spending/work", "US$535.15"], ["#/insights/spending/personal", "Bank data covered"], ["#/insights/wealth", "S$298,179.55"]]) {
+        await page.evaluate((h) => { location.hash = h; }, hash);
+        await waitText(page, marker);
+        assert.deepEqual(await small(page, ".ins-page, .ins-top-tools, .ins-tabs"), [], `${width} ${hash}`);
+        const openers = hash.endsWith("personal")
+          ? [
+              ["Add", page.getByRole("button", { name: "Add transaction" })],
+              ["Import", page.getByRole("button", { name: "Import CSV" })],
+              ["Duplicate", page.getByRole("button", { name: "Compare" })],
+              ["Category", page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button")],
+              ["Edit", page.locator('table[aria-label="Transactions"] tbody button').first()],
+            ]
+          : hash.endsWith("wealth") ? [["Balance", page.getByRole("button", { name: /Update CPF/i })]] : [];
+        for (const [name, opener] of openers) {
+          await opener.first().click();
+          await page.waitForSelector(".ins-dialog");
+          assert.deepEqual(await small(page, ".ins-dialog"), [], `${width} dialog ${name}`);
+          await assertNoOverflow(page, `${width} dialog ${name}`);
+          await page.keyboard.press("Escape");
+        }
+      }
+      await page.locator(".ins-sources-btn").click();
+      await page.waitForSelector(".ins-dialog");
+      assert.deepEqual(await small(page, ".ins-dialog"), [], `${width} Source status`);
+      await assertClean(`r2:targets-all-${width}`);
+      await context.close();
+    }
+  }],
+
+  ["f-new-2 a refresh of Activity or Personal never moves focus or scroll", async (browser) => {
+    for (const [hash, marker, detail] of [
+      ["#/insights/activity?range=30d&day=2026-12-27&focus=events", "Pull requests", "/api/v1/insights/activity/day"],
+      ["#/insights/spending/personal?month=2026-12&focus=review", "Bank data covered", PERSONAL],
+    ]) {
+      const fix = makeFixture();
+      const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash });
+      await waitText(page, marker);
+      const target = hash.includes("activity") ? "ins-events" : "ins-review";
+      await page.waitForFunction((id) => document.activeElement?.id === id, target);
+      await page.locator(".ins-privacy-btn").focus();
+      await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+      const before = await page.evaluate(() => scrollY);
+      assert.ok(before > 300);
+      const count = () => fix.state.requests.filter((r) => r.pathname === detail).length;
+      const n = count();
+      await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+      await page.waitForTimeout(400);
+      assert.equal(count(), n + 1, "the open detail is read again, once");
+      assert.equal(await page.evaluate(() => scrollY), before, `${hash}: the refresh scrolled the page`);
+      assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("ins-privacy-btn")), `${hash}: the refresh took the focus`);
+      await assertClean("r2:refresh-focus");
+      await context.close();
+    }
+  }],
+
+  ["f-new-3 an unconfirmed streak fits its panel at every width", async (browser) => {
+    for (const width of [390, 1024, 1280, 1440]) {
+      for (const days of [1, 113]) {
+        const body = fixtureBody("/api/v1/insights/activity", "range=30d", { overlay: "partial-search" });
+        assert.equal(body.summary.streak.current_unconfirmed, true);
+        body.summary.streak.current = days;
+        const fix = makeFixture({ overlay: "partial-search", customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/activity" ? { body } : null) });
+        const { context, page, assertClean } = await openApp(browser, fix, { width, height: 900, hash: "#/insights/activity" });
+        await page.waitForSelector(".ins-stats");
+        await assertNoOverflow(page, `partial-search ${width}`);
+        const cut = await page.evaluate(() => {
+          const panel = document.querySelector(".ins-stats").getBoundingClientRect();
+          return [...document.querySelectorAll(".ins-stats > div > *")]
+            .filter((el) => { const r = document.createRange(); r.selectNodeContents(el); return r.getBoundingClientRect().right > Math.min(panel.right, el.parentElement.getBoundingClientRect().right) + 0.5; })
+            .map((el) => el.textContent);
+        });
+        assert.deepEqual(cut, [], `${width}: text leaves its cell`);
+        assert.match(await page.locator(".ins-stats").innerText(), /unconfirmed/i);
+        await assertClean("r2:streak");
+        await context.close();
+      }
+    }
+  }],
+
+  ["f-new-4 Retry beside a failed source status reads the sources again", async (browser) => {
+    let down = true;
+    const fix = makeFixture({
+      expectedFailPaths: ["/api/v1/insights/sources"],
+      customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/sources" && down ? { status: 503, body: { error: "down" } } : null),
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    const panel = page.locator('section[aria-label="Needs attention"]');
+    await panel.getByText("Source status unavailable").waitFor();
+    const count = () => fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/sources").length;
+    down = false;
+    let n = count();
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn").innerText.includes("1 to check"));
+    assert.equal(count(), n + 1);
+    // f-new-8: a later failure keeps the rows, says from when they are, and the pill says so as well.
+    down = true;
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await panel.getByText(/Could not refresh source status · showing 09:12 SGT/).waitFor();
+    assert.match(await page.locator(".ins-sources-btn").innerText(), /1 to check · refresh failed/);
+    assert.ok((await panel.locator("[data-attention-key]").count()) > 0);
+    down = false;
+    n = count();
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => !/refresh failed/.test(document.querySelector(".ins-sources-btn").innerText));
+    assert.equal(count(), n + 1);
+    await assertClean("r2:retry-sources");
+    await context.close();
+  }],
+
+  ["f-new-5 an expanded repository stays open while the day or range changes", async (browser) => {
+    const { context, page, assertClean } = await openApp(browser, makeFixture({
+      customInsightsHandler: ({ pathname, rawQuery }) =>
+        pathname === "/api/v1/insights/activity/repo" && !rawQuery.includes("range=30d") ? { body: fixtureBody(pathname, "range=30d&repo=fixture%2Fpenatia") } : null,
+    }), { width: 1440, height: 900, hash: "#/insights/activity" });
+    const open = page.locator('.ins-repos button[aria-expanded="true"]');
+    await page.locator(".ins-repos .ins-expand", { hasText: "penatia" }).first().click();
+    await page.waitForFunction(() => document.querySelector(".ins-detail h4"));
+    await page.getByRole("button", { name: "7d", exact: true }).click();
+    await page.waitForFunction(() => location.hash.includes("range=7d"));
+    await page.waitForTimeout(150);
+    assert.equal(await open.count(), 1, "range");
+    await page.locator('main svg[aria-label^="Daily commits"]').focus();
+    await page.keyboard.press("Enter");
+    await page.waitForFunction(() => location.hash.includes("day="));
+    await page.waitForTimeout(150);
+    assert.equal(await open.count(), 1, "day");
+    await page.goBack();
+    await page.waitForTimeout(150);
+    assert.equal(await open.count(), 1, "Back");
+    await open.click();
+    assert.equal(await open.count(), 0);
+    await assertClean("r2:open-repo");
+    await context.close();
+  }],
+
+  ["f-new-6 a failed part of Today is named instead of an endless Checking", async (browser) => {
+    let broken = true;
+    const body = fixtureBody("/api/v1/insights/today", "", { overlay: "clear" });
+    const fix = makeFixture({
+      overlay: "clear",
+      customInsightsHandler: ({ pathname }) => (pathname === "/api/v1/insights/today" && broken ? { body: { ...body, shipped: null, errors: { shipped: "unavailable" } } } : null),
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    const panel = page.locator('section', { has: page.locator("h2", { hasText: "Needs attention" }) });
+    await panel.getByText("Part of Today could not be loaded").waitFor();
+    assert.ok(!(await panel.innerText()).includes("Checking"));
+    broken = false;
+    await panel.getByRole("button", { name: "Retry" }).click();
+    await waitText(page, "Nothing needs you");
+    await assertClean("r2:today-part");
+    await context.close();
+  }],
+
+  ["f-new-7 no report is read twice for one change", async (browser) => {
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash: "#/insights/activity?range=30d&repo=evil/unknown" });
+    await waitText(page, "CI pass rate");
+    await page.waitForTimeout(250);
+    const reads = () => fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/") && !r.pathname.endsWith("/sources")).map((r) => `${r.pathname.split("/insights/")[1]}?${r.rawQuery}`);
+    assert.deepEqual(reads(), ["activity?range=30d"], "unknown repository");
+    fix.state.requests.length = 0;
+    for (const day of ["2026-12-27", "2026-12-24"]) await page.evaluate((d) => { location.hash = `#/insights/activity?range=30d&day=${d}&focus=events`; }, day).then(() => page.waitForTimeout(250));
+    assert.deepEqual(reads(), ["activity/day?day=2026-12-27", "activity/day?day=2026-12-24"]);
+    await page.evaluate(() => { location.hash = "#/insights/spending/personal"; });
+    await waitText(page, "Bank data covered");
+    fix.state.requests.length = 0;
+    for (const name of ["Dining", "Groceries"]) {
+      await page.locator("button.ins-category", { hasText: name }).first().click();
+      await page.waitForFunction((n) => location.hash.includes(`category=${n}`), name);
+      await page.waitForTimeout(200);
+    }
+    assert.deepEqual(reads(), [], "a category only filters the month already loaded");
+    await assertClean("r2:requests");
+    await context.close();
+  }],
+
+  ["f-new-11 two unresolved sites stay two rows, and unknown counts are not zero", async (browser) => {
+    const devices = makeBaseDevices();
+    const fix = makeFixture({
+      devices,
+      catalog: { can_manage: true, revision: 1, sites: [], rooms: [], placements: devices.slice(0, 2).map((d, i) => ({ device_id: d.id, site_id: 900 + i, room_id: null })) },
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname !== "/api/v1/insights/activity") return null;
+        const body = fixtureBody(pathname, "range=30d");
+        body.pull_requests.reviewed = null;
+        body.reviews_by_repo[0].reviews = null;
+        return { body };
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    await waitText(page, "Machines");
+    await page.waitForFunction(() => [...document.querySelectorAll(".ins-machine-heading")].filter((e) => e.innerText.includes("Unknown location")).length === 2);
+    await page.evaluate(() => { location.hash = "#/insights/activity"; });
+    await waitText(page, "Reviews given");
+    const rows = await page.locator(".ins-rel").evaluateAll((els) => els.filter((e) => e.querySelector(".ins-track-unknown")).map((e) => e.innerText.replace(/\s+/g, " ").trim()));
+    assert.equal(rows.length, 2, JSON.stringify(rows));
+    for (const row of rows) assert.match(row, /—$/, row);
+    await assertClean("r2:unknown");
+    await context.close();
+  }],
+
+  ["f19 no amount is left on any page while hidden, including opened tables", async (browser) => {
+    const { context, page, assertClean } = await openApp(browser, makeFixture(), { width: 1440, height: 900 });
+    const amount = /(?:S\$|US\$|€|£|SGD|USD)\s?[−-]?\d|\b\d{1,3}(?:,\d{3})+\b|\b\d+\.\d{2}\b/g;
+    const readable = () => page.evaluate(() => {
+      for (const d of document.querySelectorAll("main details")) d.open = true;
+      const parts = [document.querySelector("main").innerText];
+      for (const el of document.querySelectorAll("main [aria-label], main [title], main [placeholder]")) {
+        parts.push(el.getAttribute("aria-label") ?? "", el.getAttribute("title") ?? "", el.getAttribute("placeholder") ?? "");
+      }
+      for (const el of document.querySelectorAll("main input")) parts.push(el.value);
+      return parts.join("\n");
+    });
+    const pages = [["#/insights", "Spending pace"], ["#/insights/spending/work?provider=openai", "Daily cost"], ["#/insights/spending/personal?all=1", "Bank data covered"], ["#/insights/wealth?holding=qqq", "Allocation"]];
+    for (const hidden of [false, true]) {
+      if (hidden) await page.locator(".ins-privacy-btn").click();
+      for (const [hash, marker] of pages) {
+        await page.evaluate((h) => { location.hash = h; }, hash);
+        await waitText(page, marker);
+        await page.waitForTimeout(150);
+        const found = [...new Set((await readable()).match(amount) ?? [])];
+        if (hidden) assert.deepEqual(found, [], `${hash} still shows amounts`);
+        else assert.ok(found.length > 5, `${hash}: the pattern must find the amounts while they are shown`);
+      }
+    }
+    await assertClean("r2:hide-all");
+    await context.close();
+  }],
+];
+
+const REGRESSION_WORKERS = 5;
+
+async function runRegressionSuite(browser) {
+  console.log("Suite 10: Round 2 regressions (privacy search, CSV binding, conflicts, races, coverage, focus)");
+  const pattern = process.env.INSIGHTS_ONLY_CASE ? new RegExp(process.env.INSIGHTS_ONLY_CASE) : null;
+  const queue = regressionCases.filter(([name]) => !pattern || pattern.test(name));
+  const total = queue.length;
+  assert.ok(total > 0, "No regression case matched INSIGHTS_ONLY_CASE");
+  const failures = [];
+  // Cases share nothing but the browser process, so several run at a time. Every failure is reported.
+  await Promise.all(
+    Array.from({ length: REGRESSION_WORKERS }, async () => {
+      for (let next = queue.shift(); next; next = queue.shift()) {
+        const [name, fn] = next;
+        try {
+          await fn(browser);
+          console.log(`  ok   ${name}`);
+        } catch (err) {
+          failures.push(name);
+          console.log(`  FAIL ${name}\n       ${String(err?.message ?? err).split("\n").slice(0, 8).join("\n       ")}`);
+        }
+      }
+    }),
+  );
+  assert.deepEqual(failures, [], `${failures.length} of ${total} regression cases failed`);
+}
+
 async function main() {
   assert.ok(fs.existsSync(path.join(DIST_DIR, "index.html")), "Run `npm run build` before running insights.cjs");
   assert.ok(fs.existsSync(path.join(PRIVATE_DIR, "module.js")), "Missing dist-private/module.js");
@@ -2769,7 +3973,8 @@ async function main() {
     await run(7, runWriteFlowsSuite);
     await run(8, runAccessLossAndRacesSuite);
     await run(9, runBackendInteropSuite);
-    console.log("All 9 Penatia Insights browser suites passed.");
+    await run(10, runRegressionSuite);
+    console.log(only ? `Selected suites passed: ${[...only].join(", ")}.` : "All 10 Penatia Insights browser suites passed.");
   } finally {
     await browser.close();
   }
