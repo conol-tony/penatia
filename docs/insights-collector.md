@@ -73,7 +73,7 @@ Every scheduled run works in this order:
 
 1. **Current data first.** The re-fetch window that ends today is fetched and stored first. Nothing older can prevent this.
 2. **Older open days.** Every day of the source's history without `complete` coverage follows, oldest first: the whole history on a new installation, days missed during a downtime, and days a provider left out. A range that cannot be verified stays open and the run continues behind it. Such a range is requested again once per day, not on every hourly run.
-3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run. Accepted gaps are left out. Each day asks only for the repositories it lacks; days that were complete keep their rows until the new answer is whole.
+3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run. Accepted gaps are left out. Each day asks only for the repositories it lacks; days that were complete keep their rows until the new answer is whole. A day is closed only when every repository is complete for it: the answer for a new repository does not close a day that another one still lacks. `last_error` names the first open day and its repositories.
 
 Every request range is one transaction that holds its data, its coverage, the cursor and the outcome of the run so far. A range that fails stores nothing and does not move the cursor; the next run finds the days again. While an older day is open the outcome is *incomplete*, also when the run is interrupted at that moment. `last_success_at` and `data_as_of` move only in the transaction that closes the last open day. **As long as an old gap is open, `data_as_of` therefore stays at the last complete run although newer days are collected**; `covered_through` and `activity.coverage` show how far the current data reaches. `last_error` names the first open day or the date range that failed.
 
@@ -88,9 +88,9 @@ to = "2026-01-31"
 
 and run `sync-config`. An entry names one source and an inclusive range of days that are over: when `to` is not before the current day of the source, the configuration is refused (a running collector then collects nothing until the entry is corrected).
 
-- **Collection.** The running collector reads the entry before its next run. It stores nothing for these days any more and does not count them as open, also when a request for neighbouring days spans them. The entry does not apply to the re-fetch window, and `backfill` still fetches the days when asked to.
+- **Collection.** `sync-config` stores the entries, and every run compares them with `insights.toml`. When they differ, or change while a request is running, the run of that source stores nothing for the old configuration, ends with an error that names the accepted gaps, and is no success. After `sync-config` the next run of the running collector applies the entry. It stores nothing for these days any more and does not count them as open, also when a request for neighbouring days spans them. The entry does not apply to the re-fetch window, and `backfill` still fetches the days when asked to.
 - **An accepted gap is not data.** The coverage of its days does not change: a day without a whole answer stays `partial`/`incomplete` or missing, never `complete`, and totals keep naming it.
-- **Status.** The source can be current again; its note says `accepted gap 2026-01-01 to 2026-01-31` (written by `sync-config`). `cursor.accepted_gaps` in `activity.source` lists the days that are really skipped, `cursor.last_day` stays before the first of them, and every run logs their number and ranges.
+- **Status.** The source can be current again; its note says `accepted gap 2026-01-01 to 2026-01-31` (written by `sync-config`). The note has at most 200 characters; when the ranges do not fit, it gives their number and the first ones, for example `40 accepted gaps: 2026-02-01 to 2026-02-01, ..., and 35 more`. `cursor.accepted_gaps` in `activity.source` lists the days that are really skipped, `cursor.last_day` stays before the first of them, and every run logs their number and ranges.
 - **Removal.** Delete the entry and run `sync-config`. The days are open again with the next run: it requests them, the source is *incomplete* and `last_error` names the first of them until all are stored.
 
 | Source | Day basis | Default slot | Re-fetch window | Initial history / max backfill | Notes |
@@ -127,7 +127,7 @@ docker compose --profile insights run --rm \
   insights-collector sync-config
 ```
 
-Re-run `sync-config` after **every** edit to `insights.toml` (and before restarting the collector if repositories, bills, budgets, or holdings changed). The running `run` daemon reloads and validates `insights.toml` on every source run and refuses stale repository plans until `sync-config` has run.
+Re-run `sync-config` after **every** edit to `insights.toml` (and before restarting the collector if repositories, bills, budgets, or holdings changed). The running `run` daemon reloads and validates `insights.toml` on every source run and refuses stale repository plans and accepted gaps until `sync-config` has run.
 
 - Sources that are disabled or missing a readable required secret file are marked `configured = false` without making any outbound request.
 - Removed repositories are marked `hidden = true` (history is kept); showing a hidden repository again keeps its original `added_at`, so repair the days it was hidden with `backfill --source github --from <date>`.
@@ -156,7 +156,7 @@ A failed request stores nothing: no observation, no coverage, no zero. When the 
 | `upstream` | HTTP 5xx, rejected 3xx redirect, unexpected 4xx, or database write failure | Retries on 5xx with backoff + jitter; records failure so broken writes never loop every 60 s. Two older ranges in a row that fail with 5xx end the pass; it continues there after 5 minutes, once | Wait for provider recovery or inspect collector logs. |
 | `parse` | Unexpected response shape, invalid pagination cursor, future date, credential echo, or non-USD currency | Fails honestly without writing guessed values | Check whether the provider changed its payload; update the adapter. |
 | Incomplete run (`last_incomplete_at`) | Truncated results, missing bucket outside lag, usage result without its token totals, fewer different CI runs than advertised, missing commit stats, undated review, missing requested crypto symbol, or older days still open | Existing `complete` days stay untouched; verified sibling slices are kept; the other days are marked `partial`/`incomplete` and requested again once per day | None, or `[[accepted_gap]]` when the provider never answers; use `backfill` to repair a range at once when the provider has recovered. |
-| `upstream`, "changed" configuration | Repositories, market holdings or the local UTC offset changed during a run | Nothing of that request is stored | Run `sync-config` if `insights.toml` changed; the next run uses the new plan. |
+| `upstream`, "changed" configuration | Repositories, accepted gaps, market holdings or the local UTC offset changed during a run, or `insights.toml` was edited without `sync-config` | Nothing of that request is stored | Run `sync-config` if `insights.toml` changed; the next run uses the new plan. |
 
 A pull-request or workflow title that looks like a credential but is not one of the mounted secrets is left out (the event is stored without a title, with a warning in the log). A mounted secret anywhere in an answer fails the run.
 
