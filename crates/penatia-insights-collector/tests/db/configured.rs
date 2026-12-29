@@ -590,7 +590,7 @@ async fn long_repository_names_do_not_roll_back_the_incomplete_day() {
         );
         let message = rig.status(Github, "last_error").await.unwrap();
         assert!(
-            message.starts_with("days 2026-12-21 to 2026-12-22: "),
+            message.starts_with("days 2026-12-21 to 2026-12-21: "),
             "{message}"
         );
         let (names, more) = named(&rig).await;
@@ -686,6 +686,25 @@ async fn every_incomplete_repository_stays_in_the_status() {
             assert_eq!(rig.run(Github, at).await.unwrap(), RunOutcome::Incomplete);
             assert_eq!(named(&rig).await, (ids(open), 0), "{at}");
         }
+        // The file differs from the synced list: the error keeps the four.
+        let synced = rig.cfg.clone();
+        rig.cfg = InsightsConfig::parse_and_validate(&from_21_december(&dir, &ids("ok r1")))
+            .unwrap()
+            .0;
+        rig.run(Github, "2026-12-28T06:05:00Z").await.unwrap_err();
+        assert!(
+            rig.status(Github, "last_error")
+                .await
+                .unwrap()
+                .contains("sync-config")
+        );
+        assert_eq!(named(&rig).await, (ids("r1 r2 r4 r5"), 0));
+        rig.cfg = synced;
+        assert_eq!(
+            rig.run(Github, "2026-12-28T06:06:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        assert_eq!(named(&rig).await, (ids("r1 r2 r4 r5"), 0));
         // The retry of the next day fails: the same four. Then the day is repaired.
         mode.store(1, Ordering::SeqCst);
         assert_eq!(

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use time::{Date, OffsetDateTime};
@@ -23,7 +24,7 @@ use crate::clock::{
     end_of_day_utc, format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days,
 };
 use crate::config::InsightsConfig;
-use crate::redact::redact_error;
+use crate::redact::{MAX_ERROR_CHARS, redact_error};
 use crate::types::{
     DayOutcome, EventRow, FetchError, FetchedBatch, ObservationRow, PriceRow, SourceId,
 };
@@ -315,6 +316,21 @@ pub struct SourceRow {
     pub last_error: Option<String>,
 }
 
+impl SourceRow {
+    /// Outcome time of a run that starts at `now`.
+    pub fn outcome_times(&self, now: OffsetDateTime) -> OutcomeTimes {
+        let latest = self
+            .last_success_at
+            .max(self.last_failure_at)
+            .max(self.last_incomplete_at);
+        OutcomeTimes {
+            at: latest.map_or(now, |time| now.max(time + time::Duration::MICROSECOND)),
+            failure_before: self.last_failure_at,
+            incomplete_before: self.last_incomplete_at,
+        }
+    }
+}
+
 /// Market holding read by price adapters (`yahoo`, `coingecko`) from `wealth.holding`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketHolding {
@@ -357,9 +373,20 @@ pub struct RunStatus<'a> {
     /// `None` leaves the cursor as it is.
     pub cursor: Option<&'a serde_json::Value>,
     pub next_attempt_at: OffsetDateTime,
-    /// `last_incomplete_at` before the run. A run that ends complete or failed takes back the
-    /// incomplete outcome that its earlier chunks wrote.
-    pub previous_incomplete_at: Option<OffsetDateTime>,
+    pub times: OutcomeTimes,
+}
+
+/// When the outcome of a run counts as reached, fixed once at the start of the run.
+///
+/// §2.2 derives the status from the order of three stored times. So that the latest run always
+/// decides it, its outcome is later than every outcome stored before, also when two runs have
+/// the same time or the clock was set back: then by one microsecond.
+#[derive(Debug, Clone, Copy)]
+pub struct OutcomeTimes {
+    pub at: OffsetDateTime,
+    /// `last_failure_at` and `last_incomplete_at` before the run.
+    pub failure_before: Option<OffsetDateTime>,
+    pub incomplete_before: Option<OffsetDateTime>,
 }
 
 /// Which columns of `activity.source` a batch updates in its transaction.
@@ -394,7 +421,11 @@ pub struct CollectorStore {
     client: Client,
     commit_stats_cache: CommitStatsCache,
     run_pages_cache: RunPagesCache,
+    open_day_repos: OpenDayRepos,
 }
+
+/// Repositories without a whole answer by open day, as far as this process has seen them.
+pub(crate) type OpenDayRepos = Arc<Mutex<BTreeMap<Date, BTreeSet<String>>>>;
 
 impl CollectorStore {
     pub async fn connect(url: &str, opts: StartupOptions) -> Result<Self, StoreError> {
@@ -403,6 +434,7 @@ impl CollectorStore {
             client,
             commit_stats_cache: CommitStatsCache::default(),
             run_pages_cache: RunPagesCache::default(),
+            open_day_repos: OpenDayRepos::default(),
         })
     }
 
@@ -413,6 +445,10 @@ impl CollectorStore {
     }
 
     /// Process-wide cache of workflow-run pages, revalidated on every use.
+    pub(crate) fn open_day_repos(&self) -> OpenDayRepos {
+        self.open_day_repos.clone()
+    }
+
     pub fn run_pages_cache(&self) -> RunPagesCache {
         self.run_pages_cache.clone()
     }
@@ -1115,10 +1151,8 @@ fn cursor_text(cursor: Option<&serde_json::Value>) -> Result<Option<String>, Sto
 
 /// The one statement that writes the outcome of a live run (§3.3 #2 to #4).
 ///
-/// `last_success_at` and `data_as_of` move only with a complete run. §2.2 shows the latest of the
-/// three outcome times, a failure only when it is strictly later. An outcome that is recorded at
-/// or before an older one, for example after the clock was set back, is therefore stored one
-/// microsecond behind it.
+/// `last_success_at` and `data_as_of` move only with a complete run. The outcome time comes from
+/// [`OutcomeTimes`]; what an earlier chunk of the same run wrote as its outcome is taken back.
 async fn update_run_status(
     db: &impl GenericClient,
     source: SourceId,
@@ -1128,7 +1162,12 @@ async fn update_run_status(
 ) -> Result<(), StoreError> {
     let (kind, status_code, message, data_as_of) = match status.outcome {
         LiveOutcome::Complete { data_as_of } => (None, None, None, data_as_of),
-        LiveOutcome::Incomplete { gap } => (None, None, Some(gap.to_owned()), None),
+        LiveOutcome::Incomplete { gap } => (
+            None,
+            None,
+            Some(gap.chars().take(MAX_ERROR_CHARS).collect()),
+            None,
+        ),
         LiveOutcome::Failed { error, secrets } => (
             Some(error.kind.as_str()),
             error.http_status,
@@ -1148,18 +1187,11 @@ async fn update_run_status(
              cursor = COALESCE($4::text::jsonb, cursor), \
              covered_through = GREATEST(covered_through, $5::text::date), \
              last_success_at = CASE WHEN $6::text = 'complete' \
-                 THEN $2::text::timestamptz ELSE last_success_at END, \
+                 THEN $12::text::timestamptz ELSE last_success_at END, \
              last_failure_at = CASE $6::text WHEN 'complete' THEN NULL \
-                 WHEN 'failed' THEN GREATEST($2::text::timestamptz, \
-                     last_success_at + interval '1 microsecond', \
-                     CASE WHEN last_incomplete_at = $2::text::timestamptz \
-                         THEN $7::text::timestamptz ELSE last_incomplete_at END \
-                         + interval '1 microsecond') \
-                 ELSE last_failure_at END, \
+                 WHEN 'failed' THEN $12::text::timestamptz ELSE $13::text::timestamptz END, \
              last_incomplete_at = CASE WHEN $6::text = 'incomplete' \
-                 THEN GREATEST($2::text::timestamptz, last_success_at + interval '1 microsecond') \
-                 WHEN last_incomplete_at = $2::text::timestamptz THEN $7::text::timestamptz \
-                 ELSE last_incomplete_at END, \
+                 THEN $12::text::timestamptz ELSE $7::text::timestamptz END, \
              last_error_kind = $8, \
              last_error_status = $9, \
              last_error = $10, \
@@ -1174,11 +1206,13 @@ async fn update_run_status(
             &cursor_text(status.cursor)?,
             &covered_through.map(format_date),
             &outcome,
-            &status.previous_incomplete_at.map(format_rfc3339),
+            &status.times.incomplete_before.map(format_rfc3339),
             &kind,
             &status_code,
             &message,
             &data_as_of.map(format_rfc3339),
+            &format_rfc3339(status.times.at),
+            &status.times.failure_before.map(format_rfc3339),
         ],
     )
     .await
