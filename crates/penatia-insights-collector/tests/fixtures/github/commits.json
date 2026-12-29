@@ -1,0 +1,10 @@
+[
+  {
+    "sha": "1111111111111111111111111111111111111111",
+    "html_url": "https://evil.example.com/commit/1?token=PLANTED_TOKEN#frag",
+    "stats": {
+      "additions": 37,
+      "deletions": 11
+    }
+  }
+]

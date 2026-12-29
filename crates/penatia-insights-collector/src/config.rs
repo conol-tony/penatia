@@ -14,7 +14,9 @@ use crate::clock::{format_date, parse_date, parse_utc_offset_minutes};
 use crate::links::is_valid_github_repo_id;
 use crate::money::Decimal;
 use crate::redact::looks_like_secret_token;
-use crate::schedule::{BillInterval, BillVersionSpec, preview_next_due_dates, validate_version_set};
+use crate::schedule::{
+    BillInterval, BillVersionSpec, preview_next_due_dates, validate_version_set,
+};
 use crate::secrets::{is_aws_credentials_file_usable, is_token_file_usable};
 use crate::types::SourceId;
 
@@ -256,8 +258,8 @@ impl InsightsConfig {
     pub fn parse_and_validate(content: &str) -> Result<(Self, Vec<String>), String> {
         // 1. Parse raw TOML value first so we can inspect for secret literals before
         // serde errors might include text, and reject forbidden keys cleanly.
-        let raw_val: toml::Value =
-            toml::from_str(content).map_err(|_| "invalid TOML syntax in insights.toml".to_owned())?;
+        let raw_val: toml::Value = toml::from_str(content)
+            .map_err(|_| "invalid TOML syntax in insights.toml".to_owned())?;
         scan_toml_for_secrets(&raw_val, "")?;
 
         // 2. Deserialize strictly (`deny_unknown_fields`).
@@ -366,7 +368,14 @@ impl InsightsConfig {
         }
 
         // Budgets
-        let valid_budget_scopes = ["anthropic", "openai", "openrouter", "aws", "fixed", "personal"];
+        let valid_budget_scopes = [
+            "anthropic",
+            "openai",
+            "openrouter",
+            "aws",
+            "fixed",
+            "personal",
+        ];
         let mut budget_keys = BTreeSet::new();
         for b in &self.budgets {
             if !valid_budget_scopes.contains(&b.scope.as_str()) {
@@ -435,24 +444,23 @@ impl InsightsConfig {
                 ));
             }
             let starts_on = parse_date(&b.starts_on)?;
-            let ends_on = b
-                .ends_on
-                .as_deref()
-                .map(parse_date)
-                .transpose()?;
+            let ends_on = b.ends_on.as_deref().map(parse_date).transpose()?;
             if !bill_pks.insert((b.id.as_str(), starts_on)) {
                 return Err(format!(
                     "duplicate bill version for id '{}' starts_on '{}'",
                     b.id, b.starts_on
                 ));
             }
-            bills_by_id.entry(b.id.as_str()).or_default().push(BillVersionSpec {
-                starts_on,
-                ends_on,
-                interval: b.interval,
-                day_of_month: b.day_of_month,
-                month_of_year: b.month_of_year,
-            });
+            bills_by_id
+                .entry(b.id.as_str())
+                .or_default()
+                .push(BillVersionSpec {
+                    starts_on,
+                    ends_on,
+                    interval: b.interval,
+                    day_of_month: b.day_of_month,
+                    month_of_year: b.month_of_year,
+                });
         }
         for (id, versions) in &bills_by_id {
             let mut w = validate_version_set(id, versions)?;
@@ -484,7 +492,10 @@ impl InsightsConfig {
                 ));
             }
             if !valid_classes.contains(&h.class.as_str()) {
-                return Err(format!("holding '{}' has invalid class '{}'", h.id, h.class));
+                return Err(format!(
+                    "holding '{}' has invalid class '{}'",
+                    h.id, h.class
+                ));
             }
             if !matches!(h.ccy.as_str(), "SGD" | "USD") {
                 return Err(format!(
@@ -606,11 +617,9 @@ impl InsightsConfig {
         match id {
             SourceId::Github => {
                 !self.github.owners.is_empty()
-                    && self
-                        .github
-                        .owners
-                        .iter()
-                        .all(|o| !o.repos.is_empty() && is_token_file_usable(Path::new(&o.token_file)))
+                    && self.github.owners.iter().all(|o| {
+                        !o.repos.is_empty() && is_token_file_usable(Path::new(&o.token_file))
+                    })
             }
             SourceId::Anthropic => self
                 .anthropic
@@ -643,7 +652,11 @@ impl InsightsConfig {
     }
 
     /// Build the `check-config` preview report without reading token contents.
-    pub fn check_report(&self, today_utc: Date, warnings: Vec<String>) -> Result<CheckConfigReport, String> {
+    pub fn check_report(
+        &self,
+        today_utc: Date,
+        warnings: Vec<String>,
+    ) -> Result<CheckConfigReport, String> {
         let local_utc_offset_minutes = self.local_utc_offset_minutes()?;
         let enabled_sources = SourceId::ALL
             .iter()
@@ -694,11 +707,19 @@ impl InsightsConfig {
             report.local_utc_offset_minutes
         ));
         let sources: Vec<&str> = report.enabled_sources.iter().map(|s| s.as_str()).collect();
-        lines.push(format!("Enabled sources: {}", if sources.is_empty() { "(none)".to_owned() } else { sources.join(", ") }));
+        lines.push(format!(
+            "Enabled sources: {}",
+            if sources.is_empty() {
+                "(none)".to_owned()
+            } else {
+                sources.join(", ")
+            }
+        ));
         if !report.bill_previews.is_empty() {
             lines.push("Next bill charges:".to_owned());
             for bp in &report.bill_previews {
-                let dates: Vec<String> = bp.next_due_dates.iter().copied().map(format_date).collect();
+                let dates: Vec<String> =
+                    bp.next_due_dates.iter().copied().map(format_date).collect();
                 lines.push(format!(
                     "  {} ({}): {}",
                     bp.id,
@@ -862,7 +883,11 @@ month_of_year = 2
                 .collect::<Vec<_>>(),
             vec!["2026-01-31", "2026-02-28", "2026-03-31"]
         );
-        let leap = report.bill_previews.iter().find(|b| b.id == "leap").unwrap();
+        let leap = report
+            .bill_previews
+            .iter()
+            .find(|b| b.id == "leap")
+            .unwrap();
         assert_eq!(
             leap.next_due_dates
                 .iter()

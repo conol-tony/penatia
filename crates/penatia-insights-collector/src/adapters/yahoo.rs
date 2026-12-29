@@ -120,8 +120,9 @@ pub fn parse_yahoo_chart(
         let dt = OffsetDateTime::from_unix_timestamp(*ts)
             .map_err(|e| FetchError::parse(format!("invalid yahoo timestamp {ts}: {e}")))?;
         let trading_day = dt.to_offset(offset).date();
-        let dec = Decimal::parse_raw_json(raw)
-            .map_err(|e| FetchError::parse(format!("invalid yahoo close price for {symbol}: {e}")))?;
+        let dec = Decimal::parse_raw_json(raw).map_err(|e| {
+            FetchError::parse(format!("invalid yahoo close price for {symbol}: {e}"))
+        })?;
         if !dec.is_positive() {
             return Err(FetchError::parse(format!(
                 "non-positive yahoo close price for {symbol}"
@@ -170,8 +171,7 @@ impl Adapter for YahooAdapter {
             }
 
             let period1 = start_of_utc_day(query_from).unix_timestamp();
-            let period2 =
-                start_of_utc_day(eff_to.next_day().unwrap_or(eff_to)).unix_timestamp();
+            let period2 = start_of_utc_day(eff_to.next_day().unwrap_or(eff_to)).unix_timestamp();
 
             let mut prices_by_day: BTreeMap<Date, Vec<PriceRow>> = BTreeMap::new();
             let mut latest_market_day: Option<Date> = None;

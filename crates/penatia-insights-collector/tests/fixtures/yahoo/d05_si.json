@@ -1,0 +1,22 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "SGD",
+          "symbol": "D05.SI",
+          "gmtoffset": 28800
+        },
+        "timestamp": [1798102800],
+        "indicators": {
+          "quote": [
+            {
+              "close": [60.84]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}

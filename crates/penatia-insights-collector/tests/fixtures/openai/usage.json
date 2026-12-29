@@ -1,0 +1,12 @@
+{
+  "has_more": false,
+  "data": [
+    {
+      "start_time": 1798329600,
+      "results": [
+        { "model": "gpt-5", "input_tokens": 200000, "output_tokens": 61000 },
+        { "model": "gpt-5-mini", "input_tokens": 500000, "output_tokens": 200000 }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "total_count": 1,
+  "incomplete_results": false,
+  "workflow_runs": [
+    {
+      "id": 7300000000,
+      "run_number": 41000,
+      "name": "web",
+      "display_title": "web",
+      "conclusion": "success",
+      "html_url": "https://evil.example.com/actions/runs/999?secret=PLANTED_TOKEN",
+      "run_started_at": "2026-12-27T05:56:48Z",
+      "updated_at": "2026-12-27T06:00:00Z"
+    }
+  ]
+}

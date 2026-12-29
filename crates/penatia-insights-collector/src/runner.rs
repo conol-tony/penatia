@@ -55,7 +55,11 @@ pub fn due_sources(sources: &[SourceRow], now_utc: OffsetDateTime) -> Vec<Source
 }
 
 /// Compute next scheduled attempt time for a source after a successful or auth-failed run.
-pub fn compute_next_slot(source: SourceId, now_utc: OffsetDateTime, max_jitter_s: u64) -> OffsetDateTime {
+pub fn compute_next_slot(
+    source: SourceId,
+    now_utc: OffsetDateTime,
+    max_jitter_s: u64,
+) -> OffsetDateTime {
     let base = source.next_slot_after(now_utc);
     let jitter = if max_jitter_s == 0 {
         0
@@ -139,7 +143,10 @@ pub async fn run_once(
 ) -> Result<RunOutcome, StoreError> {
     let row = store.load_source(source).await?;
     if !row.configured {
-        info!(source = source.as_str(), "source is not configured; skipping");
+        info!(
+            source = source.as_str(),
+            "source is not configured; skipping"
+        );
         return Ok(RunOutcome::SkippedUnconfigured);
     }
 
@@ -190,7 +197,15 @@ pub async fn run_once(
                 RunOutcome::Succeeded
             };
             store
-                .write_fetched_run(source, &batch, now_utc, local_offset, next_slot, false, None)
+                .write_fetched_run(
+                    source,
+                    &batch,
+                    now_utc,
+                    local_offset,
+                    next_slot,
+                    false,
+                    None,
+                )
                 .await?;
             info!(
                 source = source.as_str(),
@@ -342,7 +357,11 @@ pub async fn run_backfill(
                     to = %format_date(cur_end),
                     "backfill chunk failed"
                 );
-                StoreError::Database(format!("backfill failed ({}): {}", e.kind.as_str(), e.message))
+                StoreError::Database(format!(
+                    "backfill failed ({}): {}",
+                    e.kind.as_str(),
+                    e.message
+                ))
             })?;
 
         store
@@ -445,11 +464,14 @@ mod tests {
             make_row(SourceId::Github, true, Some("2026-12-28T01:05:00Z")), // due now
             make_row(SourceId::Anthropic, true, None),                      // never run -> due
             make_row(SourceId::OpenAi, true, Some("2026-12-28T02:02:00Z")), // future -> not due
-            make_row(SourceId::OpenRouter, false, None),                    // unconfigured -> skipped
-            make_row(SourceId::Aws, true, Some("2026-12-28T01:00:00Z")),    // overdue after restart -> due
+            make_row(SourceId::OpenRouter, false, None), // unconfigured -> skipped
+            make_row(SourceId::Aws, true, Some("2026-12-28T01:00:00Z")), // overdue after restart -> due
         ];
         let due = due_sources(&rows, now);
-        assert_eq!(due, vec![SourceId::Github, SourceId::Anthropic, SourceId::Aws]);
+        assert_eq!(
+            due,
+            vec![SourceId::Github, SourceId::Anthropic, SourceId::Aws]
+        );
     }
 
     #[test]

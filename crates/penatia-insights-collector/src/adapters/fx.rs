@@ -179,7 +179,14 @@ mod tests {
 
         // 24 Dec has the rate.
         match &batch.days[0] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-24");
                 assert_eq!(*coverage, CoverageState::Complete);
                 assert_eq!(observations.len(), 1);
@@ -190,7 +197,14 @@ mod tests {
         // 25, 26, 27 Dec are complete with NO observation (market closed; no carry-forward).
         for day_entry in &batch.days[1..=3] {
             match day_entry {
-                (_, DayOutcome::Certified { coverage, observations, .. }) => {
+                (
+                    _,
+                    DayOutcome::Certified {
+                        coverage,
+                        observations,
+                        ..
+                    },
+                ) => {
                     assert_eq!(*coverage, CoverageState::Complete);
                     assert!(observations.is_empty());
                 }
@@ -199,7 +213,14 @@ mod tests {
         }
         // 28 Dec is partial/open with no observation.
         match &batch.days[4] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-28");
                 assert_eq!(*coverage, CoverageState::Partial(PartialReason::Open));
                 assert!(observations.is_empty());

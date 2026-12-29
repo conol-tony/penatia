@@ -1,0 +1,25 @@
+{
+  "data": [
+    {
+      "date": "2026-12-27",
+      "model": "deepseek-chat",
+      "usage": 0.21,
+      "prompt_tokens": 600000,
+      "completion_tokens": 240000
+    },
+    {
+      "date": "2026-12-27",
+      "model": "qwen-coder",
+      "usage": 0.14,
+      "prompt_tokens": 340000,
+      "completion_tokens": 136000
+    },
+    {
+      "date": "2026-12-27",
+      "model": "gemini-flash",
+      "usage": 0.08,
+      "prompt_tokens": 400000,
+      "completion_tokens": 184000
+    }
+  ]
+}

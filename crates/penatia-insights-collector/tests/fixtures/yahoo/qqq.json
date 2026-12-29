@@ -1,0 +1,22 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "USD",
+          "symbol": "QQQ",
+          "gmtoffset": -18000
+        },
+        "timestamp": [1798146000],
+        "indicators": {
+          "quote": [
+            {
+              "close": [677.26]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}

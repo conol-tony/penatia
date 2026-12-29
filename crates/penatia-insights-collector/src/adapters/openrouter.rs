@@ -54,7 +54,10 @@ struct ActivityRow {
 }
 
 /// Pure parser for OpenRouter `/api/v1/activity` responses.
-pub fn parse_activity_response(body: &str, window: FetchWindow) -> Result<FetchedBatch, FetchError> {
+pub fn parse_activity_response(
+    body: &str,
+    window: FetchWindow,
+) -> Result<FetchedBatch, FetchError> {
     let parsed: ActivityResponse = serde_json::from_str(body)
         .map_err(|e| FetchError::parse(format!("invalid openrouter activity JSON: {e}")))?;
 
@@ -243,7 +246,14 @@ mod tests {
 
         // 26 Dec: sub-cent 0.004 rounds to 0.00, no tokens emitted.
         match &batch.days[0] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-26");
                 assert_eq!(*coverage, CoverageState::Complete);
                 assert_eq!(observations.len(), 1);
@@ -253,7 +263,14 @@ mod tests {
         }
         // 27 Dec: 0.1 + 0.2 = 0.30 exact, plus -0.05 Unattributed credit.
         match &batch.days[1] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-27");
                 assert_eq!(*coverage, CoverageState::Complete);
                 let ds_cost = observations
@@ -276,7 +293,14 @@ mod tests {
         }
         // 28 Dec: partial/pending, zero observations.
         match &batch.days[2] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-28");
                 assert_eq!(*coverage, CoverageState::Partial(PartialReason::Pending));
                 assert!(observations.is_empty());

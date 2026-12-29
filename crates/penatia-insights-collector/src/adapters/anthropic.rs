@@ -145,7 +145,9 @@ pub fn build_anthropic_batch(
                 let raw_dec = Decimal::parse_raw_json(&item.amount)
                     .map_err(|e| FetchError::parse(format!("invalid anthropic amount: {e}")))?;
                 let usd = match item.amount_unit.as_deref() {
-                    Some(u) if u.eq_ignore_ascii_case("usd") || u.eq_ignore_ascii_case("dollars") => {
+                    Some(u)
+                        if u.eq_ignore_ascii_case("usd") || u.eq_ignore_ascii_case("dollars") =>
+                    {
                         raw_dec
                     }
                     Some(u) if u.eq_ignore_ascii_case("cents") => raw_dec.div_by_100(),
@@ -276,7 +278,8 @@ pub fn build_anthropic_batch(
         .map(|d| sub_days(d, 1))
         .unwrap_or(eff_to);
     batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
-    batch.data_as_of = Some(latest_data_as_of.unwrap_or_else(|| window.now_utc - Duration::hours(4)));
+    batch.data_as_of =
+        Some(latest_data_as_of.unwrap_or_else(|| window.now_utc - Duration::hours(4)));
     Ok(batch)
 }
 
@@ -424,11 +427,21 @@ mod tests {
         }"#
         .to_owned();
         let batch = build_anthropic_batch(&[cost], &[usage], window).unwrap();
-        assert_eq!(batch.data_as_of, Some(parse_rfc3339("2026-12-27T21:00:00Z").unwrap()));
+        assert_eq!(
+            batch.data_as_of,
+            Some(parse_rfc3339("2026-12-27T21:00:00Z").unwrap())
+        );
 
         // 27 Dec: (520.5 - 100) cents = 420.5 cents = $4.205 -> rounds half-up to 4.21
         match &batch.days[0] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-27");
                 assert_eq!(*coverage, CoverageState::Complete);
                 let c = observations.iter().find(|o| o.metric == "cost").unwrap();
@@ -440,7 +453,14 @@ mod tests {
         }
         // 28 Dec: partial/settling, $1.82
         match &batch.days[1] {
-            (d, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                d,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(format_date(*d), "2026-12-28");
                 assert_eq!(*coverage, CoverageState::Partial(PartialReason::Settling));
                 assert_eq!(observations[0].value, "1.82");

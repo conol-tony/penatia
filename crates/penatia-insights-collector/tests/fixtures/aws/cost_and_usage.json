@@ -1,0 +1,58 @@
+{
+  "ResultsByTime": [
+    {
+      "TimePeriod": { "Start": "2026-12-27", "End": "2026-12-28" },
+      "Estimated": true,
+      "Groups": [
+        {
+          "Keys": ["Lightsail"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.53", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "24", "Unit": "hours" }
+          }
+        },
+        {
+          "Keys": ["S3"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.36", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "412", "Unit": "gb" }
+          }
+        },
+        {
+          "Keys": ["Route 53"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.13", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "3", "Unit": "zones" }
+          }
+        }
+      ]
+    },
+    {
+      "TimePeriod": { "Start": "2026-12-28", "End": "2026-12-29" },
+      "Estimated": true,
+      "Groups": [
+        {
+          "Keys": ["Lightsail"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.53", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "24", "Unit": "hours" }
+          }
+        },
+        {
+          "Keys": ["S3"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.36", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "412", "Unit": "gb" }
+          }
+        },
+        {
+          "Keys": ["Route 53"],
+          "Metrics": {
+            "UnblendedCost": { "Amount": "0.13", "Unit": "USD" },
+            "UsageQuantity": { "Amount": "3", "Unit": "zones" }
+          }
+        }
+      ]
+    }
+  ]
+}

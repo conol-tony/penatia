@@ -16,9 +16,7 @@ use serde_json::value::RawValue;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::adapters::{Adapter, AdapterContext};
-use crate::clock::{
-    date_range_inclusive, format_date, start_of_utc_day, sub_days,
-};
+use crate::clock::{date_range_inclusive, format_date, start_of_utc_day, sub_days};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
 use crate::secrets::read_token_file;
@@ -289,7 +287,8 @@ impl Adapter for OpenAiAdapter {
             while chunk_start <= eff_to {
                 let chunk_end = (chunk_start + Duration::days(MAX_CHUNK_DAYS - 1)).min(eff_to);
                 let start_unix = start_of_utc_day(chunk_start).unix_timestamp();
-                let end_unix = start_of_utc_day(chunk_end.next_day().unwrap_or(chunk_end)).unix_timestamp();
+                let end_unix =
+                    start_of_utc_day(chunk_end.next_day().unwrap_or(chunk_end)).unix_timestamp();
 
                 // 1. Costs (paginated)
                 let mut page_token: Option<String> = None;
@@ -306,8 +305,9 @@ impl Adapter for OpenAiAdapter {
                             req.header("Authorization", format!("Bearer {token}"))
                         })
                         .await?;
-                    let meta: CostsPage = serde_json::from_str(&resp.body)
-                        .map_err(|e| FetchError::parse(format!("invalid openai costs JSON: {e}")))?;
+                    let meta: CostsPage = serde_json::from_str(&resp.body).map_err(|e| {
+                        FetchError::parse(format!("invalid openai costs JSON: {e}"))
+                    })?;
                     cost_pages.push(resp.body);
                     if meta.has_more {
                         match meta.next_page {
@@ -334,8 +334,9 @@ impl Adapter for OpenAiAdapter {
                             req.header("Authorization", format!("Bearer {token}"))
                         })
                         .await?;
-                    let meta: UsagePage = serde_json::from_str(&resp.body)
-                        .map_err(|e| FetchError::parse(format!("invalid openai usage JSON: {e}")))?;
+                    let meta: UsagePage = serde_json::from_str(&resp.body).map_err(|e| {
+                        FetchError::parse(format!("invalid openai usage JSON: {e}"))
+                    })?;
                     usage_pages.push(resp.body);
                     if meta.has_more {
                         match meta.next_page {
@@ -390,15 +391,30 @@ mod tests {
         let batch = build_openai_batch(&[costs], &[usage], window).unwrap();
         match &batch.days[0] {
             (_, DayOutcome::Certified { observations, .. }) => {
-                assert!(observations.iter().any(|o| o.entity == "gpt-5" && o.value == "1.50"));
-                assert!(observations.iter().any(|o| o.entity == "Unattributed" && o.value == "0.25"));
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.entity == "gpt-5" && o.value == "1.50")
+                );
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.entity == "Unattributed" && o.value == "0.25")
+                );
                 assert!(!observations.iter().any(|o| o.metric == "usage"));
             }
             _ => panic!("expected certified"),
         }
         // Open today with empty results stores an explicit 0.00 cost.
         match &batch.days[1] {
-            (_, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                _,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(*coverage, CoverageState::Partial(PartialReason::Open));
                 assert_eq!(observations.len(), 1);
                 assert_eq!(observations[0].value, "0.00");

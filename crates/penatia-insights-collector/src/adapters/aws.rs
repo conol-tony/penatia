@@ -425,8 +425,10 @@ impl Adapter for AwsAdapter {
                 )
                 .await?;
 
-                let parsed: CostExplorerResponse = serde_json::from_str(&resp.body)
-                    .map_err(|e| FetchError::parse(format!("invalid aws Cost Explorer JSON: {e}")))?;
+                let parsed: CostExplorerResponse =
+                    serde_json::from_str(&resp.body).map_err(|e| {
+                        FetchError::parse(format!("invalid aws Cost Explorer JSON: {e}"))
+                    })?;
                 let next = parsed.next_page_token.clone();
                 pages.push(resp.body);
                 match next {
@@ -463,7 +465,10 @@ mod tests {
         let signed = sign_aws_v4(
             "GET",
             "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
-            &[("content-type", "application/x-www-form-urlencoded; charset=utf-8")],
+            &[(
+                "content-type",
+                "application/x-www-form-urlencoded; charset=utf-8",
+            )],
             b"",
             &creds,
             "us-east-1",
@@ -500,7 +505,10 @@ mod tests {
         )
         .unwrap();
         assert!(signed.authorization.contains("x-amz-security-token"));
-        assert_eq!(signed.security_token.as_deref(), Some("SESSION_TOKEN_EXAMPLE"));
+        assert_eq!(
+            signed.security_token.as_deref(),
+            Some("SESSION_TOKEN_EXAMPLE")
+        );
     }
 
     #[test]
@@ -534,11 +542,24 @@ mod tests {
         .to_owned();
         let batch = build_aws_batch(&[body], window).unwrap();
         match &batch.days[0] {
-            (_, DayOutcome::Certified { coverage, observations, .. }) => {
+            (
+                _,
+                DayOutcome::Certified {
+                    coverage,
+                    observations,
+                    ..
+                },
+            ) => {
                 assert_eq!(*coverage, CoverageState::Complete);
                 assert!(observations.iter().all(|o| o.estimated));
-                assert!(observations.iter().any(|o| o.entity == "Lightsail" && o.metric == "usage" && o.unit == "hours" && o.value == "24"));
-                assert!(observations.iter().any(|o| o.entity == "S3" && o.metric == "level" && o.unit == "gb" && o.value == "412"));
+                assert!(observations.iter().any(|o| o.entity == "Lightsail"
+                    && o.metric == "usage"
+                    && o.unit == "hours"
+                    && o.value == "24"));
+                assert!(observations.iter().any(|o| o.entity == "S3"
+                    && o.metric == "level"
+                    && o.unit == "gb"
+                    && o.value == "412"));
             }
             _ => panic!("expected complete"),
         }

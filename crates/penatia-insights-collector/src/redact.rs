@@ -75,10 +75,7 @@ fn scrub_urls(input: &str) -> String {
             result.push_str(parsed.as_str());
         } else {
             // Strip from first '?' or '#' or '@' if URL parsing fails.
-            let cleaned = token
-                .split(['?', '#'])
-                .next()
-                .unwrap_or("[REDACTED_URL]");
+            let cleaned = token.split(['?', '#']).next().unwrap_or("[REDACTED_URL]");
             if cleaned.contains('@') {
                 result.push_str("[REDACTED_URL]");
             } else {
@@ -93,10 +90,7 @@ fn scrub_urls(input: &str) -> String {
 
 fn find_scheme(s: &str) -> Option<usize> {
     let candidates = ["https://", "http://", "postgres://", "postgresql://"];
-    candidates
-        .iter()
-        .filter_map(|scheme| s.find(scheme))
-        .min()
+    candidates.iter().filter_map(|scheme| s.find(scheme)).min()
 }
 
 fn scrub_credential_tokens(input: &str) -> String {
@@ -188,8 +182,9 @@ mod tests {
 
     #[test]
     fn redacts_db_url_password() {
-        let redacted =
-            redact_db_url("postgres://insights_collector:my_secret_pw@127.0.0.1:15439/penatia?sslmode=disable");
+        let redacted = redact_db_url(
+            "postgres://insights_collector:my_secret_pw@127.0.0.1:15439/penatia?sslmode=disable",
+        );
         assert!(!redacted.contains("my_secret_pw"));
         assert!(!redacted.contains("sslmode"));
         assert_eq!(

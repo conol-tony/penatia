@@ -186,13 +186,7 @@ mod tests {
             None
         );
         assert_eq!(
-            event_link(
-                "github",
-                "a/b/c",
-                "ci_run",
-                "run:12",
-                &json!({})
-            ),
+            event_link("github", "a/b/c", "ci_run", "run:12", &json!({})),
             None
         );
         // Empty node id or wrong source

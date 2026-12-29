@@ -1,0 +1,21 @@
+{
+  "has_more": false,
+  "data": [
+    {
+      "start_time": 1798329600,
+      "results": [
+        { "amount": { "value": 0.90, "currency": "usd" }, "line_item": "gpt-5" },
+        { "amount": { "value": 0.28, "currency": "usd" }, "line_item": "gpt-5-mini" },
+        { "amount": { "value": 0.08, "currency": "usd" }, "line_item": "text-embedding-3" }
+      ]
+    },
+    {
+      "start_time": 1798416000,
+      "results": [
+        { "amount": { "value": 0.70, "currency": "usd" }, "line_item": "gpt-5" },
+        { "amount": { "value": 0.18, "currency": "usd" }, "line_item": "gpt-5-mini" },
+        { "amount": { "value": 0.05, "currency": "usd" }, "line_item": "text-embedding-3" }
+      ]
+    }
+  ]
+}

@@ -182,9 +182,8 @@ pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Ve
                         if a_end.year() == b.starts_on.year()
                             && a_end.month() == b.starts_on.month()
                         {
-                            let p_start =
-                                Date::from_calendar_date(a_end.year(), a_end.month(), 1)
-                                    .expect("valid month start");
+                            let p_start = Date::from_calendar_date(a_end.year(), a_end.month(), 1)
+                                .expect("valid month start");
                             let p_end = Date::from_calendar_date(
                                 a_end.year(),
                                 a_end.month(),
@@ -216,12 +215,9 @@ pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Ve
                                 let m = Month::try_from(ym.1).expect("valid month");
                                 let p_start =
                                     Date::from_calendar_date(ym.0, m, 1).expect("valid start");
-                                let p_end = Date::from_calendar_date(
-                                    ym.0,
-                                    m,
-                                    last_day_of_month(ym.0, m),
-                                )
-                                .expect("valid end");
+                                let p_end =
+                                    Date::from_calendar_date(ym.0, m, last_day_of_month(ym.0, m))
+                                        .expect("valid end");
                                 let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
                                 let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
                                 if !a_due && !b_due {
@@ -296,12 +292,9 @@ pub fn preview_next_due_dates(
         BillInterval::Monthly => 5,
         BillInterval::Yearly => (count as i32) + 5,
     };
-    let horizon_end = Date::from_calendar_date(
-        from_inclusive.year() + horizon_years,
-        Month::December,
-        31,
-    )
-    .expect("valid horizon date");
+    let horizon_end =
+        Date::from_calendar_date(from_inclusive.year() + horizon_years, Month::December, 31)
+            .expect("valid horizon date");
 
     let mut dates = Vec::new();
     for v in versions {

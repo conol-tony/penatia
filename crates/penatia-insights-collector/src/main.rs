@@ -187,7 +187,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
             )
             .await
             .map_err(|e| e.to_string())?;
-            if matches!(outcome, penatia_insights_collector::runner::RunOutcome::Failed) {
+            if matches!(
+                outcome,
+                penatia_insights_collector::runner::RunOutcome::Failed
+            ) {
                 return Err(format!("collection failed for source '{source}'"));
             }
             Ok(())

@@ -50,7 +50,9 @@ impl RetryPolicy {
         if let Some(secs) = retry_after_s {
             return Duration::from_secs(secs).min(self.max_delay);
         }
-        let mult = 1_u32.checked_shl(attempt.min(10) as u32).unwrap_or(u32::MAX);
+        let mult = 1_u32
+            .checked_shl(attempt.min(10) as u32)
+            .unwrap_or(u32::MAX);
         let exp = self.base_delay.saturating_mul(mult).min(self.max_delay);
         if self.max_jitter.is_zero() {
             return exp;
@@ -142,10 +144,7 @@ where
                 }
 
                 let code = i32::from(status.as_u16());
-                let safe_msg = redact_error(
-                    &format!("HTTP {code} from {url}"),
-                    secrets,
-                );
+                let safe_msg = redact_error(&format!("HTTP {code} from {url}"), secrets);
 
                 // Never retry auth errors (401/403).
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {

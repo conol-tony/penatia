@@ -17,9 +17,7 @@ use serde_json::value::RawValue;
 use time::{Date, OffsetDateTime};
 
 use crate::adapters::{Adapter, AdapterContext};
-use crate::clock::{
-    date_range_inclusive, format_date, local_date, start_of_utc_day,
-};
+use crate::clock::{date_range_inclusive, format_date, local_date, start_of_utc_day};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
 use crate::secrets::read_token_file;
@@ -265,12 +263,8 @@ mod tests {
     fn parses_simple_price_exact() {
         let body = r#"{"ethereum":{"usd":1522.92}}"#;
         let day = parse_date("2026-12-28").unwrap();
-        let rows = parse_simple_price(
-            body,
-            &[("ethereum".to_owned(), "USD".to_owned())],
-            day,
-        )
-        .unwrap();
+        let rows =
+            parse_simple_price(body, &[("ethereum".to_owned(), "USD".to_owned())], day).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].symbol, "ethereum");
         assert_eq!(rows[0].value, "1522.92");

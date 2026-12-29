@@ -1,0 +1,13 @@
+{
+  "has_more": false,
+  "data": [
+    {
+      "starting_at": "2026-12-27T00:00:00Z",
+      "results": [
+        { "model": "claude-opus", "uncached_input_tokens": 500000, "output_tokens": 249250 },
+        { "model": "claude-sonnet", "uncached_input_tokens": 1200000, "output_tokens": 615000 },
+        { "model": "claude-haiku", "uncached_input_tokens": 1300000, "output_tokens": 520000 }
+      ]
+    }
+  ]
+}

@@ -15,10 +15,7 @@ use tokio_postgres::{Client, NoTls};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::clock::{
-    date_range_inclusive, format_date, format_rfc3339, local_date, parse_date, parse_rfc3339,
-    sub_days,
-};
+use crate::clock::{format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days};
 use crate::config::InsightsConfig;
 use crate::redact::{redact_db_url, redact_error};
 use crate::types::{DayOutcome, ErrorKind, FetchError, FetchedBatch, SourceId};
@@ -322,9 +319,12 @@ impl CollectorStore {
 
     pub async fn load_source(&self, id: SourceId) -> Result<SourceRow, StoreError> {
         let all = self.load_sources().await?;
-        all.into_iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| StoreError::Database(format!("source '{}' missing from activity.source", id.as_str())))
+        all.into_iter().find(|s| s.id == id).ok_or_else(|| {
+            StoreError::Database(format!(
+                "source '{}' missing from activity.source",
+                id.as_str()
+            ))
+        })
     }
 
     /// Read configured `local_utc_offset_minutes` from `activity.setting` (fallback 480).
@@ -340,9 +340,9 @@ impl CollectorStore {
         match row {
             Some(r) => {
                 let v: String = r.get(0);
-                v.trim()
-                    .parse::<i32>()
-                    .map_err(|_| StoreError::Database("invalid local_utc_offset_minutes".to_owned()))
+                v.trim().parse::<i32>().map_err(|_| {
+                    StoreError::Database("invalid local_utc_offset_minutes".to_owned())
+                })
             }
             None => Ok(480),
         }
@@ -479,11 +479,18 @@ impl CollectorStore {
         let at_str = format_rfc3339(at_utc);
         let next_str = format_rfc3339(next_attempt_at);
 
-        let tx = self.client.transaction().await.map_err(StoreError::from_pg)?;
-        // First statement at READ COMMITTED: serialize against sync-config.
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&BILL_ADVISORY_LOCK_KEY])
+        let tx = self
+            .client
+            .transaction()
             .await
             .map_err(StoreError::from_pg)?;
+        // First statement at READ COMMITTED: serialize against sync-config.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&BILL_ADVISORY_LOCK_KEY],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
 
         let (from_day, to_day) = match backfill_range {
             Some((from, to)) => {
@@ -497,7 +504,7 @@ impl CollectorStore {
             None => {
                 let min_row = tx
                     .query_one(
-                        "SELECT MIN(starts_on)::text FROM activity.bill WHERE starts_on <= $1::date",
+                        "SELECT MIN(starts_on)::text FROM activity.bill WHERE starts_on <= $1::text::date",
                         &[&format_date(utc_today)],
                     )
                     .await
@@ -520,7 +527,7 @@ impl CollectorStore {
         let charges = tx
             .query(
                 "SELECT bill_id, day::text, amount::text \
-                 FROM activity.bill_schedule($1::date, $2::date)",
+                 FROM activity.bill_schedule($1::text::date, $2::text::date)",
                 &[&from_str, &to_str],
             )
             .await
@@ -535,7 +542,7 @@ impl CollectorStore {
                 .execute(
                     "INSERT INTO activity.observation \
                          (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                     VALUES ('fixed', 'cost', $1, $2::date, $3::text::numeric, 'USD', false, $4::timestamptz) \
+                     VALUES ('fixed', 'cost', $1, $2::text::date, $3::text::numeric, 'USD', false, $4::text::timestamptz) \
                      ON CONFLICT (source, metric, entity, day) DO NOTHING",
                     &[&bill_id, &day_str, &amount_str, &at_str],
                 )
@@ -545,32 +552,30 @@ impl CollectorStore {
         }
 
         // Insert missing complete coverage rows, preserving existing rows and original timestamps.
-        for day in date_range_inclusive(from_day, to_day) {
-            let d_str = format_date(day);
-            tx.execute(
-                "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
-                 VALUES ('fixed', $1::date, 'complete', NULL, $2::timestamptz) \
-                 ON CONFLICT (source, day) DO NOTHING",
-                &[&d_str, &at_str],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-        }
+        tx.execute(
+            "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
+             SELECT 'fixed', g::date, 'complete', NULL, $3::text::timestamptz \
+             FROM generate_series($1::text::date, $2::text::date, interval '1 day') AS g \
+             ON CONFLICT (source, day) DO NOTHING",
+            &[&from_str, &to_str, &at_str],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
 
         // Live runs update live source state in the same transaction; backfills never touch live fields.
         if backfill_range.is_none() {
             let covered_str = format_date(utc_today);
             tx.execute(
                 "UPDATE activity.source \
-                 SET last_attempt_at = $1::timestamptz, \
-                     last_success_at = $1::timestamptz, \
+                 SET last_attempt_at = $1::text::timestamptz, \
+                     last_success_at = $1::text::timestamptz, \
                      last_failure_at = NULL, \
                      last_error_kind = NULL, \
                      last_error_status = NULL, \
                      last_error = NULL, \
-                     next_attempt_at = $2::timestamptz, \
-                     data_as_of = $1::timestamptz, \
-                     covered_through = GREATEST(COALESCE(covered_through, $3::date), $3::date) \
+                     next_attempt_at = $2::text::timestamptz, \
+                     data_as_of = $1::text::timestamptz, \
+                     covered_through = GREATEST(COALESCE(covered_through, $3::text::date), $3::text::date) \
                  WHERE id = 'fixed'",
                 &[&at_str, &next_str, &covered_str],
             )
@@ -599,7 +604,11 @@ impl CollectorStore {
         let next_str = format_rfc3339(next_attempt_at);
         let local_today = local_date(at_utc, local_offset_minutes);
 
-        let tx = self.client.transaction().await.map_err(StoreError::from_pg)?;
+        let tx = self
+            .client
+            .transaction()
+            .await
+            .map_err(StoreError::from_pg)?;
 
         let mut earliest_wealth_day: Option<Date> = None;
         let mut latest_covered_day: Option<Date> = None;
@@ -614,14 +623,14 @@ impl CollectorStore {
                     prices,
                 } => {
                     tx.execute(
-                        "DELETE FROM activity.observation WHERE source = $1 AND day = $2::date",
+                        "DELETE FROM activity.observation WHERE source = $1 AND day = $2::text::date",
                         &[&source_str, &day_str],
                     )
                     .await
                     .map_err(StoreError::from_pg)?;
 
                     tx.execute(
-                        "DELETE FROM activity.coverage WHERE source = $1 AND day = $2::date",
+                        "DELETE FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
                         &[&source_str, &day_str],
                     )
                     .await
@@ -632,7 +641,7 @@ impl CollectorStore {
                         tx.execute(
                             "INSERT INTO activity.observation \
                                  (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                             VALUES ($1, $2, $3, $4::date, $5::text::numeric, $6, $7, $8::timestamptz) \
+                             VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
                              ON CONFLICT (source, metric, entity, day) DO UPDATE \
                              SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
                                  estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
@@ -662,7 +671,7 @@ impl CollectorStore {
                     for px in prices {
                         let px_day = format_date(px.day);
                         tx.execute(
-                            "SELECT wealth.put_price($1, $2::date, $3, $4::text::numeric, $5, $6::timestamptz)",
+                            "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
                             &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
                         )
                         .await
@@ -673,7 +682,7 @@ impl CollectorStore {
 
                     tx.execute(
                         "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
-                         VALUES ($1, $2::date, $3, $4, $5::timestamptz)",
+                         VALUES ($1, $2::text::date, $3, $4, $5::text::timestamptz)",
                         &[
                             &source_str,
                             &day_str,
@@ -695,7 +704,7 @@ impl CollectorStore {
                     // Check existing coverage: if `complete`, leave existing rows untouched (§3.3 #4).
                     let existing = tx
                         .query_opt(
-                            "SELECT state FROM activity.coverage WHERE source = $1 AND day = $2::date",
+                            "SELECT state FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
                             &[&source_str, &day_str],
                         )
                         .await
@@ -711,7 +720,7 @@ impl CollectorStore {
                             tx.execute(
                                 "INSERT INTO activity.observation \
                                      (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                                 VALUES ($1, $2, $3, $4::date, $5::text::numeric, $6, $7, $8::timestamptz) \
+                                 VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
                                  ON CONFLICT (source, metric, entity, day) DO UPDATE \
                                  SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
                                      estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
@@ -741,7 +750,7 @@ impl CollectorStore {
                         for px in certified_prices {
                             let px_day = format_date(px.day);
                             tx.execute(
-                                "SELECT wealth.put_price($1, $2::date, $3, $4::text::numeric, $5, $6::timestamptz)",
+                                "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
                                 &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
                             )
                             .await
@@ -752,7 +761,7 @@ impl CollectorStore {
 
                         tx.execute(
                             "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
-                             VALUES ($1, $2::date, 'partial', 'incomplete', $3::timestamptz) \
+                             VALUES ($1, $2::text::date, 'partial', 'incomplete', $3::text::timestamptz) \
                              ON CONFLICT (source, day) DO UPDATE \
                              SET state = 'partial', reason = 'incomplete', fetched_at = EXCLUDED.fetched_at",
                             &[&source_str, &day_str, &at_str],
@@ -771,7 +780,7 @@ impl CollectorStore {
             tx.execute(
                 "INSERT INTO activity.observation \
                      (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                 VALUES ($1, $2, $3, $4::date, $5::text::numeric, $6, $7, $8::timestamptz) \
+                 VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
                  ON CONFLICT (source, metric, entity, day) DO UPDATE \
                  SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
                      estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
@@ -800,7 +809,7 @@ impl CollectorStore {
         for px in &batch.extra_prices {
             let px_day = format_date(px.day);
             tx.execute(
-                "SELECT wealth.put_price($1, $2::date, $3, $4::text::numeric, $5, $6::timestamptz)",
+                "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
                 &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
             )
             .await
@@ -825,7 +834,7 @@ impl CollectorStore {
                 let from_s = format_date(from);
                 let to_s = format_date(to);
                 tx.execute(
-                    "SELECT wealth.rebuild_snapshots($1::date, $2::date)",
+                    "SELECT wealth.rebuild_snapshots($1::text::date, $2::text::date)",
                     &[&from_s, &to_s],
                 )
                 .await
@@ -843,7 +852,7 @@ impl CollectorStore {
         if is_backfill {
             // Backfill owns ONLY backfill_cursor (§3.3 #5).
             tx.execute(
-                "UPDATE activity.source SET backfill_cursor = $2::jsonb WHERE id = $1",
+                "UPDATE activity.source SET backfill_cursor = $2::text::jsonb WHERE id = $1",
                 &[&source_str, &cursor_json],
             )
             .await
@@ -854,20 +863,20 @@ impl CollectorStore {
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
-                 SET last_attempt_at = $2::timestamptz, \
-                     last_success_at = $2::timestamptz, \
+                 SET last_attempt_at = $2::text::timestamptz, \
+                     last_success_at = $2::text::timestamptz, \
                      last_failure_at = NULL, \
                      last_error_kind = NULL, \
                      last_error_status = NULL, \
                      last_error = NULL, \
-                     next_attempt_at = $3::timestamptz, \
-                     data_as_of = COALESCE($4::timestamptz, data_as_of), \
+                     next_attempt_at = $3::text::timestamptz, \
+                     data_as_of = COALESCE($4::text::timestamptz, data_as_of), \
                      covered_through = CASE \
-                         WHEN $5::date IS NULL THEN covered_through \
-                         WHEN covered_through IS NULL THEN $5::date \
-                         ELSE GREATEST(covered_through, $5::date) \
+                         WHEN $5::text::date IS NULL THEN covered_through \
+                         WHEN covered_through IS NULL THEN $5::text::date \
+                         ELSE GREATEST(covered_through, $5::text::date) \
                      END, \
-                     cursor = COALESCE($6::jsonb, cursor) \
+                     cursor = COALESCE($6::text::jsonb, cursor) \
                  WHERE id = $1",
                 &[
                     &source_str,
@@ -887,15 +896,15 @@ impl CollectorStore {
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
-                 SET last_attempt_at = $2::timestamptz, \
-                     last_incomplete_at = $2::timestamptz, \
-                     next_attempt_at = $3::timestamptz, \
+                 SET last_attempt_at = $2::text::timestamptz, \
+                     last_incomplete_at = $2::text::timestamptz, \
+                     next_attempt_at = $3::text::timestamptz, \
                      covered_through = CASE \
-                         WHEN $4::date IS NULL THEN covered_through \
-                         WHEN covered_through IS NULL THEN $4::date \
-                         ELSE GREATEST(covered_through, $4::date) \
+                         WHEN $4::text::date IS NULL THEN covered_through \
+                         WHEN covered_through IS NULL THEN $4::text::date \
+                         ELSE GREATEST(covered_through, $4::text::date) \
                      END, \
-                     cursor = COALESCE($5::jsonb, cursor) \
+                     cursor = COALESCE($5::text::jsonb, cursor) \
                  WHERE id = $1",
                 &[&source_str, &at_str, &next_str, &covered_str, &cursor_json],
             )
@@ -926,9 +935,9 @@ impl CollectorStore {
         self.client
             .execute(
                 "UPDATE activity.source \
-                 SET last_attempt_at = $2::timestamptz, \
-                     last_failure_at = $2::timestamptz, \
-                     next_attempt_at = $3::timestamptz, \
+                 SET last_attempt_at = $2::text::timestamptz, \
+                     last_failure_at = $2::text::timestamptz, \
+                     next_attempt_at = $3::text::timestamptz, \
                      last_error_kind = $4, \
                      last_error_status = $5, \
                      last_error = $6 \
@@ -953,7 +962,7 @@ impl CollectorStore {
         let to_s = format_date(to);
         self.client
             .execute(
-                "SELECT wealth.rebuild_snapshots($1::date, $2::date)",
+                "SELECT wealth.rebuild_snapshots($1::text::date, $2::text::date)",
                 &[&from_s, &to_s],
             )
             .await
@@ -974,7 +983,7 @@ async fn upsert_event(
     tx.execute(
         "INSERT INTO activity.event \
              (source, external_id, kind, entity, occurred_at, title, url, attrs, fetched_at) \
-         VALUES ($1, $2, $3, $4, $5::timestamptz, $6, $7, $8::jsonb, $9::timestamptz) \
+         VALUES ($1, $2, $3, $4, $5::text::timestamptz, $6, $7, $8::text::jsonb, $9::text::timestamptz) \
          ON CONFLICT (source, external_id) DO UPDATE \
          SET kind = EXCLUDED.kind, \
              entity = EXCLUDED.entity, \
@@ -1033,12 +1042,19 @@ impl ConfigStore {
         let at_str = format_rfc3339(at_utc);
         let resolved_repos = cfg.resolved_github_repos().map_err(StoreError::Config)?;
 
-        let tx = self.client.transaction().await.map_err(StoreError::from_pg)?;
-
-        // 1. Advisory lock + bind bill_today.
-        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&BILL_ADVISORY_LOCK_KEY])
+        let tx = self
+            .client
+            .transaction()
             .await
             .map_err(StoreError::from_pg)?;
+
+        // 1. Advisory lock + bind bill_today.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock($1)",
+            &[&BILL_ADVISORY_LOCK_KEY],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
         tx.execute(
             "SELECT set_config('penatia.bill_today', $1, true)",
             &[&utc_today_str],
@@ -1057,16 +1073,19 @@ impl ConfigStore {
         .map_err(StoreError::from_pg)?;
 
         // 3. Repositories: clear slots first so slot swaps never collide on unique index.
-        tx.execute("UPDATE activity.repo SET slot = NULL WHERE slot IS NOT NULL", &[])
-            .await
-            .map_err(StoreError::from_pg)?;
+        tx.execute(
+            "UPDATE activity.repo SET slot = NULL WHERE slot IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
 
         let mut active_repo_ids: Vec<String> = Vec::with_capacity(resolved_repos.len());
         for repo in &resolved_repos {
             active_repo_ids.push(repo.id.clone());
             tx.execute(
                 "INSERT INTO activity.repo (id, name, slot, hidden, added_at) \
-                 VALUES ($1, $2, $3, false, $4::timestamptz) \
+                 VALUES ($1, $2, $3, false, $4::text::timestamptz) \
                  ON CONFLICT (id) DO UPDATE \
                  SET name = EXCLUDED.name, slot = EXCLUDED.slot, hidden = false",
                 &[&repo.id, &repo.name, &repo.slot, &at_str],
@@ -1117,7 +1136,7 @@ impl ConfigStore {
                 let starts_str = format_date(*starts_on);
                 if *starts_on > utc_today {
                     tx.execute(
-                        "DELETE FROM activity.bill WHERE id = $1 AND starts_on = $2::date",
+                        "DELETE FROM activity.bill WHERE id = $1 AND starts_on = $2::text::date",
                         &[id, &starts_str],
                     )
                     .await
@@ -1129,7 +1148,7 @@ impl ConfigStore {
                     })?;
                 } else if cur_ends.is_none() || cur_ends.is_some_and(|e| e > utc_today) {
                     tx.execute(
-                        "UPDATE activity.bill SET ends_on = $3::date WHERE id = $1 AND starts_on = $2::date",
+                        "UPDATE activity.bill SET ends_on = $3::text::date WHERE id = $1 AND starts_on = $2::text::date",
                         &[id, &starts_str, &utc_today_str],
                     )
                     .await
@@ -1153,8 +1172,8 @@ impl ConfigStore {
                 tx.execute(
                     "UPDATE activity.bill \
                      SET name = $3, amount = $4::text::numeric, ccy = $5, interval = $6, \
-                         day_of_month = $7, month_of_year = $8, ends_on = $9::date \
-                     WHERE id = $1 AND starts_on = $2::date",
+                         day_of_month = $7, month_of_year = $8, ends_on = $9::text::date \
+                     WHERE id = $1 AND starts_on = $2::text::date",
                     &[
                         &b.id,
                         &starts_str,
@@ -1197,7 +1216,7 @@ impl ConfigStore {
             tx.execute(
                 "INSERT INTO activity.bill \
                      (id, starts_on, name, amount, ccy, interval, day_of_month, month_of_year, ends_on) \
-                 VALUES ($1, $2::date, $3, $4::text::numeric, $5, $6, $7, $8, $9::date)",
+                 VALUES ($1, $2::text::date, $3, $4::text::numeric, $5, $6, $7, $8, $9::text::date)",
                 &[
                     &b.id,
                     &b.starts_on,
@@ -1225,7 +1244,7 @@ impl ConfigStore {
         for b in &cfg.budgets {
             tx.execute(
                 "INSERT INTO activity.budget (scope, effective_from, amount, ccy) \
-                 VALUES ($1, $2::date, $3::text::numeric, $4) \
+                 VALUES ($1, $2::text::date, $3::text::numeric, $4) \
                  ON CONFLICT (scope, effective_from) DO UPDATE \
                  SET amount = EXCLUDED.amount, ccy = EXCLUDED.ccy",
                 &[&b.scope, &b.effective_from, &b.amount, &b.ccy],
@@ -1249,7 +1268,7 @@ impl ConfigStore {
             tx.execute(
                 "INSERT INTO wealth.holding \
                      (id, account_id, name, class, ccy, liquid, kind, symbol, price_source, sort, opened_on, closed_on) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::date, $12::date) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text::date, $12::text::date) \
                  ON CONFLICT (id) DO UPDATE \
                  SET account_id = EXCLUDED.account_id, name = EXCLUDED.name, class = EXCLUDED.class, \
                      ccy = EXCLUDED.ccy, liquid = EXCLUDED.liquid, kind = EXCLUDED.kind, \
@@ -1277,7 +1296,7 @@ impl ConfigStore {
         for p in &cfg.positions {
             tx.execute(
                 "INSERT INTO wealth.position (holding_id, as_of, quantity, cost_total) \
-                 VALUES ($1, $2::date, $3::text::numeric, $4::text::numeric) \
+                 VALUES ($1, $2::text::date, $3::text::numeric, $4::text::numeric) \
                  ON CONFLICT (holding_id, as_of) DO UPDATE \
                  SET quantity = EXCLUDED.quantity, cost_total = EXCLUDED.cost_total",
                 &[&p.holding_id, &p.as_of, &p.quantity, &p.cost_total],
@@ -1297,7 +1316,14 @@ impl ConfigStore {
                 "UPDATE activity.source \
                  SET configured = $2, interval_s = $3, lag_s = $4, estimated = $5, note = $6 \
                  WHERE id = $1",
-                &[&id.as_str(), &configured, &interval_s, &lag_s, &estimated, &note],
+                &[
+                    &id.as_str(),
+                    &configured,
+                    &interval_s,
+                    &lag_s,
+                    &estimated,
+                    &note,
+                ],
             )
             .await
             .map_err(StoreError::from_pg)?;
@@ -1305,7 +1331,7 @@ impl ConfigStore {
 
         // 8. Final statement of sync-config: refresh wealth snapshots (§3.2, §3.3).
         tx.execute(
-            "SELECT wealth.refresh_after_config($1::date)",
+            "SELECT wealth.refresh_after_config($1::text::date)",
             &[&local_today_str],
         )
         .await

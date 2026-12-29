@@ -186,7 +186,10 @@ pub fn build_pr_event(
 
 /// Convert a parsed workflow run item into an `EventRow` with canonical link.
 /// Returns `Ok(None)` if the run has an unsupported/unfinished conclusion.
-pub fn build_ci_run_event(repo_id: &str, run: &WorkflowRunItem) -> Result<Option<EventRow>, FetchError> {
+pub fn build_ci_run_event(
+    repo_id: &str,
+    run: &WorkflowRunItem,
+) -> Result<Option<EventRow>, FetchError> {
     let Some(raw_conclusion) = run.conclusion.as_deref() else {
         return Ok(None);
     };
@@ -295,11 +298,15 @@ async fn fetch_repo_day(
                 additions += stats.additions;
                 deletions += stats.deletions;
             } else {
-                let detail_url =
-                    format!("{base}/repos/{}/{}/commits/{}", repo.owner, repo.name, item.sha);
+                let detail_url = format!(
+                    "{base}/repos/{}/{}/commits/{}",
+                    repo.owner, repo.name, item.sha
+                );
                 let detail_resp = github_get(ctx, &detail_url, token).await?;
-                let detail: CommitListItem = serde_json::from_str(&detail_resp.body)
-                    .map_err(|e| FetchError::parse(format!("invalid github commit detail JSON: {e}")))?;
+                let detail: CommitListItem =
+                    serde_json::from_str(&detail_resp.body).map_err(|e| {
+                        FetchError::parse(format!("invalid github commit detail JSON: {e}"))
+                    })?;
                 if let Some(stats) = detail.stats {
                     additions += stats.additions;
                     deletions += stats.deletions;
@@ -365,8 +372,9 @@ async fn fetch_repo_day(
                 repo.id
             );
             let resp = github_get(ctx, &url, token).await?;
-            let sr: SearchIssuesResponse = serde_json::from_str(&resp.body)
-                .map_err(|e| FetchError::parse(format!("invalid github reviews search JSON: {e}")))?;
+            let sr: SearchIssuesResponse = serde_json::from_str(&resp.body).map_err(|e| {
+                FetchError::parse(format!("invalid github reviews search JSON: {e}"))
+            })?;
             if sr.incomplete_results || sr.total_count > MAX_SEARCH_ITEMS {
                 incomplete = true;
             }
@@ -515,18 +523,19 @@ impl Adapter for GitHubAdapter {
                         certified_events.extend(slice.events);
                     } else {
                         // Emit explicit zeros on open today (§3.3, §8.3); omit zeros on complete closed days.
-                        let push_metric = |out: &mut Vec<ObservationRow>, metric: &str, val: u64| {
-                            if val > 0 || is_open_today {
-                                out.push(ObservationRow {
-                                    metric: metric.to_owned(),
-                                    entity: repo.id.clone(),
-                                    day,
-                                    value: val.to_string(),
-                                    unit: "count".to_owned(),
-                                    estimated: false,
-                                });
-                            }
-                        };
+                        let push_metric =
+                            |out: &mut Vec<ObservationRow>, metric: &str, val: u64| {
+                                if val > 0 || is_open_today {
+                                    out.push(ObservationRow {
+                                        metric: metric.to_owned(),
+                                        entity: repo.id.clone(),
+                                        day,
+                                        value: val.to_string(),
+                                        unit: "count".to_owned(),
+                                        estimated: false,
+                                    });
+                                }
+                            };
                         push_metric(&mut certified_obs, "commits", slice.commits);
                         push_metric(&mut certified_obs, "additions", slice.additions);
                         push_metric(&mut certified_obs, "deletions", slice.deletions);
@@ -585,8 +594,9 @@ impl Adapter for GitHubAdapter {
                         ctx.endpoints.github, repo.owner, repo.name
                     );
                     let resp = github_get(ctx, &url, token).await?;
-                    let pr: PullRequestDetail = serde_json::from_str(&resp.body)
-                        .map_err(|e| FetchError::parse(format!("invalid github PR detail JSON: {e}")))?;
+                    let pr: PullRequestDetail = serde_json::from_str(&resp.body).map_err(|e| {
+                        FetchError::parse(format!("invalid github PR detail JSON: {e}"))
+                    })?;
                     let ev = build_pr_event(
                         repo_id,
                         &pr.node_id,
@@ -648,7 +658,9 @@ mod tests {
             updated_at: Some("2026-12-27T06:00:00Z".to_owned()),
             created_at: None,
         };
-        let ev = build_ci_run_event("fixture/penatia", &run).unwrap().unwrap();
+        let ev = build_ci_run_event("fixture/penatia", &run)
+            .unwrap()
+            .unwrap();
         assert_eq!(ev.external_id, "run:7300000000");
         assert_eq!(
             ev.url.as_deref(),

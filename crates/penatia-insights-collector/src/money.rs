@@ -279,11 +279,7 @@ mod tests {
         assert_eq!(tiny.to_cents_string().unwrap(), "0.00");
 
         // Same entity with three 0.004 charges sums to 0.012 -> 0.01.
-        let summed = tiny
-            .checked_add(tiny)
-            .unwrap()
-            .checked_add(tiny)
-            .unwrap();
+        let summed = tiny.checked_add(tiny).unwrap().checked_add(tiny).unwrap();
         assert_eq!(summed.to_cents_string().unwrap(), "0.01");
 
         // Negative credit is kept signed.
