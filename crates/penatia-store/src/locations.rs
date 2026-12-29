@@ -2,6 +2,7 @@
 //! location-scoped telemetry, device measurements, and location audit.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::LazyLock;
 
 use penatia_core::locations::{
     Catalog, LocationChange, LocationDelta, LocationError, LocationName, MAX_PLACE_MANY,
@@ -26,169 +27,39 @@ const FALLBACK_CHUNK_MS: i64 = 14 * 24 * 60 * 60 * 1000;
 /// Candidate batch size when scanning devices for paginated C2 queries (`MAX_TELEMETRY_DEVICES = 64`).
 const DEVICE_CANDIDATE_BATCH_SIZE: i64 = 128;
 
+/// Branches of the bucket statement. Each covers every eighth visit, and PostgreSQL hands
+/// whole branches to parallel workers.
+const BUCKET_BRANCHES: usize = 8;
+/// Below this much series time in one bucket request (about 100,000 samples at the
+/// 6-second host cadence) starting parallel workers costs more than it saves.
+const PARALLEL_BUCKETS_MIN_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Workers for a larger request. The server's `max_parallel_workers` still caps them.
+const PARALLEL_BUCKETS_WORKERS: u8 = 4;
+
+/// Planner settings of the bucket statement, local to its read-only transaction. A cached
+/// generic plan cannot see how long a visit is and would sort dense ratios on disk.
 #[doc(hidden)]
-pub const SQL_PLACE_BUCKETS_CAP: &str = "\
-WITH intervals AS (
-    SELECT d AS device_id,
-           m AS metric_id,
-           vf AS from_ts,
-           vt AS to_ts
-    FROM unnest($1::int8[], $2::int8[], $3::timestamptz[], $4::timestamptz[])
-         AS iv(d, m, vf, vt)
-)
-SELECT t.device_id,
-       t.metric_id,
-       LEAST(
-           GREATEST(
-               round((extract(epoch FROM (date_bin($5::bigint * interval '1 microsecond', t.ts, $6::timestamptz) - $6::timestamptz)) * 1000000.0) / $5::float8)::int4,
-               0
-           ),
-           $7::int4 - 1
-       ) AS bucket_idx,
-       avg(t.value) AS avg_val,
-       min(t.value) AS min_val,
-       max(t.value) AS max_val,
-       count(*) AS n,
-       round((max(ARRAY[t.value, extract(epoch FROM t.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
-       (extract(epoch FROM max(t.ts)) * 1000)::bigint AS last_ts_ms
-FROM intervals iv
-JOIN telemetry.telemetry t
-  ON t.device_id = iv.device_id
- AND t.metric_id = iv.metric_id
- AND t.ts >= $8
- AND t.ts <  $9
- AND t.ts >= iv.from_ts
- AND t.ts <  iv.to_ts
-WHERE t.metric_id = ANY($10::int8[])
-GROUP BY t.device_id, t.metric_id, date_bin($5::bigint * interval '1 microsecond', t.ts, $6::timestamptz)";
+pub const SQL_PLACE_BUCKETS_SETTINGS: &str =
+    "SET LOCAL jit = off; SET LOCAL plan_cache_mode = force_custom_plan;";
 
-const SQL_PLACE_BUCKETS_CAP_GENERIC: &str = "\
-WITH intervals AS (
-    SELECT d AS device_id,
-           m AS metric_id,
-           vf AS from_ts,
-           vt AS to_ts
-    FROM unnest($1::int8[], $2::int8[], $3::timestamptz[], $4::timestamptz[])
-         AS iv(d, m, vf, vt)
-)
-SELECT t.device_id,
-       t.metric_id,
-       LEAST(
-           GREATEST(
-               ((((extract(epoch FROM t.ts) * 1000)::bigint - $5::bigint) * $7::bigint)
-                / ($6::bigint - $5::bigint))::int4,
-               0
-           ),
-           $8::int4 - 1
-       ) AS bucket_idx,
-       avg(t.value) AS avg_val,
-       min(t.value) AS min_val,
-       max(t.value) AS max_val,
-       count(*) AS n,
-       round((max(ARRAY[t.value, extract(epoch FROM t.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
-       (extract(epoch FROM max(t.ts)) * 1000)::bigint AS last_ts_ms
-FROM intervals iv
-JOIN telemetry.telemetry t
-  ON t.device_id = iv.device_id
- AND t.metric_id = iv.metric_id
- AND t.ts >= $9
- AND t.ts <  $10
- AND t.ts >= iv.from_ts
- AND t.ts <  iv.to_ts
-WHERE t.metric_id = ANY($11::int8[])
-GROUP BY 1, 2, 3";
-
+/// The bucket statement: `app.place_series_buckets` once per series and visit, so each
+/// visit is one range scan of `telemetry_series_value`.
 #[doc(hidden)]
-pub const SQL_PLACE_BUCKETS_RATIO: &str = "\
-WITH intervals AS (
-    SELECT d AS device_id,
-           nm AS num_metric_id,
-           dm AS den_metric_id,
-           vf AS from_ts,
-           vt AS to_ts
-    FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
-         AS iv(d, nm, dm, vf, vt)
-)
-SELECT tn.device_id,
-       tn.metric_id AS num_metric_id,
-       td.metric_id AS den_metric_id,
-       LEAST(
-           GREATEST(
-               round((extract(epoch FROM (date_bin($6::bigint * interval '1 microsecond', tn.ts, $7::timestamptz) - $7::timestamptz)) * 1000000.0) / $6::float8)::int4,
-               0
-           ),
-           $8::int4 - 1
-       ) AS bucket_idx,
-       avg(tn.value / td.value) AS avg_val,
-       min(tn.value / td.value) AS min_val,
-       max(tn.value / td.value) AS max_val,
-       count(*) AS n,
-       round((max(ARRAY[tn.value / td.value, extract(epoch FROM tn.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
-       (extract(epoch FROM max(tn.ts)) * 1000)::bigint AS last_ts_ms
-FROM telemetry.telemetry tn
-JOIN telemetry.telemetry td
-  ON td.device_id = tn.device_id
- AND td.ts = tn.ts
- AND td.value > 0
- AND td.ts >= $9
- AND td.ts <  $10
- AND td.metric_id = ANY($12::int8[])
-JOIN intervals iv
-  ON iv.device_id = tn.device_id
- AND iv.num_metric_id = tn.metric_id
- AND iv.den_metric_id = td.metric_id
- AND tn.ts >= iv.from_ts
- AND tn.ts <  iv.to_ts
-WHERE tn.ts >= $9
-  AND tn.ts <  $10
-  AND tn.metric_id = ANY($11::int8[])
-GROUP BY tn.device_id, tn.metric_id, td.metric_id, date_bin($6::bigint * interval '1 microsecond', tn.ts, $7::timestamptz)";
-
-const SQL_PLACE_BUCKETS_RATIO_GENERIC: &str = "\
-WITH intervals AS (
-    SELECT d AS device_id,
-           nm AS num_metric_id,
-           dm AS den_metric_id,
-           vf AS from_ts,
-           vt AS to_ts
-    FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
-         AS iv(d, nm, dm, vf, vt)
-)
-SELECT tn.device_id,
-       tn.metric_id AS num_metric_id,
-       td.metric_id AS den_metric_id,
-       LEAST(
-           GREATEST(
-               ((((extract(epoch FROM tn.ts) * 1000)::bigint - $6::bigint) * $8::bigint)
-                / ($7::bigint - $6::bigint))::int4,
-               0
-           ),
-           $9::int4 - 1
-       ) AS bucket_idx,
-       avg(tn.value / td.value) AS avg_val,
-       min(tn.value / td.value) AS min_val,
-       max(tn.value / td.value) AS max_val,
-       count(*) AS n,
-       round((max(ARRAY[tn.value / td.value, extract(epoch FROM tn.ts)::float8]))[2] * 1000.0)::bigint AS peak_at,
-       (extract(epoch FROM max(tn.ts)) * 1000)::bigint AS last_ts_ms
-FROM telemetry.telemetry tn
-JOIN telemetry.telemetry td
-  ON td.device_id = tn.device_id
- AND td.ts = tn.ts
- AND td.value > 0
- AND td.ts >= $10
- AND td.ts <  $11
- AND td.metric_id = ANY($13::int8[])
-JOIN intervals iv
-  ON iv.device_id = tn.device_id
- AND iv.num_metric_id = tn.metric_id
- AND iv.den_metric_id = td.metric_id
- AND tn.ts >= iv.from_ts
- AND tn.ts <  iv.to_ts
-WHERE tn.ts >= $10
-  AND tn.ts <  $11
-  AND tn.metric_id = ANY($12::int8[])
-GROUP BY 1, 2, 3, 4";
+pub static SQL_PLACE_BUCKETS: LazyLock<String> = LazyLock::new(|| {
+    let branches: Vec<String> = (0..BUCKET_BRANCHES)
+        .map(|branch| {
+            format!(
+                "(SELECT iv.ord, b.bucket_idx, b.total, b.min_val, b.max_val, b.n, b.peak_at, b.last_at
+  FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
+       WITH ORDINALITY AS iv(device_id, series_id, den_id, from_ts, to_ts, ord)
+  CROSS JOIN LATERAL app.place_series_buckets(
+      iv.device_id, iv.series_id, iv.den_id, iv.from_ts, iv.to_ts, $6::timestamptz[]) AS b
+  WHERE iv.ord % {BUCKET_BRANCHES} = {branch})"
+            )
+        })
+        .collect();
+    branches.join("\nUNION ALL\n")
+});
 
 #[doc(hidden)]
 pub const SQL_PLACE_POINTS_CAP_FAST: &str = "\
@@ -320,6 +191,24 @@ JOIN LATERAL (
     ORDER BY tn.ts DESC
     LIMIT 1
 ) s ON true";
+
+/// The start of each bucket of `[from, to)`, to the microsecond and rounded up, so that a
+/// sample at `ts` falls in bucket `floor((ts - from) * buckets / (to - from))` exactly.
+fn bucket_starts(
+    from: UnixMillis,
+    to: UnixMillis,
+    buckets: u32,
+) -> Result<Vec<std::time::SystemTime>, StoreError> {
+    let span_us = i128::from(to - from) * 1_000;
+    let count = i128::from(buckets.max(1));
+    (0..count)
+        .map(|index| {
+            let offset_us =
+                u64::try_from((index * span_us + count - 1) / count).map_err(corrupt)?;
+            Ok(ms_to_system_time(from) + std::time::Duration::from_micros(offset_us))
+        })
+        .collect()
+}
 
 fn ms_to_system_time(ms: UnixMillis) -> std::time::SystemTime {
     let dur = std::time::Duration::from_millis(ms.unsigned_abs());
@@ -2833,18 +2722,11 @@ impl Store {
         let page_ids: Vec<i64> = candidates.iter().map(|c| c.meta.id.0).collect();
         let caps_map = load_device_capabilities_tx(&tx, &page_ids).await?;
 
-        // Build capability intervals for SQL.
-        let mut cap_iv_dev: Vec<i64> = Vec::new();
-        let mut cap_iv_met: Vec<i64> = Vec::new();
-        let mut cap_iv_from: Vec<i64> = Vec::new();
-        let mut cap_iv_to: Vec<i64> = Vec::new();
-
-        // Build ratio intervals for SQL.
-        let mut rat_iv_dev: Vec<i64> = Vec::new();
-        let mut rat_iv_num: Vec<i64> = Vec::new();
-        let mut rat_iv_den: Vec<i64> = Vec::new();
-        let mut rat_iv_from: Vec<i64> = Vec::new();
-        let mut rat_iv_to: Vec<i64> = Vec::new();
+        // One entry per series and visit. The denominator is `None` for a capability.
+        type SeriesKey = (i64, i64, Option<i64>);
+        let mut iv_keys: Vec<SeriesKey> = Vec::new();
+        let mut iv_from: Vec<i64> = Vec::new();
+        let mut iv_to: Vec<i64> = Vec::new();
 
         let cap_strings: Vec<String> = query.capabilities.iter().map(ToString::to_string).collect();
         let ratio_pairs: Vec<(String, String, String)> = query
@@ -2908,10 +2790,9 @@ impl Store {
                     for v in &cand.visits {
                         let vt = v.to.map_or(query.to, |t| t.min(query.to));
                         if v.from < vt {
-                            cap_iv_dev.push(cand.meta.id.0);
-                            cap_iv_met.push(c.series.0);
-                            cap_iv_from.push(v.from);
-                            cap_iv_to.push(vt);
+                            iv_keys.push((cand.meta.id.0, c.series.0, None));
+                            iv_from.push(v.from);
+                            iv_to.push(vt);
                         }
                     }
                 }
@@ -2956,11 +2837,9 @@ impl Store {
                         for v in &cand.visits {
                             let vt = v.to.map_or(query.to, |t| t.min(query.to));
                             if v.from < vt {
-                                rat_iv_dev.push(cand.meta.id.0);
-                                rat_iv_num.push(cn.series.0);
-                                rat_iv_den.push(cd.series.0);
-                                rat_iv_from.push(v.from);
-                                rat_iv_to.push(vt);
+                                iv_keys.push((cand.meta.id.0, cn.series.0, Some(cd.series.0)));
+                                iv_from.push(v.from);
+                                iv_to.push(vt);
                             }
                         }
                     }
@@ -2968,212 +2847,106 @@ impl Store {
             }
         }
 
-        let buckets_i32 = i32::try_from(query.buckets).map_err(corrupt)?;
-        let buckets_i64 = i64::from(query.buckets);
-
         struct SeriesAccum {
             samples: i64,
-            last_at: Option<UnixMillis>,
-            points: Vec<PlaceBucketPoint>,
+            last_at: UnixMillis,
+            /// Bucket index to the bucket's sum and its point (`avg` is filled in last).
+            buckets: BTreeMap<u32, (f64, PlaceBucketPoint)>,
         }
 
-        // Run bucket aggregations with JIT disabled, Hash Join over pruned partitions
-        // (avoiding repeated bitmap heap rescans of interleaved pages per series), and
-        // Parallel HashAggregate (no external disk Sort or ordered array_agg). These
-        // SET LOCAL flags live strictly inside this read-only transaction.
-        if !cap_iv_dev.is_empty() || !rat_iv_dev.is_empty() {
-            tx.batch_execute(
-                "SET LOCAL jit = off; SET LOCAL enable_nestloop = off; SET LOCAL enable_sort = off;",
-            )
+        let mut accums: BTreeMap<SeriesKey, SeriesAccum> = BTreeMap::new();
+        if !iv_keys.is_empty() {
+            tx.batch_execute(SQL_PLACE_BUCKETS_SETTINGS).await?;
+            let series_ms: i64 = iv_from.iter().zip(&iv_to).map(|(from, to)| to - from).sum();
+            let workers = if series_ms < PARALLEL_BUCKETS_MIN_MS {
+                0
+            } else {
+                PARALLEL_BUCKETS_WORKERS
+            };
+            tx.batch_execute(&format!(
+                "SET LOCAL max_parallel_workers_per_gather = {workers};"
+            ))
             .await?;
-        }
-
-        // Use integer-microsecond `date_bin` (zero per-row `numeric` allocation) whenever
-        // `(to - from)` divides evenly by `buckets` in microseconds, falling back to exact
-        // integer bucket arithmetic otherwise.
-        let exact_stride_us: Option<i64> =
-            (query.to - query.from)
-                .checked_mul(1_000)
-                .and_then(|span_us| {
-                    (span_us > 0 && span_us % buckets_i64 == 0).then_some(span_us / buckets_i64)
-                });
-        let win_from_ts = ms_to_system_time(query.from);
-
-        let mut cap_points: BTreeMap<(i64, i64), SeriesAccum> = BTreeMap::new();
-        if !cap_iv_dev.is_empty() {
-            let cap_iv_from_ts: Vec<std::time::SystemTime> = cap_iv_from
-                .iter()
-                .map(|&ms| ms_to_system_time(ms))
-                .collect();
-            let cap_iv_to_ts: Vec<std::time::SystemTime> =
-                cap_iv_to.iter().map(|&ms| ms_to_system_time(ms)).collect();
-            let cap_min_from_ts = ms_to_system_time(cap_iv_from.iter().copied().min().unwrap());
-            let cap_max_to_ts = ms_to_system_time(cap_iv_to.iter().copied().max().unwrap());
-            let cap_unique_metrics: Vec<i64> = cap_iv_met
-                .iter()
-                .copied()
-                .collect::<BTreeSet<i64>>()
-                .into_iter()
-                .collect();
-            let rows = if let Some(stride_us) = exact_stride_us {
-                tx.query(
-                    SQL_PLACE_BUCKETS_CAP,
+            let iv_dev: Vec<i64> = iv_keys.iter().map(|k| k.0).collect();
+            let iv_series: Vec<i64> = iv_keys.iter().map(|k| k.1).collect();
+            let iv_den: Vec<Option<i64>> = iv_keys.iter().map(|k| k.2).collect();
+            let iv_from_ts: Vec<std::time::SystemTime> =
+                iv_from.iter().map(|&ms| ms_to_system_time(ms)).collect();
+            let iv_to_ts: Vec<std::time::SystemTime> =
+                iv_to.iter().map(|&ms| ms_to_system_time(ms)).collect();
+            let starts = bucket_starts(query.from, query.to, query.buckets)?;
+            let rows = tx
+                .query(
+                    SQL_PLACE_BUCKETS.as_str(),
                     &[
-                        &cap_iv_dev,
-                        &cap_iv_met,
-                        &cap_iv_from_ts,
-                        &cap_iv_to_ts,
-                        &stride_us,
-                        &win_from_ts,
-                        &buckets_i32,
-                        &cap_min_from_ts,
-                        &cap_max_to_ts,
-                        &cap_unique_metrics,
+                        &iv_dev,
+                        &iv_series,
+                        &iv_den,
+                        &iv_from_ts,
+                        &iv_to_ts,
+                        &starts,
                     ],
                 )
-                .await?
-            } else {
-                tx.query(
-                    SQL_PLACE_BUCKETS_CAP_GENERIC,
-                    &[
-                        &cap_iv_dev,
-                        &cap_iv_met,
-                        &cap_iv_from_ts,
-                        &cap_iv_to_ts,
-                        &query.from,
-                        &query.to,
-                        &buckets_i64,
-                        &buckets_i32,
-                        &cap_min_from_ts,
-                        &cap_max_to_ts,
-                        &cap_unique_metrics,
-                    ],
-                )
-                .await?
-            };
-
-            for row in rows {
-                let did: i64 = row.get(0);
-                let mid: i64 = row.get(1);
-                let index = u32::try_from(row.get::<_, i32>(2)).map_err(corrupt)?;
-                let n: i64 = row.get(6);
-                let last_ts: i64 = row.get(8);
-                let entry = cap_points.entry((did, mid)).or_insert(SeriesAccum {
-                    samples: 0,
-                    last_at: None,
-                    points: Vec::new(),
-                });
-                entry.samples += n;
-                entry.last_at = Some(entry.last_at.map_or(last_ts, |cur| cur.max(last_ts)));
-                entry.points.push(PlaceBucketPoint {
-                    index,
-                    avg: row.get(3),
-                    min: row.get(4),
-                    max: row.get(5),
-                    n,
-                    peak_at: row.get(7),
-                });
-            }
-            for acc in cap_points.values_mut() {
-                acc.points.sort_by_key(|p| p.index);
-            }
-        }
-
-        // Execute ratio bucket query: join numerator and denominator directly on pruned
-        // partitions before clipping against intervals (join_collapse_limit = 1), then
-        // aggregate in Parallel HashAggregate with tie-breaking max(ARRAY[ratio, ts_ms]).
-        let mut rat_points: BTreeMap<(i64, i64, i64), SeriesAccum> = BTreeMap::new();
-        if !rat_iv_dev.is_empty() {
-            tx.batch_execute("SET LOCAL join_collapse_limit = 1;")
                 .await?;
-            let rat_iv_from_ts: Vec<std::time::SystemTime> = rat_iv_from
-                .iter()
-                .map(|&ms| ms_to_system_time(ms))
-                .collect();
-            let rat_iv_to_ts: Vec<std::time::SystemTime> =
-                rat_iv_to.iter().map(|&ms| ms_to_system_time(ms)).collect();
-            let rat_min_from_ts = ms_to_system_time(rat_iv_from.iter().copied().min().unwrap());
-            let rat_max_to_ts = ms_to_system_time(rat_iv_to.iter().copied().max().unwrap());
-            let rat_unique_nums: Vec<i64> = rat_iv_num
-                .iter()
-                .copied()
-                .collect::<BTreeSet<i64>>()
-                .into_iter()
-                .collect();
-            let rat_unique_dens: Vec<i64> = rat_iv_den
-                .iter()
-                .copied()
-                .collect::<BTreeSet<i64>>()
-                .into_iter()
-                .collect();
-            let rows = if let Some(stride_us) = exact_stride_us {
-                tx.query(
-                    SQL_PLACE_BUCKETS_RATIO,
-                    &[
-                        &rat_iv_dev,
-                        &rat_iv_num,
-                        &rat_iv_den,
-                        &rat_iv_from_ts,
-                        &rat_iv_to_ts,
-                        &stride_us,
-                        &win_from_ts,
-                        &buckets_i32,
-                        &rat_min_from_ts,
-                        &rat_max_to_ts,
-                        &rat_unique_nums,
-                        &rat_unique_dens,
-                    ],
-                )
-                .await?
-            } else {
-                tx.query(
-                    SQL_PLACE_BUCKETS_RATIO_GENERIC,
-                    &[
-                        &rat_iv_dev,
-                        &rat_iv_num,
-                        &rat_iv_den,
-                        &rat_iv_from_ts,
-                        &rat_iv_to_ts,
-                        &query.from,
-                        &query.to,
-                        &buckets_i64,
-                        &buckets_i32,
-                        &rat_min_from_ts,
-                        &rat_max_to_ts,
-                        &rat_unique_nums,
-                        &rat_unique_dens,
-                    ],
-                )
-                .await?
-            };
 
             for row in rows {
-                let did: i64 = row.get(0);
-                let nmid: i64 = row.get(1);
-                let dmid: i64 = row.get(2);
-                let index = u32::try_from(row.get::<_, i32>(3)).map_err(corrupt)?;
-                let n: i64 = row.get(7);
-                let last_ts: i64 = row.get(9);
-                let entry = rat_points.entry((did, nmid, dmid)).or_insert(SeriesAccum {
-                    samples: 0,
-                    last_at: None,
-                    points: Vec::new(),
-                });
-                entry.samples += n;
-                entry.last_at = Some(entry.last_at.map_or(last_ts, |cur| cur.max(last_ts)));
-                entry.points.push(PlaceBucketPoint {
+                let ord = usize::try_from(row.get::<_, i64>(0)).map_err(corrupt)?;
+                let key = ord
+                    .checked_sub(1)
+                    .and_then(|pos| iv_keys.get(pos))
+                    .ok_or_else(|| corrupt(format!("bucket row for visit {ord}")))?;
+                let index = u32::try_from(row.get::<_, i32>(1)).map_err(corrupt)?;
+                let total: f64 = row.get(2);
+                let point = PlaceBucketPoint {
                     index,
-                    avg: row.get(4),
-                    min: row.get(5),
-                    max: row.get(6),
-                    n,
-                    peak_at: row.get(8),
+                    avg: 0.0,
+                    min: row.get(3),
+                    max: row.get(4),
+                    n: row.get(5),
+                    peak_at: row.get(6),
+                };
+                let last_at: i64 = row.get(7);
+                let acc = accums.entry(*key).or_insert(SeriesAccum {
+                    samples: 0,
+                    last_at,
+                    buckets: BTreeMap::new(),
                 });
-            }
-            for acc in rat_points.values_mut() {
-                acc.points.sort_by_key(|p| p.index);
+                acc.samples += point.n;
+                acc.last_at = acc.last_at.max(last_at);
+                // Two visits can share a bucket: merge them as one set of samples.
+                match acc.buckets.entry(index) {
+                    std::collections::btree_map::Entry::Vacant(slot) => {
+                        slot.insert((total, point));
+                    }
+                    std::collections::btree_map::Entry::Occupied(mut slot) => {
+                        let (sum, merged) = slot.get_mut();
+                        *sum += total;
+                        merged.n += point.n;
+                        merged.min = merged.min.min(point.min);
+                        if (point.max, point.peak_at) > (merged.max, merged.peak_at) {
+                            merged.max = point.max;
+                            merged.peak_at = point.peak_at;
+                        }
+                    }
+                }
             }
         }
+        let mut series_points: BTreeMap<SeriesKey, (i64, UnixMillis, Vec<PlaceBucketPoint>)> =
+            accums
+                .into_iter()
+                .map(|(key, acc)| {
+                    #[allow(clippy::cast_precision_loss)]
+                    let points = acc
+                        .buckets
+                        .into_values()
+                        .map(|(sum, point)| PlaceBucketPoint {
+                            avg: sum / point.n as f64,
+                            ..point
+                        })
+                        .collect();
+                    (key, (acc.samples, acc.last_at, points))
+                })
+                .collect();
 
         tx.commit().await?;
 
@@ -3184,7 +2957,7 @@ impl Store {
                 if did != cand.meta.id.0 {
                     continue;
                 }
-                if let Some(acc) = cap_points.remove(&(did, mid)) {
+                if let Some((samples, last_at, points)) = series_points.remove(&(did, mid, None)) {
                     series_with_key.push((
                         (0, meta.order_idx, meta.endpoint),
                         PlaceTelemetrySeries {
@@ -3192,9 +2965,9 @@ impl Store {
                             endpoint: meta.endpoint,
                             capability: meta.capability.clone(),
                             unit: meta.unit.clone(),
-                            samples: acc.samples,
-                            last_at: acc.last_at,
-                            points: acc.points,
+                            samples,
+                            last_at: Some(last_at),
+                            points,
                         },
                     ));
                 }
@@ -3203,7 +2976,9 @@ impl Store {
                 if did != cand.meta.id.0 {
                     continue;
                 }
-                if let Some(acc) = rat_points.remove(&(did, nmid, dmid)) {
+                if let Some((samples, last_at, points)) =
+                    series_points.remove(&(did, nmid, Some(dmid)))
+                {
                     series_with_key.push((
                         (1, meta.order_idx, meta.endpoint),
                         PlaceTelemetrySeries {
@@ -3211,9 +2986,9 @@ impl Store {
                             endpoint: meta.endpoint,
                             capability: meta.label.clone(),
                             unit: None,
-                            samples: acc.samples,
-                            last_at: acc.last_at,
-                            points: acc.points,
+                            samples,
+                            last_at: Some(last_at),
+                            points,
                         },
                     ));
                 }
