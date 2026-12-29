@@ -65,14 +65,14 @@
       "through": "2026-12-28"
     },
     {
-      "from": null,
+      "from": "2026-12-27",
       "key": "source:github",
       "kind": "source",
       "level": "warn",
       "name": "GitHub",
       "reason": "incomplete",
       "source": "github",
-      "to": null,
+      "to": "2026-12-27",
       "view": "activity"
     },
     {

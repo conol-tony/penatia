@@ -192,7 +192,130 @@
         "month": "2026-11"
       }
     },
-    "work": null
+    "work": {
+      "basis": "utc",
+      "ccy": "USD",
+      "coverage": {
+        "estimated": [
+          {
+            "name": "AWS",
+            "source": "aws"
+          }
+        ],
+        "excludes": [
+          {
+            "from": "2026-12-01",
+            "name": "Fixed bills",
+            "reason": "awaiting",
+            "source": "fixed",
+            "to": "2026-12-28"
+          }
+        ],
+        "partial": true,
+        "pending": [
+          {
+            "day": "2026-12-28",
+            "name": "OpenRouter",
+            "source": "openrouter"
+          }
+        ],
+        "provisional": [
+          {
+            "day": "2026-12-28",
+            "name": "Anthropic",
+            "reason": "settling",
+            "source": "anthropic"
+          },
+          {
+            "day": "2026-12-28",
+            "name": "OpenAI",
+            "reason": "open",
+            "source": "openai"
+          },
+          {
+            "day": "2026-12-28",
+            "name": "AWS",
+            "reason": "open",
+            "source": "aws"
+          }
+        ]
+      },
+      "current": {
+        "cumulative": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "month": "2026-12"
+      },
+      "delta": null,
+      "later_excluded": false,
+      "limit": 28,
+      "previous": {
+        "cumulative": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ],
+        "month": "2026-11"
+      }
+    }
   },
   "personal": {
     "budget": "3400.00",

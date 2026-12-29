@@ -935,6 +935,21 @@
       "overlay": "new-repo",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/spending/work",
+      "query": "fixed=1&range=mtd",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f7dcf184f86141df3e607094cfa177b7e26e7f22348d779c7b9acab0bc4fa802.json"
+    },
+    {
+      "overlay": "new-repo",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/today",
       "query": "",
       "step": "",
@@ -1185,6 +1200,21 @@
       },
       "status": 200,
       "file": "1ce102200989c6c0acbc23c3534607ab2dac6a668128c4e20da5bd8bcf999f48.json"
+    },
+    {
+      "overlay": "partial-search",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/work",
+      "query": "fixed=1&range=mtd",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "57e286eff1ad368cb344af5e25e71c3147d5a059fa4617391afa0a7887bde1a4.json"
     },
     {
       "overlay": "partial-search",

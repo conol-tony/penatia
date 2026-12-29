@@ -317,9 +317,12 @@
       "account": "dbs-savings",
       "amount": "7200.00",
       "category": null,
-      "category_source": null,
+      "category_source": {
+        "by": "rule",
+        "pattern": "SALARY"
+      },
       "ccy": "SGD",
-      "counted": false,
+      "counted": true,
       "day": "2026-11-24",
       "description": "Salary",
       "duplicate_of": null,
@@ -335,7 +338,10 @@
       "account": "dbs-savings",
       "amount": "-1310.00",
       "category": null,
-      "category_source": null,
+      "category_source": {
+        "by": "rule",
+        "pattern": "CARD REPAYMENT"
+      },
       "ccy": "SGD",
       "counted": false,
       "day": "2026-11-23",

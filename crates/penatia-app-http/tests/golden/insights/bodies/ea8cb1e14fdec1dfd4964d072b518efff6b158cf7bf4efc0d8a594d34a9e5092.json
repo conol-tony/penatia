@@ -65,14 +65,14 @@
       "through": "2026-12-26"
     },
     {
-      "from": "2026-12-26",
+      "from": "2026-12-27",
       "key": "source:aws",
       "kind": "source",
       "level": "warn",
       "name": "AWS",
       "reason": "stale",
       "source": "aws",
-      "to": "2026-12-26",
+      "to": "2026-12-28",
       "view": "work"
     },
     {

@@ -8,12 +8,13 @@
 mod handlers;
 
 use std::collections::VecDeque;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -22,11 +23,16 @@ use axum::routing::any;
 use penatia_core::model::Principal;
 use penatia_insights::ports::{CommitGate, InsightsError, InsightsStore, OwnerLivePort};
 use serde_json::json;
+use tokio::time::Instant;
 
 use crate::{App, Tokens, is_global_user_admin};
 
-/// Maximum duration for any Insights request (including gate and store I/O).
+/// Maximum total duration for any Insights request from gate entry through
+/// body, file, database, recheck, and response finalization (§6.1, Finding 4).
 pub const INSIGHTS_TIMEOUT: Duration = Duration::from_secs(4);
+/// Time reserved inside `INSIGHTS_TIMEOUT` for final live-owner recheck on
+/// read/error/timeout paths.
+pub(crate) const FINALIZE_RESERVE: Duration = Duration::from_millis(250);
 /// Ticket validity duration (120 seconds, §2.1).
 pub const TICKET_TTL_MS: i64 = 120_000;
 /// Maximum number of concurrently live tickets (oldest evicted, §2.1).
@@ -44,11 +50,17 @@ pub struct CanonicalOrigin {
     pub port: Option<u16>,
 }
 
-/// Validate and parse `[insights] origin` per Contract §5.4 S3:
+/// Validate and parse `[insights] origin` per Contract §5.4 S3 (Finding 5):
 /// - `http://` followed by a loopback host (`localhost`, `127.0.0.1`, `[::1]`)
-///   or `https://` followed by any valid lowercase host;
-/// - canonical browser serialization: lower-case DNS name, no explicit default
-///   port (`80` for http, `443` for https), non-default port `1..=65535` allowed;
+///   or `https://` followed by any valid canonical lowercase host;
+/// - IPv6 literals must parse as valid `Ipv6Addr` and match exact RFC 5952
+///   canonical serialization (`format!("[{ip}]")`);
+/// - DNS names must use valid lowercase labels (`1..=63` chars, `[a-z0-9-]`, no
+///   leading/trailing `-`, total length `<= 253`), and numeric-ending hosts
+///   must be strict canonical 4-octet decimal `Ipv4Addr` (rejecting abbreviated
+///   or non-decimal forms like `127.1`, `0x7f000001`, `2130706433`, `127.0.0.01`);
+/// - port must be strictly ASCII digits `1..=65535` with no leading zero or sign,
+///   and must not repeat the scheme's default port (`80` / `443`);
 /// - no userinfo, path, query, fragment, whitespace, or control characters.
 pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
     if origin.is_empty() || origin.chars().any(|c| c.is_control() || c.is_whitespace()) {
@@ -71,35 +83,26 @@ pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
         let close = rest
             .find(']')
             .ok_or_else(|| "insights.origin has an unclosed IPv6 literal".to_owned())?;
-        let h = &rest[..=close];
+        let bracketed = &rest[..=close];
+        let inner = &rest[1..close];
         let after = &rest[close + 1..];
         let p = parse_optional_port(after, scheme)?;
-        if h.len() <= 2
-            || !h[1..h.len() - 1]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit() || b == b':')
-            || h.bytes().any(|b| b.is_ascii_uppercase())
-        {
-            return Err("insights.origin has an invalid IPv6 host".to_owned());
+        let ip = Ipv6Addr::from_str(inner)
+            .map_err(|_| "insights.origin has an invalid IPv6 address literal".to_owned())?;
+        let canonical = format!("[{ip}]");
+        if bracketed != canonical {
+            return Err(
+                "insights.origin must use canonical RFC 5952 IPv6 serialization".to_owned(),
+            );
         }
-        (h.to_owned(), p)
+        (canonical, p)
     } else {
         let (h, after) = match rest.find(':') {
             Some(idx) => (&rest[..idx], &rest[idx..]),
             None => (rest, ""),
         };
         let p = parse_optional_port(after, scheme)?;
-        if h.is_empty()
-            || h.bytes().any(|b| b.is_ascii_uppercase())
-            || h.starts_with('.')
-            || h.ends_with('.')
-            || h.contains("..")
-            || !h
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
-        {
-            return Err("insights.origin must use a canonical lowercase host".to_owned());
-        }
+        validate_canonical_host(h)?;
         (h.to_owned(), p)
     };
 
@@ -116,6 +119,48 @@ pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
         host,
         port,
     })
+}
+
+fn validate_canonical_host(h: &str) -> Result<(), String> {
+    if h.is_empty() || h.len() > 253 {
+        return Err("insights.origin host length out of range".to_owned());
+    }
+    if h.starts_with('.') || h.ends_with('.') || h.contains("..") {
+        return Err("insights.origin must not have empty or trailing DNS labels".to_owned());
+    }
+    if h.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Err("insights.origin must use a canonical lowercase host".to_owned());
+    }
+    let labels: Vec<&str> = h.split('.').collect();
+    for label in &labels {
+        if label.is_empty()
+            || label.len() > 63
+            || label.starts_with('-')
+            || label.ends_with('-')
+            || !label
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err("insights.origin contains an invalid DNS label".to_owned());
+        }
+    }
+
+    // WHATWG URL / browser numeric-host rule: if the final label is a numeric
+    // IPv4-style number (all digits or 0x<hex>), the host is treated as an IPv4
+    // number by browsers and MUST be a strict canonical 4-octet dotted-quad.
+    let last = *labels.last().expect("non-empty labels");
+    let last_is_numeric = last.bytes().all(|b| b.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_hexdigit()));
+    if last_is_numeric {
+        let ip = Ipv4Addr::from_str(h)
+            .map_err(|_| "insights.origin has a non-canonical numeric IPv4 host".to_owned())?;
+        if ip.to_string() != h {
+            return Err("insights.origin must use canonical decimal IPv4 notation".to_owned());
+        }
+    }
+    Ok(())
 }
 
 fn parse_optional_port(after: &str, scheme: &str) -> Result<Option<u16>, String> {
@@ -149,6 +194,13 @@ fn host_matches_origin(headers: &HeaderMap, origin: &CanonicalOrigin) -> bool {
     let Ok(raw) = first.to_str() else {
         return false;
     };
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return false;
+    }
     let (h, p_str) = if raw.starts_with('[') {
         let Some(close) = raw.find(']') else {
             return false;
@@ -174,7 +226,10 @@ fn host_matches_origin(headers: &HeaderMap, origin: &CanonicalOrigin) -> bool {
     match (origin.port, p_str) {
         (None, None) => true,
         (Some(expected), Some(digits)) => {
-            !digits.starts_with('0') && digits.parse::<u16>().ok() == Some(expected)
+            !digits.is_empty()
+                && !digits.starts_with('0')
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && digits.parse::<u16>().ok() == Some(expected)
         }
         _ => false,
     }
@@ -263,12 +318,23 @@ impl TicketTable {
     }
 }
 
-/// Verified owner credentials attached by the gate middleware.
+/// Verified owner credentials and shared request deadline attached by the gate middleware.
 #[derive(Clone, Debug)]
 pub(crate) struct VerifiedOwner {
     pub owner_id: i64,
     pub token_sha256: [u8; 32],
     pub ticket: Option<String>,
+    pub deadline: Instant,
+}
+
+impl VerifiedOwner {
+    /// Deadline for pre-finalization work (body, file, DB), reserving
+    /// [`FINALIZE_RESERVE`] for the post-operation live-owner recheck (Finding 4).
+    pub(crate) fn work_deadline(&self) -> Instant {
+        self.deadline
+            .checked_sub(FINALIZE_RESERVE)
+            .unwrap_or(self.deadline)
+    }
 }
 
 /// Self-contained state for the Insights router (A5).
@@ -342,7 +408,8 @@ impl InsightsState {
     }
 
     /// Re-verify conditions (c)–(e) (and ticket liveness when present) at a
-    /// freshly sampled clock (§2.1 step 3). Discards affected tickets on failure.
+    /// freshly sampled clock within the request's single deadline (§2.1 step 3,
+    /// Findings 1 & 4). Discards affected tickets on failure.
     pub(crate) async fn recheck_read(&self, owner: &VerifiedOwner) -> bool {
         let at_ms = self.now_ms();
         if let Some(ref ticket) = owner.ticket
@@ -354,8 +421,8 @@ impl InsightsState {
             self.tickets.discard_all_for_owner(self.owner_id);
             return false;
         }
-        match tokio::time::timeout(
-            INSIGHTS_TIMEOUT,
+        match tokio::time::timeout_at(
+            owner.deadline,
             self.owner_live
                 .owner_live(owner.owner_id, Some(owner.token_sha256), at_ms),
         )
@@ -369,22 +436,35 @@ impl InsightsState {
         }
     }
 
-    /// Build a `CommitGate` closure for writes (§2.1 step 3):
-    /// acquires `FOR SHARE` on `app.principals` and `app.grants`, samples the
-    /// clock *after* locks return, checks (d) and (e) against the locked rows,
-    /// and holds the lock through the Insights commit.
+    /// Build a `CommitGate` closure for writes (§2.1 step 3, Findings 1 & 4):
+    /// acquires `FOR SHARE` on `app.principals` and `app.grants` within the
+    /// request's absolute deadline, samples the clock *after* locks return,
+    /// checks (d) and (e) against the locked rows, and holds the lock through
+    /// the Insights commit. Any identity check or hold failure fails closed as
+    /// [`InsightsError::GateRejected`].
     pub(crate) fn make_commit_gate(&self, owner: &VerifiedOwner) -> CommitGate {
         let state = self.clone();
         let owner_id = owner.owner_id;
         let token_sha256 = owner.token_sha256;
+        let deadline = owner.deadline;
         Box::new(move || {
             Box::pin(async move {
                 let clock = state.clock.clone();
                 let clock_box: Box<dyn Fn() -> i64 + Send + Sync> = Box::new(move || (clock)());
-                let held = state
-                    .owner_live
-                    .owner_hold(owner_id, token_sha256, clock_box)
-                    .await?;
+                let held = match tokio::time::timeout_at(
+                    deadline,
+                    state
+                        .owner_live
+                        .owner_hold(owner_id, token_sha256, clock_box),
+                )
+                .await
+                {
+                    Ok(Ok(h)) => h,
+                    Ok(Err(_)) | Err(_) => {
+                        state.tickets.discard_for(owner_id, token_sha256);
+                        return Err(InsightsError::GateRejected);
+                    }
+                };
                 match held {
                     Some((sampled_ms, guard)) => {
                         if state.check_memory_admin(sampled_ms) {
@@ -437,6 +517,8 @@ async fn gate_middleware(
     mut req: Request,
     next: Next,
 ) -> Response {
+    let deadline = Instant::now() + INSIGHTS_TIMEOUT;
+
     // (a) Authority check
     if !host_matches_origin(req.headers(), &state.origin) {
         return fallback_not_found();
@@ -467,6 +549,7 @@ async fn gate_middleware(
             owner_id,
             token_sha256,
             ticket: Some(ticket.to_owned()),
+            deadline,
         }
     } else {
         let Some(token) = req
@@ -488,6 +571,7 @@ async fn gate_middleware(
             owner_id: state.owner_id,
             token_sha256: digest,
             ticket: None,
+            deadline,
         }
     };
 
@@ -497,10 +581,10 @@ async fn gate_middleware(
         return fallback_not_found();
     }
 
-    // (e) Live grant in database (penatia_app pool)
+    // (e) Live grant in database (penatia_app pool), bounded by the single request deadline
     let live = matches!(
-        tokio::time::timeout(
-            INSIGHTS_TIMEOUT,
+        tokio::time::timeout_at(
+            verified.work_deadline(),
             state
                 .owner_live
                 .owner_live(verified.owner_id, Some(verified.token_sha256), now_ms),
@@ -596,6 +680,3 @@ pub fn router(state: InsightsState) -> Router {
         ))
         .with_state(state)
 }
-
-#[allow(dead_code)]
-fn _body_type_check(_: Body) {}

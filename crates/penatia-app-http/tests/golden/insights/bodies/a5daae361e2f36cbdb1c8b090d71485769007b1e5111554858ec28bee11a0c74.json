@@ -65,6 +65,17 @@
       "through": "2026-12-28"
     },
     {
+      "from": "2026-12-22",
+      "key": "source:github",
+      "kind": "source",
+      "level": "warn",
+      "name": "GitHub",
+      "reason": "incomplete",
+      "source": "github",
+      "to": "2026-12-28",
+      "view": "activity"
+    },
+    {
       "holding_id": "cpf",
       "key": "balance:cpf",
       "kind": "balance_overdue",
