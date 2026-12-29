@@ -21,7 +21,7 @@ import {
   type ResolvedPlace,
 } from "./placeModel";
 import { deviceHash, type PlaceViewQuery } from "./routes";
-import { BucketChart, type BucketLoadState, type ChartSeriesItem } from "./BucketChart";
+import { BucketChart, BucketLoadNotice, type BucketLoadState, type ChartSeriesItem } from "./BucketChart";
 import {
   buildC1VisitNotes,
   formatClock,
@@ -39,6 +39,7 @@ export function HostHistory({
   currentDevices,
   bucketsResponse,
   bucketsState,
+  requestedFrom,
   bucketsAsOf,
   onRetryBuckets,
   placementsResponse,
@@ -61,6 +62,8 @@ export function HostHistory({
   currentDevices: readonly Device[];
   bucketsResponse: PlaceTelemetryBucketsResponse | null;
   bucketsState: BucketLoadState;
+  /** Start of the requested window: the `from` both C1 and C2 were called with. */
+  requestedFrom: number;
   bucketsAsOf: number | null;
   onRetryBuckets: () => void;
   placementsResponse: PlacePlacementsResponse | null;
@@ -187,13 +190,16 @@ export function HostHistory({
       ? 12
       : 24;
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
-  const windowFrom = bucketsResponse?.from ?? now - view.hours * 3_600_000;
+  const windowFrom = bucketsResponse?.from ?? requestedFrom;
 
-  const notesWindowFrom = placementsResponse?.from ?? windowFrom;
+  // Placement notes compare C1 spans with C1's own clipped window, and are only stated beside loaded readings:
+  // "Earlier readings are excluded" would be a claim about data nobody has seen yet.
+  const notesResponse = bucketsState === "loaded" ? placementsResponse : null;
+  const notesWindowFrom = notesResponse?.from ?? requestedFrom;
   const visitNotes = useMemo(
     () =>
       buildC1VisitNotes(
-        placementsResponse,
+        notesResponse,
         currentHostIds,
         (id) => deviceById.get(id)?.name ?? `Device #${id}`,
         notesWindowFrom,
@@ -202,7 +208,7 @@ export function HostHistory({
           return !d || isHost(d);
         },
       ),
-    [placementsResponse, currentHostIds, deviceById, notesWindowFrom],
+    [notesResponse, currentHostIds, deviceById, notesWindowFrom],
   );
 
   // Use real unit from plotted series (preserving null units; never hard-coding "%").
@@ -284,17 +290,8 @@ export function HostHistory({
         </p>
       )}
 
-      {bucketsState === "loading" ? (
-        <div className="plc-chart-state" data-state="loading" role="status">
-          <p className="quiet small">Loading {spec.label} readings…</p>
-        </div>
-      ) : bucketsState === "error" ? (
-        <div className="plc-chart-state" data-state="error" role="alert">
-          <p className="plc-err">Readings could not be loaded.</p>
-          <button type="button" className="button" onClick={onRetryBuckets}>
-            Retry
-          </button>
-        </div>
+      {bucketsState !== "loaded" ? (
+        <BucketLoadNotice state={bucketsState} label={spec.label} onRetry={onRetryBuckets} />
       ) : allSeries.length === 0 ? (
         <div className="empty" data-state="loaded">
           <h3>No host readings</h3>

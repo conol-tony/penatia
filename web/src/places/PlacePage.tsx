@@ -493,7 +493,7 @@ export function PlacePage({
   const hasActualPastReadings = hasHistoricalHostSeries || hasHistoricalClimateSeries;
   const currentDeviceIdsSet = new Set(currentDevices.map((d) => d.id));
   const standaloneVisitNotes =
-    !showHostHistory && !showClimateHistory
+    !showHostHistory && !showClimateHistory && bucketsState === "loaded"
       ? buildC1VisitNotes(
           placementsResp,
           currentDeviceIdsSet,
@@ -502,10 +502,9 @@ export function PlacePage({
         )
       : [];
 
-  const everOccupied: boolean | null =
-    activePlacements.state === "loaded" && placementsResp?.place != null
-      ? Boolean(placementsResp.place.ever_occupied)
-      : null;
+  // Only a boolean counts: an absent flag is "not known" and keeps Delete locked with Retry (A11).
+  const occupancyFlag: unknown = activePlacements.state === "loaded" ? placementsResp?.place?.ever_occupied : null;
+  const everOccupied = typeof occupancyFlag === "boolean" ? occupancyFlag : null;
 
   return (
     <div className="plc-stack">
@@ -716,6 +715,7 @@ export function PlacePage({
             currentDevices={currentDevices}
             bucketsResponse={bucketsResp}
             bucketsState={bucketsState}
+            requestedFrom={bucketWindow.from}
             bucketsAsOf={activeBuckets.asOf}
             onRetryBuckets={() => setBucketsRetry((n) => n + 1)}
             placementsResponse={placementsResp}
@@ -741,6 +741,7 @@ export function PlacePage({
             currentDevices={currentDevices}
             bucketsResponse={bucketsResp}
             bucketsState={bucketsState}
+            requestedFrom={bucketWindow.from}
             bucketsAsOf={activeBuckets.asOf}
             onRetryBuckets={() => setBucketsRetry((n) => n + 1)}
             placementsResponse={placementsResp}

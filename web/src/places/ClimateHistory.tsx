@@ -29,6 +29,7 @@ export function ClimateHistory({
   currentDevices,
   bucketsResponse,
   bucketsState,
+  requestedFrom,
   bucketsAsOf,
   onRetryBuckets,
   placementsResponse,
@@ -45,6 +46,8 @@ export function ClimateHistory({
   currentDevices: readonly Device[];
   bucketsResponse: PlaceTelemetryBucketsResponse | null;
   bucketsState: BucketLoadState;
+  /** Start of the requested window: the `from` both C1 and C2 were called with. */
+  requestedFrom: number;
   bucketsAsOf: number | null;
   onRetryBuckets: () => void;
   placementsResponse: PlacePlacementsResponse | null;
@@ -134,13 +137,15 @@ export function ClimateHistory({
       ? 12
       : 24;
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
-  const windowFrom = bucketsResponse?.from ?? now - view.hours * 3_600_000;
+  const windowFrom = bucketsResponse?.from ?? requestedFrom;
 
-  const notesWindowFrom = placementsResponse?.from ?? windowFrom;
+  // Only state arrivals beside loaded readings, measured against C1's own clipped window (see HostHistory).
+  const notesResponse = bucketsState === "loaded" ? placementsResponse : null;
+  const notesWindowFrom = notesResponse?.from ?? requestedFrom;
   const visitNotes = useMemo(
     () =>
       buildC1VisitNotes(
-        placementsResponse,
+        notesResponse,
         currentIds,
         (id) => deviceById.get(id)?.name ?? `Device #${id}`,
         notesWindowFrom,
@@ -149,7 +154,7 @@ export function ClimateHistory({
           return !d || climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate;
         },
       ),
-    [placementsResponse, currentIds, deviceById, notesWindowFrom, now, connected],
+    [notesResponse, currentIds, deviceById, notesWindowFrom, now, connected],
   );
 
   const [yMin, yMax] = useMemo(() => {
@@ -314,7 +319,7 @@ export function ClimateHistory({
               return (
                 <div key={`${device.id}:${ep.endpoint}`}>
                   <small>
-                    <strong>{device.name}</strong>
+                    <span className="plc-climate-name">{device.name}</span>
                     {state.endpoints.length > 1 ? ` · ${ep.label}` : ""}
                   </small>
                   {ep.hasTempCap && (

@@ -495,11 +495,11 @@ export function LocationProvider({
           abortFetch();
         }
         if (isConflict) {
-          setActionError(formatLocationProblem(errInfo, change.op === "place" ? "place" : change.op));
+          setActionError(formatLocationProblem(errInfo, change.op));
           return { ok: false, conflict: true };
         }
         if (!current.draft) {
-          setActionError(formatLocationProblem(errInfo, change.op === "place" ? "place" : change.op));
+          setActionError(formatLocationProblem(errInfo, change.op));
         }
         return { ok: false };
       } finally {

@@ -295,6 +295,8 @@ export function InspectorDialog({
     return parts.join(" · ");
   }, [metricSummary, focusMetric, deviceById]);
 
+  // A peak or bucket end can lie between two slider steps; say so, because the thumb rests on the nearest one.
+  const offGrid = !displayMoments.includes(activeAt);
   const stepLabel = hours === 1 ? "Every 5 minutes" : "Every hour";
 
   const renderReadingCell = (devId: number, label: string, r: PlacePointReading, keySuffix: string) => {
@@ -446,7 +448,7 @@ export function InspectorDialog({
           />
           <div className="plc-between">
             <small className="quiet">{formatDayClock(displayMoments[0]!)}</small>
-            <small className="quiet">{stepLabel}</small>
+            <small className="quiet">{offGrid ? "Between steps" : stepLabel}</small>
             <small className="quiet">{formatDayClock(displayMoments[displayMoments.length - 1]!)}</small>
           </div>
         </div>

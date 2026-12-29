@@ -24,6 +24,33 @@ export interface ChartSeriesItem {
   byBucket: ReadonlyMap<number, BucketPointEntry>;
 }
 
+/** The one loading / failed notice for bucket readings, shared by the chart and the history panels. */
+export function BucketLoadNotice({
+  state,
+  label,
+  onRetry,
+}: {
+  state: "loading" | "error";
+  label?: string;
+  onRetry: () => void;
+}) {
+  if (state === "loading") {
+    return (
+      <div className="plc-chart-state" data-state="loading" role="status">
+        <p className="quiet small">Loading {label ? `${label} ` : ""}readings…</p>
+      </div>
+    );
+  }
+  return (
+    <div className="plc-chart-state" data-state="error" role="alert">
+      <p className="plc-err">Readings could not be loaded.</p>
+      <button type="button" className="button" onClick={onRetry}>
+        Retry
+      </button>
+    </div>
+  );
+}
+
 /**
  * Shared bucket-average chart with diagonal gap hatching, keyboard inspection,
  * hover/focus tooltip, accessible bucket table, and honest loading/error/empty states.
@@ -131,24 +158,7 @@ export function BucketChart({
     });
   }, [activeBucket, state, windowFrom, bucketMs, tableSeries, now]);
 
-  if (state === "loading") {
-    return (
-      <div className="plc-chart-state" data-state="loading" role="status">
-        <p className="quiet small">Loading readings…</p>
-      </div>
-    );
-  }
-
-  if (state === "error") {
-    return (
-      <div className="plc-chart-state" data-state="error" role="alert">
-        <p className="plc-err">Readings could not be loaded.</p>
-        <button type="button" className="button" onClick={onRetry}>
-          Retry
-        </button>
-      </div>
-    );
-  }
+  if (state !== "loaded") return <BucketLoadNotice state={state} onRetry={onRetry} />;
 
   const formatTickValue = (val: number): string => {
     const rounded = Math.round(val * 10) / 10;

@@ -457,7 +457,7 @@ export function PlaceIndex({
     const spark = sparkValuesFromBuckets(resp, device.id, hostSpec.capability, bucketWindow.buckets);
     return (
       <a key={device.id} className="plc-peek" data-host={device.id} href={deviceHash(device.id, view, true)}>
-        <span>
+        <div>
           <span>{device.name}</span>
           {st.hasIssue && (
             <div>
@@ -494,7 +494,7 @@ export function PlaceIndex({
               ))}
             </div>
           )}
-        </span>
+        </div>
         {missing ? (
           <>
             <span />
