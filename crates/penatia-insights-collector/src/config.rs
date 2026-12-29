@@ -265,10 +265,9 @@ impl InsightsConfig {
             .map_err(|_| "invalid TOML syntax in insights.toml".to_owned())?;
         scan_toml_for_secrets(&raw_val, "")?;
 
-        // 2. Deserialize strictly (`deny_unknown_fields`).
-        let cfg: Self = raw_val
-            .try_into()
-            .map_err(|e: toml::de::Error| sanitize_toml_error(&e))?;
+        // 2. Deserialize strictly (`deny_unknown_fields`) from `content` so we get
+        //    the exact TOML span for reporting key paths without echoing any RHS value.
+        let cfg: Self = toml::from_str(content).map_err(|e| sanitize_toml_error(content, &e))?;
 
         // 3. Domain validation.
         let warnings = cfg.validate()?;
@@ -863,26 +862,83 @@ fn scan_toml_for_secrets(val: &toml::Value, prefix: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn sanitize_toml_error(err: &toml::de::Error) -> String {
-    // Never echo raw values, invalid variants, or TOML snippets from insights.toml.
+fn extract_toml_key_path(content: &str, span: Option<std::ops::Range<usize>>) -> Option<String> {
+    let range = span?;
+    let pos = range.start.min(content.len());
+    let mut current_table = String::new();
+    let mut offset = 0usize;
+
+    for raw_line in content.split_inclusive('\n') {
+        let line_end = offset + raw_line.len();
+        let trimmed = raw_line.trim();
+
+        if pos < line_end {
+            // Span falls on this line: inspect ONLY the LHS key before `=` (never the RHS value!).
+            if let Some((lhs, _rhs)) = trimmed.split_once('=') {
+                let key = lhs.trim().trim_matches('"');
+                if !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+                {
+                    return Some(if current_table.is_empty() {
+                        key.to_owned()
+                    } else {
+                        format!("{current_table}.{key}")
+                    });
+                }
+            }
+            if !current_table.is_empty() {
+                return Some(current_table);
+            }
+            return None;
+        }
+
+        if let Some(header) = trimmed
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        {
+            let h = header.trim();
+            if h.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            {
+                current_table = h.to_owned();
+            }
+        }
+        offset = line_end;
+    }
+    None
+}
+
+fn sanitize_toml_error(content: &str, err: &toml::de::Error) -> String {
+    // Never echo raw values, invalid variants, or TOML snippets from insights.toml,
+    // while preserving the offending key name to aid debugging (Fable R2-4).
     let msg = err.message();
+    let key_hint = extract_toml_key_path(content, err.span());
+
     if msg.starts_with("missing field") {
         // Missing field names come exclusively from our schema, never from user values.
-        return format!("invalid insights.toml: {msg}");
+        return match key_hint {
+            Some(k) => format!("invalid insights.toml ({k}): {msg}"),
+            None => format!("invalid insights.toml: {msg}"),
+        };
     }
-    if msg.starts_with("unknown field") {
-        return "invalid insights.toml: contains an unknown configuration field".to_owned();
+    let kind = if msg.starts_with("unknown field") {
+        "is an unknown configuration field"
+    } else if msg.starts_with("unknown variant") {
+        "has an invalid enum value"
+    } else if msg.starts_with("invalid type") {
+        "has an invalid value type"
+    } else if msg.starts_with("invalid value") {
+        "has an invalid value"
+    } else {
+        "failed schema validation"
+    };
+    match key_hint {
+        Some(k) => format!("invalid insights.toml: key '{k}' {kind}"),
+        None => format!("invalid insights.toml: a field {kind}"),
     }
-    if msg.starts_with("unknown variant") {
-        return "invalid insights.toml: a field has an invalid enum value".to_owned();
-    }
-    if msg.starts_with("invalid type") {
-        return "invalid insights.toml: a field has an invalid value type".to_owned();
-    }
-    if msg.starts_with("invalid value") {
-        return "invalid insights.toml: a field has an invalid value".to_owned();
-    }
-    "invalid insights.toml: schema validation failed".to_owned()
 }
 
 #[cfg(test)]
