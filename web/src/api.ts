@@ -1,6 +1,14 @@
 // The gateway's HTTP API, as the web UI uses it. Same origin, bearer token.
 
 import type { Catalog, LocationChange, LocationEvent } from "./locations";
+import type {
+  DeviceMeasurementsResponse,
+  PlaceManyEntry,
+  PlaceManyResponse,
+  PlacePlacementsResponse,
+  PlaceTelemetryBucketsResponse,
+  PlaceTelemetryPointsResponse,
+} from "./places/placeModel";
 import { type ExpectedTelemetry, decodeTelemetry } from "./telemetry";
 
 export type Scalar = boolean | number | string | null;
@@ -121,7 +129,7 @@ function withDeadline(parent: AbortSignal | null | undefined, timeoutMs: number)
   };
 }
 
-async function request<T>(token: string, path: string, init: RequestInit = {}, timeoutMs = 35_000): Promise<T> {
+export async function request<T>(token: string, path: string, init: RequestInit = {}, timeoutMs = 35_000): Promise<T> {
   const deadline = withDeadline(init.signal, timeoutMs);
   let response: Response;
   let rawText = "";
@@ -244,6 +252,135 @@ export const api = {
 
   locationAudit: (token: string, signal: AbortSignal) =>
     request<{ events: LocationEvent[] }>(token, "/api/v1/locations/audit?limit=100", { signal }),
+
+  locationAuditPage: (
+    token: string,
+    opts: { limit?: number; place?: string; before?: number; after?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.place !== undefined) q.set("place", opts.place);
+    if (opts.before !== undefined) q.set("before", String(opts.before));
+    if (opts.after !== undefined) q.set("after", String(opts.after));
+    const qs = q.toString();
+    return request<{ events: LocationEvent[]; next_before?: number | null }>(
+      token,
+      `/api/v1/locations/audit${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  },
+
+  locationPlacements: (
+    token: string,
+    opts: { device_id?: number; place?: string; from?: number; to?: number },
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.device_id !== undefined) q.set("device_id", String(opts.device_id));
+    if (opts.place !== undefined) q.set("place", opts.place);
+    if (opts.from !== undefined) q.set("from", String(opts.from));
+    if (opts.to !== undefined) q.set("to", String(opts.to));
+    return request<PlacePlacementsResponse>(token, `/api/v1/locations/placements?${q.toString()}`, { signal });
+  },
+
+  placeTelemetryBuckets: async (
+    token: string,
+    opts: {
+      place: string;
+      capabilities?: readonly string[];
+      ratios?: readonly string[];
+      from: number;
+      to: number;
+      buckets: number;
+      after_device?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<PlaceTelemetryBucketsResponse> => {
+    const fetchPage = (afterDevice?: number) => {
+      const q = new URLSearchParams();
+      q.set("place", opts.place);
+      if (opts.capabilities?.length) q.set("capabilities", opts.capabilities.join(","));
+      if (opts.ratios?.length) q.set("ratios", opts.ratios.join(","));
+      q.set("from", String(opts.from));
+      q.set("to", String(opts.to));
+      q.set("buckets", String(opts.buckets));
+      if (afterDevice !== undefined) q.set("after_device", String(afterDevice));
+      return request<PlaceTelemetryBucketsResponse>(token, `/api/v1/locations/telemetry?${q.toString()}`, { signal });
+    };
+    const first = await fetchPage(opts.after_device);
+    if (opts.after_device !== undefined || first.next_after_device === null) return first;
+    const devices = [...first.devices];
+    let cursor: number | null = first.next_after_device;
+    while (cursor !== null) {
+      const next = await fetchPage(cursor);
+      devices.push(...next.devices);
+      cursor = next.next_after_device;
+    }
+    return { ...first, devices, next_after_device: null };
+  },
+
+  placeTelemetryPoints: async (
+    token: string,
+    opts: {
+      place: string;
+      capabilities?: readonly string[];
+      ratios?: readonly string[];
+      at: readonly number[];
+      max_age_ms?: number;
+      after_device?: number;
+    },
+    signal?: AbortSignal,
+  ): Promise<PlaceTelemetryPointsResponse> => {
+    const fetchPage = (afterDevice?: number) => {
+      const q = new URLSearchParams();
+      q.set("place", opts.place);
+      if (opts.capabilities?.length) q.set("capabilities", opts.capabilities.join(","));
+      if (opts.ratios?.length) q.set("ratios", opts.ratios.join(","));
+      q.set("at", opts.at.join(","));
+      if (opts.max_age_ms !== undefined) q.set("max_age_ms", String(opts.max_age_ms));
+      if (afterDevice !== undefined) q.set("after_device", String(afterDevice));
+      return request<PlaceTelemetryPointsResponse>(token, `/api/v1/locations/telemetry?${q.toString()}`, { signal });
+    };
+    const first = await fetchPage(opts.after_device);
+    if (opts.after_device !== undefined || first.next_after_device === null) return first;
+    const byAt = new Map(first.moments.map((m) => [m.at, { at: m.at, devices: [...m.devices] }]));
+    let cursor: number | null = first.next_after_device;
+    while (cursor !== null) {
+      const next = await fetchPage(cursor);
+      for (const m of next.moments) {
+        const existing = byAt.get(m.at);
+        if (existing) existing.devices.push(...m.devices);
+        else byAt.set(m.at, { at: m.at, devices: [...m.devices] });
+      }
+      cursor = next.next_after_device;
+    }
+    return { ...first, moments: first.moments.map((m) => byAt.get(m.at) ?? m), next_after_device: null };
+  },
+
+  deviceMeasurements: (
+    token: string,
+    deviceId: number,
+    opts: { from?: number; to?: number } = {},
+    signal?: AbortSignal,
+  ) => {
+    const q = new URLSearchParams();
+    if (opts.from !== undefined) q.set("from", String(opts.from));
+    if (opts.to !== undefined) q.set("to", String(opts.to));
+    const qs = q.toString();
+    return request<DeviceMeasurementsResponse>(
+      token,
+      `/api/v1/devices/${deviceId}/measurements${qs ? `?${qs}` : ""}`,
+      { signal },
+    );
+  },
+
+  placeMany: (token: string, revision: number, placements: PlaceManyEntry[]) =>
+    request<PlaceManyResponse>(token, "/api/v1/locations", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "place_many", revision, placements }),
+    }),
 
   provisioning: (token: string, signal: AbortSignal) =>
     request<{ discovered: Candidate[]; paired: Pairing[]; agent_updates?: boolean }>(token, "/api/v1/provisioning", { signal }),
