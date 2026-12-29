@@ -75,10 +75,19 @@ function makeFixture() {
     }
     if (pathname === "/api/v1/devices") return reply({ devices });
     if (pathname === "/api/v1/provisioning") return reply({ discovered: [], paired: [] });
+    if (pathname === "/api/v1/locations/placements") {
+      return reply({ known_since: Date.now() - 86_400_000, from: Date.now() - 86_400_000, to: Date.now(), spans: [], place: { ever_occupied: false }, truncated: false });
+    }
+    if (pathname === "/api/v1/locations/telemetry") {
+      return reply({ mode: "buckets", format: "compact-v1", place: "", from: Date.now() - 86_400_000, to: Date.now(), bucket_ms: 3_600_000, devices: [], next_after_device: null });
+    }
+    if (/^\/api\/v1\/devices\/\d+\/measurements$/.test(pathname)) {
+      return reply({ device: 1, from: Date.now() - 86_400_000, to: Date.now(), measurements: [] });
+    }
     if (pathname === "/api/v1/locations/audit") {
       auditReads++;
       if (hooks.auditStatus !== 200) return reply({ code: "forbidden", error: "owner access required" }, hooks.auditStatus);
-      return reply({ events: auditEvents });
+      return reply({ events: auditEvents, next_before: null });
     }
     if (pathname !== "/api/v1/locations") return reply({}, 404);
     if (req.method() === "GET") {
@@ -207,6 +216,30 @@ function makeFixture() {
         entry.room_id = room_id;
         return reply({ revision: ++catalog.revision, changed: true, id: device_id });
       }
+      case "place_many": {
+        const moved = [];
+        const unchanged = [];
+        for (const reqItem of body.placements) {
+          const entry = catalog.placements.find(p => p.device_id === reqItem.device_id);
+          if (!entry) return reply({ code: "registration_pending", error: "pending" }, 409);
+          if (entry.site_id === reqItem.site_id && entry.room_id === reqItem.room_id) {
+            unchanged.push(reqItem.device_id);
+            continue;
+          }
+          moved.push({ device_id: reqItem.device_id, from: { site_id: entry.site_id, room_id: entry.room_id } });
+          entry.site_id = reqItem.site_id;
+          entry.room_id = reqItem.room_id;
+        }
+        const changed = moved.length > 0;
+        if (changed) catalog.revision += moved.length;
+        return reply({
+          revision: catalog.revision,
+          changed,
+          id: moved[0]?.device_id ?? body.placements[0].device_id,
+          moved,
+          unchanged,
+        });
+      }
       default:
         assert.fail(body.op);
     }
@@ -235,7 +268,7 @@ async function runCoreAndRegressions(browser) {
 
   const button = name => page.getByRole("button", { name, exact: true });
   const click = name => button(name).click();
-  const visible = text => page.getByText(text, { exact: true }).first().waitFor();
+  const visible = text => page.locator("main").getByText(text, { exact: true }).first().waitFor();
   const dialog = page.getByRole("dialog");
   const createOrRename = async (action, next) => {
     await click(action);
@@ -246,7 +279,7 @@ async function runCoreAndRegressions(browser) {
   const siteSelect = () => dialog.getByRole("combobox", { name: "Site", exact: true });
   const roomSelect = () => dialog.getByRole("combobox", { name: "Room", exact: true });
 
-  await page.goto("https://fixture.invalid/#/locations");
+  await page.goto("https://fixture.invalid/#/locations?manage=1");
   await visible("No sites yet");
 
   // 1. Consecutive edits with delayed post-write GET (Fable #2 / Astra #2):
@@ -368,52 +401,51 @@ async function runCoreAndRegressions(browser) {
 
   await click("Set location for Laptop");
   await siteSelect().selectOption(String(10));
+  await roomSelect().selectOption("");
   await click("Save");
   await page.locator(".location-row").filter({ hasText: "Laptop" }).getByText("House", { exact: true }).waitFor();
 
   // Audit check.
-  await click("View audit");
+  await page.getByRole("link", { name: "View audit", exact: true }).click();
   await visible("Created site · Home");
 
   // 6. Overview filtering, grouping, transient 503 survival (Fable #1), and persistence across device -> Back.
   await page.locator(".rail").getByText("Overview").click();
-  await page.getByLabel("Filter by location").selectOption(`room-${houseLab.id}`);
+  await page.getByLabel("Location scope").selectOption(`10/${houseLab.id}`);
   assert.equal(await page.locator(".tile").count(), 1);
 
   // Trigger a 503 locations poll while Overview is filtered -> filter & labels must stay!
   fx.hooks.nextGetStatuses.push(503);
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForTimeout(200);
-  assert.equal(await page.getByLabel("Filter by location").inputValue(), `room-${houseLab.id}`);
+  assert.equal(await page.getByLabel("Location scope").inputValue(), `10/${houseLab.id}`);
   assert.equal(await page.locator(".tile").count(), 1);
   await page.locator(".tile").getByText("House / Study", { exact: true }).waitFor();
 
-  await page.getByLabel("Filter by location").selectOption("site-10");
-  await click("Group by location");
+  await page.getByLabel("Location scope").selectOption("10");
   assert.equal(await page.locator(".location-group").count(), 2);
 
-  // Navigate to Remote device page, then Back -> filter & grouping persist!
+  // Navigate to Remote device page, then Back -> scope & grouping persist!
   await page.locator(".tile").filter({ hasText: "Remote" }).click();
   await visible("House / Study");
   await page.goBack();
-  assert.equal(await page.getByLabel("Filter by location").inputValue(), "site-10");
-  assert.equal(await button("Group by location").getAttribute("aria-pressed"), "true");
+  assert.equal(await page.getByLabel("Location scope").inputValue(), "10");
   assert.equal(await page.locator(".location-group").count(), 2);
 
-  // Unassign Remote from device page.
+  // Unassign Remote from device page (now uses 1-entry place_many).
   await page.locator(".tile").filter({ hasText: "Remote" }).click();
-  await click("Set location");
+  await click("Move");
   await siteSelect().selectOption("");
   assert.equal(await roomSelect().inputValue(), "");
   await click("Save");
   await visible("Unassigned");
   assert.deepEqual(
-    { op: fx.writes.at(-1).op, device_id: fx.writes.at(-1).device_id, site_id: fx.writes.at(-1).site_id, room_id: fx.writes.at(-1).room_id },
-    { op: "place", device_id: 1, site_id: null, room_id: null },
+    { op: fx.writes.at(-1).op, placements: fx.writes.at(-1).placements },
+    { op: "place_many", placements: [{ device_id: 1, site_id: null, room_id: null }] },
   );
 
   // 7. Non-empty delete shows server counts & room-specific wording.
-  await page.locator(".rail").getByText("Locations").click();
+  await page.goto("https://fixture.invalid/#/locations?manage=1");
   await click("Delete House");
   await click("Delete");
   await dialog.getByText(/1 device and 1 room are still here/).waitFor();
@@ -455,6 +487,7 @@ async function runCoreAndRegressions(browser) {
   await click("Set location for Remote");
   fx.catalog.revision++;
   await siteSelect().selectOption("10");
+  await roomSelect().selectOption("");
   await click("Save");
   await dialog.waitFor({ state: "hidden" });
 
@@ -478,7 +511,7 @@ async function runCoreAndRegressions(browser) {
   await visible("Office Secret");
 
   // Open Audit, then downgrade token to reader (only device 2 -> Home) and make Audit return 403 while holding GET.
-  await click("View audit");
+  await page.getByRole("link", { name: "View audit", exact: true }).click();
   await visible("Location audit");
   const auditCountBefore403 = fx.auditReads();
   fx.hooks.auditStatus = 403;
@@ -490,12 +523,13 @@ async function runCoreAndRegressions(browser) {
   await page.getByText(/Checking location permissions/).waitFor();
   assert.equal(await page.getByText("Office Secret").count(), 0, "admin-only site must vanish immediately on audit 403");
   assert.equal(await button("New site").count(), 0, "admin controls must vanish immediately on audit 403");
-  assert.equal(await button("View audit").count(), 0, "audit toggle must vanish immediately on audit 403");
+  assert.equal(await page.getByRole("link", { name: "View audit" }).count(), 0, "audit toggle must vanish immediately on audit 403");
   assert.equal(fx.auditReads(), auditCountBefore403 + 1, "no further audit requests after 403");
 
-  // Release revalidation GET -> reader projection shows only Home (Read only), no Office Secret.
+  // Release revalidation GET -> reader projection shows read-only view, no Office Secret.
   fx.releaseGets();
-  await page.getByText(/Read only/).waitFor();
+  await page.getByText(/Administrator access required/).waitFor();
+  await page.goto("https://fixture.invalid/#/locations");
   await visible("Home");
   assert.equal(await page.getByText("Office Secret").count(), 0);
   assert.equal(await button("New site").count(), 0);
@@ -504,6 +538,7 @@ async function runCoreAndRegressions(browser) {
   fx.hooks.readerVisibleDeviceIds = null;
   fx.hooks.auditStatus = 200;
   fx.catalog.revision++;
+  await page.goto("https://fixture.invalid/#/locations?manage=1");
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await visible("Office Secret");
 
@@ -543,32 +578,29 @@ async function runCoreAndRegressions(browser) {
   await visible("Home / Lab");
   const writesBeforeMove = fx.writes.length;
   fx.hooks.nextGetStatuses.push(503, 503);
-  await click("Set location");
+  await click("Move");
   await siteSelect().selectOption("61");
   await roomSelect().selectOption("71");
   await click("Save");
   await dialog.waitFor({ state: "hidden" });
 
-  // Device page keeps showing previous placement with clear stale-data warning, inline hint, Retry, and disabled Set location.
+  // Device page keeps showing previous placement with clear stale-data warning, inline hint, Retry, and disabled Move.
   await page.getByText(/previous snapshot until refreshed/).waitFor();
   await page.getByText(/Previous location \(refresh failed\)/).waitFor();
-  assert.equal(await button("Set location").isDisabled(), true, "Set location must stay disabled after failed post-write refresh");
+  assert.equal(await button("Move").isDisabled(), true, "Move must stay disabled after failed post-write refresh");
   assert.equal(fx.writes.length, writesBeforeMove + 1, "confirmed move must send exactly one POST");
 
   // Second failing background poll keeps warning and gate intact.
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await page.waitForTimeout(200);
   await page.getByText(/previous snapshot until refreshed/).waitFor();
-  assert.equal(await button("Set location").isDisabled(), true);
+  assert.equal(await button("Move").isDisabled(), true);
   assert.equal(fx.writes.length, writesBeforeMove + 1);
 
   // Navigate to Overview: stale-data warning & Retry remain visible alongside the retained grouping/labels.
   await page.locator(".switcher-row").getByText("Overview").click();
   await page.getByText(/previous snapshot until refreshed/).waitFor();
   await button("Retry").waitFor({ state: "visible" });
-  if ((await button("Group by location").getAttribute("aria-pressed")) !== "true") {
-    await click("Group by location");
-  }
   await page.locator(".location-group").filter({ hasText: "Home / Lab" }).waitFor();
 
   // Click Retry -> fresh GET lands, warning clears, Remote moves into Office / Lab group, and editing re-enables with zero replay.
@@ -578,11 +610,11 @@ async function runCoreAndRegressions(browser) {
   assert.equal(await page.locator(".location-group").filter({ hasText: "Home / Lab" }).count(), 0);
   await page.locator(".tile").filter({ hasText: "Remote" }).click();
   await visible("Office / Lab");
-  assert.equal(await button("Set location").isDisabled(), false, "Set location must re-enable after qualifying refresh");
+  assert.equal(await button("Move").isDisabled(), false, "Move must re-enable after qualifying refresh");
   assert.equal(fx.writes.length, writesBeforeMove + 1, "recovery must never replay the POST");
 
   // 12. Delayed older GET cannot undo a definitive 404 disabled POST response (Astra re-review #2).
-  await page.goto("https://fixture.invalid/#/locations");
+  await page.goto("https://fixture.invalid/#/locations?manage=1");
   await visible("Home");
   await click("Rename Home");
   // Start a held background GET carrying the previous admin snapshot while the dialog is open.

@@ -1,0 +1,67 @@
+{
+  "device": 1,
+  "from": 1798333920000,
+  "to": 1798420320000,
+  "measurements": [
+    {
+      "endpoint": 1,
+      "capability": "x.host.cpu-percent",
+      "label": "CPU",
+      "unit": "%",
+      "type": "float",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    },
+    {
+      "endpoint": 1,
+      "capability": "x.host.memory-percent",
+      "label": "Memory",
+      "unit": "%",
+      "type": "float",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    },
+    {
+      "endpoint": 1,
+      "capability": "x.host.disk-used",
+      "label": "Disk used",
+      "unit": "B",
+      "type": "int",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    },
+    {
+      "endpoint": 1,
+      "capability": "x.host.disk-total",
+      "label": "Disk total",
+      "unit": "B",
+      "type": "int",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    },
+    {
+      "endpoint": 1,
+      "capability": "x.host.disk-free",
+      "label": "Disk free",
+      "unit": "B",
+      "type": "int",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    }
+  ]
+}

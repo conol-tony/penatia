@@ -1,0 +1,31 @@
+{
+  "known_since": 1798254000000,
+  "from": 1798336800000,
+  "to": 1798423200000,
+  "spans": [
+    {
+      "device_id": 3,
+      "retired": false,
+      "kind": "unassigned",
+      "site_id": null,
+      "room_id": null,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 7,
+      "retired": false,
+      "kind": "unassigned",
+      "site_id": null,
+      "room_id": null,
+      "from": 1798336800000,
+      "to": 1798373640000,
+      "since_at_least": false
+    }
+  ],
+  "place": {
+    "ever_occupied": true
+  },
+  "truncated": false
+}

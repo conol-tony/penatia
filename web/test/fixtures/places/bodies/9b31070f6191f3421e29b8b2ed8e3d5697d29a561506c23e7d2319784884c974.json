@@ -1,0 +1,3433 @@
+{
+  "mode": "points",
+  "place": "1/1",
+  "max_age_ms": 900000,
+  "moments": [
+    {
+      "at": 1798333920000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 16,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798333920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798337520000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798337520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798341120000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798341120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798344720000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798344720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798348320000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 10,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 17,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798348320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798351920000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798351920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798355520000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 9,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798355520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798359120000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 16,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798359120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798362720000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798362720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798366320000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798366320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798369920000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798369920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798373520000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 10,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 17,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798373520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798377120000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798377120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798380720000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 9,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798380720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798384320000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 16,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798384320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798387920000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798387920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798391520000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798391520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798395120000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798395120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798398720000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 10,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 17,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798398720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798402320000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798402320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798405920000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 9,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798405920000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798409520000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 16,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798409520000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798413120000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 15,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798413120000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798416720000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 13,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 11,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "at": 1798420320000,
+      "devices": [
+        {
+          "device": 1,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798255800000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 12,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 42,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.36,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        },
+        {
+          "device": 6,
+          "retired": false,
+          "inside": true,
+          "visit": {
+            "from": 1798256100000,
+            "to": null
+          },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 14,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.memory-percent",
+              "unit": "%",
+              "value": 37,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0402/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "capability",
+              "endpoint": null,
+              "capability": "0x0405/0x0000",
+              "unit": null,
+              "value": null,
+              "sample_at": null,
+              "age_ms": null,
+              "fresh": false,
+              "reason": "unsupported"
+            },
+            {
+              "kind": "ratio",
+              "endpoint": 1,
+              "capability": "x.host.disk-used:x.host.disk-total",
+              "unit": null,
+              "value": 0.43,
+              "sample_at": 1798420320000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "next_after_device": null
+}

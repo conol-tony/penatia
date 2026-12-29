@@ -1,0 +1,43 @@
+{
+  "can_manage": true,
+  "revision": 12,
+  "sites": [],
+  "rooms": [],
+  "placements": [
+    {
+      "device_id": 1,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 2,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 3,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 4,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 5,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 6,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 7,
+      "site_id": null,
+      "room_id": null
+    }
+  ]
+}

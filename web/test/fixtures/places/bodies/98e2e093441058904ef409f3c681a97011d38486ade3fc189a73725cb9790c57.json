@@ -1,0 +1,69 @@
+{
+  "known_since": 1798254000000,
+  "from": 1798336800000,
+  "to": 1798423200000,
+  "spans": [
+    {
+      "device_id": 1,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 1,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 2,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 4,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 5,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 6,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 1,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false
+    },
+    {
+      "device_id": 7,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 3,
+      "from": 1798373640000,
+      "to": null,
+      "since_at_least": false
+    }
+  ],
+  "place": null,
+  "truncated": false
+}

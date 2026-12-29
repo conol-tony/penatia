@@ -1,0 +1,78 @@
+{
+  "can_manage": true,
+  "revision": 16,
+  "sites": [
+    {
+      "id": 1,
+      "name": "Home"
+    },
+    {
+      "id": 2,
+      "name": "Office"
+    }
+  ],
+  "rooms": [
+    {
+      "id": 1,
+      "site_id": 1,
+      "name": "Study"
+    },
+    {
+      "id": 2,
+      "site_id": 1,
+      "name": "Studio"
+    },
+    {
+      "id": 3,
+      "site_id": 1,
+      "name": "Living room"
+    },
+    {
+      "id": 4,
+      "site_id": 1,
+      "name": "Bedroom"
+    },
+    {
+      "id": 5,
+      "site_id": 2,
+      "name": "Music"
+    }
+  ],
+  "placements": [
+    {
+      "device_id": 1,
+      "site_id": 1,
+      "room_id": 1
+    },
+    {
+      "device_id": 2,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 3,
+      "site_id": 2,
+      "room_id": 5
+    },
+    {
+      "device_id": 4,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 5,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 6,
+      "site_id": 1,
+      "room_id": 1
+    },
+    {
+      "device_id": 7,
+      "site_id": 1,
+      "room_id": 3
+    }
+  ]
+}
