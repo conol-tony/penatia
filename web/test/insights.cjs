@@ -3891,11 +3891,13 @@ const regressionCases = [
   ["16 a style sheet that takes longer than ten seconds leaves the public shell", async (browser) => {
     const fix = makeFixture({ cssDelayMs: 11_000 });
     const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
-    await page.waitForSelector("header.page-title h1", { timeout: 14_000 });
+    await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 14_000 });
     await page.waitForTimeout(1_500);
     assert.equal(await page.locator(".ins-page, .ins-top-tools").count(), 0);
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0);
     assert.equal(fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/")).length, 0);
+    await page.evaluate(() => { location.hash = "#/"; });
+    await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
     await assertClean("r2:css-timeout");
     await context.close();
   }],
