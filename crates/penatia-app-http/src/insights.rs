@@ -54,7 +54,7 @@ pub struct CanonicalOrigin {
 /// - `http://` followed by a loopback host (`localhost`, `127.0.0.1`, `[::1]`)
 ///   or `https://` followed by any valid canonical lowercase host;
 /// - IPv6 literals must parse as valid `Ipv6Addr` and match exact RFC 5952
-///   canonical serialization (`format!("[{ip}]")`);
+///   serialization, with IPv4-mapped addresses in hexadecimal as browsers do;
 /// - DNS names must use valid lowercase labels (`1..=63` chars, `[a-z0-9-]`, no
 ///   leading/trailing `-`, total length `<= 253`), and numeric-ending hosts
 ///   must be strict canonical 4-octet decimal `Ipv4Addr` (rejecting abbreviated
@@ -89,7 +89,7 @@ pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
         let p = parse_optional_port(after, scheme)?;
         let ip = Ipv6Addr::from_str(inner)
             .map_err(|_| "insights.origin has an invalid IPv6 address literal".to_owned())?;
-        let canonical = format!("[{ip}]");
+        let canonical = canonical_ipv6_host(ip);
         if bracketed != canonical {
             return Err(
                 "insights.origin must use canonical RFC 5952 IPv6 serialization".to_owned(),
@@ -119,6 +119,17 @@ pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
         host,
         port,
     })
+}
+
+/// The host as a browser serializes it in `Origin` and `Host`. Browsers write an
+/// IPv4-mapped address in hexadecimal, where Rust prints the dotted form.
+fn canonical_ipv6_host(ip: Ipv6Addr) -> String {
+    if ip.to_ipv4_mapped().is_some() {
+        let [.., high, low] = ip.segments();
+        format!("[::ffff:{high:x}:{low:x}]")
+    } else {
+        format!("[{ip}]")
+    }
 }
 
 fn validate_canonical_host(h: &str) -> Result<(), String> {
@@ -460,10 +471,9 @@ impl InsightsState {
                 .await
                 {
                     Ok(Ok(h)) => h,
-                    Ok(Err(_)) | Err(_) => {
-                        state.tickets.discard_for(owner_id, token_sha256);
-                        return Err(InsightsError::GateRejected);
-                    }
+                    // No check was made, so none failed: refuse the write, but keep
+                    // the owner's tickets.
+                    Ok(Err(_)) | Err(_) => return Err(InsightsError::GateRejected),
                 };
                 match held {
                     Some((sampled_ms, guard)) => {

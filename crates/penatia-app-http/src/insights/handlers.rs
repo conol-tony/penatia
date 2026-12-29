@@ -16,7 +16,8 @@ use penatia_insights::types::{
     PostManualPriceRequest, PutSubscriptionRequest, ResolveDuplicateRequest, SetCategoryRequest,
     WealthCcy, WealthScope,
 };
-use serde::de::{DeserializeOwned, MapAccess, SeqAccess, Visitor};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
@@ -399,96 +400,112 @@ fn check_content_type(req: &Request, expected_mime: &str) -> Result<(), Response
     Ok(())
 }
 
-/// Verify JSON contains no duplicate object keys at any nesting level (§2.3).
-struct NoDupKeys;
+/// Why a request body does not match its type, and at which key.
+#[derive(Debug)]
+struct BodyError {
+    field: Option<String>,
+    message: String,
+}
 
-impl<'de> serde::Deserialize<'de> for NoDupKeys {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = NoDupKeys;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any JSON value without duplicate object keys")
-            }
-            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_unit<E>(self) -> Result<Self::Value, E> {
-                Ok(NoDupKeys)
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<NoDupKeys>()?.is_some() {}
-                Ok(NoDupKeys)
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut seen = HashSet::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if !seen.insert(key.clone()) {
-                        return Err(serde::de::Error::custom(format!("duplicate key `{key}`")));
-                    }
-                    let _: NoDupKeys = map.next_value()?;
-                }
-                Ok(NoDupKeys)
-            }
-        }
-        deserializer.deserialize_any(V)
+impl std::fmt::Display for BodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
     }
 }
 
-/// Extract the offending field name from a serde deserialization error so
-/// missing keys, unknown keys, invalid enum values, and disallowed nulls
-/// report `"field"` in the `400 bad_request` payload (Finding 13).
-fn infer_json_error_field(err_msg: &str, raw_bytes: &[u8]) -> Option<String> {
-    for marker in ["missing field `", "unknown field `", "duplicate key `"] {
-        if let Some(idx) = err_msg.find(marker) {
-            let rest = &err_msg[idx + marker.len()..];
-            if let Some(end) = rest.find('`') {
-                return Some(rest[..end].to_owned());
-            }
+impl std::error::Error for BodyError {}
+
+impl BodyError {
+    fn at(field: &str, message: String) -> Self {
+        Self {
+            field: Some(field.to_owned()),
+            message,
         }
     }
-    if let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(raw_bytes) {
-        if err_msg.contains("unknown variant") {
-            if let Some(v) = map.get("flow")
-                && !matches!(
-                    v.as_str(),
-                    Some("spend" | "refund" | "income" | "transfer" | "work")
-                )
-            {
-                return Some("flow".to_owned());
-            }
-            if let Some(v) = map.get("resolution")
-                && !matches!(v.as_str(), Some("same" | "both"))
-            {
-                return Some("resolution".to_owned());
-            }
-            if let Some(v) = map.get("decision")
-                && !matches!(v.as_str(), Some("confirmed" | "dismissed" | "undo"))
-            {
-                return Some("decision".to_owned());
-            }
+}
+
+impl serde::de::Error for BodyError {
+    fn custom<T: std::fmt::Display>(message: T) -> Self {
+        Self {
+            field: None,
+            message: message.to_string(),
         }
-        if err_msg.contains("field cannot be null") {
-            for k in ["account", "flow", "note", "merchant", "amount", "day"] {
-                if matches!(map.get(k), Some(Value::Null)) {
-                    return Some(k.to_owned());
+    }
+
+    fn unknown_field(field: &str, _expected: &'static [&'static str]) -> Self {
+        Self::at(field, format!("unknown field `{field}`"))
+    }
+
+    fn missing_field(field: &'static str) -> Self {
+        Self::at(field, format!("missing field `{field}`"))
+    }
+}
+
+/// The entries of the top-level JSON object in file order, repeated keys
+/// included. Request bodies are flat, so a nested object is a type error of the
+/// key that holds it.
+struct BodyEntries(Vec<(String, Value)>);
+
+impl<'de> serde::Deserialize<'de> for BodyEntries {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Entries;
+        impl<'de> Visitor<'de> for Entries {
+            type Value = BodyEntries;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
                 }
+                Ok(BodyEntries(entries))
             }
         }
+        deserializer.deserialize_map(Entries)
     }
-    None
+}
+
+/// Feeds the entries to a request type and notes the key an error belongs to.
+struct BodyAccess {
+    entries: std::vec::IntoIter<(String, Value)>,
+    current: Option<(String, Value)>,
+}
+
+impl<'de> MapAccess<'de> for BodyAccess {
+    type Error = BodyError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, BodyError> {
+        self.current = self.entries.next();
+        match &self.current {
+            Some((key, _)) => seed.deserialize(key.clone().into_deserializer()).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, BodyError> {
+        let (key, value) = self
+            .current
+            .take()
+            .ok_or_else(|| <BodyError as serde::de::Error>::custom("value without a key"))?;
+        seed.deserialize(value)
+            .map_err(|e| BodyError::at(&key, format!("invalid `{key}`: {e}")))
+    }
+}
+
+fn parse_json_body<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, BodyError> {
+    let BodyEntries(entries) = serde_json::from_slice(bytes).map_err(serde::de::Error::custom)?;
+    let mut seen = HashSet::new();
+    if let Some((key, _)) = entries.iter().find(|(key, _)| !seen.insert(key.as_str())) {
+        return Err(BodyError::at(key, format!("duplicate key `{key}`")));
+    }
+    T::deserialize(MapAccessDeserializer::new(BodyAccess {
+        entries: entries.into_iter(),
+        current: None,
+    }))
 }
 
 async fn read_json_body<T: DeserializeOwned>(
@@ -497,19 +514,8 @@ async fn read_json_body<T: DeserializeOwned>(
 ) -> Result<T, Response> {
     check_content_type(&req, "application/json")?;
     let bytes = read_bounded_body(req, MAX_JSON_BYTES, deadline).await?;
-    if let Err(e) = serde_json::from_slice::<NoDupKeys>(&bytes) {
-        let msg = e.to_string();
-        let field = infer_json_error_field(&msg, &bytes);
-        return Err(bad_request(
-            field.as_deref(),
-            format!("invalid JSON: {msg}"),
-        ));
-    }
-    serde_json::from_slice::<T>(&bytes).map_err(|e| {
-        let msg = e.to_string();
-        let field = infer_json_error_field(&msg, &bytes);
-        bad_request(field.as_deref(), format!("invalid JSON body: {msg}"))
-    })
+    parse_json_body(&bytes)
+        .map_err(|e| bad_request(e.field.as_deref(), format!("invalid JSON body: {e}")))
 }
 
 // ============================================================================
