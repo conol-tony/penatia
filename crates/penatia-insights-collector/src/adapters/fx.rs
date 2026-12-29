@@ -2,6 +2,7 @@
 //!
 //! - Local day basis (`day_basis = 'local'`).
 //! - Stores ONLY real published rates under their own dates.
+//! - Rejects any rate dated in the future (`> local_today`).
 //! - NEVER carries forward a rate onto weekends or holidays: closed-market days
 //!   receive `complete` coverage with no observation row.
 
@@ -36,14 +37,11 @@ struct FrankfurterSeriesResponse {
 
 /// Pure parser for Frankfurter `/v1/{from}..{to}?base=USD&symbols=SGD`.
 pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch, FetchError> {
-    let parsed: FrankfurterSeriesResponse = serde_json::from_str(body)
-        .map_err(|e| FetchError::parse(format!("invalid frankfurter FX JSON: {e}")))?;
+    let parsed: FrankfurterSeriesResponse =
+        serde_json::from_str(body).map_err(|_| FetchError::parse("invalid frankfurter FX JSON"))?;
 
     if !parsed.base.eq_ignore_ascii_case("USD") {
-        return Err(FetchError::parse(format!(
-            "unexpected frankfurter base currency '{}'",
-            parsed.base
-        )));
+        return Err(FetchError::parse("unexpected frankfurter base currency"));
     }
 
     let local_today = local_date(window.now_utc, window.local_offset_minutes);
@@ -51,15 +49,16 @@ pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch
     let mut latest_rate_day: Option<Date> = None;
 
     for (day_str, map) in &parsed.rates {
-        let day = parse_date(day_str)
-            .map_err(|e| FetchError::parse(format!("invalid frankfurter rate date: {e}")))?;
+        let day =
+            parse_date(day_str).map_err(|_| FetchError::parse("invalid frankfurter rate date"))?;
+        if day > local_today {
+            return Err(FetchError::parse("frankfurter returned future rate date"));
+        }
         if let Some(raw_val) = map.get("SGD") {
             let dec = Decimal::parse_raw_json(raw_val)
-                .map_err(|e| FetchError::parse(format!("invalid SGD rate on {day_str}: {e}")))?;
+                .map_err(|_| FetchError::parse("invalid frankfurter SGD rate"))?;
             if !dec.is_positive() {
-                return Err(FetchError::parse(format!(
-                    "non-positive SGD rate on {day_str}"
-                )));
+                return Err(FetchError::parse("non-positive frankfurter SGD rate"));
             }
             rates_by_day.insert(day, dec.to_string());
             latest_rate_day = Some(latest_rate_day.map_or(day, |prev| prev.max(day)));
@@ -97,7 +96,7 @@ pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch
     }
 
     // Store any rate returned just prior to `window.from` (e.g. Friday close when querying Mon)
-    // without claiming coverage for days outside the window.
+    // without claiming coverage for days outside the window (never future).
     for (day, rate_val) in &rates_by_day {
         if *day < window.from {
             batch.extra_observations.push(ObservationRow {
@@ -128,23 +127,32 @@ impl Adapter for FxAdapter {
         _cursor: Option<&'a serde_json::Value>,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedBatch, FetchError>> + Send + 'a>> {
         Box::pin(async move {
+            let base = ctx.endpoints.url_for(SourceId::Fx)?;
             let local_today = local_date(window.now_utc, window.local_offset_minutes);
             let eff_to = window.to.min(local_today);
-            // Query starting 5 days earlier if not a long backfill so the latest published rate
-            // before a holiday weekend is always seen, while only writing coverage for window.from..=eff_to.
             let query_from = if window.is_backfill {
                 window.from
             } else {
                 sub_days(window.from, 5)
             };
             let url = format!(
-                "{}/v1/{}..{}?base=USD&symbols=SGD",
-                ctx.endpoints.fx,
+                "{base}/v1/{}..{}?base=USD&symbols=SGD",
                 format_date(query_from),
                 format_date(eff_to)
             );
-            let resp =
-                send_with_retry(ctx.http, Method::GET, &url, ctx.retry, &[], |req| req).await?;
+            let secrets = ctx.secret_refs(&[]);
+            let resp = send_with_retry(
+                ctx.http,
+                Method::GET,
+                &url,
+                "fx/series",
+                ctx.retry,
+                &secrets,
+                ctx.endpoints.loopback_only,
+                &ctx.cancel,
+                |_attempt, req| Ok(req),
+            )
+            .await?;
             parse_fx_response(&resp.body, window)
         })
     }
@@ -156,7 +164,7 @@ mod tests {
     use crate::clock::parse_rfc3339;
 
     #[test]
-    fn stores_only_published_rates_and_never_carries_forward() {
+    fn stores_only_published_rates_never_carries_forward_and_rejects_future_date() {
         // 27 Dec 22:30Z = 28 Dec 06:30 SGT (local_today = 2026-12-28).
         let now = parse_rfc3339("2026-12-27T22:30:00Z").unwrap();
         let window = FetchWindow {
@@ -227,5 +235,9 @@ mod tests {
             }
             _ => panic!("expected open today"),
         }
+
+        // Future rate date rejected so it cannot move data_as_of.
+        let future = r#"{"base":"USD","rates":{"2026-12-29":{"SGD":1.31}}}"#;
+        assert!(parse_fx_response(future, window).is_err());
     }
 }

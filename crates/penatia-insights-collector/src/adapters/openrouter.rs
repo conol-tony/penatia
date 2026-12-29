@@ -4,6 +4,7 @@
 //! - History depth is limited to 30 completed UTC days; days earlier than 30 days
 //!   ago are never fabricated as zero.
 //! - The current UTC day is marked `partial`/`pending` with no observations.
+//! - Fixed diagnostic errors never interpolate raw provider values or mounted secrets.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -20,6 +21,7 @@ use crate::adapters::{Adapter, AdapterContext};
 use crate::clock::{date_range_inclusive, format_date, parse_date, sub_days};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
+use crate::redact::reject_credential_echo;
 use crate::secrets::read_token_file;
 use crate::store::missing_credential_error;
 use crate::types::{
@@ -32,8 +34,6 @@ pub struct OpenRouterAdapter;
 #[derive(Debug, Deserialize)]
 struct ActivityResponse {
     data: Vec<ActivityRow>,
-    #[serde(default)]
-    incomplete: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -57,9 +57,10 @@ struct ActivityRow {
 pub fn parse_activity_response(
     body: &str,
     window: FetchWindow,
+    secrets: &[&str],
 ) -> Result<FetchedBatch, FetchError> {
     let parsed: ActivityResponse = serde_json::from_str(body)
-        .map_err(|e| FetchError::parse(format!("invalid openrouter activity JSON: {e}")))?;
+        .map_err(|_| FetchError::parse("invalid openrouter activity JSON"))?;
 
     let utc_today = window.now_utc.date();
     let oldest_available = sub_days(utc_today, 30);
@@ -72,24 +73,30 @@ pub fn parse_activity_response(
         if let Some(ccy) = row.currency.as_deref()
             && !ccy.eq_ignore_ascii_case("USD")
         {
-            return Err(FetchError::parse(format!(
-                "openrouter returned non-USD currency '{ccy}'"
-            )));
+            return Err(FetchError::parse("openrouter returned non-USD currency"));
         }
-        // OpenRouter sometimes emits "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD".
+        // OpenRouter emits "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD".
         let date_prefix = row.date.split(['T', ' ']).next().unwrap_or(&row.date);
         let day = parse_date(date_prefix)
-            .map_err(|e| FetchError::parse(format!("invalid openrouter date: {e}")))?;
+            .map_err(|_| FetchError::parse("invalid openrouter activity date"))?;
+        if day > utc_today {
+            return Err(FetchError::parse(
+                "openrouter returned future activity date",
+            ));
+        }
         let entity = match row.model.as_deref().map(str::trim) {
-            Some(m) if !m.is_empty() => m.to_owned(),
+            Some(m) if !m.is_empty() => {
+                reject_credential_echo(m, secrets, "openrouter model")?;
+                m.to_owned()
+            }
             _ => "Unattributed".to_owned(),
         };
         let amount = Decimal::parse_raw_json(&row.usage)
-            .map_err(|e| FetchError::parse(format!("invalid openrouter amount: {e}")))?;
+            .map_err(|_| FetchError::parse("invalid openrouter usage amount"))?;
         let entry = costs.entry((day, entity.clone())).or_insert(Decimal::ZERO);
         *entry = entry
             .checked_add(amount)
-            .map_err(|e| FetchError::parse(format!("openrouter amount overflow: {e}")))?;
+            .map_err(|_| FetchError::parse("openrouter amount arithmetic overflow"))?;
 
         if row.prompt_tokens.is_some()
             || row.completion_tokens.is_some()
@@ -127,7 +134,7 @@ pub fn parse_activity_response(
                 if *d == day {
                     let rounded = dec
                         .to_cents_string()
-                        .map_err(|e| FetchError::parse(format!("rounding error: {e}")))?;
+                        .map_err(|_| FetchError::parse("openrouter cost rounding error"))?;
                     obs.push(ObservationRow {
                         metric: "cost".to_owned(),
                         entity: entity.clone(),
@@ -151,30 +158,15 @@ pub fn parse_activity_response(
                 }
             }
 
-            if parsed.incomplete {
-                batch.incomplete = true;
-                if batch.first_uncertified_day.is_none() {
-                    batch.first_uncertified_day = Some(day);
-                }
-                batch.days.push((
-                    day,
-                    DayOutcome::Incomplete {
-                        certified_observations: obs,
-                        certified_events: Vec::new(),
-                        certified_prices: Vec::new(),
-                    },
-                ));
-            } else {
-                batch.days.push((
-                    day,
-                    DayOutcome::Certified {
-                        coverage: CoverageState::Complete,
-                        observations: obs,
-                        events: Vec::new(),
-                        prices: Vec::new(),
-                    },
-                ));
-            }
+            batch.days.push((
+                day,
+                DayOutcome::Certified {
+                    coverage: CoverageState::Complete,
+                    observations: obs,
+                    events: Vec::new(),
+                    prices: Vec::new(),
+                },
+            ));
         }
     }
 
@@ -199,20 +191,29 @@ impl Adapter for OpenRouterAdapter {
         _cursor: Option<&'a serde_json::Value>,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedBatch, FetchError>> + Send + 'a>> {
         Box::pin(async move {
+            let base = ctx.endpoints.url_for(SourceId::OpenRouter)?;
             let Some(token_path) = ctx.config.openrouter.token_file.as_deref() else {
                 return Err(missing_credential_error(SourceId::OpenRouter));
             };
             let token = read_token_file(Path::new(token_path))
                 .map_err(|_| missing_credential_error(SourceId::OpenRouter))?;
 
-            let url = format!("{}/api/v1/activity", ctx.endpoints.openrouter);
-            let secrets = [token.as_str()];
-            let resp = send_with_retry(ctx.http, Method::GET, &url, ctx.retry, &secrets, |req| {
-                req.header("Authorization", format!("Bearer {token}"))
-            })
+            let url = format!("{base}/api/v1/activity");
+            let secrets = ctx.secret_refs(&[token.as_str()]);
+            let resp = send_with_retry(
+                ctx.http,
+                Method::GET,
+                &url,
+                "openrouter/activity",
+                ctx.retry,
+                &secrets,
+                ctx.endpoints.loopback_only,
+                &ctx.cancel,
+                |_attempt, req| Ok(req.header("Authorization", format!("Bearer {token}"))),
+            )
             .await?;
 
-            parse_activity_response(&resp.body, window)
+            parse_activity_response(&resp.body, window, &secrets)
         })
     }
 }
@@ -223,7 +224,7 @@ mod tests {
     use crate::clock::parse_rfc3339;
 
     #[test]
-    fn parses_activity_with_pending_today_and_credits() {
+    fn parses_activity_with_pending_today_credits_and_never_leaks_opaque_token() {
         let now = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
         let window = FetchWindow {
             from: parse_date("2026-12-26").unwrap(),
@@ -240,7 +241,7 @@ mod tests {
                 {"date": "2026-12-26", "model": "qwen-coder", "usage": 0.004}
             ]
         }"#;
-        let batch = parse_activity_response(body, window).unwrap();
+        let batch = parse_activity_response(body, window, &[]).unwrap();
         assert!(!batch.incomplete);
         assert_eq!(batch.days.len(), 3);
 
@@ -307,10 +308,23 @@ mod tests {
             }
             _ => panic!("expected certified pending"),
         }
+
+        // Opaque mounted secret in malformed amount must NEVER appear in the error message.
+        let opaque = "opaque_dummy_sentinel_88219";
+        let poisoned =
+            format!(r#"{{"data":[{{"date":"2026-12-27","model":"m","usage":"{opaque}"}}]}}"#);
+        let err = parse_activity_response(&poisoned, window, &[opaque]).unwrap_err();
+        assert!(!err.message.contains(opaque));
+
+        // Opaque secret echoed in model name must be rejected.
+        let echoed =
+            format!(r#"{{"data":[{{"date":"2026-12-27","model":"m-{opaque}","usage":1.0}}]}}"#);
+        let err2 = parse_activity_response(&echoed, window, &[opaque]).unwrap_err();
+        assert!(!err2.message.contains(opaque));
     }
 
     #[test]
-    fn rejects_non_usd_currency() {
+    fn rejects_non_usd_currency_and_future_date() {
         let now = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
         let window = FetchWindow {
             from: parse_date("2026-12-27").unwrap(),
@@ -320,7 +334,11 @@ mod tests {
             is_backfill: false,
         };
         let body = r#"{"data":[{"date":"2026-12-27","model":"m","usage":1.0,"currency":"EUR"}]}"#;
-        let err = parse_activity_response(body, window).unwrap_err();
+        let err = parse_activity_response(body, window, &[]).unwrap_err();
         assert_eq!(err.kind, crate::types::ErrorKind::Parse);
+
+        let future = r#"{"data":[{"date":"2026-12-29","model":"m","usage":1.0}]}"#;
+        let err2 = parse_activity_response(future, window, &[]).unwrap_err();
+        assert_eq!(err2.kind, crate::types::ErrorKind::Parse);
     }
 }

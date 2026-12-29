@@ -2,7 +2,8 @@
 //!
 //! - Off by default unless `yahoo.enabled = true`.
 //! - Local day basis (`day_basis = 'local'`).
-//! - Stores prices under the exchange trading date via `wealth.put_price`.
+//! - Validates symbol, currency, array lengths, and rejects future trading dates.
+//! - Writes no coverage if no `yahoo` market holdings are configured.
 //! - Never carries forward prices onto non-trading days.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -15,7 +16,7 @@ use serde_json::json;
 use serde_json::value::RawValue;
 use time::{Date, OffsetDateTime, UtcOffset};
 
-use crate::adapters::{Adapter, AdapterContext};
+use crate::adapters::{Adapter, AdapterContext, percent_encode_component};
 use crate::clock::{
     date_range_inclusive, end_of_day_utc, format_date, local_date, start_of_utc_day, sub_days,
 };
@@ -51,6 +52,8 @@ struct ChartResult {
 
 #[derive(Debug, Deserialize)]
 struct ChartMeta {
+    #[serde(default)]
+    symbol: Option<String>,
     currency: String,
     #[serde(default)]
     gmtoffset: Option<i32>,
@@ -68,38 +71,47 @@ struct ChartQuote {
 }
 
 /// Pure parser for a single Yahoo chart response for `(symbol, expected_ccy)`.
+///
+/// Validates `meta.symbol` (when present), `meta.currency`, `timestamp.len() == quote.close.len()`,
+/// positive decimal close prices, and rejects any trading date after `local_today`.
 pub fn parse_yahoo_chart(
     body: &str,
     symbol: &str,
     expected_ccy: &str,
+    local_today: Date,
 ) -> Result<Vec<PriceRow>, FetchError> {
-    let parsed: ChartResponse = serde_json::from_str(body)
-        .map_err(|e| FetchError::parse(format!("invalid yahoo chart JSON for {symbol}: {e}")))?;
+    let parsed: ChartResponse =
+        serde_json::from_str(body).map_err(|_| FetchError::parse("invalid yahoo chart JSON"))?;
 
     if let Some(err) = parsed.chart.error
         && !err.is_null()
     {
         return Err(FetchError::upstream(
             None,
-            format!("yahoo chart returned error for {symbol}"),
+            "yahoo chart endpoint returned an error object",
         ));
     }
 
     let results = parsed
         .chart
         .result
-        .ok_or_else(|| FetchError::parse(format!("yahoo chart missing result for {symbol}")))?;
+        .ok_or_else(|| FetchError::parse("yahoo chart missing result array"))?;
     let Some(res) = results.first() else {
-        return Err(FetchError::parse(format!(
-            "yahoo chart empty result for {symbol}"
-        )));
+        return Err(FetchError::parse("yahoo chart empty result array"));
     };
 
+    if let Some(meta_sym) = res.meta.symbol.as_deref()
+        && !meta_sym.eq_ignore_ascii_case(symbol)
+    {
+        return Err(FetchError::parse(
+            "yahoo chart returned mismatched symbol metadata",
+        ));
+    }
+
     if !res.meta.currency.eq_ignore_ascii_case(expected_ccy) {
-        return Err(FetchError::parse(format!(
-            "yahoo currency mismatch for {symbol}: expected {expected_ccy}, got {}",
-            res.meta.currency
-        )));
+        return Err(FetchError::parse(
+            "yahoo chart returned unexpected currency",
+        ));
     }
 
     let offset = res
@@ -109,8 +121,19 @@ pub fn parse_yahoo_chart(
         .unwrap_or(UtcOffset::UTC);
 
     let Some(quote) = res.indicators.quote.first() else {
+        if !res.timestamp.is_empty() {
+            return Err(FetchError::parse(
+                "yahoo chart has timestamps without quote array",
+            ));
+        }
         return Ok(Vec::new());
     };
+
+    if res.timestamp.len() != quote.close.len() {
+        return Err(FetchError::parse(
+            "yahoo chart timestamp and close array lengths do not match",
+        ));
+    }
 
     let mut by_day: BTreeMap<Date, String> = BTreeMap::new();
     for (ts, close_opt) in res.timestamp.iter().zip(quote.close.iter()) {
@@ -118,15 +141,17 @@ pub fn parse_yahoo_chart(
             continue;
         };
         let dt = OffsetDateTime::from_unix_timestamp(*ts)
-            .map_err(|e| FetchError::parse(format!("invalid yahoo timestamp {ts}: {e}")))?;
+            .map_err(|_| FetchError::parse("invalid yahoo chart timestamp"))?;
         let trading_day = dt.to_offset(offset).date();
-        let dec = Decimal::parse_raw_json(raw).map_err(|e| {
-            FetchError::parse(format!("invalid yahoo close price for {symbol}: {e}"))
-        })?;
+        if trading_day > local_today {
+            return Err(FetchError::parse(
+                "yahoo chart returned future trading date",
+            ));
+        }
+        let dec = Decimal::parse_raw_json(raw)
+            .map_err(|_| FetchError::parse("invalid yahoo chart close price"))?;
         if !dec.is_positive() {
-            return Err(FetchError::parse(format!(
-                "non-positive yahoo close price for {symbol}"
-            )));
+            return Err(FetchError::parse("non-positive yahoo chart close price"));
         }
         by_day.insert(trading_day, dec.to_string());
     }
@@ -155,6 +180,7 @@ impl Adapter for YahooAdapter {
         _cursor: Option<&'a serde_json::Value>,
     ) -> Pin<Box<dyn Future<Output = Result<FetchedBatch, FetchError>> + Send + 'a>> {
         Box::pin(async move {
+            let base = ctx.endpoints.url_for(SourceId::Yahoo)?;
             let local_today = local_date(window.now_utc, window.local_offset_minutes);
             let eff_to = window.to.min(local_today);
             let query_from = if window.is_backfill {
@@ -170,20 +196,36 @@ impl Adapter for YahooAdapter {
                 }
             }
 
+            // Do not falsely stamp coverage when no Yahoo holdings are configured.
+            if symbols.is_empty() {
+                return Ok(FetchedBatch::new());
+            }
+
             let period1 = start_of_utc_day(query_from).unix_timestamp();
             let period2 = start_of_utc_day(eff_to.next_day().unwrap_or(eff_to)).unix_timestamp();
 
             let mut prices_by_day: BTreeMap<Date, Vec<PriceRow>> = BTreeMap::new();
             let mut latest_market_day: Option<Date> = None;
+            let secrets = ctx.secret_refs(&[]);
 
             for (symbol, ccy) in &symbols {
+                let encoded_sym = percent_encode_component(symbol);
                 let url = format!(
-                    "{}/v8/finance/chart/{symbol}?period1={period1}&period2={period2}&interval=1d",
-                    ctx.endpoints.yahoo
+                    "{base}/v8/finance/chart/{encoded_sym}?period1={period1}&period2={period2}&interval=1d"
                 );
-                let resp =
-                    send_with_retry(ctx.http, Method::GET, &url, ctx.retry, &[], |req| req).await?;
-                let rows = parse_yahoo_chart(&resp.body, symbol, ccy)?;
+                let resp = send_with_retry(
+                    ctx.http,
+                    Method::GET,
+                    &url,
+                    "yahoo/chart",
+                    ctx.retry,
+                    &secrets,
+                    ctx.endpoints.loopback_only,
+                    &ctx.cancel,
+                    |_attempt, req| Ok(req),
+                )
+                .await?;
+                let rows = parse_yahoo_chart(&resp.body, symbol, ccy, local_today)?;
                 for row in rows {
                     latest_market_day =
                         Some(latest_market_day.map_or(row.day, |prev| prev.max(row.day)));
@@ -209,8 +251,10 @@ impl Adapter for YahooAdapter {
                     },
                 ));
             }
-            for (_day, extra) in prices_by_day {
-                batch.extra_prices.extend(extra);
+            for (day, extra) in prices_by_day {
+                if day < window.from {
+                    batch.extra_prices.extend(extra);
+                }
             }
 
             batch.next_cursor = Some(json!({ "last_day": format_date(eff_to) }));
@@ -227,14 +271,15 @@ mod tests {
     use crate::clock::parse_date;
 
     #[test]
-    fn parses_chart_prices_exact_and_rejects_wrong_currency() {
+    fn parses_chart_prices_and_rejects_mismatch_length_or_future_dates() {
+        let local_today = parse_date("2026-12-28").unwrap();
         // 2026-12-24T09:00:00Z (SGX close = 17:00 SGT, gmtoffset 28800)
         let ts = start_of_utc_day(parse_date("2026-12-24").unwrap()).unix_timestamp() + 9 * 3600;
         let body = format!(
             r#"{{
                 "chart": {{
                     "result": [{{
-                        "meta": {{"currency": "SGD", "gmtoffset": 28800}},
+                        "meta": {{"symbol": "D05.SI", "currency": "SGD", "gmtoffset": 28800}},
                         "timestamp": [{ts}, {}],
                         "indicators": {{"quote": [{{"close": [60.84, null]}}]}}
                     }}],
@@ -243,12 +288,30 @@ mod tests {
             }}"#,
             ts + 86400
         );
-        let rows = parse_yahoo_chart(&body, "D05.SI", "SGD").unwrap();
+        let rows = parse_yahoo_chart(&body, "D05.SI", "SGD", local_today).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(format_date(rows[0].day), "2026-12-24");
         assert_eq!(rows[0].value, "60.84");
         assert_eq!(rows[0].source, "yahoo");
 
-        assert!(parse_yahoo_chart(&body, "D05.SI", "USD").is_err());
+        // Wrong currency rejected.
+        assert!(parse_yahoo_chart(&body, "D05.SI", "USD", local_today).is_err());
+        // Mismatched symbol rejected.
+        assert!(parse_yahoo_chart(&body, "OTHER.SI", "SGD", local_today).is_err());
+
+        // Mismatched timestamp/close array length rejected.
+        let mismatched_len = format!(
+            r#"{{"chart":{{"result":[{{"meta":{{"currency":"SGD","gmtoffset":28800}},"timestamp":[{ts},{}],"indicators":{{"quote":[{{"close":[60.84]}}]}}}}],"error":null}}}}"#,
+            ts + 86400
+        );
+        assert!(parse_yahoo_chart(&mismatched_len, "D05.SI", "SGD", local_today).is_err());
+
+        // Future trading date rejected.
+        let future_ts =
+            start_of_utc_day(parse_date("2026-12-29").unwrap()).unix_timestamp() + 9 * 3600;
+        let future_body = format!(
+            r#"{{"chart":{{"result":[{{"meta":{{"currency":"SGD","gmtoffset":28800}},"timestamp":[{future_ts}],"indicators":{{"quote":[{{"close":[61.00]}}]}}}}],"error":null}}}}"#
+        );
+        assert!(parse_yahoo_chart(&future_body, "D05.SI", "SGD", local_today).is_err());
     }
 }
