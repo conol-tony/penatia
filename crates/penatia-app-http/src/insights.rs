@@ -420,7 +420,7 @@ impl InsightsState {
 
     /// Re-verify conditions (c)–(e) (and ticket liveness when present) at a
     /// freshly sampled clock within the request's single deadline (§2.1 step 3,
-    /// Findings 1 & 4). Discards affected tickets on failure.
+    /// Findings 1 & 4). Discards affected tickets when a check fails.
     pub(crate) async fn recheck_read(&self, owner: &VerifiedOwner) -> bool {
         let at_ms = self.now_ms();
         if let Some(ref ticket) = owner.ticket
@@ -440,10 +440,12 @@ impl InsightsState {
         .await
         {
             Ok(Ok(true)) => true,
-            _ => {
+            Ok(Ok(false)) => {
                 self.tickets.discard_for(owner.owner_id, owner.token_sha256);
                 false
             }
+            // Refuse without an answer, but no check failed: keep the tickets.
+            Ok(Err(_)) | Err(_) => false,
         }
     }
 
@@ -592,21 +594,22 @@ async fn gate_middleware(
     }
 
     // (e) Live grant in database (penatia_app pool), bounded by the single request deadline
-    let live = matches!(
-        tokio::time::timeout_at(
-            verified.work_deadline(),
-            state
-                .owner_live
-                .owner_live(verified.owner_id, Some(verified.token_sha256), now_ms),
-        )
-        .await,
-        Ok(Ok(true))
-    );
-    if !live {
+    let live = tokio::time::timeout_at(
+        verified.work_deadline(),
         state
-            .tickets
-            .discard_for(verified.owner_id, verified.token_sha256);
-        return fallback_not_found();
+            .owner_live
+            .owner_live(verified.owner_id, Some(verified.token_sha256), now_ms),
+    )
+    .await;
+    match live {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            state
+                .tickets
+                .discard_for(verified.owner_id, verified.token_sha256);
+            return fallback_not_found();
+        }
+        Ok(Err(_)) | Err(_) => return fallback_not_found(),
     }
 
     req.extensions_mut().insert(verified);
