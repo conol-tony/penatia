@@ -2938,6 +2938,71 @@ const wealthIntact = async (page, label) => {
 };
 const wealthBody = (query, overlay = "base") => fixtureBody(WEALTH, query, { overlay });
 
+/** Today, the rail badge and Source status side by side, with /sources and /today reporting different review queues. */
+function reviewQueue(browser) {
+  const SOURCES = "/api/v1/insights/sources";
+  const TODAY = "/api/v1/insights/today";
+  const queue = (total, uncategorised, duplicates, first_month) => ({ total, uncategorised, duplicates, first_month });
+  const NONE = queue(0, 0, 0, null);
+  const TWO = queue(2, 2, 0, "2026-11");
+  const FOUR = queue(4, 3, 1, "2026-12");
+  /** A clear report built `seconds` after T with this queue; null = the ledger could not be read. */
+  const report = (path_, seconds, review) => {
+    const body = fixtureBody(path_, "", { overlay: "clear" });
+    body.as_of += seconds * 1000;
+    body.review = review;
+    body.errors = review ? {} : { review: "timeout" };
+    if (path_ === TODAY) {
+      const { total, uncategorised, duplicates, first_month: month } = review ?? NONE;
+      body.attention = total > 0 ? [{ key: "review", kind: "review", level: "info", total, uncategorised, duplicates, month }] : [];
+    }
+    return { body };
+  };
+  const reads = (fix, path_) => fix.state.requests.filter((r) => r.pathname === path_).length;
+  const open = async (sources, today) => {
+    const answers = { [SOURCES]: sources, [TODAY]: today };
+    const fix = makeFixture({ overlay: "clear", customInsightsHandler: ({ pathname }) => answers[pathname] ?? null });
+    return { answers, fix, ...(await openApp(browser, fix, { hash: "#/insights" })) };
+  };
+  const look = (page) =>
+    page.evaluate(() => {
+      const main = document.querySelector("main")?.innerText ?? "";
+      const item = document.querySelector('[data-attention-key="review"]');
+      return {
+        badge: document.querySelector('.ins-count[aria-label$="to review"], .ins-count[aria-label="Review count unavailable"]')?.textContent ?? "",
+        item: item ? `${item.innerText.replace(/\s*\n\s*/g, " | ").trim()} -> ${item.getAttribute("href")}` : null,
+        unavailable: main.includes("Review queue unavailable"),
+        claim: main.includes("Nothing needs you"),
+        older: main.includes("the rest of Today is older"),
+        sourcesCurrent: document.querySelector(".ins-sources-btn")?.innerText.includes("Sources current") ?? false,
+      };
+    });
+  const shows = async (page, label, expected) => {
+    const want = { badge: "", item: null, unavailable: false, claim: false, older: false, sourcesCurrent: true, ...expected };
+    let seen = await look(page);
+    for (let i = 0; i < 60 && JSON.stringify(seen) !== JSON.stringify(want); i++) {
+      await page.waitForTimeout(80);
+      seen = await look(page);
+    }
+    assert.deepEqual(seen, want, label);
+    await page.locator(".ins-sources-btn").click();
+    assert.equal((await dialogText(page)).includes("Review queue unavailable"), want.unavailable, `${label}: the dialog agrees`);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+  };
+  const two = { badge: "2", item: "2 transactions to review | 2 uncategorised -> #/insights/spending/personal?month=2026-11&focus=review" };
+  const four = { badge: "4", item: "4 transactions to review | 3 uncategorised · 1 possible duplicate -> #/insights/spending/personal?month=2026-12&focus=review" };
+  const unknown = { badge: "!", unavailable: true };
+  const refreshSources = async (page) => {
+    await page.locator(".ins-sources-btn").click();
+    await page.locator(".ins-dialog").getByRole("button", { name: "Refresh", exact: true }).click();
+    await page.waitForTimeout(100);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+  };
+  return { SOURCES, TODAY, NONE, TWO, FOUR, report, reads, open, shows, two, four, unknown, refreshSources };
+}
+
 const regressionCases = [
   ["new-1 search never shows or finds an amount while hidden", async (browser) => {
     const p = fixtureBody(PERSONAL, "month=2026-12");
@@ -4306,6 +4371,124 @@ const regressionCases = [
       await page.getByRole("button", { name: "Refresh Today" }).click();
       await allClear(page);
       await assertClean("r3:sources-clears");
+      await context.close();
+    }
+  }],
+
+  ["r4-1a a review queue that Source status finds later shows on Today at once", async (browser) => {
+    const { SOURCES, TODAY, NONE, TWO, FOUR, report, reads, open, shows, two, four, unknown, refreshSources } = reviewQueue(browser);
+    // Refresh in Source status, with Today left as it is: filled, changed, unreadable, empty again.
+    {
+      const { answers, fix, context, page, assertClean } = await open(report(SOURCES, 0, NONE), report(TODAY, 0, NONE));
+      await shows(page, "both clear", { claim: true });
+      for (const [label, seconds, review, expected] of [
+        ["newer queue of two", 25, TWO, two],
+        ["newer queue of four", 50, FOUR, four],
+        ["newer queue unreadable", 75, null, unknown],
+      ]) {
+        answers[SOURCES] = report(SOURCES, seconds, review);
+        await refreshSources(page);
+        await shows(page, label, expected);
+      }
+      assert.equal(reads(fix, TODAY), 1, "only the sources were read again");
+      // Retry on Today reads both reports; now the queue is known and empty.
+      answers[SOURCES] = report(SOURCES, 100, NONE);
+      answers[TODAY] = report(TODAY, 100, NONE);
+      await page.locator("main").getByRole("button", { name: "Retry" }).click();
+      await shows(page, "known and empty after Retry", { claim: true });
+      assert.equal(reads(fix, TODAY), 2);
+      await assertClean("r4:manual-refresh");
+      await context.close();
+    }
+  }],
+
+  ["r4-1b the newer review queue decides on the first load, whichever report has it", async (browser) => {
+    const { SOURCES, TODAY, NONE, TWO, FOUR, report, open, shows, two, unknown } = reviewQueue(browser);
+    const wrong = [];
+    // The first load, with either report the newer one.
+    for (const [label, sources, today, expected] of [
+      ["Sources newer, two", report(SOURCES, 25, TWO), report(TODAY, 0, NONE), two],
+      ["Sources newer, unreadable", report(SOURCES, 25, null), report(TODAY, 0, NONE), unknown],
+      ["Sources newer, unreadable, over an older item", report(SOURCES, 25, null), report(TODAY, 0, FOUR), unknown],
+      ["Sources newer, other numbers", report(SOURCES, 25, TWO), report(TODAY, 0, FOUR), two],
+      ["Today newer, two", report(SOURCES, 0, NONE), report(TODAY, 25, TWO), two],
+      ["Today newer, unreadable", report(SOURCES, 0, FOUR), report(TODAY, 25, null), unknown],
+      ["Today newer, empty", report(SOURCES, 0, FOUR), report(TODAY, 25, NONE), { claim: true }],
+      ["Today newer, empty after a failure", report(SOURCES, 0, null), report(TODAY, 25, NONE), { claim: true }],
+      ["same moment, one unreadable", report(SOURCES, 0, NONE), report(TODAY, 0, null), unknown],
+    ]) {
+      const { context, page, assertClean } = await open(sources, today);
+      await shows(page, label, expected).catch((err) => wrong.push(`${label}: ${err.message}`));
+      await assertClean(`r4:${label}`);
+      await context.close();
+    }
+    assert.deepEqual(wrong, []);
+  }],
+
+  ["r4-1c a review item that is done disappears, and only a new Today says that nothing is left", async (browser) => {
+    const { SOURCES, TODAY, NONE, FOUR, report, open, shows } = reviewQueue(browser);
+    // A queue that is empty now: the old item goes, but only a new Today may say that nothing is left.
+    for (const old of [FOUR, null]) {
+      const { answers, context, page, assertClean } = await open(report(SOURCES, 25, NONE), report(TODAY, 0, old));
+      await shows(page, "cleared by Sources", { older: true });
+      answers[TODAY] = report(TODAY, 30, NONE);
+      await page.getByRole("button", { name: "Refresh Today" }).click();
+      await shows(page, "confirmed by Today", { claim: true });
+      await assertClean("r4:cleared");
+      await context.close();
+    }
+  }],
+
+  ["r4-2 days an import did not verify stay unknown on Today", async (browser) => {
+    // Pinned by hand from the two CSV files and CONTRACT.md 2.2, 2.3 and 8.5, not read from the fixtures.
+    for (const [overlay, slug, file, expected] of [
+      ["base", "browser-dirty-import", DIRTY_FILE, {
+        spent: "S$2,122.15", later: "S$55.90 later", unknown: "2 days unknown", days: { 26: "S$192.85", 27: "Unknown", 28: "Unknown" }, source: "Imported through 26 Dec",
+      }],
+      ["no-csv", "browser-empty-clean", CLEAN_FILE, {
+        spent: "S$473.25", later: "Partial bank coverage", unknown: "23 days unknown",
+        days: { 23: "Unknown", 24: "S$19.90", 25: "S$204.60", 26: "S$192.85", 27: "S$23.00", 28: "S$32.90" }, source: "Partial · through 28 Dec",
+      }],
+      ["no-csv", "browser-empty-dirty", DIRTY_FILE, { spent: "S$473.25", later: "Partial bank coverage", unknown: null, days: {}, source: "Partial import" }],
+    ]) {
+      const fix = makeFixture({
+        overlay,
+        stepQueue: [
+          { method: "POST", path: `${LEDGER}/imports/preview`, step: `${slug}/001` },
+          { method: "POST", path: `${LEDGER}/imports`, step: `${slug}/002`, after: slug.replace(/^browser-|-import$/g, "") },
+        ],
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal" });
+      await page.waitForSelector("#ins-month-select");
+      await openImport(page);
+      await page.locator('.ins-dialog input[name="account"]').fill("dbs-savings");
+      await page.locator('.ins-dialog input[type="file"]').setInputFiles(file);
+      await page.locator('.ins-dialog button[type="submit"]:enabled').click();
+      await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/ }).click();
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      await page.evaluate(() => { location.hash = "#/insights"; });
+      const tile = page.locator(".ins-tile-card", { hasText: "Personal spend MTD" });
+      await tile.waitFor();
+      await settled(page);
+      const text = await tile.innerText();
+      assert.ok(text.includes(expected.spent), `${slug}: every stored row counts in the total: ${text}`);
+      assert.ok(text.includes(expected.later), `${slug}: ${text}`);
+      const chart = tile.locator('svg[aria-label^="Personal daily spending"]');
+      if (expected.unknown === null) {
+        assert.equal(await chart.count(), 0, `${slug}: with no verified day there is no daily chart`);
+      } else {
+        const label = await chart.getAttribute("aria-label");
+        assert.ok(label.endsWith(`, ${expected.unknown}`), `${slug}: ${label}`);
+        await tile.locator("summary").click();
+        const shown = Object.fromEntries(
+          await tile.locator("tbody tr").evaluateAll((rows) => rows.map((r) => [Number(/\d+/.exec(r.cells[0].innerText.replace(/^\D+/, ""))[0]), r.cells[1].innerText.trim()])),
+        );
+        assert.deepEqual(Object.fromEntries(Object.keys(expected.days).map((d) => [d, shown[d]])), expected.days, slug);
+      }
+      await page.locator(".ins-sources-btn").click();
+      const row = await page.locator(".ins-dialog .ins-row", { hasText: "DBS CSV" }).innerText();
+      assert.ok(row.includes(expected.source), `${slug}: ${row}`);
+      await assertClean(`r4:${slug}`);
       await context.close();
     }
   }],
