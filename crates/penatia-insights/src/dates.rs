@@ -5,6 +5,16 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use time::{Date, Duration, Month as TimeMonth, OffsetDateTime, UtcOffset};
 
+/// Earliest year accepted as input. No bank record is older, and PostgreSQL has
+/// no year 0.
+pub const MIN_YEAR: i32 = 1900;
+const YEAR_TOO_EARLY: &str = "year must be 1900 or later";
+/// The last month there is: the calendar ends with the year 9999.
+const LAST_MONTH: Month = Month {
+    year: 9999,
+    month: 12,
+};
+
 /// Calendar date `"YYYY-MM-DD"`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Day(Date);
@@ -30,6 +40,9 @@ impl Day {
         let year: i32 = s[0..4].parse().map_err(|_| "invalid year")?;
         let month: u8 = s[5..7].parse().map_err(|_| "invalid month")?;
         let day: u8 = s[8..10].parse().map_err(|_| "invalid day")?;
+        if year < MIN_YEAR {
+            return Err(YEAR_TOO_EARLY);
+        }
         Self::from_ymd(year, month, day)
     }
 
@@ -72,14 +85,11 @@ impl Day {
         if from > to {
             return Vec::new();
         }
-        let n = (to.days_since(from) + 1) as usize;
-        let mut out = Vec::with_capacity(n);
-        let mut cur = from;
-        while cur <= to {
-            out.push(cur);
-            cur = cur.add_days(1);
-        }
-        out
+        // Count the days: after the last supported day there is no next one, so a
+        // loop that steps until it passes `to` would never end.
+        (0..=to.days_since(from))
+            .map(|n| from.add_days(n))
+            .collect()
     }
 
     pub fn try_from_utc_millis(ms: i64) -> Result<Self, &'static str> {
@@ -166,6 +176,9 @@ impl Month {
         }
         let year: i32 = s[0..4].parse().map_err(|_| "invalid year")?;
         let month: u8 = s[5..7].parse().map_err(|_| "invalid month")?;
+        if year < MIN_YEAR {
+            return Err(YEAR_TOO_EARLY);
+        }
         Self::from_ym(year, month)
     }
 
@@ -196,8 +209,11 @@ impl Month {
         }
     }
 
+    /// Stops at the last month there is.
     pub fn next(self) -> Self {
-        if self.month == 12 {
+        if self >= LAST_MONTH {
+            LAST_MONTH
+        } else if self.month == 12 {
             Self {
                 year: self.year + 1,
                 month: 1,
@@ -208,6 +224,14 @@ impl Month {
                 month: self.month + 1,
             }
         }
+    }
+
+    /// The months from `from` through `to`, ascending.
+    pub fn range_inclusive(from: Self, to: Self) -> Vec<Self> {
+        let count = usize::try_from(to.months_since(from) + 1).unwrap_or(0);
+        std::iter::successors(Some(from), |m| Some(m.next()))
+            .take(count)
+            .collect()
     }
 
     /// Number of months `self - other`.
@@ -291,7 +315,7 @@ pub fn parse_dbs_date(s: &str) -> Result<Day, &'static str> {
         return Err("invalid date");
     }
     let year: i32 = parts[2].parse().map_err(|_| "invalid date")?;
-    if !(1900..=9999).contains(&year) {
+    if !(MIN_YEAR..=9999).contains(&year) {
         return Err("invalid date");
     }
     Day::from_ymd(year, month, day)

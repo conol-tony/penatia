@@ -299,12 +299,7 @@ pub fn compute_coverage_after(
 ) -> Vec<MonthThrough> {
     let mut touched = BTreeSet::new();
     if let Some((pf, pt)) = period {
-        let mut cur = pf.month();
-        let end = pt.month();
-        while cur <= end {
-            touched.insert(cur);
-            cur = cur.next();
-        }
+        touched.extend(Month::range_inclusive(pf.month(), pt.month()));
     }
     for &d in valid_row_days {
         touched.insert(d.month());
@@ -374,14 +369,10 @@ pub fn latest_verified_day(
     from: Month,
     to: Month,
 ) -> Option<Day> {
-    let mut m = to;
-    while m >= from {
-        if let Some(range) = compute_month_coverage(batches, txs, m).ranges.last() {
-            return Some(range.to);
-        }
-        m = m.prev();
-    }
-    None
+    Month::range_inclusive(from, to)
+        .into_iter()
+        .rev()
+        .find_map(|m| Some(compute_month_coverage(batches, txs, m).ranges.last()?.to))
 }
 
 /// Output of `compute_personal`, including Today blocks and attention items.
