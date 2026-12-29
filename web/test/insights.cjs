@@ -227,7 +227,7 @@ function makeFixture(opts = {}) {
   const state = {
     overlay: opts.overlay ?? "base",
     role: opts.role ?? "owner",
-    moduleMode: opts.moduleMode ?? "owner", // owner | abort | 404 | empty-obj | html-200 | empty-modules | malformed | 401
+    moduleMode: opts.moduleMode ?? "owner", // owner | abort | 503 | 404 | empty-obj | html-200 | empty-modules | malformed | 401
     ticket: opts.ticket ?? VALID_TICKET,
     cssStatus: opts.cssStatus ?? 200,
     cssDelayMs: opts.cssDelayMs ?? 0,
@@ -246,7 +246,7 @@ function makeFixture(opts = {}) {
     stepQueue: [...(opts.stepQueue ?? [])],
     // Sticky response overrides keyed by "METHOD path?canonQ"
     stickyGets: new Map(),
-    // Optional custom handler for non-standard payloads (interop, edge errors): (info) => { status, body, delayMs?, hold? } | null
+    // Optional custom handler for non-standard payloads (interop, edge errors): (info) => { status, body, delayMs?, hold?, abort? } | null
     customInsightsHandler: opts.customInsightsHandler ?? null,
     expectedFailPaths: new Set(opts.expectedFailPaths ?? []),
     requests: [],
@@ -383,6 +383,7 @@ function makeFixture(opts = {}) {
     if (pathname === "/api/v1/modules") {
       state.orderLog.push(`m1:${state.moduleMode}`);
       if (state.moduleMode === "abort") return routeObj.abort("failed");
+      if (state.moduleMode === "503") return routeObj.fulfill({ status: 503, json: { error: "The database cannot be reached.", code: "unavailable" } });
       if (state.moduleMode === "404") return routeObj.fulfill({ status: 404, json: { error: "not found" } });
       if (state.moduleMode === "401") return routeObj.fulfill({ status: 401, json: { error: "unauthorized" } });
       if (state.moduleMode === "empty-obj") return routeObj.fulfill({ status: 200, json: {} });
@@ -526,6 +527,7 @@ function makeFixture(opts = {}) {
         if (custom) {
           if (custom.hold) await waitIfHeld(custom.hold);
           if (custom.delayMs) await new Promise((r) => setTimeout(r, custom.delayMs));
+          if (custom.abort) return routeObj.abort("failed");
           return routeObj.fulfill({ status: custom.status ?? 200, json: custom.body });
         }
       }
@@ -4564,6 +4566,303 @@ const regressionCases = [
       await badge.waitFor();
       assert.deepEqual([await badge.getAttribute("aria-label"), await badge.innerText()], [label, String(queue.total)]);
       await assertClean(`r5:${label}`);
+      await context.close();
+    }
+  }],
+
+  ["r6-1 separate covered periods name the days between them as gaps", async (browser) => {
+    // CONTRACT.md 2.3: coverage.ranges are the verified days; through ends the verified prefix from day 1.
+    const range = (month, from, to) => ({ from: `${month}-${from}`, to: `${month}-${to}` });
+    const cases = [
+      ["2026-12", [["01", "10"], ["13", "18"], ["21", "26"]], "10", "Bank data covered through 10 Dec · gaps (11–12 Dec, 19–20 Dec) · last covered day 26 Dec"],
+      ["2026-11", [["01", "10"], ["12", "20"]], "10", "Bank data covered through 10 Nov · gaps (11 Nov) · last covered day 20 Nov"],
+      // One period, and periods that do not start on day 1, keep their wording.
+      ["2026-12", [["01", "26"]], "26", "Bank data covered through 26 Dec"],
+      ["2026-12", [["05", "08"], ["10", "12"]], null, "Partial bank coverage: 5–8 Dec, 10–12 Dec"],
+    ];
+    for (const [month, days, through, expected] of cases) {
+      const body = fixtureBody(PERSONAL, "month=2026-12");
+      body.month = month;
+      body.coverage = {
+        ranges: days.map(([from, to]) => range(month, from, to)),
+        through: through && `${month}-${through}`,
+        last_row: null,
+        accounts: [{ account: "dbs-savings", through: through && `${month}-${through}`, rows_only: false }],
+      };
+      body.state = through ? "covered" : "partial";
+      body.summary.compared = null;
+      const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body } : null) });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: `#/insights/spending/personal?month=${month}` });
+      const line = page.locator(".ins-heading p");
+      await page.waitForFunction(() => /covered|coverage/.test(document.querySelector(".ins-heading p")?.innerText ?? ""));
+      const text = await line.innerText();
+      assert.ok(text === expected || text.startsWith(`${expected} · `), `${text}\n  expected ${expected}`);
+      if (!expected.includes("gaps")) assert.ok(!text.includes("gaps") && !text.includes("last covered day"), text);
+      await assertClean("r6:gaps");
+      await context.close();
+    }
+  }],
+
+  ["r6-2 a whole past month is compared with the whole month before it, however long", async (browser) => {
+    // CONTRACT.md 2.3: "A past month that is covered to its end compares whole month against whole month."
+    const show = async (month, compared, note, markers) => {
+      const body = fixtureBody(PERSONAL, "month=2026-12");
+      body.month = month;
+      body.summary.compared = compared;
+      const last = `${month}-${String(new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0)).getUTCDate())}`;
+      const to = month === "2026-12" ? "2026-12-26" : last;
+      body.coverage = { ranges: [{ from: `${month}-01`, to }], through: to, last_row: to, accounts: [{ account: "dbs-savings", through: to, rows_only: false }] };
+      const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body } : null) });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: `#/insights/spending/personal?month=${month}` });
+      await waitText(page, "Bank data covered");
+      const main = await page.locator("main").innerText();
+      const card = await page.locator(".ins-personal-kpis .ins-metric", { hasText: "Change vs" }).locator("p").innerText();
+      assert.ok(card.replace(/\s+/g, " ").startsWith(note), `${month}: ${card}`);
+      assert.ok(main.includes(markers), `${month}: ${/Markers show[^\n]*/.exec(main)?.[0]}`);
+      await assertClean("r6:whole-month");
+      await context.close();
+    };
+    await show("2026-11", { days: 30, current: "841.81", previous: "540.61", previous_month: "2026-10" }, "November vs October", "Markers show full Oct.");
+    await show("2026-03", { days: 31, current: "841.81", previous: "540.61", previous_month: "2026-02" }, "March vs February", "Markers show full Feb.");
+    await show("2026-12", { days: 26, current: "841.81", previous: "540.61", previous_month: "2026-11" }, "1–26 Dec vs 1–26 Nov", "Markers show 1–26 Nov.");
+  }],
+
+  ["r6-3 a suggested subscription gives its amount to the latest charge only", async (browser) => {
+    const body = fixtureBody(PERSONAL, "month=2026-12");
+    body.subscriptions.candidate = { merchant: "SP Utilities", merchant_key: "SP UTILITIES", amount: "93.20", charges: ["2026-10-20", "2026-11-20", "2026-12-22"] };
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body } : null) });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
+    const box = page.locator(".ins-box", { hasText: "recurring?" });
+    assert.ok((await box.innerText()).startsWith("Is SP Utilities recurring?"));
+    const note = async () => (await box.locator("p").first().innerText()).replace(/\s+/g, " ");
+    assert.equal(await note(), "Latest charge S$93.20 on 22 Dec. Similar charges on 20 Oct and 20 Nov; their amounts can differ by about 10%.");
+    await page.locator(".ins-privacy-btn").click();
+    assert.ok(!(await note()).includes("93.20"));
+    await assertClean("r6:candidate");
+    await context.close();
+  }],
+
+  ["r6-4 a device that has not reported is unknown, never online, current or healthy", async (browser) => {
+    const OVERLAY = { overlay: "clear" };
+    const open = async (unknownIds, room, width = 1440) => {
+      const devices = makeBaseDevices();
+      for (const d of devices) if (unknownIds.includes(d.id)) d.availability = "unknown";
+      const catalog = makeBaseCatalog();
+      if (room) for (const p of catalog.placements) if (room.includes(p.device_id)) Object.assign(p, { site_id: 10, room_id: 20 });
+      const fix = makeFixture({ ...OVERLAY, devices, catalog });
+      const app = await openApp(browser, fix, { hash: "#/insights", width });
+      await waitText(app.page, "Browse locations");
+      await settled(app.page);
+      return app;
+    };
+    const total = makeBaseDevices().length;
+    const machines = (page) => page.locator('section[aria-label="Machines"]');
+    {
+      // As in the live check: two silent devices in one room.
+      const { context, page, assertClean } = await open([1, 2], [1, 2]);
+      const text = await machines(page).innerText();
+      assert.ok(text.includes(`${total - 2} online · 2 unknown`), text);
+      assert.ok(!text.includes("all current"), text);
+      const row = machines(page).locator(".ins-row", { hasText: "Workstation" });
+      const pills = await row.locator(".ins-inline .ins-status, .ins-machine-heading .ins-inline > *").allInnerTexts();
+      assert.ok(pills.some((p) => p.includes("Unknown")) && !pills.some((p) => p.includes("Online")), pills.join(" | "));
+      assert.ok(!(await row.innerText()).includes("CPU"), "a stored reading is not a current one");
+      const main = await page.locator("main").innerText();
+      assert.ok(!main.includes("Nothing needs you") && !/are healthy/.test(main), "no all-clear while a device is unknown");
+      assert.ok(main.includes("2 devices have not reported yet"), main.slice(0, 600));
+      // CONTRACT.md 5.2: an unknown device is not one of the counted issues.
+      assert.ok((await page.locator(".ins-sources-btn").innerText()).includes("Sources current"));
+      await assertClean("r6:unknown-room");
+      await context.close();
+    }
+    {
+      // One of two in the room is silent: the pill names it, the other does not hide it.
+      const { context, page } = await open([2], [1, 2]);
+      const row = await machines(page).locator(".ins-row", { hasText: "Workstation" }).innerText();
+      assert.ok(row.includes("Home server · Unknown") && !row.includes("Online"), row);
+      assert.ok(row.includes("18% CPU"), "the reporting device keeps its reading");
+      await context.close();
+    }
+    {
+      const { context, page } = await open(makeBaseDevices().map((d) => d.id), null);
+      const text = await machines(page).innerText();
+      assert.ok(text.includes(`0 online · ${total} unknown`) && !text.includes("Online"), text);
+      await context.close();
+    }
+    {
+      // The phone drawer lists the same devices.
+      const { context, page } = await open([1], null, 390);
+      await page.getByRole("button", { name: "Monitoring" }).click();
+      const row = page.locator(".ins-drawer-list a", { hasText: "Workstation" });
+      await row.waitFor();
+      assert.ok((await row.innerText()).includes("Unknown"), await row.innerText());
+      await context.close();
+    }
+    {
+      const { context, page } = await open([], null);
+      const main = await page.locator("main").innerText();
+      assert.ok(main.includes(`${total} online · all current`) && main.includes("Nothing needs you"));
+      await context.close();
+    }
+  }],
+
+  ["r6-5 Update a balance opens in the amount field", async (browser) => {
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+    const opener = page.getByRole("button", { name: "Update a balance" }).first();
+    for (const round of ["first", "second"]) {
+      await opener.focus();
+      await page.keyboard.press("Enter");
+      await page.locator(".ins-dialog").waitFor();
+      await page.waitForTimeout(100);
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("name")), "amount", `${round} opening`);
+      await page.keyboard.type("12.5");
+      assert.equal(await page.locator('.ins-dialog input[name="amount"]').inputValue(), "12.5");
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      assert.equal(await opener.evaluate((el) => el === document.activeElement), true, "Escape returns to the opener");
+    }
+    await assertClean("r6:balance-focus");
+    await context.close();
+  }],
+
+  ["r6-6 the keyboard stays on the Work and Personal switch", async (browser) => {
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/work" });
+    const focused = () => page.evaluate(() => `${document.activeElement?.tagName} ${document.activeElement?.textContent?.trim().slice(0, 20)} ${document.activeElement?.getAttribute?.("aria-current")}`);
+    const link = (name) => page.locator(".ins-seg").getByRole("link", { name, exact: true });
+    await waitText(page, "Provider budgets");
+    for (const [name, text] of [["Personal", "Bank data covered"], ["Work", "Provider budgets"], ["Personal", "Bank data covered"]]) {
+      await link(name).focus();
+      await page.keyboard.press("Enter");
+      await waitText(page, text);
+      await settled(page);
+      assert.equal(await focused(), `A ${name} page`);
+    }
+    // Leaving for another page and coming back by the rail does not pull the focus into the switch.
+    await page.evaluate(() => { location.hash = "#/insights/wealth"; });
+    await waitText(page, "Allocation");
+    const rail = page.locator("nav.rail").getByRole("link", { name: /^Spending/ });
+    await rail.focus();
+    await page.keyboard.press("Enter");
+    await waitText(page, "Bank data covered");
+    await settled(page);
+    assert.equal(await rail.evaluate((el) => el === document.activeElement), true);
+    await assertClean("r6:switch-focus");
+    await context.close();
+  }],
+
+  ["r6-6 saving a category moves the keyboard to the review list whenever the next frame is drawn", async (browser) => {
+    for (const frame of ["early", "normal", "late"]) {
+      const fix = makeFixture({
+        stepQueue: [{ method: "POST", path: `${LEDGER}/transactions/93/category`, step: "browser-no-rule/001", after: "no-rule" }],
+      });
+      const { context, page, assertClean } = await openPersonal(browser, fix);
+      const before = await page.locator("#ins-review .ins-row").count();
+      assert.ok(before > 2, "other rows must stay in the queue");
+      await page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button").click();
+      await page.locator(".ins-dialog select").selectOption("Dining");
+      // The browser may draw its next frame before or after React has closed the dialog.
+      await page.evaluate((when) => {
+        if (when === "early") window.requestAnimationFrame = (cb) => { cb(performance.now()); return 0; };
+        if (when === "late") window.requestAnimationFrame = (cb) => window.setTimeout(() => cb(performance.now()), 250);
+      }, frame);
+      await page.locator('.ins-dialog button[type="submit"]').click();
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      await page.waitForTimeout(400);
+      assert.equal(await page.locator("#ins-review .ins-row").count(), before - 1);
+      assert.equal(await page.evaluate(() => document.activeElement?.id || document.activeElement?.tagName), "ins-review", `${frame} frame`);
+      await assertClean(`r6:category-focus-${frame}`);
+      await context.close();
+    }
+  }],
+
+  ["r6-7 an outage shows an error with Retry on every page and never passes old figures off as current", async (browser) => {
+    const PAGES = [
+      ["", "Today", "Personal spend MTD"],
+      ["/activity", "Activity", "Contributions"],
+      ["/spending/work", "Spending", "Provider budgets"],
+      ["/spending/personal", "Spending", "Bank data covered"],
+      ["/wealth", "Wealth", "Allocation"],
+    ];
+    const ALL = ["sources", "today", "activity", "spending/work", "spending/personal", "wealth"].map((p) => `/api/v1/insights/${p}`);
+    const railed = async (page, label) =>
+      assert.deepEqual(
+        (await page.locator("nav.rail a[href^='#/insights'] span:first-of-type").allInnerTexts()).map((t) => t.trim()),
+        ["Today", "Activity", "Spending", "Wealth"],
+        `${label}: the navigation stays`,
+      );
+    for (const answer of [{ status: 503, body: { error: "The database cannot be reached.", code: "unavailable" } }, { abort: true }]) {
+      for (const [route, title, loadedText] of PAGES) {
+        const label = `${answer.abort ? "network" : "503"} ${route || "/"}`;
+        let down = true;
+        const fix = makeFixture({ expectedFailPaths: ALL, customInsightsHandler: () => (down ? answer : null) });
+        const { context, page, assertClean } = await openApp(browser, fix, { hash: `#/insights${route}` });
+        const retry = page.locator("main").getByRole("button", { name: "Retry" });
+        await retry.first().waitFor();
+        await railed(page, label);
+        const first = await page.locator("main").innerText();
+        assert.ok(first.includes(title) && /unavailable/i.test(first), `${label}: ${first}`);
+        assert.ok(!/S\$|US\$/.test(first), `${label}: no figure`);
+        down = false;
+        await retry.first().click();
+        await waitText(page, loadedText);
+        // The page is loaded; the next refresh fails.
+        await page.locator(".ins-sources-btn").click();
+        await page.locator(".ins-dialog").getByRole("button", { name: /^(Refresh|Retry)$/ }).first().click();
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => document.querySelector(".ins-sources-btn").innerText.includes("to check") && !document.querySelector(".ins-sources-btn").innerText.includes("failed"));
+        down = true;
+        await refreshNow(page);
+        await page.waitForFunction(() => /(?:showing|as of)[^\n]*09:12/i.test([...document.querySelectorAll('main [role="alert"]')].map((e) => e.innerText).join("\n")));
+        await page.waitForFunction(() => /refresh failed/i.test(document.querySelector(".ins-sources-btn").innerText));
+        await railed(page, label);
+        down = false;
+        for (let i = 0; i < 3 && (await retry.count()); i++) {
+          await retry.first().click();
+          await page.waitForTimeout(200);
+        }
+        assert.equal(await retry.count(), 0, `${label}: Retry clears the error`);
+        await assertClean(`r6:outage ${label}`);
+        await context.close();
+      }
+    }
+  }],
+
+  ["r6-7 opening the app during an outage offers a Retry that brings the pages back", async (browser) => {
+    const MODULES = "/api/v1/modules";
+    const asked = (fix) => fix.state.requests.filter((r) => r.pathname === MODULES).length;
+    for (const [hash, width] of [["#/insights/wealth", 1440], ["", 1440], ["#/insights/spending/personal", 390]]) {
+      const fix = makeFixture({ moduleMode: "503", expectedFailPaths: [MODULES] });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash, width });
+      const retry = page.getByRole("button", { name: "Retry" });
+      await retry.first().waitFor();
+      const text = await page.locator("body").innerText();
+      assert.ok(text.includes("could not be loaded"), text);
+      assert.ok(!/Insights|Money & work|Wealth|Spending|Hide amounts/i.test(text), "the public shell names nothing private");
+      // Device pages stay in reach, and no request repeats by itself.
+      await page.evaluate(() => { location.hash = "#/"; });
+      await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
+      await page.waitForTimeout(300);
+      assert.equal(asked(fix), 1);
+      await page.evaluate((h) => { location.hash = h; }, hash || "#/insights");
+      // Still down: the button answers and stays.
+      await retry.first().click();
+      await until(page, () => asked(fix) === 2);
+      await retry.first().waitFor();
+      fix.state.moduleMode = "owner";
+      await retry.first().click();
+      await page.waitForSelector(".ins-page h1");
+      assert.equal(await page.locator("nav.rail a[href^='#/insights']").count(), 4);
+      assert.equal(asked(fix), 3);
+      // A 404 afterwards still means that the pages are switched off.
+      fix.state.gone = true;
+      fix.state.expectedFailPaths.add("/api/v1/insights/sources");
+      for (const p of ["today", "wealth", "spending/personal"]) fix.state.expectedFailPaths.add(`/api/v1/insights/${p}`);
+      await refreshNow(page);
+      await page.waitForFunction(() => !document.querySelector(".ins-page"));
+      assert.equal(await retry.count(), 0, "switched off shows no Retry");
+      await assertClean("r6:outage-start");
       await context.close();
     }
   }],

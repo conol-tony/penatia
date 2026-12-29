@@ -103,6 +103,10 @@ test("shell/loader: every negative discovery answer resolves to none with zero a
     ["timeout", (_url, init) => new Promise((_res, rej) => init.signal.addEventListener("abort", () => rej(new Error("timeout"))))],
     ["404", async () => makeResponse({ status: 404, body: { error: "not found" } })],
     ["500", async () => makeResponse({ status: 500, body: { error: "boom" } })],
+    // Only the gateway's own 503 is worth a Retry, not one of a proxy in front of it.
+    ["503 HTML", async () => makeResponse({ status: 503, body: "<!doctype html><html></html>" })],
+    ["503 without a code", async () => makeResponse({ status: 503, body: { error: "busy" } })],
+    ["404 with the code of an outage", async () => makeResponse({ status: 404, body: { error: "not found", code: "unavailable" } })],
     ["200 HTML", async () => makeResponse({ status: 200, body: "<!doctype html><html></html>" })],
     ["200 empty object", async () => makeResponse({ status: 200, body: {} })],
     ["200 empty modules", async () => makeResponse({ status: 200, body: { modules: [] } })],
@@ -134,6 +138,25 @@ test("shell/loader: every negative discovery answer resolves to none with zero a
     assert.equal(hostPublished, 0, `case ${label} must not publish host`);
     assert.equal(unauthCalls, 0, `case ${label} must not call onUnauthorized`);
     assert.equal(claimsForState(snap.state, snap.module, "#/private"), false);
+  }
+});
+
+test("shell/loader: the gateway's own 503 is unavailable, claims the pages and imports nothing", async () => {
+  let imported = 0;
+  let unauth = 0;
+  const seen = [];
+  const session = new ModuleSession("tok", () => { unauth++; }, {
+    origin: ORIGIN,
+    fetchImpl: async () => makeResponse({ status: 503, body: { error: "The database cannot be reached.", code: "unavailable" } }),
+    importModule: async () => { imported++; return { default: makeValidModule() }; },
+    loadStyle: async () => () => {},
+    publishHost: () => {},
+  });
+  session.subscribe((snap) => seen.push(snap.state));
+  const snap = await session.start();
+  assert.deepEqual([snap.state, snap.module, imported, unauth, seen], ["unavailable", null, 0, 0, ["unavailable"]]);
+  for (const [hash, claimed] of [["", true], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
+    assert.equal(claimsForState(snap.state, snap.module, hash), claimed, hash);
   }
 });
 

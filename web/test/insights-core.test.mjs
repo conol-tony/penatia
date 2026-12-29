@@ -39,6 +39,7 @@ import {
   formatDuration,
   formatOffsetLabel,
   formatTimeInOffset,
+  gapsBetween,
   isValidDay,
   mondayIndex,
   prevMonth,
@@ -248,6 +249,12 @@ test("dates: explicit UTC and server-offset formatting independent of browser zo
   assert.equal(formatDayRange("2026-12-27", "2026-12-28"), "27–28 Dec");
   assert.equal(formatDayRange("2026-11-29", "2026-12-28"), "29 Nov – 28 Dec");
   assert.equal(formatDayRange("2025-12-29", "2026-12-28"), "29 Dec 2025 – 28 Dec 2026");
+  // Gaps are the days between verified ranges, never the ranges and never the days around them.
+  const r = (from, to) => ({ from: `2026-12-${from}`, to: `2026-12-${to}` });
+  assert.deepEqual(gapsBetween([]), []);
+  assert.deepEqual(gapsBetween([r("05", "26")]), []);
+  assert.deepEqual(gapsBetween([r("01", "10"), r("13", "18"), r("20", "26")]), [r("11", "12"), r("19", "19")]);
+  assert.deepEqual(gapsBetween([r("01", "10"), r("11", "18")]), [], "adjacent ranges have no gap");
   assert.equal(addDays("2026-12-28", -364), "2025-12-29");
   assert.equal(daysBetween("2026-09-12", "2026-12-28"), 107);
   assert.equal(daysInMonth("2026-02"), 28);
@@ -578,6 +585,16 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
         attention, review: emptyQueue, attentionCount: 0, issueCount: 0,
       }),
       false,
+    );
+  }
+  // A device that has not reported is no issue (§5.2), but it cannot be called healthy.
+  for (const [unknownDevices, clear] of [[0, true], [1, false]]) {
+    assert.equal(
+      canClaimNothingNeedsYou({
+        checking: false, connected: true, catalogError: undefined, todayErrors: {}, sources: [baseSrc],
+        attention: [], review: emptyQueue, attentionCount: 0, issueCount: 0, unknownDevices,
+      }),
+      clear,
     );
   }
   // The latest review queue has to be known and empty as well.
