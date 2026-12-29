@@ -22,8 +22,8 @@ use penatia_insights::types::{
     ImportItemResult, ImportPreview, ImportWarning, PatchField, PatchTransactionRequest,
     PersonalResponse, PersonalState, PostManualBalanceRequest, PostManualPriceRequest, PriceSource,
     PutSubscriptionRequest, ResolveDuplicateRequest, RunResult, SeriesPointState,
-    SetCategoryRequest, Status, SubscriptionAction, TransactionMutationResponse, Tx, TxFlow,
-    UsageKind, WealthCcy, WealthScope, WorstLevel,
+    SetCategoryRequest, Status, SubscriptionAction, SubscriptionsState,
+    TransactionMutationResponse, Tx, TxFlow, UsageKind, WealthCcy, WealthScope, WorstLevel,
 };
 use penatia_store::insights::{InsightsDb, InsightsDbConfig};
 use penatia_store::{DbConfig, MIGRATIONS, Store};
@@ -5211,8 +5211,11 @@ async fn review_round2_reads_compare_instants_and_ignore_later_records() {
         ("2026-12-22T00:00:00.500Z", 1, 1),
         ("2026-12-21T22:00:00-05:00", 1, 1),
         ("2026-12-22T05:00:00+08:00", 0, 1),
-        // Merged after the record was fetched: not a known merge.
-        ("2026-12-28T01:06:00Z", 0, 0),
+        // GitHub's clock may run ahead of the collector's: only the time the pull
+        // request occurred is compared with the time it was fetched.
+        ("2026-12-28T01:06:00Z", 1, 1),
+        // A merge on a later day belongs to that day's report.
+        ("2026-12-29T00:00:10Z", 0, 0),
     ]
     .into_iter()
     .enumerate()
@@ -5629,6 +5632,726 @@ async fn review_round2_holdings_with_positions_stay_market_holdings() {
     drop((one, two));
 
     drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 12. Review Round 3: reports at an instant, bounded reads, calendar limits
+// ============================================================================
+
+const LATER_MS: i64 = T_MS + 6 * 3_600_000;
+
+fn csv_file(rows: &[(&str, &str, &str)]) -> Vec<u8> {
+    let mut csv = String::from(
+        "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+    );
+    for (day, merchant, amount) in rows {
+        csv.push_str(&format!("{day},POS,{amount},,{merchant},,\n"));
+    }
+    csv.into_bytes()
+}
+
+/// Preview and confirm debits `(day, merchant, amount)` at `now_ms`.
+async fn import_at(
+    idb: &InsightsDb,
+    now_ms: i64,
+    account: &str,
+    period: Option<(&str, &str)>,
+    rows: &[(&str, &str, &str)],
+) -> ImportPreview {
+    let csv = csv_file(rows);
+    let name = format!("r3-{}.csv", CLIENT_SEQ.fetch_add(1, Ordering::Relaxed));
+    let period = period.map(|(f, t)| (Day::parse(f).unwrap(), Day::parse(t).unwrap()));
+    let params = ImportPreviewParams {
+        account: account.to_owned(),
+        name: name.clone(),
+        period,
+    };
+    let preview = idb
+        .preview_import(now_ms, params, csv.clone())
+        .await
+        .unwrap();
+    let params = ImportCommitParams {
+        account: account.to_owned(),
+        name,
+        period,
+        sha256: preview.sha256.clone(),
+        preview: preview.preview.clone(),
+    };
+    idb.commit_import(now_ms, params, csv, allow_commit())
+        .await
+        .unwrap();
+    preview
+}
+
+/// Personal for December, Today and Sources at one instant. Row versions are
+/// left out: they are the tokens for the next write, so they are always current.
+async fn reports_at(idb: &InsightsDb, now_ms: i64) -> [serde_json::Value; 3] {
+    fn drop_versions(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(map) => {
+                map.remove("version");
+                map.values_mut().for_each(drop_versions);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(drop_versions),
+            _ => {}
+        }
+    }
+    let december = Some(Month::parse("2026-12").unwrap());
+    let personal = idb.get_spending_personal(now_ms, december).await.unwrap();
+    let today = idb.get_today(now_ms).await.unwrap();
+    assert!(
+        today.envelope.errors.is_empty(),
+        "{:?}",
+        today.envelope.errors
+    );
+    let mut all = [
+        serde_json::to_value(personal).unwrap(),
+        serde_json::to_value(today).unwrap(),
+        serde_json::to_value(idb.get_sources(now_ms).await.unwrap()).unwrap(),
+    ];
+    all.iter_mut().for_each(drop_versions);
+    all
+}
+
+#[tokio::test]
+async fn review_round3_later_imports_leave_earlier_reports_alone() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r3_asof").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+    let manual = ledger.manual("Corner Shop", "12.34", "2026-12-20").await.tx;
+
+    let at_t = reports_at(&idb, T_MS).await;
+    let unchanged = |what: &'static str| {
+        let (idb, at_t) = (&idb, &at_t);
+        async move {
+            let now = reports_at(idb, T_MS).await;
+            for (view, (now, then)) in ["Personal", "Today", "Sources"]
+                .iter()
+                .zip(now.iter().zip(at_t))
+            {
+                assert_eq!(now, then, "{view} at T changed after {what}");
+            }
+        }
+    };
+    let later_personal = || async {
+        let december = Some(Month::parse("2026-12").unwrap());
+        idb.get_spending_personal(LATER_MS, december).await.unwrap()
+    };
+    let before = later_personal().await;
+
+    // A debit booked weeks before T, for an account not known at T.
+    let period = Some(("2026-12-01", "2026-12-28"));
+    import_at(
+        &idb,
+        LATER_MS,
+        "dbs-later",
+        period,
+        &[("05 Dec 2026", "Unknown Shop", "77.70")],
+    )
+    .await;
+    unchanged("an import for a new account").await;
+    let after = later_personal().await;
+    assert_eq!(
+        after.summary.spent.unwrap(),
+        Money(before.summary.spent.unwrap().cents() + 7_770)
+    );
+    assert_eq!(
+        after.review.total_all_months,
+        before.review.total_all_months + 1
+    );
+    assert!(after.accounts.contains(&"dbs-later".to_owned()));
+    assert!(
+        after
+            .coverage
+            .accounts
+            .iter()
+            .any(|a| a.account == "dbs-later")
+    );
+    let [_, today, sources] = reports_at(&idb, LATER_MS).await;
+    assert_ne!(today["personal"], at_t[1]["personal"]);
+    assert_ne!(sources["review"], at_t[2]["review"]);
+
+    // A file without rows still names an account.
+    import_at(&idb, LATER_MS, "dbs-empty", None, &[]).await;
+    unchanged("an import without rows").await;
+    assert!(
+        later_personal()
+            .await
+            .accounts
+            .contains(&"dbs-empty".to_owned())
+    );
+
+    // Charges of earlier months that make a merchant the first candidate.
+    import_at(
+        &idb,
+        LATER_MS,
+        "dbs-savings",
+        None,
+        &[
+            ("03 Sep 2026", "AAA First", "15.00"),
+            ("03 Oct 2026", "AAA First", "15.00"),
+            ("03 Nov 2026", "AAA First", "15.00"),
+        ],
+    )
+    .await;
+    unchanged("an import of older charges").await;
+    let candidate = later_personal().await.subscriptions.candidate.unwrap();
+    assert_eq!(candidate.merchant_key, "AAA FIRST");
+
+    // The bank row of a purchase entered by hand arrives, and then replaces it.
+    // At T there was only the entry, counted once.
+    let spent = later_personal().await.summary.spent;
+    import_at(
+        &idb,
+        LATER_MS,
+        "dbs-savings",
+        None,
+        &[("20 Dec 2026", "Corner Shop", "12.34")],
+    )
+    .await;
+    unchanged("the arrival of the bank row").await;
+    let paired = later_personal().await;
+    assert_eq!(paired.summary.spent, spent);
+    let find = |view: &PersonalResponse, id: &str| {
+        let found = view.transactions.iter().find(|t| t.id == id);
+        found.cloned()
+    };
+    let entry = find(&paired, &manual.id).unwrap();
+    let bank = find(&paired, entry.duplicate_of.as_ref().unwrap()).unwrap();
+    idb.resolve_duplicate(
+        LATER_MS,
+        manual.id.parse().unwrap(),
+        ResolveDuplicateRequest {
+            resolution: DuplicateResolution::Same,
+            expected_version: entry.version,
+            original_expected_version: bank.version,
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    unchanged("the bank row replaced the entry").await;
+    let merged = later_personal().await;
+    assert!(find(&merged, &manual.id).is_none());
+    assert_eq!(merged.summary.spent, spent);
+
+    // What the owner corrects in a row that was known at T is meant to show in
+    // every report: the ledger keeps one current version of a row.
+    let target = merged
+        .transactions
+        .iter()
+        .find(|t| t.merchant == "Netflix" || t.category.as_deref() == Some("Dining"))
+        .unwrap();
+    let patched = idb
+        .patch_transaction(
+            LATER_MS,
+            target.id.parse().unwrap(),
+            PatchTransactionRequest {
+                category: PatchField::Value("Travel".to_owned()),
+                ..no_patch(target.version)
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ledger.row(&patched.tx.id).await, patched.tx);
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// Rows, index entries and index searches of the ledger schema that `work` makes
+/// the web role read, as PostgreSQL counts them. Independent of time and load.
+async fn ledger_rows_read<T, F: Future<Output = T>>(
+    db: &TestDb,
+    owner: &tokio_postgres::Client,
+    work: impl FnOnce(InsightsDb) -> F,
+) -> (i64, T) {
+    async fn count(owner: &tokio_postgres::Client) -> i64 {
+        // A session reports its counts at the latest when it ends.
+        for _ in 0..500 {
+            let open: i64 = owner
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE usename = 'insights_web' AND datname = current_database()",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if open == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        owner
+            .query_one(
+                "SELECT ((SELECT sum(seq_tup_read) FROM pg_stat_user_tables WHERE schemaname = 'ledger')
+                       + (SELECT sum(idx_tup_read) + sum(idx_scan)
+                          FROM pg_stat_user_indexes WHERE schemaname = 'ledger'))::bigint",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0)
+    }
+    let before = count(owner).await;
+    let out = work(db.connect_insights().await).await;
+    (count(owner).await - before, out)
+}
+
+#[tokio::test]
+async fn review_round3_reads_do_not_grow_with_unrelated_history() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r3_grow").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let owner = db.connect_owner().await;
+
+    // Months from 2023 on, so that both sizes list the same months: the answer
+    // itself does not grow. One purchase per month belongs to a regular merchant
+    // that never qualifies as a subscription.
+    owner
+        .batch_execute(
+            "INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, category, category_by, origin, fingerprint, created_at, updated_at)
+             SELECT 'dbs-savings', (DATE '2023-01-01' + make_interval(months => m))::date, -(10 + 7 * (m % 3)), 'x', 'Regular ' || n,
+                    'Shopping', 'manual', 'csv', 'small-' || m || '-' || n,
+                    TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 40) m, generate_series(1, 20) n;",
+        )
+        .await
+        .unwrap();
+
+    let settle = |seq: u32| {
+        let db = &db;
+        async move {
+            let idb = db.connect_insights().await;
+            let ledger = Ledger { idb: &idb };
+            ledger
+                .manual(&format!("Settle {seq}"), "1.00", "2026-12-02")
+                .await;
+            db.exec_owner("VACUUM ANALYZE ledger.transaction; ").await;
+            db.exec_owner("ANALYZE").await;
+        }
+    };
+    let measure = || {
+        let (db, owner) = (&db, &owner);
+        async move {
+            let december = Month::parse("2026-12").unwrap();
+            let mut reads: Vec<(&'static str, i64)> = Vec::new();
+            let (n, personal) = ledger_rows_read(db, owner, |idb| async move {
+                idb.get_spending_personal(T_MS, Some(december))
+                    .await
+                    .unwrap()
+            })
+            .await;
+            reads.push(("Personal", n));
+            let (n, _) = ledger_rows_read(db, owner, |idb| async move {
+                idb.get_today(T_MS).await.unwrap()
+            })
+            .await;
+            reads.push(("Today", n));
+            let (n, _) = ledger_rows_read(db, owner, |idb| async move {
+                idb.get_sources(T_MS).await.unwrap()
+            })
+            .await;
+            reads.push(("Sources", n));
+            let (n, _) = ledger_rows_read(db, owner, |idb| async move {
+                for action in [SubscriptionAction::Dismissed, SubscriptionAction::Undo] {
+                    let req = PutSubscriptionRequest { decision: action };
+                    idb.put_subscription(T_MS, "SINGTEL", december, req, allow_commit())
+                        .await
+                        .unwrap();
+                }
+            })
+            .await;
+            reads.push(("a subscription decision", n));
+            // An entry in the middle of a purchase repeated every day.
+            let (n, _) = ledger_rows_read(db, owner, |idb| async move {
+                let ledger = Ledger { idb: &idb };
+                ledger.manual("Daily Coffee", "4.50", "2026-06-15").await
+            })
+            .await;
+            reads.push(("an entry", n));
+            // Two rows eighty years apart.
+            let (n, preview) = ledger_rows_read(db, owner, |idb| async move {
+                let params = ImportPreviewParams {
+                    account: "dbs-savings".to_owned(),
+                    name: "sparse.csv".to_owned(),
+                    period: None,
+                };
+                let csv = csv_file(&[
+                    ("03 Jan 1946", "Old Shop", "1.00"),
+                    ("20 Dec 2026", "Sparse Shop", "2.00"),
+                ]);
+                idb.preview_import(T_MS, params, csv).await.unwrap()
+            })
+            .await;
+            let months: Vec<String> = preview
+                .coverage_after
+                .iter()
+                .map(|c| c.month.to_string())
+                .collect();
+            assert_eq!(months, ["1946-01", "2026-12"]);
+            reads.push(("a sparse import preview", n));
+            (reads, personal)
+        }
+    };
+    settle(1).await;
+    let (small, small_view) = measure().await;
+
+    // Fifty times the purchases, in the same months: at regular merchants, at
+    // merchants seen once, at accounts whose months are never verified, waiting
+    // for review, and one bought every day and never resolved.
+    owner
+        .batch_execute(
+            "INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, category, category_by, origin, fingerprint, created_at, updated_at)
+             SELECT 'dbs-savings', DATE '2023-01-01' + (i % 1240), -(10 + (i * 7919) % 90000 / 100.0), 'x',
+                    CASE WHEN i % 4 = 0 THEN 'Once ' || i ELSE 'Regular ' || (1 + i % 20) END,
+                    CASE WHEN i % 5 = 0 THEN NULL ELSE 'Shopping' END, CASE WHEN i % 5 = 0 THEN NULL ELSE 'manual' END,
+                    'csv', 'big-' || i, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(1, 40000) i;
+             INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, origin, status, fingerprint, created_at, updated_at)
+             SELECT 'dbs-savings', DATE '2023-01-01' + d, -4.50, 'x', 'Daily Coffee',
+                    'csv', 'posted', 'coffee-csv-' || d, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 1300) d;
+             INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, origin, status, fingerprint, duplicate_of, created_at, updated_at)
+             SELECT 'dbs-savings', b.booked_on, -4.50, 'x', 'Daily Coffee',
+                    'manual', 'provisional', 'coffee-manual-' || b.id, b.id, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM ledger.transaction b WHERE b.fingerprint LIKE 'coffee-csv-%';",
+        )
+        .await
+        .unwrap();
+    settle(2).await;
+    let (large, large_view) = measure().await;
+
+    assert_eq!(
+        large_view.transactions.len(),
+        small_view.transactions.len() + 1
+    );
+    assert!(large_view.review.total_all_months > 9_000);
+    assert_eq!(
+        large_view.subscriptions.items,
+        small_view.subscriptions.items
+    );
+    println!("ledger rows read, small ledger: {small:?}");
+    println!("ledger rows read, large ledger: {large:?}");
+    let grown: Vec<String> = small
+        .iter()
+        .zip(&large)
+        .filter(|((_, small), (_, large))| *large > small * 3 / 2 + 300)
+        .map(|((what, small), (_, large))| format!("{what}: {small} rows, then {large}"))
+        .collect();
+    // Two rows eighty years apart cost two months, not the thousand between them.
+    let sparse = small.last().unwrap().1;
+    assert!(sparse < 500, "a sparse file read {sparse} rows");
+    assert!(grown.is_empty(), "reads grew with the history: {grown:#?}");
+
+    drop(owner);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// The prepared evidence must give the same answers as judging every row anew.
+#[tokio::test]
+async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r3_evid").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+    let ledger = Ledger { idb: &idb };
+
+    let views = || async {
+        let mut all = Vec::new();
+        for month in [
+            "2026-08", "2026-09", "2026-10", "2026-11", "2026-12", "2027-01",
+        ] {
+            let month = Some(Month::parse(month).unwrap());
+            for at in [T_MS, LATER_MS] {
+                let view = idb.get_spending_personal(at, month).await.unwrap();
+                all.push(serde_json::to_value(view).unwrap());
+            }
+        }
+        all.push(serde_json::to_value(idb.get_sources(T_MS).await.unwrap()).unwrap());
+        all
+    };
+    let count = |sql: &'static str| {
+        let owner = &owner;
+        async move { owner.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+    };
+    let check = |step: &'static str| {
+        let (owner, views, count, idb) = (&owner, &views, &count, &idb);
+        async move {
+            assert_eq!(
+                count("SELECT (SELECT count(*) FROM ledger.merchant_queue) + (SELECT count(*) FROM ledger.month_queue)").await,
+                0,
+                "{step}: a write leaves nothing to judge"
+            );
+            let prepared = views().await;
+            let dump = "SELECT (SELECT coalesce(string_agg(r::text, ';' ORDER BY r::text), '') FROM ledger.merchant_run r)
+                     || (SELECT coalesce(string_agg(c::text, ';' ORDER BY c::text), '') FROM ledger.month_coverage c)
+                     || (SELECT coalesce(string_agg(m::text, ';' ORDER BY m::text), '') FROM ledger.merchant m)";
+            let stored: String = owner.query_one(dump, &[]).await.unwrap().get(0);
+            // Review counts are kept by the trigger alone.
+            let wrong = count(
+                "SELECT count(*) FROM (
+                     SELECT date_trunc('month', booked_on::timestamp)::date AS month,
+                            count(*) FILTER (WHERE duplicate_of IS NULL) AS uncategorised,
+                            count(*) FILTER (WHERE duplicate_of IS NOT NULL) AS duplicates
+                     FROM ledger.transaction
+                     WHERE status <> 'superseded'
+                       AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
+                     GROUP BY 1
+                 ) t FULL JOIN ledger.month_review r USING (month)
+                 WHERE (t.uncategorised, t.duplicates) IS DISTINCT FROM (r.uncategorised::bigint, r.duplicates::bigint)",
+            )
+            .await;
+            assert_eq!(wrong, 0, "{step}: review counts");
+
+            // Forget the evidence and queue every row, as after a direct load.
+            owner
+                .batch_execute(
+                    "DELETE FROM ledger.merchant_run; DELETE FROM ledger.month_coverage; DELETE FROM ledger.merchant;
+                     INSERT INTO ledger.merchant_queue SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
+                         FROM ledger.transaction;
+                     INSERT INTO ledger.month_queue SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
+                         FROM ledger.transaction WHERE origin = 'csv'
+                         UNION SELECT m::date FROM ledger.import_batch, generate_series(date_trunc('month', period_from::timestamp),
+                                date_trunc('month', period_to::timestamp) + INTERVAL '1 month', INTERVAL '1 month') m;",
+                )
+                .await
+                .unwrap();
+            assert_eq!(views().await, prepared, "{step}: judged while reading");
+            // The next write judges what is queued and stores the same evidence.
+            let probe = ledger_probe(idb).await;
+            let restored: String = owner.query_one(dump, &[]).await.unwrap().get(0);
+            assert_eq!(restored, stored, "{step}: judged again by a write");
+            assert_eq!(probe, SubscriptionsState::Ok);
+            assert_eq!(views().await, prepared, "{step}: after judging again");
+        }
+    };
+    /// A write that changes no row.
+    async fn ledger_probe(idb: &InsightsDb) -> SubscriptionsState {
+        let req = PutSubscriptionRequest {
+            decision: SubscriptionAction::Undo,
+        };
+        let month = Month::parse("2026-12").unwrap();
+        idb.put_subscription(T_MS, "SINGTEL", month, req, allow_commit())
+            .await
+            .unwrap()
+            .subscriptions
+            .state
+    }
+
+    ledger_probe(&idb).await;
+    check("the fixture").await;
+
+    // A run that appears with its middle charge, in two spellings.
+    let gym = ledger.manual("AAA Gym", "30.00", "2026-08-05").await.tx;
+    ledger.manual("aaa  gym", "31.00", "2026-10-04").await;
+    check("two of three charges").await;
+    let middle = ledger.manual("Aaa Gym", "29.00", "2026-09-06").await.tx;
+    check("a complete run").await;
+    let december = Some(Month::parse("2026-12").unwrap());
+    let candidate = |view: PersonalResponse| view.subscriptions.candidate.unwrap().merchant_key;
+    let view = idb.get_spending_personal(T_MS, december).await.unwrap();
+    assert_eq!(candidate(view), "AAA GYM");
+
+    // An edit that breaks it, and one that moves a charge to another merchant.
+    let middle = ledger
+        .patch(
+            &middle,
+            PatchTransactionRequest {
+                day: Some("2026-09-25".to_owned()),
+                ..no_patch(middle.version)
+            },
+        )
+        .await;
+    check("a charge on another day").await;
+    let view = idb.get_spending_personal(T_MS, december).await.unwrap();
+    assert_ne!(candidate(view), "AAA GYM");
+    ledger
+        .patch(
+            &middle,
+            PatchTransactionRequest {
+                day: Some("2026-09-06".to_owned()),
+                ..no_patch(middle.version)
+            },
+        )
+        .await;
+    ledger
+        .patch(
+            &gym,
+            PatchTransactionRequest {
+                merchant: Some("Other Gym".to_owned()),
+                ..no_patch(gym.version)
+            },
+        )
+        .await;
+    check("a charge at another merchant").await;
+
+    // Bank rows that pair with entries, verify an account and leave one unverified.
+    import_at(
+        &idb,
+        T_MS,
+        "dbs-savings",
+        Some(("2026-08-01", "2026-10-31")),
+        &[
+            ("05 Oct 2026", "aaa  gym", "31.00"),
+            ("07 Oct 2026", "New Shop", "5.00"),
+        ],
+    )
+    .await;
+    check("an import with a pair").await;
+    import_at(
+        &idb,
+        LATER_MS,
+        "dbs-other",
+        None,
+        &[("07 Nov 2026", "New Shop", "5.00")],
+    )
+    .await;
+    check("an account without a verified day").await;
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round3_dates_outside_the_calendar_are_refused() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r3_dates").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+
+    // The last supported month is an ordinary, empty month.
+    let last = Some(Month::parse("9999-12").unwrap());
+    let view = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        idb.get_spending_personal(T_MS, last),
+    )
+    .await
+    .expect("Personal for 9999-12 must finish")
+    .unwrap();
+    assert_eq!(view.summary.spent, None);
+
+    for day in ["0000-01-01", "0001-01-01", "1899-12-31"] {
+        let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let refused = idb
+            .create_transaction(
+                T_MS,
+                CreateTransactionRequest {
+                    client_id: format!("22222222-0000-4000-8000-{seq:012}"),
+                    merchant: "Old".to_owned(),
+                    amount: "1.00".to_owned(),
+                    day: day.to_owned(),
+                    flow: TxFlow::Spend,
+                    category: None,
+                    note: String::new(),
+                    account: None,
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&refused, InsightsError::Invalid { field: Some(f), message }
+                if f == "day" && message == "year must be 1900 or later"),
+            "{day}: {refused:?}"
+        );
+    }
+
+    // In a file such a row is rejected by itself, and so is one far ahead.
+    let params = ImportPreviewParams {
+        account: "dbs-savings".to_owned(),
+        name: "absurd.csv".to_owned(),
+        period: None,
+    };
+    let csv = csv_file(&[
+        ("0001-01-05", "A", "1.00"),
+        ("05 Jan 0001", "B", "1.00"),
+        ("9999-12-31", "C", "1.00"),
+        ("2028-01-01", "D", "1.00"),
+        ("2026-12-20", "E", "1.00"),
+    ]);
+    let preview = idb.preview_import(T_MS, params, csv).await.unwrap();
+    let results: Vec<(ImportItemResult, Option<&str>)> = preview
+        .items
+        .iter()
+        .map(|i| (i.result, i.reason.as_deref()))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (
+                ImportItemResult::Rejected,
+                Some("year must be 1900 or later")
+            ),
+            (
+                ImportItemResult::Rejected,
+                Some("year must be 1900 or later")
+            ),
+            (
+                ImportItemResult::Rejected,
+                Some("date is more than a year ahead")
+            ),
+            (
+                ImportItemResult::Rejected,
+                Some("date is more than a year ahead")
+            ),
+            (ImportItemResult::New, None),
+        ]
+    );
+    let months: Vec<String> = preview
+        .coverage_after
+        .iter()
+        .map(|c| c.month.to_string())
+        .collect();
+    assert_eq!(months, ["2026-12"]);
+
+    drop(idb);
     lock.release().await;
     db.drop_db().await;
 }
