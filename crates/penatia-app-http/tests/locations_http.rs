@@ -1,7 +1,7 @@
 //! HTTP contract, authorization matrix, timeout/stall, and byte-preservation
 //! tests for Penatia #3 (P5, P6, A4, A6, A7, A9).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,9 +13,10 @@ use penatia_app_http::{
     App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditPage,
     LocationAuditQuery, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
     LocationDenialOp, LocationMutation, LocationServiceError, LocationSnapshot, LocationsService,
-    MeasurementStats, MovedDevice, PlaceBucketsQuery, PlaceBucketsResult, PlaceFilter,
-    PlaceManyMutation, PlacePointsQuery, PlacePointsResult, PlacementsQuery, PlacementsResult,
-    Tokens, router, serve,
+    MeasurementStats, MovedDevice, PlaceBucketDevice, PlaceBucketsQuery, PlaceBucketsResult,
+    PlaceFilter, PlaceManyMutation, PlacePointsQuery, PlacePointsResult, PlacementsQuery,
+    PlacementsResult, PointMoment, PointMomentDevice, PointReading, PointReadingReason,
+    TelemetrySeriesKind, Tokens, UnknownBounds, VisitBounds, router, serve,
 };
 use penatia_core::Core;
 use penatia_core::grants::Scope;
@@ -65,12 +66,15 @@ struct MemoryLocationsState {
     op_delay: Option<Duration>,
     stall: Option<Arc<Notify>>,
     entered_stall: Option<Arc<Notify>>,
+    stalls: VecDeque<(Arc<Notify>, Arc<Notify>)>,
     /// Devices in `Core` that have NOT yet been durably written to `app.devices`.
     pending_devices: Vec<DeviceId>,
     /// Optional canned results for C1/C2/C3 HTTP contract & authorization tests.
     canned_placements: Option<Result<PlacementsResult, LocationServiceError>>,
     canned_buckets: Option<Result<PlaceBucketsResult, LocationServiceError>>,
     canned_points: Option<Result<PlacePointsResult, LocationServiceError>>,
+    paged_bucket_devices: Option<Vec<PlaceBucketDevice>>,
+    paged_point_devices: Option<Vec<PointMomentDevice>>,
     reader_canned_placements: Option<Result<PlacementsResult, LocationServiceError>>,
     reader_canned_buckets: Option<Result<PlaceBucketsResult, LocationServiceError>>,
     reader_canned_points: Option<Result<PlacePointsResult, LocationServiceError>>,
@@ -495,7 +499,11 @@ impl LocationsService for MemoryLocations {
         Box::pin(async move {
             let (delay, stall, entered) = {
                 let mut st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.take(), st.entered_stall.take())
+                if let Some((s, e)) = st.stalls.pop_front() {
+                    (st.op_delay, Some(s), Some(e))
+                } else {
+                    (st.op_delay, st.stall.take(), st.entered_stall.take())
+                }
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -541,7 +549,11 @@ impl LocationsService for MemoryLocations {
         Box::pin(async move {
             let (delay, stall, entered) = {
                 let mut st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.take(), st.entered_stall.take())
+                if let Some((s, e)) = st.stalls.pop_front() {
+                    (st.op_delay, Some(s), Some(e))
+                } else {
+                    (st.op_delay, st.stall.take(), st.entered_stall.take())
+                }
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -564,6 +576,31 @@ impl LocationsService for MemoryLocations {
             st.last_buckets_query = Some(query.clone());
             if is_reader && let Some(res) = &st.reader_canned_buckets {
                 return res.clone();
+            }
+            if let Some(all) = &st.paged_bucket_devices {
+                let after = query.after_device.map_or(0, |d| d.0);
+                let mut matched: Vec<PlaceBucketDevice> = all
+                    .iter()
+                    .filter(|d| d.device.0 > after)
+                    .take(65)
+                    .cloned()
+                    .collect();
+                let next_after_device = if matched.len() > 64 {
+                    matched.truncate(64);
+                    matched.last().map(|d| d.device)
+                } else {
+                    None
+                };
+                #[allow(clippy::cast_precision_loss)]
+                let bucket_ms = (query.to - query.from) as f64 / f64::from(query.buckets);
+                return Ok(PlaceBucketsResult {
+                    place: query.place.canonical_string(),
+                    from: query.from,
+                    to: query.to,
+                    bucket_ms,
+                    devices: matched,
+                    next_after_device,
+                });
             }
             if let Some(res) = &st.canned_buckets {
                 return res.clone();
@@ -589,7 +626,11 @@ impl LocationsService for MemoryLocations {
         Box::pin(async move {
             let (delay, stall, entered) = {
                 let mut st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.take(), st.entered_stall.take())
+                if let Some((s, e)) = st.stalls.pop_front() {
+                    (st.op_delay, Some(s), Some(e))
+                } else {
+                    (st.op_delay, st.stall.take(), st.entered_stall.take())
+                }
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -612,6 +653,35 @@ impl LocationsService for MemoryLocations {
             st.last_points_query = Some(query.clone());
             if is_reader && let Some(res) = &st.reader_canned_points {
                 return res.clone();
+            }
+            if let Some(all) = &st.paged_point_devices {
+                let after = query.after_device.map_or(0, |d| d.0);
+                let mut matched: Vec<PointMomentDevice> = all
+                    .iter()
+                    .filter(|d| d.device.0 > after)
+                    .take(65)
+                    .cloned()
+                    .collect();
+                let next_after_device = if matched.len() > 64 {
+                    matched.truncate(64);
+                    matched.last().map(|d| d.device)
+                } else {
+                    None
+                };
+                let moments = query
+                    .at
+                    .iter()
+                    .map(|&at| PointMoment {
+                        at,
+                        devices: matched.clone(),
+                    })
+                    .collect();
+                return Ok(PlacePointsResult {
+                    place: query.place.canonical_string(),
+                    max_age_ms: query.max_age_ms,
+                    moments,
+                    next_after_device,
+                });
             }
             if let Some(res) = &st.canned_points {
                 return res.clone();
@@ -2657,7 +2727,8 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
         })
     );
 
-    // Legacy audit `?limit=5` returns ONLY `{"events":[...]}` without `next_before`.
+    // Legacy audit `?limit=5` returns ONLY `{"events":[...]}` without `next_before`,
+    // with exact event payloads.
     let (st, _, audit_legacy) = json_call(
         &app,
         "GET",
@@ -2668,10 +2739,26 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
     .await;
     assert_eq!(st, StatusCode::OK);
     let obj = audit_legacy.as_object().unwrap();
+    assert_eq!(obj.len(), 1);
     assert!(obj.contains_key("events"));
     assert!(!obj.contains_key("next_before"));
+    let evs = audit_legacy["events"].as_array().unwrap();
+    assert_eq!(evs.len(), 5);
+    assert_eq!(evs[0]["seq"], 9);
+    assert_eq!(evs[0]["principal"], "user:1");
+    assert_eq!(evs[0]["outcome"], "changed");
+    assert_eq!(evs[0]["op"], "delete_site");
+    assert_eq!(evs[0]["revision"], 9);
+    assert_eq!(evs[0]["target"], json!({"kind": "site", "id": 2}));
+    assert_eq!(
+        evs[0]["before"],
+        json!({"site": {"id": 2, "name": "Temp Site Renamed"}, "room": null})
+    );
+    assert!(evs[0]["after"].is_null());
+    assert!(evs[0]["reason"].is_null());
+    assert!(evs[0]["at"].is_i64());
 
-    // Extended audit `?after=0&limit=2` returns `next_before`.
+    // Extended audit `?after=0&limit=2` returns exact event payloads and `next_before`.
     let (st, _, audit_ext) = json_call(
         &app,
         "GET",
@@ -2681,9 +2768,19 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert!(audit_ext.as_object().unwrap().contains_key("next_before"));
-    assert_eq!(audit_ext["events"].as_array().unwrap().len(), 2);
-    assert!(audit_ext["next_before"].is_i64());
+    assert_eq!(audit_ext["next_before"], 8);
+    let ext_evs = audit_ext["events"].as_array().unwrap();
+    assert_eq!(ext_evs.len(), 2);
+    assert_eq!(ext_evs[0]["seq"], 9);
+    assert_eq!(ext_evs[0]["op"], "delete_site");
+    assert_eq!(ext_evs[1]["seq"], 8);
+    assert_eq!(ext_evs[1]["op"], "delete_room");
+    assert_eq!(ext_evs[1]["target"], json!({"kind": "room", "id": 2}));
+    assert_eq!(
+        ext_evs[1]["before"],
+        json!({"site": {"id": 2, "name": "Temp Site Renamed"}, "room": {"id": 2, "name": "Temp Room Renamed"}})
+    );
+    assert!(ext_evs[1]["after"].is_null());
 
     // Unknown audit key -> 400.
     let (st, _, err) = json_call(
@@ -3039,53 +3136,218 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
     );
     assert!(reader_c1["place"].is_null());
 
-    // 4. C2 pagination: 65 devices -> first page returns next_after_device = 64, after_device=64 forwarded.
-    svc.0.lock().unwrap().canned_buckets = Some(Ok(PlaceBucketsResult {
-        place: "1".into(),
-        from: t_past - 3_600_000,
-        to: t_past,
-        bucket_ms: 30_000.0,
-        devices: vec![],
-        next_after_device: Some(DeviceId(64)),
-    }));
-    let (st, _, p1) = json_call(
-        &app,
-        "GET",
-        &format!(
-            "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=120",
-            t_past - 3_600_000,
-            t_past
-        ),
-        Some("admin-user"),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(p1["next_after_device"], 64);
+    // 4. Astra #9: Real 65-device HTTP pagination across page 1 (64 ordered IDs 1..=64,
+    //    next_after_device = 64) and page 2 (after_device=64 -> [65], next_after_device = null)
+    //    in BOTH bucket mode AND point mode!
+    {
+        let mut core65 = Core::in_memory();
+        let mut ids65 = Vec::with_capacity(65);
+        for i in 1..=65_i64 {
+            let did = core65
+                .declare(DeviceSpec {
+                    plugin: "mock".into(),
+                    key: format!("paged-{i}"),
+                    name: format!("Paged {i}"),
+                    model: None,
+                    vendor: None,
+                    endpoints: vec![EndpointSpec {
+                        number: 1,
+                        device_type: Some(0x0302),
+                        label: "Main".into(),
+                        capabilities: vec![schema(
+                            TEMPERATURE,
+                            Access {
+                                readable: true,
+                                writable: false,
+                                reportable: true,
+                                nullable: false,
+                            },
+                            Fidelity::Reported,
+                        )],
+                    }],
+                })
+                .unwrap();
+            assert_eq!(did, DeviceId(i));
+            core65.adopt(did).unwrap();
+            ids65.push(did);
+        }
+        core65
+            .grants_mut()
+            .grant(Principal::User(1), Scope::All, Privilege::Admin, None);
+        let svc65 = MemoryLocations::new(&ids65);
+        {
+            let mut st65 = svc65.0.lock().unwrap();
+            st65.paged_bucket_devices = Some(
+                ids65
+                    .iter()
+                    .map(|&d| PlaceBucketDevice {
+                        device: d,
+                        current: true,
+                        retired: false,
+                        visits: vec![VisitBounds {
+                            from: t_past - 3_600_000,
+                            to: None,
+                        }],
+                        unknown: vec![],
+                        series: vec![],
+                    })
+                    .collect(),
+            );
+            st65.paged_point_devices = Some(
+                ids65
+                    .iter()
+                    .map(|&d| PointMomentDevice {
+                        device: d,
+                        retired: false,
+                        inside: Some(true),
+                        visit: Some(VisitBounds {
+                            from: t_past - 3_600_000,
+                            to: None,
+                        }),
+                        readings: vec![PointReading {
+                            kind: TelemetrySeriesKind::Capability,
+                            endpoint: Some(1),
+                            capability: "0x0402/0x0000".into(),
+                            unit: Some("°C".into()),
+                            value: Some(20.0 + d.0 as f64),
+                            sample_at: Some(t_past),
+                            age_ms: Some(0),
+                            fresh: true,
+                            reason: PointReadingReason::Ok,
+                        }],
+                    })
+                    .collect(),
+            );
+        }
+        let mut tokens65 = Tokens::new();
+        tokens65.insert("admin-user", Principal::User(1));
+        let app65 = App {
+            core: Arc::new(Mutex::new(core65)),
+            tokens: Arc::new(tokens65),
+            provision: None,
+            catalog: Arc::default(),
+            dispatch: None,
+            history: None,
+            locations: Some(Arc::new(svc65.clone())),
+            updates: None,
+            web: None,
+        };
 
-    let (st, _, _p2) = json_call(
-        &app,
-        "GET",
-        &format!(
-            "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=120&after_device=64",
-            t_past - 3_600_000,
-            t_past
-        ),
-        Some("admin-user"),
-        None,
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(
-        svc.0
-            .lock()
+        let expected_page1: Vec<i64> = (1..=64).collect();
+        let expected_page2: Vec<i64> = vec![65];
+
+        // Bucket mode page 1 -> 64 ordered IDs 1..=64, next_after_device = 64.
+        let (st, _, bp1) = json_call(
+            &app65,
+            "GET",
+            &format!(
+                "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=4",
+                t_past - 3_600_000,
+                t_past
+            ),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bp1_ids: Vec<i64> = bp1["devices"]
+            .as_array()
             .unwrap()
-            .last_buckets_query
-            .as_ref()
+            .iter()
+            .map(|d| d["device"].as_i64().unwrap())
+            .collect();
+        assert_eq!(bp1_ids, expected_page1);
+        assert_eq!(bp1["next_after_device"], 64);
+
+        // Bucket mode page 2 -> [65], next_after_device = null.
+        let (st, _, bp2) = json_call(
+            &app65,
+            "GET",
+            &format!(
+                "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=4&after_device=64",
+                t_past - 3_600_000,
+                t_past
+            ),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let bp2_ids: Vec<i64> = bp2["devices"]
+            .as_array()
             .unwrap()
-            .after_device,
-        Some(DeviceId(64))
-    );
+            .iter()
+            .map(|d| d["device"].as_i64().unwrap())
+            .collect();
+        assert_eq!(bp2_ids, expected_page2);
+        assert!(bp2["next_after_device"].is_null());
+        assert_eq!(
+            svc65
+                .0
+                .lock()
+                .unwrap()
+                .last_buckets_query
+                .as_ref()
+                .unwrap()
+                .after_device,
+            Some(DeviceId(64))
+        );
+
+        // Point mode page 1 -> 64 ordered IDs 1..=64, next_after_device = 64.
+        let (st, _, pp1) = json_call(
+            &app65,
+            "GET",
+            &format!("/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&at={t_past}"),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pp1_ids: Vec<i64> = pp1["moments"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["device"].as_i64().unwrap())
+            .collect();
+        assert_eq!(pp1_ids, expected_page1);
+        assert_eq!(pp1["next_after_device"], 64);
+
+        // Point mode page 2 -> [65], next_after_device = null.
+        let (st, _, pp2) = json_call(
+            &app65,
+            "GET",
+            &format!(
+                "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&at={t_past}&after_device=64"
+            ),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let pp2_ids: Vec<i64> = pp2["moments"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|d| d["device"].as_i64().unwrap())
+            .collect();
+        assert_eq!(pp2_ids, expected_page2);
+        assert!(pp2["next_after_device"].is_null());
+        assert_eq!(
+            pp2["moments"][0]["devices"][0]["readings"][0]["value"],
+            85.0
+        );
+        assert_eq!(
+            svc65
+                .0
+                .lock()
+                .unwrap()
+                .last_points_query
+                .as_ref()
+                .unwrap()
+                .after_device,
+            Some(DeviceId(64))
+        );
+    }
 
     // 5. C3: Device measurements returns reported stats and leaves assumed uncounted; invisible device -> 404.
     svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![MeasurementStats {
@@ -3571,6 +3833,198 @@ async fn c3_range_limit_legacy_audit_errors_and_demotion_fail_closed() {
             .get("from_revision")
             .is_none()
     );
+    // Fable R2-4: Also verify visible-place Admin -> Reader demotion recompute on C2 buckets
+    // and C2 points, AND the second-shrink 403 fail-closed branch on C1, C2 buckets, and C2 points!
+    {
+        let mut st_lock = svc.0.lock().unwrap();
+        st_lock.reader_canned_buckets = Some(Ok(PlaceBucketsResult {
+            place: "1/2".into(),
+            from: t_past - 3_600_000,
+            to: t_past,
+            bucket_ms: 900_000.0,
+            devices: vec![PlaceBucketDevice {
+                device: DeviceId(1),
+                current: true,
+                retired: false,
+                visits: vec![],
+                unknown: vec![UnknownBounds {
+                    from: t_past - 3_600_000,
+                    to: t_past - 1_800_000,
+                }],
+                series: vec![],
+            }],
+            next_after_device: None,
+        }));
+        st_lock.reader_canned_points = Some(Ok(PlacePointsResult {
+            place: "1/2".into(),
+            max_age_ms: 900_000,
+            moments: vec![PointMoment {
+                at: t_past,
+                devices: vec![PointMomentDevice {
+                    device: DeviceId(1),
+                    retired: false,
+                    inside: None,
+                    visit: None,
+                    readings: vec![PointReading {
+                        kind: TelemetrySeriesKind::Capability,
+                        endpoint: None,
+                        capability: "0x0402/0x0000".into(),
+                        unit: None,
+                        value: None,
+                        sample_at: None,
+                        age_ms: None,
+                        fresh: false,
+                        reason: PointReadingReason::Unknown,
+                    }],
+                }],
+            }],
+            next_after_device: None,
+        }));
+    }
+
+    for (label, path, is_buckets) in [
+        (
+            "C2-buckets-visible",
+            format!(
+                "/api/v1/locations/telemetry?place=1/2&capabilities=0x0402/0x0000&from={}&to={}&buckets=4",
+                t_past - 3_600_000,
+                t_past
+            ),
+            true,
+        ),
+        (
+            "C2-points-visible",
+            format!("/api/v1/locations/telemetry?place=1/2&capabilities=0x0402/0x0000&at={t_past}"),
+            false,
+        ),
+    ] {
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::Admin, None);
+        }
+        let stall = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        svc.0
+            .lock()
+            .unwrap()
+            .stalls
+            .push_back((stall.clone(), entered.clone()));
+        let app_clone = app.clone();
+        let req_task = tokio::spawn(async move {
+            json_call(&app_clone, "GET", &path, Some("admin-user"), None).await
+        });
+        entered.notified().await;
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::View, None);
+        }
+        stall.notify_one();
+        let (st, _, body) = req_task.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "demotion visible {label}: {body}");
+        if is_buckets {
+            assert_eq!(body["devices"][0]["unknown"][0]["from"], t_past - 3_600_000);
+            assert_eq!(body["devices"][0]["unknown"][0]["to"], t_past - 1_800_000);
+        } else {
+            assert!(body["moments"][0]["devices"][0]["inside"].is_null());
+            assert_eq!(
+                body["moments"][0]["devices"][0]["readings"][0]["reason"],
+                "unknown"
+            );
+        }
+    }
+
+    // Second-shrink 403 branch: attempt 0 shrinks role (Admin -> View) triggering retry;
+    // attempt 1 shrinks visible_devices (retiring a device while Reader remains active) -> 403!
+    for (label, path) in [
+        (
+            "C1-second-shrink",
+            "/api/v1/locations/placements?place=1/2".to_owned(),
+        ),
+        (
+            "C2-buckets-second-shrink",
+            format!(
+                "/api/v1/locations/telemetry?place=1/2&capabilities=0x0402/0x0000&from={}&to={}&buckets=4",
+                t_past - 3_600_000,
+                t_past
+            ),
+        ),
+        (
+            "C2-points-second-shrink",
+            format!("/api/v1/locations/telemetry?place=1/2&capabilities=0x0402/0x0000&at={t_past}"),
+        ),
+    ] {
+        let (app2, core2, svc2) = build_p21_fixture();
+        {
+            let mut st_lock = svc2.0.lock().unwrap();
+            st_lock.canned_placements = Some(Ok(PlacementsResult {
+                known_since: 1_000,
+                from: 1_000,
+                to: t_past,
+                spans: vec![],
+                place: None,
+                truncated: false,
+            }));
+            st_lock.reader_canned_placements = st_lock.canned_placements.clone();
+            st_lock.canned_buckets = Some(Ok(PlaceBucketsResult {
+                place: "1/2".into(),
+                from: t_past - 3_600_000,
+                to: t_past,
+                bucket_ms: 900_000.0,
+                devices: vec![],
+                next_after_device: None,
+            }));
+            st_lock.reader_canned_buckets = st_lock.canned_buckets.clone();
+            st_lock.canned_points = Some(Ok(PlacePointsResult {
+                place: "1/2".into(),
+                max_age_ms: 900_000,
+                moments: vec![],
+                next_after_device: None,
+            }));
+            st_lock.reader_canned_points = st_lock.canned_points.clone();
+        }
+        let s0 = Arc::new(Notify::new());
+        let e0 = Arc::new(Notify::new());
+        let s1 = Arc::new(Notify::new());
+        let e1 = Arc::new(Notify::new());
+        {
+            let mut st_lock = svc2.0.lock().unwrap();
+            st_lock.stalls.push_back((s0.clone(), e0.clone()));
+            st_lock.stalls.push_back((s1.clone(), e1.clone()));
+        }
+        let app_clone = app2.clone();
+        let req_task = tokio::spawn(async move {
+            json_call(&app_clone, "GET", &path, Some("admin-user"), None).await
+        });
+        // Attempt 0 shrinks Admin -> View (triggers retry).
+        e0.notified().await;
+        {
+            let mut c = core2.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::View, None);
+        }
+        s0.notify_one();
+        // Attempt 1 shrinks visible_devices by retiring device 2 while Reader remains active -> 403!
+        e1.notified().await;
+        core2.lock().unwrap().retire(DeviceId(2)).unwrap();
+        s1.notify_one();
+        let (st, _, err) = req_task.await.unwrap();
+        assert_eq!(st, StatusCode::FORBIDDEN, "second shrink {label}: {err}");
+        assert_eq!(err["code"], "forbidden", "second shrink {label}");
+    }
 }
 
 #[tokio::test]

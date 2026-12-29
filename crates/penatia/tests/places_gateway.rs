@@ -585,28 +585,119 @@ grant = "view"
         .0,
         404
     );
-    // Reader C1 on Mac mini (device 4) sees its earlier Study visit redacted to `unknown`!
+    // Reader C1 on Mac mini (device 4) sees its earlier Study visit redacted to `unknown`
+    // with exact bounds [b_ms - 164_340_000, b_ms - 141_120_000)!
+    let study_from = b_ms - 164_340_000;
+    let study_to = b_ms - 141_120_000;
+    let study_mid = b_ms - 150_000_000;
     let (st, r_mac_c1) = http_request(
         port,
         "GET",
-        "/api/v1/locations/placements?device_id=4",
+        &format!(
+            "/api/v1/locations/placements?device_id=4&from={}&to={}",
+            study_from - 60_000,
+            b_ms + 300_000
+        ),
         Some(READER_TOKEN),
         None,
     );
     assert_eq!(st, 200, "reader C1 dev 4: {r_mac_c1}");
     assert!(
-        r_mac_c1["spans"]
+        r_mac_c1["spans"].as_array().unwrap().iter().any(|s| {
+            s["kind"] == "unknown"
+                && s["site_id"].is_null()
+                && s["room_id"].is_null()
+                && s["from"] == study_from
+                && s["to"] == study_to
+        }),
+        "Reader must see exact redacted unknown span [{study_from}, {study_to}) for hidden Study visit: {r_mac_c1}"
+    );
+
+    // Astra #9: Verify device 4's exact hidden Study visit via visible Studio (1/2) in BOTH
+    // C2 bucket mode (`unknown[]` exact bounds) AND C2 point mode (`inside: null, reason: "unknown"`).
+    let (st, r_studio_b) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&from={}&to={}&buckets=10",
+            study_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "reader C2 buckets Studio: {r_studio_b}");
+    let r_d4_b = r_studio_b["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 4)
+        .expect("device 4 present in Reader Studio buckets");
+    assert!(
+        r_d4_b["unknown"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["kind"] == "unknown" && s["site_id"].is_null() && s["room_id"].is_null()),
-        "Reader must see redacted unknown span for hidden Study visit: {r_mac_c1}"
+            .any(|u| u["from"] == study_from && u["to"] == study_to),
+        "Reader Studio buckets must carry exact hidden Study unknown bounds [{study_from}, {study_to}): {r_d4_b}"
     );
+
+    let (st, r_studio_p) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={study_mid}"
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(
+        st, 200,
+        "reader C2 points Studio at hidden Study mid: {r_studio_p}"
+    );
+    let r_d4_p = r_studio_p["moments"][0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 4)
+        .expect("device 4 present in Reader Studio points");
+    assert!(
+        r_d4_p["inside"].is_null(),
+        "expected inside: null, got {r_d4_p}"
+    );
+    assert!(
+        r_d4_p["visit"].is_null(),
+        "expected visit: null, got {r_d4_p}"
+    );
+    assert_eq!(r_d4_p["readings"][0]["reason"], "unknown");
+    assert!(r_d4_p["readings"][0]["value"].is_null());
+
+    // Fable R2-4: Reader C3 on visible device 4 succeeds with reported measurement stats.
+    let (st, r_c3) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/devices/4/measurements?from={}&to={}",
+            b_ms - 86_400_000,
+            b_ms + 300_000
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "reader C3 dev 4: {r_c3}");
+    assert_eq!(r_c3["device"], 4);
+    let r_c3_cpu = r_c3["measurements"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["capability"] == "x.host.cpu-percent")
+        .expect("reader C3 lists x.host.cpu-percent");
+    assert!(r_c3_cpu["samples"].as_i64().unwrap() > 0);
 
     //     b) Insert a retired device (id 99) placed in Studio during [B - 2h, B - 30m) with a
     //        historical CPU reading at B - 1h directly in DB, and verify through the live gateway:
     //        - Admin sees retired: true in C1, C2 buckets, and C2 points
-    //        - Reader omits retired device 99 from C1 and C2
+    //        - Reader omits retired device 99 from C1, C2 buckets, C2 points, and gets 404 on C1 device_id=99 & C3
     //        - place_many targeting retired device 99 returns 404!
     let (db_c, db_conn) = tokio_postgres::connect(&owner_url, NoTls).await.unwrap();
     tokio::spawn(db_conn);
@@ -665,7 +756,147 @@ grant = "view"
     .unwrap();
     drop(db_c);
 
-    // Admin sees retired device 99 with value 42.5 in C2 points and buckets; Reader omits it.
+    // Admin C1: sees retired device 99 with exact [ret_from, ret_to) bounds on both ?place=1/2 and ?device_id=99.
+    let (st, adm_ret_c1_place) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/placements?place=1/2&from={}&to={}",
+            ret_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "admin C1 place retired 99: {adm_ret_c1_place}");
+    assert!(
+        adm_ret_c1_place["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| {
+                s["device_id"] == 99
+                    && s["retired"] == true
+                    && s["kind"] == "placed"
+                    && s["from"] == ret_from
+                    && s["to"] == ret_to
+            }),
+        "Admin C1 ?place=1/2 must include retired device 99: {adm_ret_c1_place}"
+    );
+    let (st, adm_ret_c1_dev) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/placements?device_id=99&from={}&to={}",
+            ret_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "admin C1 device 99: {adm_ret_c1_dev}");
+    assert!(
+        adm_ret_c1_dev["spans"].as_array().unwrap().iter().any(|s| {
+            s["device_id"] == 99
+                && s["retired"] == true
+                && s["kind"] == "placed"
+                && s["from"] == ret_from
+                && s["to"] == ret_to
+        }),
+        "Admin C1 ?device_id=99 must include retired span: {adm_ret_c1_dev}"
+    );
+
+    // Reader C1: omits retired device 99 from ?place=1/2 and returns 404 on ?device_id=99 & C3.
+    let (st, rdr_ret_c1_place) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/placements?place=1/2&from={}&to={}",
+            ret_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        rdr_ret_c1_place["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["device_id"] != 99),
+        "Reader C1 ?place=1/2 must omit retired device 99"
+    );
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            "/api/v1/locations/placements?device_id=99",
+            Some(READER_TOKEN),
+            None
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            "/api/v1/devices/99/measurements",
+            Some(READER_TOKEN),
+            None
+        )
+        .0,
+        404
+    );
+
+    // Admin C2 buckets: sees retired device 99 with retired: true, current: false, avg 42.5;
+    // Reader C2 buckets: omits retired device 99.
+    let (st, adm_ret_b) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&from={}&to={}&buckets=4",
+            ret_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "admin C2 buckets retired 99: {adm_ret_b}");
+    let d99_adm_b = adm_ret_b["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 99)
+        .expect("Admin sees retired device 99 in C2 buckets");
+    assert_eq!(d99_adm_b["retired"], true);
+    assert_eq!(d99_adm_b["current"], false);
+    assert_eq!(d99_adm_b["series"][0]["samples"], 1);
+    assert_eq!(d99_adm_b["series"][0]["points"][0][1], 42.5);
+
+    let (st, rdr_ret_b) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&from={}&to={}&buckets=4",
+            ret_from - 60_000,
+            b_ms + 300_000
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        rdr_ret_b["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["device"] != 99),
+        "Reader C2 buckets must omit retired device 99"
+    );
+
+    // Admin sees retired device 99 with value 42.5 in C2 points; Reader omits it.
     let (st, adm_ret_p) = http_request(
         port,
         "GET",

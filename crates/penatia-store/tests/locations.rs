@@ -2826,14 +2826,45 @@ async fn upgrade_from_0006_migration_record_vs_direct_psql_and_idempotency() {
     assert_eq!(src1, "migration_record");
     assert!(cut1 >= ks1);
 
-    // Re-run via migrate() and direct SQL -> changes nothing.
+    // Re-run via migrate() and direct SQL -> changes nothing, including trigger OID & tgenabled.
     let (_, applied_again) = db1.connect_store().await;
     assert!(applied_again.is_empty());
     let owner1 = db1.connect_owner().await;
+    let trig_before_1: (i64, String) = {
+        let r = owner1
+            .query_one(
+                "SELECT oid::bigint, tgenabled::text
+                 FROM pg_trigger
+                 WHERE tgname = 'trg_devices_record_late_removal'
+                   AND tgrelid = 'app.devices'::regclass",
+                &[],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    assert_eq!(trig_before_1.1, "O");
     owner1
         .batch_execute(migration_sql("0008_placement_history.sql"))
         .await
         .unwrap();
+    let trig_after_1: (i64, String) = {
+        let r = owner1
+            .query_one(
+                "SELECT oid::bigint, tgenabled::text
+                 FROM pg_trigger
+                 WHERE tgname = 'trg_devices_record_late_removal'
+                   AND tgrelid = 'app.devices'::regclass",
+                &[],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    assert_eq!(
+        trig_after_1, trig_before_1,
+        "reapplying 0008 must not recreate trg_devices_record_late_removal"
+    );
     let row1_after = app1
         .query_one(
             "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
@@ -2879,12 +2910,43 @@ async fn upgrade_from_0006_migration_record_vs_direct_psql_and_idempotency() {
     assert_eq!(ks2, cut2);
     assert_eq!(src2, "cutover");
 
-    // Second direct apply changes nothing.
+    // Second direct apply changes nothing, including trigger OID & tgenabled.
+    let trig_before_2: (i64, String) = {
+        let r = owner2
+            .query_one(
+                "SELECT oid::bigint, tgenabled::text
+                 FROM pg_trigger
+                 WHERE tgname = 'trg_devices_record_late_removal'
+                   AND tgrelid = 'app.devices'::regclass",
+                &[],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    assert_eq!(trig_before_2.1, "O");
     tokio::time::sleep(Duration::from_millis(20)).await;
     owner2
         .batch_execute(migration_sql("0008_placement_history.sql"))
         .await
         .unwrap();
+    let trig_after_2: (i64, String) = {
+        let r = owner2
+            .query_one(
+                "SELECT oid::bigint, tgenabled::text
+                 FROM pg_trigger
+                 WHERE tgname = 'trg_devices_record_late_removal'
+                   AND tgrelid = 'app.devices'::regclass",
+                &[],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    assert_eq!(
+        trig_after_2, trig_before_2,
+        "direct reapply of 0008 must leave trg_devices_record_late_removal untouched"
+    );
     let row2_after = app2
         .query_one(
             "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
@@ -3116,16 +3178,17 @@ async fn audit_mismatch_reconciliation_all_four_cases() {
             "case {tag} consistency failed"
         );
 
-        // Re-apply 0008 directly: full table dump across all 4 new tables must be identical.
+        // Re-apply 0008 directly: full 4-table dump (including placement IDs and full
+        // microsecond timestamps) AND trigger identity/state must be identical.
         let app = db.connect_app().await;
         async fn dump_tables(
             c: &tokio_postgres::Client,
         ) -> (Vec<String>, Vec<String>, Vec<String>, String) {
             let pl: Vec<String> = c
                 .query(
-                    "SELECT device_id || '|' || site_id || '|' || COALESCE(room_id::text, '') || '|'
-                            || (extract(epoch FROM from_at) * 1000)::bigint || '|'
-                            || COALESCE(((extract(epoch FROM to_at) * 1000)::bigint)::text, '') || '|'
+                    "SELECT id || '|' || device_id || '|' || site_id || '|' || COALESCE(room_id::text, '') || '|'
+                            || to_char(from_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '|'
+                            || COALESCE(to_char(to_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '') || '|'
                             || COALESCE(from_revision::text, '') || '|'
                             || COALESCE(to_revision::text, '') || '|' || provenance
                      FROM app.device_placements ORDER BY id",
@@ -3139,8 +3202,8 @@ async fn audit_mismatch_reconciliation_all_four_cases() {
             let unk: Vec<String> = c
                 .query(
                     "SELECT device_id || '|'
-                            || (extract(epoch FROM from_at) * 1000)::bigint || '|'
-                            || (extract(epoch FROM to_at) * 1000)::bigint
+                            || to_char(from_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '|'
+                            || to_char(to_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US')
                      FROM app.placement_unknown ORDER BY device_id, from_at",
                     &[],
                 )
@@ -3152,7 +3215,7 @@ async fn audit_mismatch_reconciliation_all_four_cases() {
             let rem: Vec<String> = c
                 .query(
                     "SELECT device_id || '|'
-                            || COALESCE(((extract(epoch FROM removed_at) * 1000)::bigint)::text, '') || '|'
+                            || COALESCE(to_char(removed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US'), '') || '|'
                             || provenance
                      FROM app.device_removals ORDER BY device_id",
                     &[],
@@ -3164,8 +3227,8 @@ async fn audit_mismatch_reconciliation_all_four_cases() {
                 .collect();
             let hist: String = c
                 .query_one(
-                    "SELECT (extract(epoch FROM known_since) * 1000)::bigint || '|'
-                            || (extract(epoch FROM cutover_at) * 1000)::bigint || '|'
+                    "SELECT to_char(known_since AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '|'
+                            || to_char(cutover_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS.US') || '|'
                             || known_since_source
                      FROM app.placement_history_start WHERE id = true",
                     &[],
@@ -3176,14 +3239,44 @@ async fn audit_mismatch_reconciliation_all_four_cases() {
             (pl, unk, rem, hist)
         }
         let dump_before = dump_tables(&app).await;
+        let trig_before: (i64, String) = {
+            let r = owner
+                .query_one(
+                    "SELECT oid::bigint, tgenabled::text
+                     FROM pg_trigger
+                     WHERE tgname = 'trg_devices_record_late_removal'
+                       AND tgrelid = 'app.devices'::regclass",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (r.get(0), r.get(1))
+        };
         owner
             .batch_execute(migration_sql("0008_placement_history.sql"))
             .await
             .unwrap();
         let dump_after = dump_tables(&app).await;
+        let trig_after: (i64, String) = {
+            let r = owner
+                .query_one(
+                    "SELECT oid::bigint, tgenabled::text
+                     FROM pg_trigger
+                     WHERE tgname = 'trg_devices_record_late_removal'
+                       AND tgrelid = 'app.devices'::regclass",
+                    &[],
+                )
+                .await
+                .unwrap();
+            (r.get(0), r.get(1))
+        };
         assert_eq!(
             dump_before, dump_after,
             "case {tag} re-apply changed placement history tables"
+        );
+        assert_eq!(
+            trig_before, trig_after,
+            "case {tag} re-apply recreated late-removal trigger"
         );
 
         let cutover_ms: UnixMillis = app
@@ -3637,12 +3730,12 @@ async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
     let recent = store.location_audit(3).await.unwrap();
     assert!(recent.iter().all(|e| e.at == FIXTURE_T + 51));
 
-    // 3. Finding #6a: A move that waited on the revision lock is not timestamped before
-    //    the committed placement it follows. Run on a fresh device pair using wall clock
-    //    (`PlacementClock::System`) where blocker actually commits a placement on device 4
-    //    AFTER waiter has already begun its transaction and blocked on `location_revision FOR UPDATE`,
-    //    and waiter moves a DIFFERENT device (device 5) so per-device max+1 cannot mask a stale
-    //    transaction-start `now()` bug!
+    // 3. Astra #10 & Fable R2-4: A multi-device `place_many` batch whose devices already
+    //    have different prior boundaries waits on `location_revision FOR UPDATE` (established
+    //    deterministically via `wait_for_blocked_app_backends` BEFORE the blocker commits!).
+    //    Once the blocker commits at `blocker_at`, the waiting batch MUST get ONE effective
+    //    instant `eff >= blocker_at` across ALL of its audit rows AND ALL closed (`to_at`) and
+    //    opened (`from_at`) placement interval boundaries!
     store
         .save_device(&sample_device(4, "p1", "Dev 4", Lifecycle::Ready))
         .await
@@ -3651,7 +3744,51 @@ async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
         .save_device(&sample_device(5, "p1", "Dev 5", Lifecycle::Ready))
         .await
         .unwrap();
+    store
+        .save_device(&sample_device(6, "p1", "Dev 6", Lifecycle::Ready))
+        .await
+        .unwrap();
+    let s1_id = SiteId(s1.id);
+    let r1_id = RoomId(r1.id);
+    let r2_id = RoomId(r2.id);
+    // Give devices 5 and 6 distinct prior placements at different instants so the waiting
+    // batch closes both prior intervals and opens two new intervals at ONE shared instant.
+    let pre_rev = store.locations_snapshot().await.unwrap().revision;
+    let pre5 = store
+        .place_many_at(
+            &owner,
+            pre_rev,
+            &[PlaceEntry {
+                device_id: DeviceId(5),
+                site_id: Some(s1_id),
+                room_id: Some(r1_id),
+            }],
+            PlacementClock::Fixed(FIXTURE_T + 100),
+        )
+        .await
+        .unwrap();
+    let pre6 = store
+        .place_many_at(
+            &owner,
+            pre5.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(6),
+                site_id: Some(s1_id),
+                room_id: Some(r2_id),
+            }],
+            PlacementClock::Fixed(FIXTURE_T + 200),
+        )
+        .await
+        .unwrap();
+    let _ = pre6;
+
+    let owner_sql_wait = db.connect_owner().await;
     let mut blocker = db.connect_app().await;
+    let blocker_pid: i32 = blocker
+        .query_one("SELECT pg_backend_pid()", &[])
+        .await
+        .unwrap()
+        .get(0);
     let tx = blocker.transaction().await.unwrap();
     let rev_before_blocker: i64 = tx
         .query_one(
@@ -3665,23 +3802,32 @@ async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
 
     let store_clone = store.clone();
     let owner_clone = owner.clone();
-    let s1_id = SiteId(s1.id);
     // Waiter expects `blocker_rev`, so it can only succeed AFTER blocker commits `blocker_rev`.
+    // Moves devices 5 and 6 (different prior boundaries) in ONE atomic `place_many` batch.
     let waiter = tokio::spawn(async move {
         store_clone
-            .apply_location_change(
+            .place_many(
                 &owner_clone,
                 blocker_rev,
-                &LocationChange::Place {
-                    device_id: DeviceId(5),
-                    site_id: Some(s1_id),
-                    room_id: None,
-                },
+                &[
+                    PlaceEntry {
+                        device_id: DeviceId(6),
+                        site_id: Some(s1_id),
+                        room_id: Some(r1_id),
+                    },
+                    PlaceEntry {
+                        device_id: DeviceId(5),
+                        site_id: Some(s1_id),
+                        room_id: Some(r2_id),
+                    },
+                ],
             )
             .await
     });
-    // Give waiter time to start its transaction and block on `location_revision FOR UPDATE`.
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    // Prove the waiter backend is genuinely blocked on the lock BEFORE blocker commits.
+    let blocked_pids =
+        wait_for_blocked_app_backends(&owner_sql_wait, &db.db_name, &[blocker_pid], 1).await;
+    assert_eq!(blocked_pids.len(), 1);
     // Now blocker samples wall-clock `clock_timestamp()` and commits a real placement of device 4.
     let blocker_at: i64 = tx
         .query_one(
@@ -3727,27 +3873,66 @@ async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
 
     let waited = waiter.await.unwrap().unwrap();
     assert!(waited.changed);
-    assert_eq!(waited.revision, blocker_rev + 1);
-    let audit_latest = store.location_audit(2).await.unwrap();
-    assert_eq!(audit_latest[0].revision, Some(blocker_rev + 1));
-    assert_eq!(audit_latest[1].revision, Some(blocker_rev));
-    assert_eq!(audit_latest[1].at, blocker_at);
+    assert_eq!(waited.revision, blocker_rev + 2);
+    let waiter_eff = waited.effective_at.expect("waiting batch effective_at");
     assert!(
-        audit_latest[0].at >= blocker_at,
-        "waiter timestamp {} preceded blocker's committed instant {}",
-        audit_latest[0].at,
-        blocker_at
+        waiter_eff >= blocker_at,
+        "waiter effective instant {waiter_eff} preceded blocker's committed instant {blocker_at}"
     );
+    // All audit rows for the waiting batch share `waiter_eff >= blocker_at`.
+    let audit_latest = store.location_audit(3).await.unwrap();
+    assert_eq!(audit_latest[0].revision, Some(blocker_rev + 2));
+    assert_eq!(audit_latest[1].revision, Some(blocker_rev + 1));
+    assert_eq!(audit_latest[2].revision, Some(blocker_rev));
+    assert_eq!(audit_latest[2].at, blocker_at);
+    assert_eq!(audit_latest[0].at, waiter_eff);
+    assert_eq!(audit_latest[1].at, waiter_eff);
+    // All closed (`to_at`) and opened (`from_at`) placement boundaries for BOTH devices 5 & 6
+    // equal the exact same `waiter_eff`!
+    type WaiterBoundRow = (i64, i64, Option<i64>, Option<i64>, Option<i64>);
+    let waiter_bounds: Vec<WaiterBoundRow> = owner_sql_wait
+        .query(
+            "SELECT device_id,
+                    (extract(epoch FROM from_at) * 1000)::bigint,
+                    (extract(epoch FROM to_at) * 1000)::bigint,
+                    from_revision,
+                    to_revision
+             FROM app.device_placements
+             WHERE device_id IN (5, 6)
+             ORDER BY device_id, from_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(waiter_bounds.len(), 4);
+    // Device 5: prior closed at waiter_eff (to_rev = blocker_rev+1), new opened at waiter_eff (from_rev = blocker_rev+1)
+    assert_eq!(waiter_bounds[0].0, 5);
+    assert_eq!(waiter_bounds[0].2, Some(waiter_eff));
+    assert_eq!(waiter_bounds[0].4, Some(blocker_rev + 1));
+    assert_eq!(waiter_bounds[1].0, 5);
+    assert_eq!(waiter_bounds[1].1, waiter_eff);
+    assert_eq!(waiter_bounds[1].2, None);
+    assert_eq!(waiter_bounds[1].3, Some(blocker_rev + 1));
+    // Device 6: prior closed at waiter_eff (to_rev = blocker_rev+2), new opened at waiter_eff (from_rev = blocker_rev+2)
+    assert_eq!(waiter_bounds[2].0, 6);
+    assert_eq!(waiter_bounds[2].2, Some(waiter_eff));
+    assert_eq!(waiter_bounds[2].4, Some(blocker_rev + 2));
+    assert_eq!(waiter_bounds[3].0, 6);
+    assert_eq!(waiter_bounds[3].1, waiter_eff);
+    assert_eq!(waiter_bounds[3].2, None);
+    assert_eq!(waiter_bounds[3].3, Some(blocker_rev + 2));
 
-    // 3b. Truly concurrent bulk moves at the same expected revision: exactly one commits,
-    //     the other returns StaleRevision, and invariants stay intact.
+    // 3b. Astra #10: Truly concurrent bulk moves at the same expected revision: exactly one
+    //     commits, the other returns StaleRevision, and committed placements, intervals,
+    //     audit rows, and consistency invariants match ONLY the winning batch!
     let race_rev = store.locations_snapshot().await.unwrap().revision;
     let s_a = store.clone();
     let s_b = store.clone();
     let o_a = owner.clone();
     let o_b = owner.clone();
-    let r1_id = RoomId(r1.id);
-    let r2_id = RoomId(r2.id);
     let entries_a = [
         PlaceEntry {
             device_id: DeviceId(4),
@@ -3776,14 +3961,81 @@ async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
         s_a.place_many(&o_a, race_rev, &entries_a),
         s_b.place_many(&o_b, race_rev, &entries_b),
     );
-    match (res_a, res_b) {
-        (Ok(ok), Err(LocationStoreError::StaleRevision))
-        | (Err(LocationStoreError::StaleRevision), Ok(ok)) => {
-            assert!(ok.changed);
-            assert_eq!(ok.revision, race_rev + 2);
-        }
+    let (won_a, win_mut) = match (res_a, res_b) {
+        (Ok(ok), Err(LocationStoreError::StaleRevision)) => (true, ok),
+        (Err(LocationStoreError::StaleRevision), Ok(ok)) => (false, ok),
         other => panic!("expected one Ok and one StaleRevision, got {other:?}"),
+    };
+    assert!(win_mut.changed);
+    let winning_room = if won_a { r1_id } else { r2_id };
+    let expected_moved_devs = if won_a {
+        // Both dev 4 (direct) and dev 5 (r2) moved to r1!
+        vec![DeviceId(4), DeviceId(5)]
+    } else {
+        // Dev 5 was already in r2, so only dev 4 moved to r2!
+        vec![DeviceId(4)]
+    };
+    assert_eq!(
+        win_mut
+            .moved
+            .iter()
+            .map(|m| m.device_id)
+            .collect::<Vec<_>>(),
+        expected_moved_devs
+    );
+    assert_eq!(
+        win_mut.revision,
+        race_rev + expected_moved_devs.len() as i64
+    );
+    let post_race_snap = store.locations_snapshot().await.unwrap();
+    assert_eq!(post_race_snap.revision, win_mut.revision);
+    assert_eq!(
+        post_race_snap.catalog.placements.get(&DeviceId(4)),
+        Some(&Placement::Room(s1_id, winning_room))
+    );
+    assert_eq!(
+        post_race_snap.catalog.placements.get(&DeviceId(5)),
+        Some(&Placement::Room(s1_id, winning_room))
+    );
+    // Open placement intervals in app.device_placements match ONLY the winning room.
+    let open_rooms: Vec<(i64, Option<i64>)> = owner_sql_wait
+        .query(
+            "SELECT device_id, room_id FROM app.device_placements
+             WHERE device_id IN (4, 5) AND to_at IS NULL ORDER BY device_id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    assert_eq!(
+        open_rooms,
+        vec![(4, Some(winning_room.0)), (5, Some(winning_room.0))]
+    );
+    // Audit rows written by the race match ONLY the winning room and winning revision(s).
+    let race_audit = store
+        .location_audit(u32::try_from(expected_moved_devs.len()).unwrap())
+        .await
+        .unwrap();
+    for ev in &race_audit {
+        assert_eq!(ev.op, "place");
+        assert_eq!(
+            ev.after
+                .as_ref()
+                .and_then(|s| s.room.as_ref())
+                .map(|r| r.id),
+            Some(winning_room.0)
+        );
     }
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop(owner_sql_wait);
 
     // Place device 1 back at Home direct for section 4's noop check.
     let cur_rev = store.locations_snapshot().await.unwrap().revision;
@@ -5114,18 +5366,24 @@ async fn retired_device_with_audit_after_mismatch_records_audit_removal() {
 
 #[tokio::test]
 async fn point_mode_long_stay_stays_fast_and_exact() {
-    let Some(db) = TestDb::create("m0008_pt_perf").await else {
+    // Astra #8 & Fable R2-1: Dense real-world reporting cadence across 120 day partitions:
+    //   - Hosts 1..=6: 5 metrics every 6 seconds over 7 days (3,024,000 rows, matching
+    //     docs/host-monitoring.md:245)
+    //   - Host 7 (remote): every 15 seconds over 7 days + orphan numerator at t_end,
+    //     zero denominator at t_end - 15s, valid pair 0.55 at t_end - 30s, plus a ratio
+    //     whose denominator has zero stored samples (absent-denominator edge case)
+    //   - Host 8: stale 90 days ago (tests backward fallback)
+    //   - Host 9: never reported (tests missing + empty fallback)
+    // Verifies exact answers, bounded index scans & idx_tup_read, well-under-4s latency
+    // for ratio probes, full point mode, and 7-day 25-bucket mode, plus EXPLAIN plans on
+    // the actual production SQL constants.
+    let Some(db) = TestDb::create("m0008_dense6s").await else {
         eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
         return;
     };
     let (store, _) = db.connect_store().await;
     let owner = db.connect_owner().await;
 
-    // Build 120 daily partitions (2026-08-31 ..= 2026-12-28) and 8 hosts staying
-    // continuously in Studio for the entire 120 days (visit_from = 2026-08-31T00:00:00Z).
-    // - Hosts 1..=6: hourly samples over the last 48 h across 5 capabilities
-    // - Host 7: one stale sample 90 days ago (exercises >48h fallback returning exact stale reading)
-    // - Host 8: no samples at all (exercises >48h collapsed empty fallback)
     owner
         .batch_execute(
             "BEGIN;
@@ -5146,14 +5404,14 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
              INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
              OVERRIDING SYSTEM VALUE
              SELECT g, 'p1', 'h' || g, 'Host ' || g, 'ready', timestamptz '2026-08-30T00:00:00Z', 1, 2
-             FROM generate_series(1, 8) AS g;
+             FROM generate_series(1, 9) AS g;
              INSERT INTO app.endpoints (device_id, number, label)
-             SELECT g, 1, 'Host' FROM generate_series(1, 8) AS g;
+             SELECT g, 1, 'Host' FROM generate_series(1, 9) AS g;
              INSERT INTO app.capabilities
                  (id, device_id, endpoint, extension, value_type, readable, unit, fidelity)
              OVERRIDING SYSTEM VALUE
              SELECT g * 10 + c.ord, g, 1, c.ext, 'float', true, c.unit, 'reported'
-             FROM generate_series(1, 8) AS g
+             FROM generate_series(1, 9) AS g
              CROSS JOIN (VALUES
                  (1, 'x.host.cpu-percent', '%'),
                  (2, 'x.host.mem-percent', '%'),
@@ -5161,35 +5419,64 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
                  (4, 'x.host.disk-used', 'B'),
                  (5, 'x.host.disk-total', 'B')
              ) AS c(ord, ext, unit);
+             -- Host 7 also declares an absent-denominator ratio pair (mem-used / mem-absent).
+             INSERT INTO app.capabilities
+                 (id, device_id, endpoint, extension, value_type, readable, unit, fidelity)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (76, 7, 1, 'x.host.mem-used', 'float', true, 'B', 'reported'),
+                 (77, 7, 1, 'x.host.mem-absent', 'float', true, 'B', 'reported');
              INSERT INTO app.device_placements
                  (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
              SELECT g, 1, 2, timestamptz '2026-08-31T00:00:00Z', NULL, g, NULL, 'live'
-             FROM generate_series(1, 8) AS g;
+             FROM generate_series(1, 9) AS g;
              RESET ROLE;
              SET LOCAL ROLE penatia_telemetry;
-             -- Hosts 1..=6: hourly samples across ALL 120 days ending 2026-12-28T01:00:00Z
-             -- (every day partition is populated, realistic long-stay workload)
+             -- Hosts 1..=6: 6-second cadence over 7 days ending 2026-12-28T01:00:00Z (3,024,000 rows).
+             -- Values repeat every 5 ticks so ties occur in every bucket and latest tied peak wins.
              INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
-             SELECT timestamptz '2026-12-28T01:00:00Z' - (h * interval '1 hour'),
+             SELECT timestamptz '2026-12-28T01:00:00Z' - (s * interval '6 seconds'),
                     g,
                     g * 10 + c.ord,
                     CASE c.ord
                         WHEN 4 THEN 60.0 + g
                         WHEN 5 THEN 100.0
-                        ELSE (g * 10 + c.ord + (h % 5))::double precision
+                        ELSE (g * 10 + c.ord + (s % 5))::double precision
                     END
              FROM generate_series(1, 6) AS g
-             CROSS JOIN generate_series(0, 120 * 24 - 1) AS h
+             CROSS JOIN generate_series(0, 7 * 24 * 600 - 1) AS s
              CROSS JOIN (VALUES (1), (2), (3), (4), (5)) AS c(ord);
-             -- Host 7: one stale sample 90 days before 2026-12-28T01:00:00Z (= 2026-09-29T01:00:00Z)
+             -- Host 7 (remote 15s cadence over 7 days, s = 2..40319 aligned, plus at s=2 -> 0.55,
+             -- s=1 (t_end - 15s) -> zero denominator, s=0 (t_end) -> orphan numerator only).
              INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
-             SELECT timestamptz '2026-09-29T01:00:00Z',
+             SELECT timestamptz '2026-12-28T01:00:00Z' - (s * interval '15 seconds'),
                     7,
                     70 + c.ord,
+                    CASE
+                        WHEN c.ord = 4 AND s = 2 THEN 55.0
+                        WHEN c.ord = 4 THEN 50.0
+                        WHEN c.ord = 5 AND s = 1 THEN 0.0
+                        WHEN c.ord = 5 THEN 100.0
+                        ELSE (70 + c.ord)::double precision
+                    END
+             FROM generate_series(0, 7 * 24 * 240 - 1) AS s
+             CROSS JOIN (VALUES (1), (2), (3), (4), (5)) AS c(ord)
+             WHERE NOT (c.ord = 5 AND s = 0);
+             -- Host 7 mem-used (numerator only, mem-absent has 0 rows).
+             INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
+             SELECT timestamptz '2026-12-28T01:00:00Z' - (s * interval '15 seconds'),
+                    7,
+                    76,
+                    42.0
+             FROM generate_series(0, 240) AS s;
+             -- Host 8: one stale sample 90 days before 2026-12-28T01:00:00Z (= 2026-09-29T01:00:00Z).
+             INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
+             SELECT timestamptz '2026-09-29T01:00:00Z',
+                    8,
+                    80 + c.ord,
                     CASE c.ord
                         WHEN 4 THEN 77.0
                         WHEN 5 THEN 100.0
-                        ELSE (70 + c.ord)::double precision
+                        ELSE (80 + c.ord)::double precision
                     END
              FROM (VALUES (1), (2), (3), (4), (5)) AS c(ord);
              RESET ROLE;
@@ -5199,7 +5486,6 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
         .await
         .unwrap();
 
-    // 25 moments: hourly from 2026-12-27T01:00:00Z to 2026-12-28T01:00:00Z -> 8 * 5 * 25 = 1,000 probes!
     let t_end: UnixMillis = 1_798_419_600_000; // 2026-12-28T01:00:00Z
     let t_stale: UnixMillis = t_end - 90 * 24 * HOUR_MS; // 2026-09-29T01:00:00Z
     let moments: Vec<UnixMillis> = (0..=24).rev().map(|k| t_end - k * HOUR_MS).collect();
@@ -5210,34 +5496,42 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
         CapabilityId::extension("x.host.disk-used").unwrap(),
         CapabilityId::extension("x.host.disk-total").unwrap(),
     ];
-    let ratios = vec![RatioSpec {
+    let disk_ratio = RatioSpec {
         numerator: CapabilityId::extension("x.host.disk-used").unwrap(),
         denominator: CapabilityId::extension("x.host.disk-total").unwrap(),
-    }];
+    };
+    let absent_ratio = RatioSpec {
+        numerator: CapabilityId::extension("x.host.mem-used").unwrap(),
+        denominator: CapabilityId::extension("x.host.mem-absent").unwrap(),
+    };
 
-    let idx_scans_before: i64 = {
-        owner
-            .batch_execute("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot();")
+    async fn stat_snapshot(c: &tokio_postgres::Client) -> (i64, i64) {
+        c.batch_execute("SELECT pg_stat_force_next_flush(); SELECT pg_stat_clear_snapshot();")
             .await
             .unwrap();
-        owner
+        let row = c
             .query_one(
-                "SELECT COALESCE(sum(idx_scan), 0)::bigint
+                "SELECT COALESCE(sum(idx_scan), 0)::bigint,
+                        COALESCE(sum(idx_tup_read), 0)::bigint
                  FROM pg_stat_user_indexes
                  WHERE schemaname = 'telemetry'",
                 &[],
             )
             .await
-            .unwrap()
-            .get(0)
-    };
+            .unwrap();
+        (row.get::<_, i64>(0), row.get::<_, i64>(1))
+    }
 
-    let started = std::time::Instant::now();
-    let res = store
+    let (scans_0, tups_0) = stat_snapshot(&owner).await;
+
+    // 1. Ratio-only point mode (9 hosts x 25 moments = 225 ratio probes, including dense 6s,
+    //    15s remote with orphan+zero-den at tail, 90d stale, and empty).
+    let ratio_started = std::time::Instant::now();
+    let ratio_res = store
         .place_points(&PlacePointsQuery {
             place: PlaceFilter::Room(SiteId(1), RoomId(2)),
-            capabilities: caps,
-            ratios,
+            capabilities: vec![],
+            ratios: vec![disk_ratio.clone()],
             at: moments.clone(),
             max_age_ms: 900_000,
             after_device: None,
@@ -5246,18 +5540,44 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
         })
         .await
         .unwrap();
-    let elapsed = started.elapsed();
+    let ratio_elapsed = ratio_started.elapsed();
+    assert_eq!(ratio_res.moments.len(), 25);
+    let r_last = ratio_res.moments.last().unwrap();
+    let r_h7 = r_last
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(7))
+        .unwrap();
+    assert_eq!(r_h7.readings[0].reason, PointReadingReason::Ok);
+    assert!((r_h7.readings[0].value.unwrap() - 0.55).abs() < 1e-9);
+    assert_eq!(r_h7.readings[0].sample_at, Some(t_end - 30_000));
+
+    // 2. Full point mode (9 hosts x 5 caps + 2 ratios x 25 moments, including absent-den ratio).
+    let pt_started = std::time::Instant::now();
+    let res = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: caps,
+            ratios: vec![disk_ratio.clone(), absent_ratio],
+            at: moments.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let pt_elapsed = pt_started.elapsed();
 
     assert_eq!(res.moments.len(), 25);
     let last_m = res.moments.last().unwrap();
-    // Host 1 at t_end: fresh exact readings + ratio 0.61.
     let h1 = last_m
         .devices
         .iter()
         .find(|d| d.device == DeviceId(1))
         .unwrap();
     assert_eq!(h1.inside, Some(true));
-    assert_eq!(h1.readings.len(), 6);
+    assert_eq!(h1.readings.len(), 7);
     assert_eq!(h1.readings[0].reason, PointReadingReason::Ok);
     assert_eq!(h1.readings[0].value, Some(11.0));
     assert_eq!(h1.readings[0].sample_at, Some(t_end));
@@ -5266,44 +5586,53 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
     assert_eq!(h1.readings[5].reason, PointReadingReason::Ok);
     assert!((h1.readings[5].value.unwrap() - 0.61).abs() < 1e-9);
     assert_eq!(h1.readings[5].sample_at, Some(t_end));
+    assert_eq!(h1.readings[6].reason, PointReadingReason::Unsupported);
 
-    // Host 7 at every moment: stale 90-day-old reading + ratio 0.77 returned with fresh: false.
-    for m in &res.moments {
-        let h7 = m.devices.iter().find(|d| d.device == DeviceId(7)).unwrap();
-        assert_eq!(h7.readings[0].reason, PointReadingReason::Ok);
-        assert_eq!(h7.readings[0].value, Some(71.0));
-        assert_eq!(h7.readings[0].sample_at, Some(t_stale));
-        assert_eq!(h7.readings[0].age_ms, Some(m.at - t_stale));
-        assert!(!h7.readings[0].fresh);
-        assert_eq!(h7.readings[5].reason, PointReadingReason::Ok);
-        assert!((h7.readings[5].value.unwrap() - 0.77).abs() < 1e-9);
-        assert_eq!(h7.readings[5].sample_at, Some(t_stale));
-        assert!(!h7.readings[5].fresh);
-    }
+    // Host 7 at t_end: disk ratio skips orphan at t_end & zero-den at t_end - 15s -> 0.55 at t_end - 30s;
+    // absent-den ratio returns Missing (never times out!).
+    let h7 = last_m
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(7))
+        .unwrap();
+    assert_eq!(h7.readings[5].reason, PointReadingReason::Ok);
+    assert!((h7.readings[5].value.unwrap() - 0.55).abs() < 1e-9);
+    assert_eq!(h7.readings[5].sample_at, Some(t_end - 30_000));
+    assert_eq!(h7.readings[6].reason, PointReadingReason::Missing);
 
-    // Host 8 at every moment: Missing for every capability and ratio.
+    // Host 8 at every moment: stale 90-day-old reading + ratio 0.77 with fresh: false.
     for m in &res.moments {
         let h8 = m.devices.iter().find(|d| d.device == DeviceId(8)).unwrap();
+        assert_eq!(h8.readings[0].reason, PointReadingReason::Ok);
+        assert_eq!(h8.readings[0].value, Some(81.0));
+        assert_eq!(h8.readings[0].sample_at, Some(t_stale));
+        assert_eq!(h8.readings[0].age_ms, Some(m.at - t_stale));
+        assert!(!h8.readings[0].fresh);
+        assert_eq!(h8.readings[5].reason, PointReadingReason::Ok);
+        assert!((h8.readings[5].value.unwrap() - 0.77).abs() < 1e-9);
+        assert_eq!(h8.readings[5].sample_at, Some(t_stale));
+        assert!(!h8.readings[5].fresh);
+    }
+    // Host 9 at every moment: Missing for every declared cap & disk ratio.
+    for m in &res.moments {
+        let h9 = m.devices.iter().find(|d| d.device == DeviceId(9)).unwrap();
         assert!(
-            h8.readings
+            h9.readings[..6]
                 .iter()
                 .all(|r| r.reason == PointReadingReason::Missing)
         );
     }
 
-    // Astra #8: Also verify bucket-mode day partition pruning over the same 120-day
-    // partitioned table (24 h window must prune ~117 of 120 partitions, touching only 2–3 days!).
+    // 3. Bucket mode over ALL 7 dense days (25 buckets, ending 1 tick past t_end):
+    //    604,800 capability rows (6s hosts) + 40,320 remote rows + 645,118 ratio pairs!
     let b_started = std::time::Instant::now();
     let b_res = store
         .place_buckets(&PlaceBucketsQuery {
             place: PlaceFilter::Room(SiteId(1), RoomId(2)),
             capabilities: vec![CapabilityId::extension("x.host.cpu-percent").unwrap()],
-            ratios: vec![RatioSpec {
-                numerator: CapabilityId::extension("x.host.disk-used").unwrap(),
-                denominator: CapabilityId::extension("x.host.disk-total").unwrap(),
-            }],
-            from: t_end - 24 * HOUR_MS,
-            to: t_end + HOUR_MS,
+            ratios: vec![disk_ratio],
+            from: t_end - 7 * 24 * HOUR_MS,
+            to: t_end + 6_000,
             buckets: 25,
             after_device: None,
             caller: admin_all(),
@@ -5313,83 +5642,487 @@ async fn point_mode_long_stay_stays_fast_and_exact() {
         .unwrap();
     let b_elapsed = b_started.elapsed();
 
-    // Drop the store pool so PostgreSQL immediately flushes backend index-scan stats on disconnect.
-    drop(store);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let idx_scans_after: i64 = {
-        owner
-            .batch_execute("SELECT pg_stat_clear_snapshot();")
-            .await
-            .unwrap();
-        owner
-            .query_one(
-                "SELECT COALESCE(sum(idx_scan), 0)::bigint
-                 FROM pg_stat_user_indexes
-                 WHERE schemaname = 'telemetry'",
-                &[],
-            )
-            .await
-            .unwrap()
-            .get(0)
-    };
-    let total_idx_scans = idx_scans_after - idx_scans_before;
-    eprintln!(
-        "point_mode_long_stay (1,000 cap + 200 ratio probes over 120 day partitions): {elapsed:?}, bucket_24h: {b_elapsed:?}, combined partition idx_scans={total_idx_scans}"
-    );
-
-    // Must stay O(probes) independent of visit age (not O(probes * visit_age_days)):
-    // 1,000 cap + 200 ratio probes over 120 day partitions opened 161,496 partition index scans
-    // on the old Merge Append; bounded probes + collapsed fallback + startup pruning stay < 15,000.
-    assert!(
-        total_idx_scans > 0 && total_idx_scans < 15_000,
-        "unexpected partition index scan count {total_idx_scans} (expected 1..15000)"
-    );
-    assert!(
-        elapsed < Duration::from_millis(1_500),
-        "1,000+200 point-mode probes over 120 day partitions took {elapsed:?}, expected < 1.5s"
-    );
-
-    let plan_lines: Vec<String> = owner
-        .query(
-            "EXPLAIN (COSTS OFF)
-             SELECT t.device_id, t.metric_id, avg(t.value)
-             FROM telemetry.telemetry t
-             WHERE t.device_id = 1
-               AND t.metric_id = 11
-               AND t.ts >= timestamptz '2026-12-27T01:00:00Z'
-               AND t.ts <  timestamptz '2026-12-28T02:00:00Z'
-             GROUP BY t.device_id, t.metric_id",
-            &[],
-        )
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.get(0))
-        .collect();
-    let day_partitions_in_plan = plan_lines
-        .iter()
-        .filter(|l| l.contains("telemetry_2026"))
-        .count();
-    assert_eq!(b_res.devices.len(), 8);
+    assert_eq!(b_res.devices.len(), 9);
     let b_h1 = b_res
         .devices
         .iter()
         .find(|d| d.device == DeviceId(1))
         .unwrap();
     assert_eq!(b_h1.series.len(), 2);
-    assert_eq!(b_h1.series[0].samples, 25);
-    assert_eq!(b_h1.series[1].samples, 25);
-    assert!(
-        (1..=4).contains(&day_partitions_in_plan),
-        "expected 1..=4 day partitions in 24h bucket plan over 120 days, got {day_partitions_in_plan}:\n{}",
-        plan_lines.join("\n")
-    );
-    assert!(
-        b_elapsed < Duration::from_millis(500),
-        "bucket mode took {b_elapsed:?}"
+    assert_eq!(b_h1.series[0].samples, 7 * 24 * 600);
+    assert_eq!(b_h1.series[0].points.len(), 25);
+    assert_eq!(b_h1.series[1].samples, 7 * 24 * 600);
+    assert_eq!(b_h1.series[1].points.len(), 25);
+    // Latest tied maximum in the last bucket of Host 1: cpu = 11 + (s % 5) reaches max 15
+    // at s = 4 (t_end - 24s), latest equal max in bucket 24!
+    let last_pt = b_h1.series[0].points.last().unwrap();
+    assert_eq!(last_pt.max, 15.0);
+    assert_eq!(last_pt.peak_at, t_end - 24_000);
+    // Ratio on Host 1 is constant 0.61 -> latest equal max in bucket 24 is t_end itself!
+    let last_rat_pt = b_h1.series[1].points.last().unwrap();
+    assert!((last_rat_pt.max - 0.61).abs() < 1e-9);
+    assert_eq!(last_rat_pt.peak_at, t_end);
+    // Host 7 remote 15s cadence: 40,320 cpu samples, and 40,318 valid disk ratio pairs
+    // (s=0 orphan and s=1 zero-den excluded!).
+    let b_h7 = b_res
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(7))
+        .unwrap();
+    assert_eq!(b_h7.series[0].samples, 7 * 24 * 240);
+    assert_eq!(b_h7.series[1].samples, 7 * 24 * 240 - 2);
+
+    // Flush backend pg_stat stats by dropping the store pool before reading counters.
+    drop(store);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let (scans_1, tups_1) = stat_snapshot(&owner).await;
+    let total_idx_scans = scans_1 - scans_0;
+    let total_idx_tups = tups_1 - tups_0;
+    eprintln!(
+        "dense_6s_benchmark (3.22M rows, 120 day partitions): ratio_225_probes={ratio_elapsed:?}, point_full={pt_elapsed:?}, bucket_7d_25={b_elapsed:?}, idx_scans={total_idx_scans}, idx_tup_read={total_idx_tups}"
     );
 
+    // Deterministic work bounds (Fable R2-1 & R2-4):
+    // Old wide 48h ratio join read > 4,000,000 index tuples for 200 probes; two-LATERAL O(1)
+    // seeks read O(probes) tuples (< 200,000 even across ratio-only + full + unaligned fallback).
+    assert!(
+        total_idx_scans > 0 && total_idx_scans < 20_000,
+        "unexpected partition idx_scan count {total_idx_scans}"
+    );
+    assert!(
+        total_idx_tups > 0 && total_idx_tups < 200_000,
+        "ratio/point probes read too many index tuples ({total_idx_tups}); expected O(probes) index seeks"
+    );
+    // Budget assertions (Astra #8): every mode must stay well inside the 4 s HTTP timeout.
+    assert!(
+        ratio_elapsed < Duration::from_secs(4),
+        "dense ratio probes took {ratio_elapsed:?}, expected < 4s"
+    );
+    assert!(
+        pt_elapsed < Duration::from_secs(4),
+        "dense point mode took {pt_elapsed:?}, expected < 4s"
+    );
+    assert!(
+        b_elapsed < Duration::from_secs(4),
+        "dense 7-day bucket mode took {b_elapsed:?}, expected < 4s"
+    );
+
+    // 4. Astra #8: Inspect EXPLAIN plans of the ACTUAL production SQL constants as penatia_app!
+    let mut app_c = db.connect_app().await;
+    let explain_tx = app_c.transaction().await.unwrap();
+    explain_tx
+        .batch_execute("SET LOCAL jit = off;")
+        .await
+        .unwrap();
+    let probe_idx: Vec<i32> = vec![0, 1];
+    let probe_dev: Vec<i64> = vec![1, 2];
+    let probe_met: Vec<i64> = vec![11, 21];
+    let probe_num: Vec<i64> = vec![14, 24];
+    let probe_den: Vec<i64> = vec![15, 25];
+    let t_48h_ago = std::time::UNIX_EPOCH + Duration::from_millis((t_end - 48 * HOUR_MS) as u64);
+    let t_end_st = std::time::UNIX_EPOCH + Duration::from_millis(t_end as u64);
+    let t_7d_ago = std::time::UNIX_EPOCH + Duration::from_millis((t_end - 7 * 24 * HOUR_MS) as u64);
+    let t_end_plus = std::time::UNIX_EPOCH + Duration::from_millis((t_end + 6_000) as u64);
+
+    // 4a. Production point-mode capability fast SQL plan: Index Scan + <= 4 day partitions.
+    let cap_pt_plan: Vec<String> = explain_tx
+        .query(
+            &format!(
+                "EXPLAIN (COSTS OFF) {}",
+                penatia_store::locations::SQL_PLACE_POINTS_CAP_FAST
+            ),
+            &[
+                &probe_idx,
+                &probe_dev,
+                &probe_met,
+                &vec![t_48h_ago, t_48h_ago],
+                &vec![t_end_st, t_end_st],
+                &t_48h_ago,
+                &t_end_st,
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let cap_pt_text = cap_pt_plan.join("\n");
+    let cap_pt_parts = cap_pt_plan
+        .iter()
+        .filter(|l| l.contains("telemetry_2026"))
+        .count();
+    assert!(
+        cap_pt_text.contains("Index Scan"),
+        "expected Index Scan in point cap plan:\n{cap_pt_text}"
+    );
+    assert!(
+        (1..=4).contains(&cap_pt_parts),
+        "expected 1..=4 day partitions in 48h point cap plan, got {cap_pt_parts}:\n{cap_pt_text}"
+    );
+
+    // 4b. Production point-mode ratio fast SQL plan: two Index Scans + <= 8 day partition refs,
+    //     ZERO Hash Join / Sort!
+    let rat_pt_plan: Vec<String> = explain_tx
+        .query(
+            &format!(
+                "EXPLAIN (COSTS OFF) {}",
+                penatia_store::locations::SQL_PLACE_POINTS_RATIO_FAST
+            ),
+            &[
+                &probe_idx,
+                &probe_dev,
+                &probe_num,
+                &probe_den,
+                &vec![t_48h_ago, t_48h_ago],
+                &vec![t_end_st, t_end_st],
+                &t_48h_ago,
+                &t_end_st,
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let rat_pt_text = rat_pt_plan.join("\n");
+    assert!(
+        rat_pt_text.contains("Index Scan Backward") && !rat_pt_text.contains("Hash Join"),
+        "expected index-seek ratio point plan with no Hash Join:\n{rat_pt_text}"
+    );
+    let rat_pt_parts = rat_pt_plan
+        .iter()
+        .filter(|l| l.contains("telemetry_2026"))
+        .count();
+    assert!(
+        (2..=8).contains(&rat_pt_parts),
+        "expected 2..=8 day partition refs in 48h two-LATERAL ratio plan, got {rat_pt_parts}:\n{rat_pt_text}"
+    );
+
+    // 4c. Production bucket-mode cap & ratio SQL plans: HashAggregate (no Sort!), pruned to
+    //     the 8 active days out of 120 partitions.
+    explain_tx
+        .batch_execute(
+            "SET LOCAL enable_nestloop = off; SET LOCAL enable_sort = off; SET LOCAL join_collapse_limit = 1;",
+        )
+        .await
+        .unwrap();
+    let stride_us_7d: i64 = (7 * 24 * HOUR_MS + 6_000) * 1_000 / 25;
+    let b_cap_plan: Vec<String> = explain_tx
+        .query(
+            &format!(
+                "EXPLAIN (COSTS OFF) {}",
+                penatia_store::locations::SQL_PLACE_BUCKETS_CAP
+            ),
+            &[
+                &probe_dev,
+                &probe_met,
+                &vec![t_7d_ago, t_7d_ago],
+                &vec![t_end_plus, t_end_plus],
+                &stride_us_7d,
+                &t_7d_ago,
+                &25_i32,
+                &t_7d_ago,
+                &t_end_plus,
+                &probe_met,
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let b_cap_text = b_cap_plan.join("\n");
+    let b_cap_parts = b_cap_plan
+        .iter()
+        .filter(|l| l.contains("telemetry_2026"))
+        .count();
+    assert!(
+        b_cap_text.contains("HashAggregate") && !b_cap_text.contains("Sort"),
+        "expected HashAggregate without Sort in bucket cap plan:\n{b_cap_text}"
+    );
+    assert!(
+        (7..=9).contains(&b_cap_parts),
+        "expected 7..=9 day partitions in 7d bucket cap plan over 120 days, got {b_cap_parts}:\n{b_cap_text}"
+    );
+
+    let b_rat_plan: Vec<String> = explain_tx
+        .query(
+            &format!(
+                "EXPLAIN (COSTS OFF) {}",
+                penatia_store::locations::SQL_PLACE_BUCKETS_RATIO
+            ),
+            &[
+                &probe_dev,
+                &probe_num,
+                &probe_den,
+                &vec![t_7d_ago, t_7d_ago],
+                &vec![t_end_plus, t_end_plus],
+                &stride_us_7d,
+                &t_7d_ago,
+                &25_i32,
+                &t_7d_ago,
+                &t_end_plus,
+                &probe_num,
+                &probe_den,
+            ],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.get(0))
+        .collect();
+    let b_rat_text = b_rat_plan.join("\n");
+    let b_rat_parts = b_rat_plan
+        .iter()
+        .filter(|l| l.contains("telemetry_2026"))
+        .count();
+    assert!(
+        b_rat_text.contains("HashAggregate") && !b_rat_text.contains("Sort"),
+        "expected HashAggregate without Sort in bucket ratio plan:\n{b_rat_text}"
+    );
+    assert!(
+        (14..=18).contains(&b_rat_parts),
+        "expected 14..=18 day partition refs (2 sides x 8 days) in 7d bucket ratio plan, got {b_rat_parts}:\n{b_rat_text}"
+    );
+
+    explain_tx.rollback().await.unwrap();
+    drop(app_c);
     drop(owner);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn point_mode_distinct_visits_48h_boundary_chunk_doubling_and_batch_cursor() {
+    // Covers:
+    // 1. Astra Minor #2: Point-mode moments across two distinct visits AND straddling the
+    //    exact 48-hour fast-pass boundary for BOTH capabilities and ratios (no cross-visit
+    //    bleeding; exact Stage 1 vs Stage 2 fallback handoff).
+    // 2. Fable R2-2: Sparse series with 32 moments 3 days apart over a 120-day stay stays
+    //    chunked via exponential chunk doubling instead of re-scanning all 120 partitions
+    //    after every partial hit.
+    // 3. Astra #8: Bounded candidate-batch history loading on `unassigned` across > 128
+    //    devices (135 devices -> 3 pages: 64, 64, 7).
+    let Some(db) = TestDb::create("m0008_vis48_chunk").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (store, _) = db.connect_store().await;
+    let owner = db.connect_owner().await;
+
+    owner
+        .batch_execute(
+            "BEGIN;
+             SET LOCAL ROLE penatia_telemetry;
+             SELECT telemetry.ensure_partition(d::date)
+             FROM generate_series(DATE '2026-08-31', DATE '2026-12-28', interval '1 day') AS d;
+             RESET ROLE;
+             SET LOCAL ROLE penatia_app;
+             INSERT INTO app.plugins (id, version, sha256, manifest)
+             VALUES ('p1', '0.1.0', repeat('a', 64), '{}');
+             INSERT INTO app.sites (id, name) OVERRIDING SYSTEM VALUE VALUES (1, 'Home');
+             INSERT INTO app.rooms (id, site_id, name) OVERRIDING SYSTEM VALUE VALUES
+                 (1, 1, 'Study'),
+                 (2, 1, 'Studio');
+             UPDATE app.placement_history_start
+             SET known_since = timestamptz '2026-08-30T00:00:00Z',
+                 cutover_at = timestamptz '2026-08-30T00:00:00Z',
+                 known_since_source = 'migration_record'
+             WHERE id = true;
+             INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (1, 'p1', 'd1', 'Two Visits', 'ready', timestamptz '2026-08-30T00:00:00Z', 1, 2),
+                 (2, 'p1', 'd2', 'Sparse 120d', 'ready', timestamptz '2026-08-30T00:00:00Z', 1, 2);
+             INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
+             OVERRIDING SYSTEM VALUE
+             SELECT g, 'p1', 'u' || g, 'Unassigned ' || g, 'ready', timestamptz '2026-12-20T00:00:00Z', NULL, NULL
+             FROM generate_series(10, 144) AS g;
+             INSERT INTO app.endpoints (device_id, number, label)
+             SELECT id, 1, 'Main' FROM app.devices;
+             INSERT INTO app.capabilities
+                 (id, device_id, endpoint, extension, value_type, readable, unit, fidelity)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (11, 1, 1, 'x.host.cpu-percent', 'float', true, '%', 'reported'),
+                 (14, 1, 1, 'x.host.disk-used', 'float', true, 'B', 'reported'),
+                 (15, 1, 1, 'x.host.disk-total', 'float', true, 'B', 'reported'),
+                 (21, 2, 1, 'x.host.cpu-percent', 'float', true, '%', 'reported'),
+                 (24, 2, 1, 'x.host.disk-used', 'float', true, 'B', 'reported'),
+                 (25, 2, 1, 'x.host.disk-total', 'float', true, 'B', 'reported');
+             INSERT INTO app.device_placements
+                 (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
+             VALUES
+                 (1, 1, 2, timestamptz '2026-11-10T00:00:00Z', timestamptz '2026-11-20T00:00:00Z', 1, 2, 'live'),
+                 (1, 1, 1, timestamptz '2026-11-20T00:00:00Z', timestamptz '2026-12-24T00:00:00Z', 2, 3, 'live'),
+                 (1, 1, 2, timestamptz '2026-12-24T00:00:00Z', NULL, 3, NULL, 'live'),
+                 (2, 1, 2, timestamptz '2026-08-31T00:00:00Z', NULL, 4, NULL, 'live');
+             RESET ROLE;
+             SET LOCAL ROLE penatia_telemetry;
+             INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value) VALUES
+                 (timestamptz '2026-11-11T00:00:00Z', 1, 11, 11.0),
+                 (timestamptz '2026-11-11T00:00:00Z', 1, 14, 11.0),
+                 (timestamptz '2026-11-11T00:00:00Z', 1, 15, 100.0),
+                 (timestamptz '2026-12-23T12:00:00Z', 1, 11, 99.0),
+                 (timestamptz '2026-12-23T12:00:00Z', 1, 14, 99.0),
+                 (timestamptz '2026-12-23T12:00:00Z', 1, 15, 100.0),
+                 (timestamptz '2026-12-25T00:00:00Z', 1, 11, 25.0),
+                 (timestamptz '2026-12-25T00:00:00Z', 1, 14, 25.0),
+                 (timestamptz '2026-12-25T00:00:00Z', 1, 15, 100.0);
+             INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
+             SELECT timestamptz '2026-12-28T00:00:00Z' - (k * interval '3 days'),
+                    2,
+                    m.mid,
+                    CASE m.mid WHEN 25 THEN 100.0 ELSE (10.0 + k)::double precision END
+             FROM generate_series(1, 32) AS k
+             CROSS JOIN (VALUES (21), (24), (25)) AS m(mid);
+             RESET ROLE;
+             COMMIT;
+             ANALYZE telemetry.telemetry;",
+        )
+        .await
+        .unwrap();
+
+    let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+    let disk_ratio = RatioSpec {
+        numerator: CapabilityId::extension("x.host.disk-used").unwrap(),
+        denominator: CapabilityId::extension("x.host.disk-total").unwrap(),
+    };
+
+    // 1. Device 1 across distinct visits + straddling 48h boundary:
+    //    m0: 2026-11-15T00:00Z (Visit 1, 4d after 11-11 sample -> Stage 2 fallback -> 11.0 / 0.11)
+    //    m1: 2026-12-24T12:00Z (Visit 2, before 12-25 sample -> Missing! Away 99.0 must NOT bleed!)
+    //    m2: 2026-12-26T23:59Z (Visit 2, 47h59m after 12-25 sample -> Stage 1 hit -> 25.0 / 0.25)
+    //    m3: 2026-12-27T00:01Z (Visit 2, 48h01m after 12-25 sample -> Stage 2 fallback -> 25.0 / 0.25)
+    let m0: UnixMillis = 1_794_700_800_000; // 2026-11-15T00:00:00Z
+    let m1: UnixMillis = 1_798_113_600_000; // 2026-12-24T12:00:00Z
+    let m2: UnixMillis = 1_798_329_540_000; // 2026-12-26T23:59:00Z
+    let m3: UnixMillis = 1_798_329_660_000; // 2026-12-27T00:01:00Z
+    let t_v1_sample: UnixMillis = 1_794_355_200_000; // 2026-11-11T00:00:00Z
+    let t_v2_sample: UnixMillis = 1_798_156_800_000; // 2026-12-25T00:00:00Z
+
+    let res = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![disk_ratio.clone()],
+            at: vec![m0, m1, m2, m3],
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let d1_at = |mi: usize| {
+        res.moments[mi]
+            .devices
+            .iter()
+            .find(|d| d.device == DeviceId(1))
+            .unwrap()
+    };
+    assert_eq!(d1_at(0).readings[0].value, Some(11.0));
+    assert_eq!(d1_at(0).readings[0].sample_at, Some(t_v1_sample));
+    assert!((d1_at(0).readings[1].value.unwrap() - 0.11).abs() < 1e-9);
+    assert_eq!(d1_at(0).readings[1].sample_at, Some(t_v1_sample));
+    assert_eq!(d1_at(1).readings[0].reason, PointReadingReason::Missing);
+    assert_eq!(d1_at(1).readings[1].reason, PointReadingReason::Missing);
+    assert_eq!(d1_at(2).readings[0].value, Some(25.0));
+    assert_eq!(d1_at(2).readings[0].sample_at, Some(t_v2_sample));
+    assert!((d1_at(2).readings[1].value.unwrap() - 0.25).abs() < 1e-9);
+    assert_eq!(d1_at(3).readings[0].value, Some(25.0));
+    assert_eq!(d1_at(3).readings[0].sample_at, Some(t_v2_sample));
+    assert!((d1_at(3).readings[1].value.unwrap() - 0.25).abs() < 1e-9);
+
+    // 2. Fable R2-2: 32 moments spaced 3 days apart on Device 2 over 120-day stay.
+    //    Each moment sits 2d 18h (> 48h) after sample k (at t_base - k*3d) and 6h before
+    //    sample k-1, so EVERY moment misses Stage 1 and enters Stage 2 fallback.
+    //    With chunk doubling (resetting to 14d after each hit rather than scanning the
+    //    entire remaining stay), total partition index scans stay tightly bounded!
+    let t_base: UnixMillis = 1_798_416_000_000; // 2026-12-28T00:00:00Z
+    let sparse_moments: Vec<UnixMillis> = (1..=32)
+        .rev()
+        .map(|k| t_base - (k - 1) * 3 * 24 * HOUR_MS - 6 * HOUR_MS)
+        .collect();
+    let res_sparse = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![disk_ratio],
+            at: sparse_moments,
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    for (idx, m) in res_sparse.moments.iter().enumerate() {
+        let k = (32 - idx) as f64;
+        let d2 = m.devices.iter().find(|d| d.device == DeviceId(2)).unwrap();
+        assert_eq!(d2.readings[0].reason, PointReadingReason::Ok);
+        assert_eq!(d2.readings[0].value, Some(10.0 + k));
+        assert_eq!(d2.readings[1].reason, PointReadingReason::Ok);
+        assert!((d2.readings[1].value.unwrap() - (10.0 + k) / 100.0).abs() < 1e-9);
+    }
+
+    // 3. Astra #8: Bounded candidate-batch pagination on `unassigned` across 135 devices
+    //    (IDs 10..=144 -> crosses DEVICE_CANDIDATE_BATCH_SIZE = 128 boundary!):
+    //    Page 1 -> 10..=73 (64), Page 2 -> 74..=137 (64), Page 3 -> 138..=144 (7, next=None).
+    let mut seen_bucket_ids = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0;
+    loop {
+        let page = store
+            .place_buckets(&PlaceBucketsQuery {
+                place: PlaceFilter::Unassigned,
+                capabilities: vec![cpu.clone()],
+                ratios: vec![],
+                from: t_base - HOUR_MS,
+                to: t_base + HOUR_MS,
+                buckets: 2,
+                after_device: cursor,
+                caller: admin_all(),
+                allowed_active_caps: None,
+            })
+            .await
+            .unwrap();
+        seen_bucket_ids.extend(page.devices.iter().map(|d| d.device.0));
+        pages += 1;
+        cursor = page.next_after_device;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen_bucket_ids, (10..=144).collect::<Vec<i64>>());
+
+    let mut seen_point_ids = Vec::new();
+    let mut p_cursor = None;
+    let mut p_pages = 0;
+    loop {
+        let page = store
+            .place_points(&PlacePointsQuery {
+                place: PlaceFilter::Unassigned,
+                capabilities: vec![cpu.clone()],
+                ratios: vec![],
+                at: vec![t_base],
+                max_age_ms: 900_000,
+                after_device: p_cursor,
+                caller: admin_all(),
+                allowed_active_caps: None,
+            })
+            .await
+            .unwrap();
+        seen_point_ids.extend(page.moments[0].devices.iter().map(|d| d.device.0));
+        p_pages += 1;
+        p_cursor = page.next_after_device;
+        if p_cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(p_pages, 3);
+    assert_eq!(seen_point_ids, (10..=144).collect::<Vec<i64>>());
+
+    drop(owner);
+    drop(store);
     db.drop_db().await;
 }
 
@@ -5649,8 +6382,60 @@ async fn retired_placed_device_after_0008_c1_c2_and_place_many() {
             .all(|d| d.device != DeviceId(1))
     );
 
-    // 5. place_many targeting removed device 1 returns NotFound and changes nothing.
+    // 4b. Fable: Reader C1 on retired device 1 returns NotFound for device_id=1 and omits
+    //     device 1 from place=1/1.
+    let c1_reader_dev = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(1)),
+            from: Some(place_at),
+            to: Some(removed_at + 60_000),
+            now: removed_at + 60_000,
+            caller: PlacementCaller::Reader {
+                visible_active_devices: [DeviceId(2)].into_iter().collect(),
+            },
+        })
+        .await;
+    assert!(matches!(
+        c1_reader_dev,
+        Err(LocationStoreError::NotFound(_))
+    ));
+    let c1_reader_place = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Place(PlaceFilter::Room(SiteId(s1.id), RoomId(r1.id))),
+            from: Some(place_at),
+            to: Some(removed_at + 60_000),
+            now: removed_at + 60_000,
+            caller: PlacementCaller::Reader {
+                visible_active_devices: [DeviceId(2)].into_iter().collect(),
+            },
+        })
+        .await
+        .unwrap();
+    assert!(
+        c1_reader_place
+            .spans
+            .iter()
+            .all(|s| s.device_id != DeviceId(1))
+    );
+
+    // 5. place_many targeting removed device 1 returns NotFound and writes zero placement
+    //    or audit rows.
     let snap_before = store.locations_snapshot().await.unwrap();
+    let audit_before = store.location_audit(50).await.unwrap();
+    type PlacementShortRow = (i64, i64, i64, Option<i64>, i64, Option<i64>);
+    let pl_rows_before: Vec<PlacementShortRow> = owner_sql
+        .query(
+            "SELECT id, device_id, site_id, room_id,
+                    (extract(epoch FROM from_at) * 1000)::bigint,
+                    (extract(epoch FROM to_at) * 1000)::bigint
+             FROM app.device_placements ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+        .collect();
     let err_ret = store
         .place_many(
             &owner,
@@ -5671,6 +6456,21 @@ async fn retired_placed_device_after_0008_c1_c2_and_place_many() {
         .await;
     assert!(matches!(err_ret, Err(LocationStoreError::NotFound(_))));
     assert_eq!(store.locations_snapshot().await.unwrap(), snap_before);
+    assert_eq!(store.location_audit(50).await.unwrap(), audit_before);
+    let pl_rows_after: Vec<PlacementShortRow> = owner_sql
+        .query(
+            "SELECT id, device_id, site_id, room_id,
+                    (extract(epoch FROM from_at) * 1000)::bigint,
+                    (extract(epoch FROM to_at) * 1000)::bigint
+             FROM app.device_placements ORDER BY id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4), r.get(5)))
+        .collect();
+    assert_eq!(pl_rows_before, pl_rows_after);
 
     drop(app);
     drop(owner_sql);
@@ -5842,14 +6642,18 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
              OVERRIDING SYSTEM VALUE VALUES
                  (1, 'p1', 'd1', 'Dev 1', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 1);
              INSERT INTO app.endpoints (device_id, number, label) VALUES (1, 1, 'Main');
-             -- cpu: readable=true & granted; mem: readable=true but NOT in allowed_active_caps;
-             -- secret: readable=false in DB!
+             -- cpu: readable=true & granted (has sample -> Ok);
+             -- load: readable=true & granted (no samples -> Missing);
+             -- mem: readable=true but NOT in allowed_active_caps (-> omitted);
+             -- secret: readable=false in DB (-> omitted);
+             -- undeclared cap `x.host.not-present` (-> Unsupported when inside).
              INSERT INTO app.capabilities
                  (id, device_id, endpoint, extension, value_type, readable, unit, fidelity)
              OVERRIDING SYSTEM VALUE VALUES
                  (11, 1, 1, 'x.host.cpu-percent', 'float', true, '%', 'reported'),
                  (12, 1, 1, 'x.host.mem-percent', 'float', true, '%', 'reported'),
-                 (13, 1, 1, 'x.host.secret', 'float', false, '%', 'reported');
+                 (13, 1, 1, 'x.host.secret', 'float', false, '%', 'reported'),
+                 (14, 1, 1, 'x.host.load-1m', 'float', true, NULL, 'reported');
              INSERT INTO app.device_placements
                  (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
              VALUES
@@ -5867,6 +6671,8 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
         .unwrap();
 
     let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+    let load = CapabilityId::extension("x.host.load-1m").unwrap();
+    let undeclared = CapabilityId::extension("x.host.not-present").unwrap();
     let mem = CapabilityId::extension("x.host.mem-percent").unwrap();
     let secret = CapabilityId::extension("x.host.secret").unwrap();
     let ratio_mem_cpu = RatioSpec {
@@ -5881,21 +6687,30 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
     let mut allowed = std::collections::BTreeMap::new();
     allowed.insert(
         DeviceId(1),
-        [(1u16, "x.host.cpu-percent".to_owned())]
-            .into_iter()
-            .collect::<BTreeSet<_>>(),
+        [
+            (1u16, "x.host.cpu-percent".to_owned()),
+            (1u16, "x.host.load-1m".to_owned()),
+        ]
+        .into_iter()
+        .collect::<BTreeSet<_>>(),
     );
 
     let t_unk: UnixMillis = 1_798_200_000_000; // 2026-12-25T12:00:00Z (before known_since -> Unknown)
     let t_out: UnixMillis = 1_798_330_000_000; // 2026-12-27T00:06:40Z (unassigned -> Outside)
     let t_in: UnixMillis = 1_798_419_600_000; // 2026-12-28T01:00:00Z (inside Lab)
 
-    // Bucket mode: ONLY cpu appears; mem (not in allowed_active_caps), secret (readable=false),
-    // and both ratios are completely omitted.
+    // Bucket mode: ONLY cpu appears; load (no samples), undeclared, mem (not in
+    // allowed_active_caps), secret (readable=false), and both ratios are completely omitted.
     let b = store
         .place_buckets(&PlaceBucketsQuery {
             place: PlaceFilter::Room(SiteId(1), RoomId(1)),
-            capabilities: vec![cpu.clone(), mem.clone(), secret.clone()],
+            capabilities: vec![
+                cpu.clone(),
+                load.clone(),
+                undeclared.clone(),
+                mem.clone(),
+                secret.clone(),
+            ],
             ratios: vec![ratio_mem_cpu.clone(), ratio_sec_cpu.clone()],
             from: t_in - HOUR_MS,
             to: t_in + HOUR_MS,
@@ -5910,12 +6725,12 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
     assert_eq!(b.devices[0].series.len(), 1);
     assert_eq!(b.devices[0].series[0].capability, "x.host.cpu-percent");
 
-    // Point mode across ALL THREE membership states (Unknown, Outside, Inside):
+    // Point mode across ALL FIVE reading states (Unknown, Outside, Ok, Missing, Unsupported):
     // mem, secret, and both ratios have NO ENTRY AT ALL in readings!
     let p = store
         .place_points(&PlacePointsQuery {
             place: PlaceFilter::Room(SiteId(1), RoomId(1)),
-            capabilities: vec![cpu, mem, secret],
+            capabilities: vec![cpu, load, undeclared, mem, secret],
             ratios: vec![ratio_mem_cpu, ratio_sec_cpu],
             at: vec![t_unk, t_out, t_in],
             max_age_ms: 900_000,
@@ -5926,29 +6741,25 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
         .await
         .unwrap();
     assert_eq!(p.moments[0].devices[0].inside, None);
-    assert_eq!(p.moments[0].devices[0].readings.len(), 1);
-    assert_eq!(
-        p.moments[0].devices[0].readings[0].capability,
-        "x.host.cpu-percent"
-    );
-    assert_eq!(
-        p.moments[0].devices[0].readings[0].reason,
-        PointReadingReason::Unknown
+    assert_eq!(p.moments[0].devices[0].readings.len(), 3);
+    assert!(
+        p.moments[0].devices[0]
+            .readings
+            .iter()
+            .all(|r| r.reason == PointReadingReason::Unknown)
     );
 
     assert_eq!(p.moments[1].devices[0].inside, Some(false));
-    assert_eq!(p.moments[1].devices[0].readings.len(), 1);
-    assert_eq!(
-        p.moments[1].devices[0].readings[0].capability,
-        "x.host.cpu-percent"
-    );
-    assert_eq!(
-        p.moments[1].devices[0].readings[0].reason,
-        PointReadingReason::Outside
+    assert_eq!(p.moments[1].devices[0].readings.len(), 3);
+    assert!(
+        p.moments[1].devices[0]
+            .readings
+            .iter()
+            .all(|r| r.reason == PointReadingReason::Outside)
     );
 
     assert_eq!(p.moments[2].devices[0].inside, Some(true));
-    assert_eq!(p.moments[2].devices[0].readings.len(), 1);
+    assert_eq!(p.moments[2].devices[0].readings.len(), 3);
     assert_eq!(
         p.moments[2].devices[0].readings[0].capability,
         "x.host.cpu-percent"
@@ -5958,6 +6769,24 @@ async fn unreadable_capabilities_omitted_in_buckets_and_all_point_states() {
         PointReadingReason::Ok
     );
     assert_eq!(p.moments[2].devices[0].readings[0].value, Some(10.0));
+    assert_eq!(
+        p.moments[2].devices[0].readings[1].capability,
+        "x.host.load-1m"
+    );
+    assert_eq!(
+        p.moments[2].devices[0].readings[1].reason,
+        PointReadingReason::Missing
+    );
+    assert_eq!(p.moments[2].devices[0].readings[1].endpoint, Some(1));
+    assert_eq!(
+        p.moments[2].devices[0].readings[2].capability,
+        "x.host.not-present"
+    );
+    assert_eq!(
+        p.moments[2].devices[0].readings[2].reason,
+        PointReadingReason::Unsupported
+    );
+    assert_eq!(p.moments[2].devices[0].readings[2].endpoint, None);
 
     drop(owner);
     drop(store);
@@ -6589,11 +7418,43 @@ async fn astra_point_ratio_invalid_pair_unassigned_c3_extrema_and_bulk_rollback(
 
     let snap_before = store.locations_snapshot().await.unwrap();
     let audit_before = store.location_audit(50).await.unwrap();
-    let pl_count_before: i64 = owner_sql
-        .query_one("SELECT count(*) FROM app.device_placements", &[])
+    type PlacementFullRow = (
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        String,
+    );
+    let pl_rows_before: Vec<PlacementFullRow> = owner_sql
+        .query(
+            "SELECT id, device_id, site_id, room_id,
+                        (extract(epoch FROM from_at) * 1000)::bigint,
+                        (extract(epoch FROM to_at) * 1000)::bigint,
+                        from_revision, to_revision, provenance
+                 FROM app.device_placements ORDER BY id",
+            &[],
+        )
         .await
         .unwrap()
-        .get(0);
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+            )
+        })
+        .collect();
 
     let err_rb = store
         .place_many(
@@ -6616,12 +7477,36 @@ async fn astra_point_ratio_invalid_pair_unassigned_c3_extrema_and_bulk_rollback(
     assert!(matches!(err_rb, Err(LocationStoreError::Unavailable(_))));
     assert_eq!(store.locations_snapshot().await.unwrap(), snap_before);
     assert_eq!(store.location_audit(50).await.unwrap(), audit_before);
-    let pl_count_after: i64 = owner_sql
-        .query_one("SELECT count(*) FROM app.device_placements", &[])
+    let pl_rows_after: Vec<PlacementFullRow> = owner_sql
+        .query(
+            "SELECT id, device_id, site_id, room_id,
+                        (extract(epoch FROM from_at) * 1000)::bigint,
+                        (extract(epoch FROM to_at) * 1000)::bigint,
+                        from_revision, to_revision, provenance
+                 FROM app.device_placements ORDER BY id",
+            &[],
+        )
         .await
         .unwrap()
-        .get(0);
-    assert_eq!(pl_count_before, pl_count_after);
+        .into_iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pl_rows_before, pl_rows_after,
+        "mid-batch rollback must leave every app.device_placements row identical"
+    );
     assert!(
         store
             .check_placement_consistency()
