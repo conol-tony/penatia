@@ -2048,7 +2048,7 @@ function buildPersonalResponse(opts = {}) {
       })();
 
   const recentMerchants = [...new Set(rows.filter((r) => r.flow === "spend").map((r) => r.merchant))].slice(0, 14);
-  const accounts = [...new Set(coverage.accounts.map((a) => a.account).concat(rows.map((r) => r.account)))].sort();
+  const accounts = [...new Set(coverage.accounts.map((a) => a.account).concat(rows.map((r) => r.account), opts.knownAccounts ?? []))].sort();
 
   return {
     as_of: T_MS,
@@ -3172,13 +3172,15 @@ const bankPartial = (coveredThrough) => (list) =>
 const PARTIAL_BANK_ISSUES = [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Bank coverage incomplete" }];
 
 // empty-month (§8.9: Nov certified empty 0.00, Oct empty null). The November period still makes the account contribute to December.
+// Only November has a verified period, so October is not in `months` (§2.3); it can still be opened by its address.
+const EMPTY_MONTHS = ["2026-12", "2026-11"];
 recordOverlay("empty-month", {
   sourcePatch: bankPartial("2026-11-30"),
   issues: PARTIAL_BANK_ISSUES,
   review: { total: 0, uncategorised: 0, duplicates: 0, first_month: null },
   personalOpts: {
     rows: [],
-    months: ["2026-12", "2026-11", "2026-10"],
+    months: EMPTY_MONTHS,
     state: "empty",
     coverage: { ranges: [], through: null, last_row: null, accounts: [{ account: "dbs-savings", through: null, rows_only: false }] },
     emptyLedger: true,
@@ -3192,7 +3194,7 @@ record({
     month: "2026-11",
     sourcePatch: bankPartial("2026-11-30"),
     rows: [],
-    months: ["2026-12", "2026-11", "2026-10"],
+    months: EMPTY_MONTHS,
     state: "covered",
     canCompare: false,
     coverage: {
@@ -3212,10 +3214,11 @@ record({
     month: "2026-10",
     sourcePatch: bankPartial("2026-11-30"),
     rows: [],
-    months: ["2026-12", "2026-11", "2026-10"],
+    months: EMPTY_MONTHS,
     state: "empty",
     canCompare: false,
     coverage: { ranges: [], through: null, last_row: null, accounts: [] },
+    knownAccounts: ["dbs-savings"],
     emptyLedger: true,
   }),
 });

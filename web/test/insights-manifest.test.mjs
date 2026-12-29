@@ -108,6 +108,18 @@ describe("coverage rules of the recorded ledger states (§§2.2-2.3)", () => {
     for (const e of today) assert.deepEqual(stateProblems(stateOf(e.overlay, e.step)), [], `${e.overlay} ${e.step}`);
   });
 
+  it("lists the same months and accounts in every month of one state", () => {
+    const states = new Map();
+    for (const e of reads(PERSONAL)) {
+      const { months, accounts } = loader.lookup(e).body;
+      const key = `${e.overlay} ${e.step}`;
+      if (states.has(key)) assert.deepEqual({ months, accounts }, states.get(key), `${key} ${e.query}`);
+      states.set(key, { months, accounts });
+    }
+    // Pinned by hand from §8.9: one batch for 1-30 November on an otherwise empty ledger.
+    assert.deepEqual(states.get("empty-month "), { months: ["2026-12", "2026-11"], accounts: ["dbs-savings"] });
+  });
+
   it("has the dates and unknown days the contract gives, pinned by hand", () => {
     const range = (from, to) => [{ from: `2026-12-${from}`, to: `2026-12-${to}` }];
     const days = (from, to) => Array.from({ length: to - from + 1 }, (_, k) => from + k);
@@ -151,9 +163,13 @@ describe("coverage rules of the recorded ledger states (§§2.2-2.3)", () => {
       [LATE, (s, ledger) => ledger({ status: "current", flags: [] }), /must be partial/],
       [LATE, (s) => { s.today.sources.find((x) => x.id === "dbs_csv").covered_through = null; }, /Today and Sources disagree/],
       [LATE, (s) => { s.sources.issues = []; }, /import:dbs_csv is not an issue/],
+      [DIRTY, (s) => { s.personal.months = ["2026-11", "2026-10"]; }, /must be distinct, newest first and hold 2026-12/],
+      [DIRTY, (s) => { s.personal.accounts = []; }, /accounts \[\] must be \[dbs-savings\]/],
       [["rows-only-alias", ""], (s) => { s.personal.coverage.ranges = [{ from: "2026-12-01", to: "2026-12-26" }]; }, /ocbc-card has no verified period/],
     ]) {
       assert.match(broken(...state, change), message);
     }
+    const october = loader.lookup({ overlay: "empty-month", method: "GET", path: PERSONAL, query: "month=2026-10" }).body;
+    assert.match(personalProblems({ ...october, months: ["2026-12", "2026-11", "2026-10"] }).join("; "), /2026-10 is in months, but has no rows/);
   });
 });

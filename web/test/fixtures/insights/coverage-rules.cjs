@@ -40,8 +40,16 @@ function personalProblems(body) {
   if ((summary.later === null ? null : cents(summary.later)) !== later) out.push(`later is ${summary.later}, must be ${later === null ? null : later / 100}`);
   if ((summary.spent === null) !== (state === "empty")) out.push(`spent is ${summary.spent} in state ${state}`);
   if (summary.compared && !prefix) out.push("a comparison without a verified prefix");
-  const end = month === body.today.local.slice(0, 7) ? body.today.local : lastDayOf(month);
+  const current = body.today.local.slice(0, 7);
+  const end = month === current ? body.today.local : lastDayOf(month);
   if ((summary.income !== null || summary.after_spending !== null) && !(prefix && prefix >= end)) out.push("income is stated before the month is verified");
+
+  // §2.3: months with rows or a verified period, plus the current one; newest first.
+  if (!same(body.months, sorted(new Set([...body.months, current])).reverse())) out.push(`months [${body.months}] must be distinct, newest first and hold ${current}`);
+  const listed = month === current || transactions.length > 0 || ranges.length > 0;
+  if (body.months.includes(month) !== listed) out.push(`${month} is ${listed ? "missing from" : "in"} months, but has ${listed ? "" : "no "}rows, a verified period or today`);
+  const known = sorted(new Set([...body.accounts, ...accounts.map((a) => a.account), ...transactions.map((t) => t.account)]));
+  if (!same(body.accounts, known)) out.push(`accounts [${body.accounts}] must be [${known}]`);
   return out;
 }
 
