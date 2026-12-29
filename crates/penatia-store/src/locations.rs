@@ -18,6 +18,20 @@ use crate::{Pairing, Store, StoreError, corrupt, principal_text};
 pub const MAX_PLACEMENT_SPANS: usize = 1_000;
 /// Maximum number of devices returned per page by C2 (`GET /api/v1/locations/telemetry`).
 pub const MAX_TELEMETRY_DEVICES: usize = 64;
+/// Fast-pass lookback window for point-mode probes and C3 `last_at` lookups (48 hours).
+/// Bounds runtime partition pruning to at most 3 daily partitions + default for live devices.
+const FAST_LOOKBACK_MS: i64 = 48 * 60 * 60 * 1000;
+/// First backward fallback chunk for point-mode probes that miss the 48 h fast pass (14 days).
+const FALLBACK_CHUNK_MS: i64 = 14 * 24 * 60 * 60 * 1000;
+
+fn ms_to_system_time(ms: UnixMillis) -> std::time::SystemTime {
+    let dur = std::time::Duration::from_millis(ms.unsigned_abs());
+    if ms >= 0 {
+        std::time::UNIX_EPOCH + dur
+    } else {
+        std::time::UNIX_EPOCH - dur
+    }
+}
 
 /// Clock source used for placement timestamps and audit rows on placement paths.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -404,6 +418,8 @@ pub enum LocationStoreError {
     RoomNotInSite,
     #[error("{0}")]
     InvalidBatch(&'static str),
+    #[error("{0}")]
+    InvalidQuery(&'static str),
     #[error("locations storage is unavailable")]
     Unavailable(#[source] StoreError),
 }
@@ -615,7 +631,7 @@ async fn insert_success_audit(
 }
 
 /// Compute one effective millisecond instant for a set of locked devices:
-/// max(clock, max(from_at, to_at) + 1 ms across device_placements, max(to_at) across placement_unknown, created_at).
+/// max(clock, max(from_at, to_at) + 1 ms across device_placements, max(to_at) across placement_unknown).
 async fn compute_effective_instant(
     tx: &tokio_postgres::Transaction<'_>,
     device_ids: &[i64],
@@ -1146,13 +1162,22 @@ async fn load_history_start_tx(
     Ok((row.get(0), row.get(1)))
 }
 
+#[derive(Clone, Copy)]
+enum DeviceLoadScope {
+    One(DeviceId),
+    ForPlace {
+        place: PlaceFilter,
+        after_device: Option<DeviceId>,
+    },
+}
+
 async fn load_devices_meta_tx(
     tx: &tokio_postgres::Transaction<'_>,
-    device_filter: Option<DeviceId>,
+    scope: DeviceLoadScope,
     caller: &PlacementCaller,
 ) -> Result<Vec<RawDeviceMeta>, StoreError> {
-    let rows = match device_filter {
-        Some(did) => {
+    let rows = match scope {
+        DeviceLoadScope::One(did) => {
             tx.query(
                 "SELECT d.id,
                         (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
@@ -1169,21 +1194,106 @@ async fn load_devices_meta_tx(
             )
             .await?
         }
-        None => {
-            tx.query(
-                "SELECT d.id,
-                        (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
-                        d.lifecycle,
-                        d.site_id,
-                        d.room_id,
-                        (extract(epoch FROM date_trunc('milliseconds', r.removed_at)) * 1000)::bigint,
-                        r.provenance
-                 FROM app.devices d
-                 LEFT JOIN app.device_removals r ON r.device_id = d.id
-                 ORDER BY d.id",
-                &[],
-            )
-            .await?
+        DeviceLoadScope::ForPlace {
+            place,
+            after_device,
+        } => {
+            let after_id = after_device.map_or(0_i64, |d| d.0);
+            match place {
+                PlaceFilter::Site(sid) => {
+                    tx.query(
+                        "SELECT d.id,
+                                (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
+                                d.lifecycle,
+                                d.site_id,
+                                d.room_id,
+                                (extract(epoch FROM date_trunc('milliseconds', r.removed_at)) * 1000)::bigint,
+                                r.provenance
+                         FROM app.devices d
+                         LEFT JOIN app.device_removals r ON r.device_id = d.id
+                         WHERE d.id > $1
+                           AND (
+                               d.site_id = $2
+                               OR EXISTS (
+                                   SELECT 1 FROM app.device_placements p
+                                   WHERE p.device_id = d.id AND p.site_id = $2
+                               )
+                           )
+                         ORDER BY d.id",
+                        &[&after_id, &sid.0],
+                    )
+                    .await?
+                }
+                PlaceFilter::Room(sid, rid) => {
+                    tx.query(
+                        "SELECT d.id,
+                                (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
+                                d.lifecycle,
+                                d.site_id,
+                                d.room_id,
+                                (extract(epoch FROM date_trunc('milliseconds', r.removed_at)) * 1000)::bigint,
+                                r.provenance
+                         FROM app.devices d
+                         LEFT JOIN app.device_removals r ON r.device_id = d.id
+                         WHERE d.id > $1
+                           AND (
+                               (d.site_id = $2 AND d.room_id = $3)
+                               OR EXISTS (
+                                   SELECT 1 FROM app.device_placements p
+                                   WHERE p.device_id = d.id
+                                     AND p.site_id = $2
+                                     AND p.room_id = $3
+                               )
+                           )
+                         ORDER BY d.id",
+                        &[&after_id, &sid.0, &rid.0],
+                    )
+                    .await?
+                }
+                PlaceFilter::Direct(sid) => {
+                    tx.query(
+                        "SELECT d.id,
+                                (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
+                                d.lifecycle,
+                                d.site_id,
+                                d.room_id,
+                                (extract(epoch FROM date_trunc('milliseconds', r.removed_at)) * 1000)::bigint,
+                                r.provenance
+                         FROM app.devices d
+                         LEFT JOIN app.device_removals r ON r.device_id = d.id
+                         WHERE d.id > $1
+                           AND (
+                               (d.site_id = $2 AND d.room_id IS NULL)
+                               OR EXISTS (
+                                   SELECT 1 FROM app.device_placements p
+                                   WHERE p.device_id = d.id
+                                     AND p.site_id = $2
+                                     AND p.room_id IS NULL
+                               )
+                           )
+                         ORDER BY d.id",
+                        &[&after_id, &sid.0],
+                    )
+                    .await?
+                }
+                PlaceFilter::Unassigned => {
+                    tx.query(
+                        "SELECT d.id,
+                                (extract(epoch FROM date_trunc('milliseconds', d.created_at)) * 1000)::bigint,
+                                d.lifecycle,
+                                d.site_id,
+                                d.room_id,
+                                (extract(epoch FROM date_trunc('milliseconds', r.removed_at)) * 1000)::bigint,
+                                r.provenance
+                         FROM app.devices d
+                         LEFT JOIN app.device_removals r ON r.device_id = d.id
+                         WHERE d.id > $1
+                         ORDER BY d.id",
+                        &[&after_id],
+                    )
+                    .await?
+                }
+            }
         }
     };
 
@@ -1885,16 +1995,28 @@ impl Store {
 
         let win_from = query.from.unwrap_or(known_since);
         let win_to = query.to.unwrap_or(query.now);
+        if win_from >= win_to {
+            return Err(LocationStoreError::InvalidQuery(
+                "`from` must be before `to`",
+            ));
+        }
 
-        let (device_filter, place_filter) = match query.target {
-            PlacementsTarget::Device(did) => (Some(did), None),
+        let (load_scope, device_filter, place_filter) = match query.target {
+            PlacementsTarget::Device(did) => (DeviceLoadScope::One(did), Some(did), None),
             PlacementsTarget::Place(pf) => {
                 validate_place_exists(&catalog, pf, reader_proj.as_ref())?;
-                (None, Some(pf))
+                (
+                    DeviceLoadScope::ForPlace {
+                        place: pf,
+                        after_device: None,
+                    },
+                    None,
+                    Some(pf),
+                )
             }
         };
 
-        let devices = load_devices_meta_tx(&tx, device_filter, &query.caller).await?;
+        let devices = load_devices_meta_tx(&tx, load_scope, &query.caller).await?;
         if device_filter.is_some() && devices.is_empty() {
             return Err(LocationStoreError::NotFound("device not found"));
         }
@@ -1903,6 +2025,7 @@ impl Store {
         let (placements_map, unknowns_map) = load_placements_and_unknowns_tx(&tx, &dev_ids).await?;
 
         let mut spans: Vec<PlacementSpan> = Vec::new();
+        let mut any_lifetime_unassigned = false;
         for dev in &devices {
             let p_rows = placements_map
                 .get(&dev.id)
@@ -1917,6 +2040,13 @@ impl Store {
                 cutover_at,
                 reader_proj.as_ref(),
             );
+            if matches!(place_filter, Some(PlaceFilter::Unassigned))
+                && timeline
+                    .iter()
+                    .any(|s| s.kind == PlacementSpanKind::Unassigned)
+            {
+                any_lifetime_unassigned = true;
+            }
 
             match query.target {
                 PlacementsTarget::Device(_) => {
@@ -2026,15 +2156,10 @@ impl Store {
                         .await?
                         .get(0),
                     PlaceFilter::Unassigned => {
-                        // True if any device currently unassigned or ever had an unassigned span.
-                        !spans.is_empty()
-                            || tx
-                                .query_one(
-                                    "SELECT EXISTS (SELECT 1 FROM app.devices WHERE site_id IS NULL)",
-                                    &[],
-                                )
-                                .await?
-                                .get(0)
+                        // True iff any device has a proven lifetime unassigned span (independent
+                        // of the requested window, and never counting removed devices whose entire
+                        // past is unknown).
+                        any_lifetime_unassigned
                     }
                 };
                 Some(PlaceOccupancy {
@@ -2098,7 +2223,15 @@ impl Store {
         };
         validate_place_exists(&catalog, query.place, reader_proj.as_ref())?;
 
-        let devices = load_devices_meta_tx(&tx, None, &query.caller).await?;
+        let devices = load_devices_meta_tx(
+            &tx,
+            DeviceLoadScope::ForPlace {
+                place: query.place,
+                after_device: query.after_device,
+            },
+            &query.caller,
+        )
+        .await?;
         let dev_ids: Vec<i64> = devices.iter().map(|d| d.id.0).collect();
         let (placements_map, unknowns_map) = load_placements_and_unknowns_tx(&tx, &dev_ids).await?;
 
@@ -2111,11 +2244,6 @@ impl Store {
 
         let mut candidates: Vec<CandidateDevice> = Vec::new();
         for dev in devices {
-            if let Some(after) = query.after_device
-                && dev.id <= after
-            {
-                continue;
-            }
             let p_rows = placements_map
                 .get(&dev.id)
                 .map(Vec::as_slice)
@@ -2337,19 +2465,39 @@ impl Store {
             points: Vec<PlaceBucketPoint>,
         }
 
-        // Execute capability bucket query.
+        // Execute capability bucket query in a single aggregation pass (bigint bucket math
+        // and in-group peak_at without a second sort or join; direct timestamptz bounds for
+        // startup partition pruning).
+        let win_from_ts = ms_to_system_time(query.from);
+        let win_to_ts = ms_to_system_time(query.to);
         let mut cap_points: BTreeMap<(i64, i64), SeriesAccum> = BTreeMap::new();
         if !cap_iv_dev.is_empty() {
+            let cap_iv_from_ts: Vec<std::time::SystemTime> = cap_iv_from
+                .iter()
+                .map(|&ms| ms_to_system_time(ms))
+                .collect();
+            let cap_iv_to_ts: Vec<std::time::SystemTime> =
+                cap_iv_to.iter().map(|&ms| ms_to_system_time(ms)).collect();
             let rows = tx
                 .query(
                     "WITH intervals AS (
                          SELECT d AS device_id,
                                 m AS metric_id,
-                                timestamptz 'epoch' + (vf * interval '1 millisecond') AS from_ts,
-                                timestamptz 'epoch' + (vt * interval '1 millisecond') AS to_ts
-                         FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::int8[]) AS iv(d, m, vf, vt)
-                     ),
-                     admitted AS (
+                                vf AS from_ts,
+                                vt AS to_ts
+                         FROM unnest($1::int8[], $2::int8[], $3::timestamptz[], $4::timestamptz[])
+                              AS iv(d, m, vf, vt)
+                     )
+                     SELECT sub.device_id,
+                            sub.metric_id,
+                            sub.bucket_idx,
+                            avg(sub.value) AS avg_val,
+                            min(sub.value) AS min_val,
+                            max(sub.value) AS max_val,
+                            count(*) AS n,
+                            (array_agg(sub.ts_ms ORDER BY sub.value DESC, sub.ts DESC))[1] AS peak_at,
+                            max(sub.ts_ms) AS last_ts_ms
+                     FROM (
                          SELECT iv.device_id,
                                 iv.metric_id,
                                 t.ts,
@@ -2357,8 +2505,8 @@ impl Store {
                                 t.value,
                                 LEAST(
                                     GREATEST(
-                                        floor((((extract(epoch FROM t.ts) * 1000)::bigint - $5::bigint)::numeric * $7::bigint)
-                                              / ($6::bigint - $5::bigint))::int4,
+                                        ((((extract(epoch FROM t.ts) * 1000)::bigint - $5::bigint) * $7::bigint)
+                                         / ($6::bigint - $5::bigint))::int4,
                                         0
                                     ),
                                     $8::int4 - 1
@@ -2367,48 +2515,24 @@ impl Store {
                          JOIN telemetry.telemetry t
                            ON t.device_id = iv.device_id
                           AND t.metric_id = iv.metric_id
+                          AND t.ts >= $9
+                          AND t.ts <  $10
                           AND t.ts >= iv.from_ts
-                          AND t.ts < iv.to_ts
-                     ),
-                     bucketed AS (
-                         SELECT device_id,
-                                metric_id,
-                                bucket_idx,
-                                count(*) AS n,
-                                avg(value) AS avg_val,
-                                min(value) AS min_val,
-                                max(value) AS max_val,
-                                max(ts_ms) AS last_ts_ms
-                         FROM admitted
-                         GROUP BY device_id, metric_id, bucket_idx
-                     ),
-                     peaks AS (
-                         SELECT DISTINCT ON (a.device_id, a.metric_id, a.bucket_idx)
-                                a.device_id,
-                                a.metric_id,
-                                a.bucket_idx,
-                                a.ts_ms AS peak_at
-                         FROM admitted a
-                         ORDER BY a.device_id, a.metric_id, a.bucket_idx, a.value DESC, a.ts DESC
-                     )
-                     SELECT b.device_id, b.metric_id, b.bucket_idx,
-                            b.avg_val, b.min_val, b.max_val, b.n,
-                            p.peak_at, b.last_ts_ms
-                     FROM bucketed b
-                     JOIN peaks p
-                       ON p.device_id = b.device_id
-                      AND p.metric_id = b.metric_id
-                      AND p.bucket_idx = b.bucket_idx
-                     ORDER BY b.device_id, b.metric_id, b.bucket_idx",
+                          AND t.ts <  iv.to_ts
+                     ) sub
+                     GROUP BY sub.device_id, sub.metric_id, sub.bucket_idx
+                     ORDER BY sub.device_id, sub.metric_id, sub.bucket_idx",
                     &[
                         &cap_iv_dev,
                         &cap_iv_met,
-                        &cap_iv_from,
-                        &cap_iv_to,
+                        &cap_iv_from_ts,
+                        &cap_iv_to_ts,
                         &query.from,
                         &query.to,
                         &buckets_i64,
                         &buckets_i32,
+                        &win_from_ts,
+                        &win_to_ts,
                     ],
                 )
                 .await?;
@@ -2437,21 +2561,38 @@ impl Store {
             }
         }
 
-        // Execute ratio bucket query.
+        // Execute ratio bucket query in a single aggregation pass (explicit partition bounds
+        // on both numerator and denominator tables).
         let mut rat_points: BTreeMap<(i64, i64, i64), SeriesAccum> = BTreeMap::new();
         if !rat_iv_dev.is_empty() {
+            let rat_iv_from_ts: Vec<std::time::SystemTime> = rat_iv_from
+                .iter()
+                .map(|&ms| ms_to_system_time(ms))
+                .collect();
+            let rat_iv_to_ts: Vec<std::time::SystemTime> =
+                rat_iv_to.iter().map(|&ms| ms_to_system_time(ms)).collect();
             let rows = tx
                 .query(
                     "WITH intervals AS (
                          SELECT d AS device_id,
                                 nm AS num_metric_id,
                                 dm AS den_metric_id,
-                                timestamptz 'epoch' + (vf * interval '1 millisecond') AS from_ts,
-                                timestamptz 'epoch' + (vt * interval '1 millisecond') AS to_ts
-                         FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::int8[], $5::int8[])
+                                vf AS from_ts,
+                                vt AS to_ts
+                         FROM unnest($1::int8[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
                               AS iv(d, nm, dm, vf, vt)
-                     ),
-                     admitted AS (
+                     )
+                     SELECT sub.device_id,
+                            sub.num_metric_id,
+                            sub.den_metric_id,
+                            sub.bucket_idx,
+                            avg(sub.value) AS avg_val,
+                            min(sub.value) AS min_val,
+                            max(sub.value) AS max_val,
+                            count(*) AS n,
+                            (array_agg(sub.ts_ms ORDER BY sub.value DESC, sub.ts DESC))[1] AS peak_at,
+                            max(sub.ts_ms) AS last_ts_ms
+                     FROM (
                          SELECT iv.device_id,
                                 iv.num_metric_id,
                                 iv.den_metric_id,
@@ -2460,8 +2601,8 @@ impl Store {
                                 (tn.value / td.value) AS value,
                                 LEAST(
                                     GREATEST(
-                                        floor((((extract(epoch FROM tn.ts) * 1000)::bigint - $6::bigint)::numeric * $8::bigint)
-                                              / ($7::bigint - $6::bigint))::int4,
+                                        ((((extract(epoch FROM tn.ts) * 1000)::bigint - $6::bigint) * $8::bigint)
+                                         / ($7::bigint - $6::bigint))::int4,
                                         0
                                     ),
                                     $9::int4 - 1
@@ -2470,58 +2611,34 @@ impl Store {
                          JOIN telemetry.telemetry tn
                            ON tn.device_id = iv.device_id
                           AND tn.metric_id = iv.num_metric_id
+                          AND tn.ts >= $10
+                          AND tn.ts <  $11
                           AND tn.ts >= iv.from_ts
-                          AND tn.ts < iv.to_ts
+                          AND tn.ts <  iv.to_ts
                          JOIN telemetry.telemetry td
                            ON td.device_id = iv.device_id
                           AND td.metric_id = iv.den_metric_id
                           AND td.ts = tn.ts
+                          AND td.ts >= $10
+                          AND td.ts <  $11
+                          AND td.ts >= iv.from_ts
+                          AND td.ts <  iv.to_ts
                           AND td.value > 0
-                     ),
-                     bucketed AS (
-                         SELECT device_id,
-                                num_metric_id,
-                                den_metric_id,
-                                bucket_idx,
-                                count(*) AS n,
-                                avg(value) AS avg_val,
-                                min(value) AS min_val,
-                                max(value) AS max_val,
-                                max(ts_ms) AS last_ts_ms
-                         FROM admitted
-                         GROUP BY device_id, num_metric_id, den_metric_id, bucket_idx
-                     ),
-                     peaks AS (
-                         SELECT DISTINCT ON (a.device_id, a.num_metric_id, a.den_metric_id, a.bucket_idx)
-                                a.device_id,
-                                a.num_metric_id,
-                                a.den_metric_id,
-                                a.bucket_idx,
-                                a.ts_ms AS peak_at
-                         FROM admitted a
-                         ORDER BY a.device_id, a.num_metric_id, a.den_metric_id, a.bucket_idx,
-                                  a.value DESC, a.ts DESC
-                     )
-                     SELECT b.device_id, b.num_metric_id, b.den_metric_id, b.bucket_idx,
-                            b.avg_val, b.min_val, b.max_val, b.n,
-                            p.peak_at, b.last_ts_ms
-                     FROM bucketed b
-                     JOIN peaks p
-                       ON p.device_id = b.device_id
-                      AND p.num_metric_id = b.num_metric_id
-                      AND p.den_metric_id = b.den_metric_id
-                      AND p.bucket_idx = b.bucket_idx
-                     ORDER BY b.device_id, b.num_metric_id, b.den_metric_id, b.bucket_idx",
+                     ) sub
+                     GROUP BY sub.device_id, sub.num_metric_id, sub.den_metric_id, sub.bucket_idx
+                     ORDER BY sub.device_id, sub.num_metric_id, sub.den_metric_id, sub.bucket_idx",
                     &[
                         &rat_iv_dev,
                         &rat_iv_num,
                         &rat_iv_den,
-                        &rat_iv_from,
-                        &rat_iv_to,
+                        &rat_iv_from_ts,
+                        &rat_iv_to_ts,
                         &query.from,
                         &query.to,
                         &buckets_i64,
                         &buckets_i32,
+                        &win_from_ts,
+                        &win_to_ts,
                     ],
                 )
                 .await?;
@@ -2645,7 +2762,15 @@ impl Store {
         };
         validate_place_exists(&catalog, query.place, reader_proj.as_ref())?;
 
-        let devices = load_devices_meta_tx(&tx, None, &query.caller).await?;
+        let devices = load_devices_meta_tx(
+            &tx,
+            DeviceLoadScope::ForPlace {
+                place: query.place,
+                after_device: query.after_device,
+            },
+            &query.caller,
+        )
+        .await?;
         let dev_ids: Vec<i64> = devices.iter().map(|d| d.id.0).collect();
         let (placements_map, unknowns_map) = load_placements_and_unknowns_tx(&tx, &dev_ids).await?;
 
@@ -2663,11 +2788,6 @@ impl Store {
 
         let mut candidates: Vec<CandidateDevice> = Vec::new();
         for dev in devices {
-            if let Some(after) = query.after_device
-                && dev.id <= after
-            {
-                continue;
-            }
             let p_rows = placements_map
                 .get(&dev.id)
                 .map(Vec::as_slice)
@@ -2896,44 +3016,201 @@ impl Store {
             dev_rat_support.push(r_supp_list);
         }
 
-        // Run capability point probes in one SQL query.
+        // Two-stage bounded capability point probes:
+        // Stage 1: probe [max(visit_from, at - 48h), at] so runtime partition pruning opens
+        // at most 3 daily partitions + default per probe regardless of visit age.
+        // Stage 2: for probes that missed Stage 1 and have visit_from < fast_from, collapse
+        // all unresolved moments per (device_id, metric_id) and walk backward in chunks
+        // (14 days, then remaining visit span), resolving every covered moment in one hit.
         let mut cap_answers: BTreeMap<i32, (f64, UnixMillis)> = BTreeMap::new();
         if !cap_q_idx.is_empty() {
+            let cap_q_fast_from: Vec<i64> = cap_q_vfrom
+                .iter()
+                .zip(&cap_q_at)
+                .map(|(&vf, &at)| vf.max(at.saturating_sub(FAST_LOOKBACK_MS)))
+                .collect();
+            let cap_q_fast_from_ts: Vec<std::time::SystemTime> = cap_q_fast_from
+                .iter()
+                .map(|&ms| ms_to_system_time(ms))
+                .collect();
+            let cap_q_at_ts: Vec<std::time::SystemTime> =
+                cap_q_at.iter().map(|&ms| ms_to_system_time(ms)).collect();
+            let global_min_from = ms_to_system_time(cap_q_fast_from.iter().copied().min().unwrap());
+            let global_max_at = ms_to_system_time(cap_q_at.iter().copied().max().unwrap());
             let rows = tx
                 .query(
                     "SELECT q.idx,
                             s.value,
                             (extract(epoch FROM s.ts) * 1000)::bigint AS sample_at
-                     FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::int8[], $5::int8[])
-                          AS q(idx, device_id, metric_id, visit_from_ms, at_ms)
+                     FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
+                          AS q(idx, device_id, metric_id, from_ts, at_ts)
                      JOIN LATERAL (
                          SELECT t.value, t.ts
                          FROM telemetry.telemetry t
                          WHERE t.device_id = q.device_id
                            AND t.metric_id = q.metric_id
-                           AND t.ts >= timestamptz 'epoch' + (q.visit_from_ms * interval '1 millisecond')
-                           AND t.ts <= timestamptz 'epoch' + (q.at_ms * interval '1 millisecond')
+                           AND t.ts >= $6
+                           AND t.ts <= $7
+                           AND t.ts >= q.from_ts
+                           AND t.ts <= q.at_ts
                          ORDER BY t.ts DESC
                          LIMIT 1
                      ) s ON true",
-                    &[&cap_q_idx, &cap_q_dev, &cap_q_met, &cap_q_vfrom, &cap_q_at],
+                    &[
+                        &cap_q_idx,
+                        &cap_q_dev,
+                        &cap_q_met,
+                        &cap_q_fast_from_ts,
+                        &cap_q_at_ts,
+                        &global_min_from,
+                        &global_max_at,
+                    ],
                 )
                 .await?;
             for row in rows {
                 cap_answers.insert(row.get(0), (row.get(1), row.get(2)));
             }
+
+            #[derive(Clone, Copy)]
+            struct PendingProbe {
+                idx: i32,
+                visit_from: i64,
+                search_hi: i64,
+            }
+
+            let mut pending_by_key: BTreeMap<(i64, i64), Vec<PendingProbe>> = BTreeMap::new();
+            for i in 0..cap_q_idx.len() {
+                let idx = cap_q_idx[i];
+                if !cap_answers.contains_key(&idx) && cap_q_vfrom[i] < cap_q_fast_from[i] {
+                    pending_by_key
+                        .entry((cap_q_dev[i], cap_q_met[i]))
+                        .or_default()
+                        .push(PendingProbe {
+                            idx,
+                            visit_from: cap_q_vfrom[i],
+                            search_hi: cap_q_fast_from[i],
+                        });
+                }
+            }
+
+            let mut round = 0usize;
+            while !pending_by_key.is_empty() {
+                let keys: Vec<(i64, i64)> = pending_by_key.keys().copied().collect();
+                let mut g_idx: Vec<i32> = Vec::with_capacity(keys.len());
+                let mut g_dev: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_met: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_lo: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_hi: Vec<i64> = Vec::with_capacity(keys.len());
+                for (pos, &(did, mid)) in keys.iter().enumerate() {
+                    let list = &pending_by_key[&(did, mid)];
+                    let upper = list.iter().map(|p| p.search_hi).max().unwrap();
+                    let lower = list.iter().map(|p| p.visit_from).min().unwrap();
+                    let chunk_lo = if round == 0 {
+                        lower.max(upper.saturating_sub(FALLBACK_CHUNK_MS))
+                    } else {
+                        lower
+                    };
+                    g_idx.push(i32::try_from(pos).map_err(corrupt)?);
+                    g_dev.push(did);
+                    g_met.push(mid);
+                    g_lo.push(chunk_lo);
+                    g_hi.push(upper);
+                }
+
+                let g_lo_ts: Vec<std::time::SystemTime> =
+                    g_lo.iter().map(|&ms| ms_to_system_time(ms)).collect();
+                let g_hi_ts: Vec<std::time::SystemTime> =
+                    g_hi.iter().map(|&ms| ms_to_system_time(ms)).collect();
+                let g_min_lo = ms_to_system_time(g_lo.iter().copied().min().unwrap());
+                let g_max_hi = ms_to_system_time(g_hi.iter().copied().max().unwrap());
+                let rows = tx
+                    .query(
+                        "SELECT q.idx,
+                                s.value,
+                                (extract(epoch FROM s.ts) * 1000)::bigint AS sample_at
+                         FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::timestamptz[], $5::timestamptz[])
+                              AS q(idx, device_id, metric_id, lo_ts, hi_ts)
+                         JOIN LATERAL (
+                             SELECT t.value, t.ts
+                             FROM telemetry.telemetry t
+                             WHERE t.device_id = q.device_id
+                               AND t.metric_id = q.metric_id
+                               AND t.ts >= $6
+                               AND t.ts <  $7
+                               AND t.ts >= q.lo_ts
+                               AND t.ts <  q.hi_ts
+                             ORDER BY t.ts DESC
+                             LIMIT 1
+                         ) s ON true",
+                        &[
+                            &g_idx,
+                            &g_dev,
+                            &g_met,
+                            &g_lo_ts,
+                            &g_hi_ts,
+                            &g_min_lo,
+                            &g_max_hi,
+                        ],
+                    )
+                    .await?;
+                let mut found_map: BTreeMap<usize, (f64, i64)> = BTreeMap::new();
+                for row in rows {
+                    let pos = usize::try_from(row.get::<_, i32>(0)).map_err(corrupt)?;
+                    found_map.insert(pos, (row.get(1), row.get(2)));
+                }
+
+                for (pos, key) in keys.into_iter().enumerate() {
+                    let chunk_lo = g_lo[pos];
+                    let list = pending_by_key.get_mut(&key).unwrap();
+                    if let Some((val, s_ts)) = found_map.get(&pos).copied() {
+                        list.retain(|p| {
+                            if s_ts < p.search_hi {
+                                if p.visit_from <= s_ts {
+                                    cap_answers.insert(p.idx, (val, s_ts));
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    } else {
+                        list.retain_mut(|p| {
+                            p.search_hi = p.search_hi.min(chunk_lo);
+                            p.visit_from < p.search_hi
+                        });
+                    }
+                    if list.is_empty() {
+                        pending_by_key.remove(&key);
+                    }
+                }
+                round += 1;
+            }
         }
 
-        // Run ratio point probes in one SQL query.
+        // Two-stage bounded ratio point probes (same fast 48h window + collapsed fallback,
+        // with explicit partition bounds on both numerator and denominator tables).
         let mut rat_answers: BTreeMap<i32, (f64, UnixMillis)> = BTreeMap::new();
         if !rat_q_idx.is_empty() {
+            let rat_q_fast_from: Vec<i64> = rat_q_vfrom
+                .iter()
+                .zip(&rat_q_at)
+                .map(|(&vf, &at)| vf.max(at.saturating_sub(FAST_LOOKBACK_MS)))
+                .collect();
+            let rat_q_fast_from_ts: Vec<std::time::SystemTime> = rat_q_fast_from
+                .iter()
+                .map(|&ms| ms_to_system_time(ms))
+                .collect();
+            let rat_q_at_ts: Vec<std::time::SystemTime> =
+                rat_q_at.iter().map(|&ms| ms_to_system_time(ms)).collect();
+            let global_min_from = ms_to_system_time(rat_q_fast_from.iter().copied().min().unwrap());
+            let global_max_at = ms_to_system_time(rat_q_at.iter().copied().max().unwrap());
             let rows = tx
                 .query(
                     "SELECT q.idx,
                             s.ratio_val,
                             (extract(epoch FROM s.ts) * 1000)::bigint AS sample_at
-                     FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::int8[], $5::int8[], $6::int8[])
-                          AS q(idx, device_id, num_metric_id, den_metric_id, visit_from_ms, at_ms)
+                     FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::int8[], $5::timestamptz[], $6::timestamptz[])
+                          AS q(idx, device_id, num_metric_id, den_metric_id, from_ts, at_ts)
                      JOIN LATERAL (
                          SELECT (tn.value / td.value) AS ratio_val, tn.ts
                          FROM telemetry.telemetry tn
@@ -2941,11 +3218,17 @@ impl Store {
                            ON td.device_id = q.device_id
                           AND td.metric_id = q.den_metric_id
                           AND td.ts = tn.ts
+                          AND td.ts >= $7
+                          AND td.ts <= $8
+                          AND td.ts >= q.from_ts
+                          AND td.ts <= q.at_ts
                           AND td.value > 0
                          WHERE tn.device_id = q.device_id
                            AND tn.metric_id = q.num_metric_id
-                           AND tn.ts >= timestamptz 'epoch' + (q.visit_from_ms * interval '1 millisecond')
-                           AND tn.ts <= timestamptz 'epoch' + (q.at_ms * interval '1 millisecond')
+                           AND tn.ts >= $7
+                           AND tn.ts <= $8
+                           AND tn.ts >= q.from_ts
+                           AND tn.ts <= q.at_ts
                          ORDER BY tn.ts DESC
                          LIMIT 1
                      ) s ON true",
@@ -2954,13 +3237,143 @@ impl Store {
                         &rat_q_dev,
                         &rat_q_num,
                         &rat_q_den,
-                        &rat_q_vfrom,
-                        &rat_q_at,
+                        &rat_q_fast_from_ts,
+                        &rat_q_at_ts,
+                        &global_min_from,
+                        &global_max_at,
                     ],
                 )
                 .await?;
             for row in rows {
                 rat_answers.insert(row.get(0), (row.get(1), row.get(2)));
+            }
+
+            #[derive(Clone, Copy)]
+            struct PendingRatioProbe {
+                idx: i32,
+                visit_from: i64,
+                search_hi: i64,
+            }
+
+            let mut pending_by_key: BTreeMap<(i64, i64, i64), Vec<PendingRatioProbe>> =
+                BTreeMap::new();
+            for i in 0..rat_q_idx.len() {
+                let idx = rat_q_idx[i];
+                if !rat_answers.contains_key(&idx) && rat_q_vfrom[i] < rat_q_fast_from[i] {
+                    pending_by_key
+                        .entry((rat_q_dev[i], rat_q_num[i], rat_q_den[i]))
+                        .or_default()
+                        .push(PendingRatioProbe {
+                            idx,
+                            visit_from: rat_q_vfrom[i],
+                            search_hi: rat_q_fast_from[i],
+                        });
+                }
+            }
+
+            let mut round = 0usize;
+            while !pending_by_key.is_empty() {
+                let keys: Vec<(i64, i64, i64)> = pending_by_key.keys().copied().collect();
+                let mut g_idx: Vec<i32> = Vec::with_capacity(keys.len());
+                let mut g_dev: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_num: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_den: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_lo: Vec<i64> = Vec::with_capacity(keys.len());
+                let mut g_hi: Vec<i64> = Vec::with_capacity(keys.len());
+                for (pos, &(did, nmid, dmid)) in keys.iter().enumerate() {
+                    let list = &pending_by_key[&(did, nmid, dmid)];
+                    let upper = list.iter().map(|p| p.search_hi).max().unwrap();
+                    let lower = list.iter().map(|p| p.visit_from).min().unwrap();
+                    let chunk_lo = if round == 0 {
+                        lower.max(upper.saturating_sub(FALLBACK_CHUNK_MS))
+                    } else {
+                        lower
+                    };
+                    g_idx.push(i32::try_from(pos).map_err(corrupt)?);
+                    g_dev.push(did);
+                    g_num.push(nmid);
+                    g_den.push(dmid);
+                    g_lo.push(chunk_lo);
+                    g_hi.push(upper);
+                }
+
+                let g_lo_ts: Vec<std::time::SystemTime> =
+                    g_lo.iter().map(|&ms| ms_to_system_time(ms)).collect();
+                let g_hi_ts: Vec<std::time::SystemTime> =
+                    g_hi.iter().map(|&ms| ms_to_system_time(ms)).collect();
+                let g_min_lo = ms_to_system_time(g_lo.iter().copied().min().unwrap());
+                let g_max_hi = ms_to_system_time(g_hi.iter().copied().max().unwrap());
+                let rows = tx
+                    .query(
+                        "SELECT q.idx,
+                                s.ratio_val,
+                                (extract(epoch FROM s.ts) * 1000)::bigint AS sample_at
+                         FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::int8[], $5::timestamptz[], $6::timestamptz[])
+                              AS q(idx, device_id, num_metric_id, den_metric_id, lo_ts, hi_ts)
+                         JOIN LATERAL (
+                             SELECT (tn.value / td.value) AS ratio_val, tn.ts
+                             FROM telemetry.telemetry tn
+                             JOIN telemetry.telemetry td
+                               ON td.device_id = q.device_id
+                              AND td.metric_id = q.den_metric_id
+                              AND td.ts = tn.ts
+                              AND td.ts >= $7
+                              AND td.ts <  $8
+                              AND td.ts >= q.lo_ts
+                              AND td.ts <  q.hi_ts
+                              AND td.value > 0
+                             WHERE tn.device_id = q.device_id
+                               AND tn.metric_id = q.num_metric_id
+                               AND tn.ts >= $7
+                               AND tn.ts <  $8
+                               AND tn.ts >= q.lo_ts
+                               AND tn.ts <  q.hi_ts
+                             ORDER BY tn.ts DESC
+                             LIMIT 1
+                         ) s ON true",
+                        &[
+                            &g_idx,
+                            &g_dev,
+                            &g_num,
+                            &g_den,
+                            &g_lo_ts,
+                            &g_hi_ts,
+                            &g_min_lo,
+                            &g_max_hi,
+                        ],
+                    )
+                    .await?;
+                let mut found_map: BTreeMap<usize, (f64, i64)> = BTreeMap::new();
+                for row in rows {
+                    let pos = usize::try_from(row.get::<_, i32>(0)).map_err(corrupt)?;
+                    found_map.insert(pos, (row.get(1), row.get(2)));
+                }
+
+                for (pos, key) in keys.into_iter().enumerate() {
+                    let chunk_lo = g_lo[pos];
+                    let list = pending_by_key.get_mut(&key).unwrap();
+                    if let Some((val, s_ts)) = found_map.get(&pos).copied() {
+                        list.retain(|p| {
+                            if s_ts < p.search_hi {
+                                if p.visit_from <= s_ts {
+                                    rat_answers.insert(p.idx, (val, s_ts));
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                    } else {
+                        list.retain_mut(|p| {
+                            p.search_hi = p.search_hi.min(chunk_lo);
+                            p.visit_from < p.search_hi
+                        });
+                    }
+                    if list.is_empty() {
+                        pending_by_key.remove(&key);
+                    }
+                }
+                round += 1;
             }
         }
 
@@ -3185,10 +3598,11 @@ impl Store {
             return Ok(Vec::new());
         }
         let metrics: Vec<i64> = series.iter().map(|s| s.0).collect();
-        let rows = self
-            .app
-            .get()
-            .await?
+        let from_ts = ms_to_system_time(from);
+        let to_ts = ms_to_system_time(to);
+        let recent_floor_ts = ms_to_system_time(to.saturating_sub(FAST_LOOKBACK_MS));
+        let client = self.app.get().await?;
+        let rows = client
             .query(
                 "SELECT m.metric_id,
                         (SELECT (extract(epoch FROM t.ts) * 1000)::bigint
@@ -3197,19 +3611,21 @@ impl Store {
                          ORDER BY t.ts ASC LIMIT 1) AS first_at,
                         (SELECT (extract(epoch FROM t.ts) * 1000)::bigint
                          FROM telemetry.telemetry t
-                         WHERE t.device_id = $1 AND t.metric_id = m.metric_id
-                         ORDER BY t.ts DESC LIMIT 1) AS last_at,
+                         WHERE t.device_id = $1
+                           AND t.metric_id = m.metric_id
+                           AND t.ts >= $5
+                         ORDER BY t.ts DESC LIMIT 1) AS recent_last_at,
                         (SELECT count(*)
                          FROM telemetry.telemetry t
                          WHERE t.device_id = $1 AND t.metric_id = m.metric_id
-                           AND t.ts >= timestamptz 'epoch' + ($3::bigint * interval '1 millisecond')
-                           AND t.ts <  timestamptz 'epoch' + ($4::bigint * interval '1 millisecond')) AS samples
+                           AND t.ts >= $3
+                           AND t.ts <  $4) AS samples
                  FROM unnest($2::int8[]) AS m(metric_id)",
-                &[&device.0, &metrics, &from, &to],
+                &[&device.0, &metrics, &from_ts, &to_ts, &recent_floor_ts],
             )
             .await?;
 
-        Ok(rows
+        let mut stats: Vec<MeasurementStats> = rows
             .into_iter()
             .map(|r| MeasurementStats {
                 series: SeriesId(r.get(0)),
@@ -3217,7 +3633,43 @@ impl Store {
                 last_at: r.get(2),
                 samples: r.get(3),
             })
-            .collect())
+            .collect();
+
+        // Only for series that had at least one lifetime sample (`first_at.is_some()`) but no
+        // sample since `to - 48h`, fall back to scanning `< recent_floor_ts` for `last_at`.
+        let stale_metrics: Vec<i64> = stats
+            .iter()
+            .filter(|s| s.first_at.is_some() && s.last_at.is_none())
+            .map(|s| s.series.0)
+            .collect();
+        if !stale_metrics.is_empty() {
+            let fallback_rows = client
+                .query(
+                    "SELECT m.metric_id,
+                            (SELECT (extract(epoch FROM t.ts) * 1000)::bigint
+                             FROM telemetry.telemetry t
+                             WHERE t.device_id = $1
+                               AND t.metric_id = m.metric_id
+                               AND t.ts < $3
+                             ORDER BY t.ts DESC LIMIT 1) AS last_at
+                     FROM unnest($2::int8[]) AS m(metric_id)",
+                    &[&device.0, &stale_metrics, &recent_floor_ts],
+                )
+                .await?;
+            let fallback_map: BTreeMap<i64, Option<UnixMillis>> = fallback_rows
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1)))
+                .collect();
+            for s in &mut stats {
+                if s.last_at.is_none()
+                    && let Some(&found) = fallback_map.get(&s.series.0)
+                {
+                    s.last_at = found;
+                }
+            }
+        }
+
+        Ok(stats)
     }
 
     /// Read the newest `limit` location audit events, newest sequence first.
@@ -3522,6 +3974,51 @@ impl Store {
         if unk_self_overlaps > 0 {
             problems.push(format!(
                 "found {unk_self_overlaps} overlapping placement_unknown rows"
+            ));
+        }
+
+        // 6. Revision ordering within each device's intervals:
+        //    - when both from_revision and to_revision are present, to_revision > from_revision
+        //    - across consecutive intervals ordered by from_at, revisions must be non-decreasing
+        //      (from_revision strictly increasing when both present, and prev.to_revision <= next.from_revision)
+        let bad_rev_within: i64 = client
+            .query_one(
+                "SELECT count(*)
+                 FROM app.device_placements
+                 WHERE from_revision IS NOT NULL
+                   AND to_revision IS NOT NULL
+                   AND to_revision <= from_revision",
+                &[],
+            )
+            .await?
+            .get(0);
+        if bad_rev_within > 0 {
+            problems.push(format!(
+                "found {bad_rev_within} placement intervals with to_revision <= from_revision"
+            ));
+        }
+
+        let bad_rev_order: i64 = client
+            .query_one(
+                "WITH ordered AS (
+                     SELECT device_id,
+                            from_revision,
+                            to_revision,
+                            LAG(from_revision) OVER (PARTITION BY device_id ORDER BY from_at) AS prev_from_rev,
+                            LAG(to_revision) OVER (PARTITION BY device_id ORDER BY from_at) AS prev_to_rev
+                     FROM app.device_placements
+                 )
+                 SELECT count(*)
+                 FROM ordered
+                 WHERE (prev_from_rev IS NOT NULL AND from_revision IS NOT NULL AND from_revision <= prev_from_rev)
+                    OR (prev_to_rev IS NOT NULL AND from_revision IS NOT NULL AND from_revision < prev_to_rev)",
+                &[],
+            )
+            .await?
+            .get(0);
+        if bad_rev_order > 0 {
+            problems.push(format!(
+                "found {bad_rev_order} placement intervals with out-of-order revisions"
             ));
         }
 
