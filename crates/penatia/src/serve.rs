@@ -305,6 +305,7 @@ fn map_location_store_error(err: penatia_store::LocationStoreError) -> LocationS
         LocationStoreError::RegistrationPending => LocationServiceError::RegistrationPending,
         LocationStoreError::InvalidName => LocationServiceError::InvalidName,
         LocationStoreError::RoomNotInSite => LocationServiceError::RoomNotInSite,
+        LocationStoreError::InvalidBatch(msg) => LocationServiceError::InvalidBatch(msg.to_owned()),
         LocationStoreError::Unavailable(err) => {
             tracing::warn!(%err, "locations storage error");
             LocationServiceError::Unavailable
@@ -350,6 +351,401 @@ impl LocationsService for StoreLocations {
                 changed: m.changed,
                 id: m.id,
             })
+        })
+    }
+
+    fn place_many(
+        &self,
+        principal: Principal,
+        expected_revision: i64,
+        placements: Vec<penatia_core::locations::PlaceEntry>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<penatia_app_http::PlaceManyMutation, LocationServiceError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let m = self
+                .0
+                .place_many(&principal, expected_revision, &placements)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(penatia_app_http::PlaceManyMutation {
+                revision: m.revision,
+                changed: m.changed,
+                id: m.id,
+                moved: m
+                    .moved
+                    .into_iter()
+                    .map(|d| penatia_app_http::MovedDevice {
+                        device_id: d.device_id,
+                        from: d.from,
+                    })
+                    .collect(),
+                unchanged: m.unchanged,
+            })
+        })
+    }
+
+    fn placements(
+        &self,
+        query: penatia_app_http::PlacementsQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<penatia_app_http::PlacementsResult, LocationServiceError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let map_place = |p: penatia_app_http::PlaceFilter| match p {
+                penatia_app_http::PlaceFilter::Site(s) => penatia_store::PlaceFilter::Site(s),
+                penatia_app_http::PlaceFilter::Room(s, r) => penatia_store::PlaceFilter::Room(s, r),
+                penatia_app_http::PlaceFilter::Direct(s) => penatia_store::PlaceFilter::Direct(s),
+                penatia_app_http::PlaceFilter::Unassigned => penatia_store::PlaceFilter::Unassigned,
+            };
+            let store_query = penatia_store::PlacementsQuery {
+                target: match query.target {
+                    penatia_app_http::PlacementsTarget::Device(d) => {
+                        penatia_store::PlacementsTarget::Device(d)
+                    }
+                    penatia_app_http::PlacementsTarget::Place(p) => {
+                        penatia_store::PlacementsTarget::Place(map_place(p))
+                    }
+                },
+                from: query.from,
+                to: query.to,
+                now: query.now,
+                caller: match query.caller {
+                    penatia_app_http::PlacementCaller::Admin {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Admin {
+                        visible_active_devices: Some(visible_active_devices),
+                    },
+                    penatia_app_http::PlacementCaller::Reader {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Reader {
+                        visible_active_devices,
+                    },
+                },
+            };
+            let res = self
+                .0
+                .placement_spans(&store_query)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(penatia_app_http::PlacementsResult {
+                known_since: res.known_since,
+                from: res.from,
+                to: res.to,
+                spans: res
+                    .spans
+                    .into_iter()
+                    .map(|s| penatia_app_http::PlacementSpan {
+                        device_id: s.device_id,
+                        retired: s.retired,
+                        kind: match s.kind {
+                            penatia_store::PlacementSpanKind::Placed => {
+                                penatia_app_http::PlacementSpanKind::Placed
+                            }
+                            penatia_store::PlacementSpanKind::Unassigned => {
+                                penatia_app_http::PlacementSpanKind::Unassigned
+                            }
+                            penatia_store::PlacementSpanKind::Unknown => {
+                                penatia_app_http::PlacementSpanKind::Unknown
+                            }
+                        },
+                        site_id: s.site_id,
+                        room_id: s.room_id,
+                        from: s.from,
+                        to: s.to,
+                        since_at_least: s.since_at_least,
+                        from_revision: s.from_revision,
+                        to_revision: s.to_revision,
+                    })
+                    .collect(),
+                place: res.place.map(|p| penatia_app_http::PlaceOccupancy {
+                    ever_occupied: p.ever_occupied,
+                }),
+                truncated: res.truncated,
+            })
+        })
+    }
+
+    fn place_buckets(
+        &self,
+        query: penatia_app_http::PlaceBucketsQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<penatia_app_http::PlaceBucketsResult, LocationServiceError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let store_query = penatia_store::PlaceBucketsQuery {
+                place: match query.place {
+                    penatia_app_http::PlaceFilter::Site(s) => penatia_store::PlaceFilter::Site(s),
+                    penatia_app_http::PlaceFilter::Room(s, r) => {
+                        penatia_store::PlaceFilter::Room(s, r)
+                    }
+                    penatia_app_http::PlaceFilter::Direct(s) => {
+                        penatia_store::PlaceFilter::Direct(s)
+                    }
+                    penatia_app_http::PlaceFilter::Unassigned => {
+                        penatia_store::PlaceFilter::Unassigned
+                    }
+                },
+                capabilities: query.capabilities,
+                ratios: query
+                    .ratios
+                    .into_iter()
+                    .map(|r| penatia_store::RatioSpec {
+                        numerator: r.numerator,
+                        denominator: r.denominator,
+                    })
+                    .collect(),
+                from: query.from,
+                to: query.to,
+                buckets: query.buckets,
+                after_device: query.after_device,
+                caller: match query.caller {
+                    penatia_app_http::PlacementCaller::Admin {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Admin {
+                        visible_active_devices: Some(visible_active_devices),
+                    },
+                    penatia_app_http::PlacementCaller::Reader {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Reader {
+                        visible_active_devices,
+                    },
+                },
+                allowed_active_caps: Some(query.allowed_active_caps),
+            };
+            let res = self
+                .0
+                .place_buckets(&store_query)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(penatia_app_http::PlaceBucketsResult {
+                place: res.place,
+                from: res.from,
+                to: res.to,
+                bucket_ms: res.bucket_ms,
+                devices: res
+                    .devices
+                    .into_iter()
+                    .map(|d| penatia_app_http::PlaceBucketDevice {
+                        device: d.device,
+                        current: d.current,
+                        retired: d.retired,
+                        visits: d
+                            .visits
+                            .into_iter()
+                            .map(|v| penatia_app_http::VisitBounds {
+                                from: v.from,
+                                to: v.to,
+                            })
+                            .collect(),
+                        unknown: d
+                            .unknown
+                            .into_iter()
+                            .map(|u| penatia_app_http::UnknownBounds {
+                                from: u.from,
+                                to: u.to,
+                            })
+                            .collect(),
+                        series: d
+                            .series
+                            .into_iter()
+                            .map(|s| penatia_app_http::PlaceTelemetrySeries {
+                                kind: match s.kind {
+                                    penatia_store::TelemetrySeriesKind::Capability => {
+                                        penatia_app_http::TelemetrySeriesKind::Capability
+                                    }
+                                    penatia_store::TelemetrySeriesKind::Ratio => {
+                                        penatia_app_http::TelemetrySeriesKind::Ratio
+                                    }
+                                },
+                                endpoint: s.endpoint,
+                                capability: s.capability,
+                                unit: s.unit,
+                                samples: s.samples,
+                                last_at: s.last_at,
+                                points: s
+                                    .points
+                                    .into_iter()
+                                    .map(|p| penatia_app_http::PlaceBucketPoint {
+                                        index: p.index,
+                                        avg: p.avg,
+                                        min: p.min,
+                                        max: p.max,
+                                        n: p.n,
+                                        peak_at: p.peak_at,
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                next_after_device: res.next_after_device,
+            })
+        })
+    }
+
+    fn place_points(
+        &self,
+        query: penatia_app_http::PlacePointsQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<penatia_app_http::PlacePointsResult, LocationServiceError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let store_query = penatia_store::PlacePointsQuery {
+                place: match query.place {
+                    penatia_app_http::PlaceFilter::Site(s) => penatia_store::PlaceFilter::Site(s),
+                    penatia_app_http::PlaceFilter::Room(s, r) => {
+                        penatia_store::PlaceFilter::Room(s, r)
+                    }
+                    penatia_app_http::PlaceFilter::Direct(s) => {
+                        penatia_store::PlaceFilter::Direct(s)
+                    }
+                    penatia_app_http::PlaceFilter::Unassigned => {
+                        penatia_store::PlaceFilter::Unassigned
+                    }
+                },
+                capabilities: query.capabilities,
+                ratios: query
+                    .ratios
+                    .into_iter()
+                    .map(|r| penatia_store::RatioSpec {
+                        numerator: r.numerator,
+                        denominator: r.denominator,
+                    })
+                    .collect(),
+                at: query.at,
+                max_age_ms: query.max_age_ms,
+                after_device: query.after_device,
+                caller: match query.caller {
+                    penatia_app_http::PlacementCaller::Admin {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Admin {
+                        visible_active_devices: Some(visible_active_devices),
+                    },
+                    penatia_app_http::PlacementCaller::Reader {
+                        visible_active_devices,
+                    } => penatia_store::PlacementCaller::Reader {
+                        visible_active_devices,
+                    },
+                },
+                allowed_active_caps: Some(query.allowed_active_caps),
+            };
+            let res = self
+                .0
+                .place_points(&store_query)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(penatia_app_http::PlacePointsResult {
+                place: res.place,
+                max_age_ms: res.max_age_ms,
+                moments: res
+                    .moments
+                    .into_iter()
+                    .map(|m| penatia_app_http::PointMoment {
+                        at: m.at,
+                        devices: m
+                            .devices
+                            .into_iter()
+                            .map(|d| penatia_app_http::PointMomentDevice {
+                                device: d.device,
+                                retired: d.retired,
+                                inside: d.inside,
+                                visit: d.visit.map(|v| penatia_app_http::VisitBounds {
+                                    from: v.from,
+                                    to: v.to,
+                                }),
+                                readings: d
+                                    .readings
+                                    .into_iter()
+                                    .map(|r| penatia_app_http::PointReading {
+                                        kind: match r.kind {
+                                            penatia_store::TelemetrySeriesKind::Capability => {
+                                                penatia_app_http::TelemetrySeriesKind::Capability
+                                            }
+                                            penatia_store::TelemetrySeriesKind::Ratio => {
+                                                penatia_app_http::TelemetrySeriesKind::Ratio
+                                            }
+                                        },
+                                        endpoint: r.endpoint,
+                                        capability: r.capability,
+                                        unit: r.unit,
+                                        value: r.value,
+                                        sample_at: r.sample_at,
+                                        age_ms: r.age_ms,
+                                        fresh: r.fresh,
+                                        reason: match r.reason {
+                                            penatia_store::PointReadingReason::Ok => {
+                                                penatia_app_http::PointReadingReason::Ok
+                                            }
+                                            penatia_store::PointReadingReason::Outside => {
+                                                penatia_app_http::PointReadingReason::Outside
+                                            }
+                                            penatia_store::PointReadingReason::Missing => {
+                                                penatia_app_http::PointReadingReason::Missing
+                                            }
+                                            penatia_store::PointReadingReason::Unknown => {
+                                                penatia_app_http::PointReadingReason::Unknown
+                                            }
+                                            penatia_store::PointReadingReason::Unsupported => {
+                                                penatia_app_http::PointReadingReason::Unsupported
+                                            }
+                                        },
+                                    })
+                                    .collect(),
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                next_after_device: res.next_after_device,
+            })
+        })
+    }
+
+    fn device_measurements(
+        &self,
+        device: penatia_core::model::DeviceId,
+        series: Vec<penatia_core::model::SeriesId>,
+        from: penatia_core::model::UnixMillis,
+        to: penatia_core::model::UnixMillis,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<Vec<penatia_app_http::MeasurementStats>, LocationServiceError>,
+                > + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let stats = self
+                .0
+                .device_measurement_stats(device, &series, from, to)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(stats
+                .into_iter()
+                .map(|s| penatia_app_http::MeasurementStats {
+                    series: s.series,
+                    first_at: s.first_at,
+                    last_at: s.last_at,
+                    samples: s.samples,
+                })
+                .collect())
         })
     }
 
@@ -401,6 +797,82 @@ impl LocationsService for StoreLocations {
                     reason: e.reason,
                 })
                 .collect())
+        })
+    }
+
+    fn audit_filtered(
+        &self,
+        query: penatia_app_http::LocationAuditQuery,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<penatia_app_http::LocationAuditPage, LocationServiceError>>
+                + Send
+                + '_,
+        >,
+    > {
+        Box::pin(async move {
+            let store_query = penatia_store::LocationAuditQuery {
+                limit: query.limit,
+                place: query.place.map(|p| match p {
+                    penatia_app_http::PlaceFilter::Site(s) => penatia_store::PlaceFilter::Site(s),
+                    penatia_app_http::PlaceFilter::Room(s, r) => {
+                        penatia_store::PlaceFilter::Room(s, r)
+                    }
+                    penatia_app_http::PlaceFilter::Direct(s) => {
+                        penatia_store::PlaceFilter::Direct(s)
+                    }
+                    penatia_app_http::PlaceFilter::Unassigned => {
+                        penatia_store::PlaceFilter::Unassigned
+                    }
+                }),
+                before: query.before,
+                after: query.after,
+            };
+            let page = self
+                .0
+                .location_audit_filtered(&store_query)
+                .await
+                .map_err(map_location_store_error)?;
+            Ok(penatia_app_http::LocationAuditPage {
+                events: page
+                    .events
+                    .into_iter()
+                    .map(|e| LocationAuditEvent {
+                        seq: e.seq,
+                        at: e.at,
+                        principal: e.principal,
+                        outcome: e.outcome,
+                        op: e.op,
+                        revision: e.revision,
+                        target: e.target.map(|t| LocationAuditTarget {
+                            kind: t.kind,
+                            id: t.id,
+                        }),
+                        before: e.before.map(|s| LocationAuditSnapshot {
+                            site: s.site.map(|r| LocationAuditRef {
+                                id: r.id,
+                                name: r.name,
+                            }),
+                            room: s.room.map(|r| LocationAuditRef {
+                                id: r.id,
+                                name: r.name,
+                            }),
+                        }),
+                        after: e.after.map(|s| LocationAuditSnapshot {
+                            site: s.site.map(|r| LocationAuditRef {
+                                id: r.id,
+                                name: r.name,
+                            }),
+                            room: s.room.map(|r| LocationAuditRef {
+                                id: r.id,
+                                name: r.name,
+                            }),
+                        }),
+                        reason: e.reason,
+                    })
+                    .collect(),
+                next_before: page.next_before,
+            })
         })
     }
 

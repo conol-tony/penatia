@@ -19,6 +19,8 @@ pub const MAX_ROOMS_PER_SITE: usize = 64;
 pub const MAX_NAME_SCALARS: usize = 64;
 /// Maximum JSON safe integer (`2^53 - 1`).
 pub const MAX_SAFE_INT: i64 = 9_007_199_254_740_991;
+/// Maximum number of placements in one `place_many` batch.
+pub const MAX_PLACE_MANY: usize = 64;
 
 /// A site's database identity (`app.sites.id`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -274,7 +276,34 @@ impl Catalog {
     }
 }
 
-/// The seven location operations exposed by `POST /api/v1/locations`.
+/// One device target inside [`LocationChange::PlaceMany`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceEntry {
+    pub device_id: DeviceId,
+    pub site_id: Option<SiteId>,
+    pub room_id: Option<RoomId>,
+}
+
+/// One validated placement change within a [`PlaceManyPlan`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlaceDelta {
+    pub device_id: DeviceId,
+    pub before: Placement,
+    pub after: Placement,
+}
+
+/// Validated outcome of [`plan_place_many`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PlaceManyPlan {
+    /// Changed placements, ordered by ascending `device_id`.
+    pub moved: Vec<PlaceDelta>,
+    /// Unchanged device IDs, ordered by ascending `device_id`.
+    pub unchanged: Vec<DeviceId>,
+    /// First changed device ID (ascending), or the first request entry's device ID when unchanged.
+    pub id: i64,
+}
+
+/// Location operations exposed by `POST /api/v1/locations`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocationChange {
     CreateSite {
@@ -302,6 +331,9 @@ pub enum LocationChange {
         device_id: DeviceId,
         site_id: Option<SiteId>,
         room_id: Option<RoomId>,
+    },
+    PlaceMany {
+        placements: Vec<PlaceEntry>,
     },
 }
 
@@ -343,6 +375,7 @@ pub enum LocationDelta {
         before: Placement,
         after: Placement,
     },
+    PlaceMany(PlaceManyPlan),
 }
 
 /// Result of planning a location mutation against a [`Catalog`].
@@ -372,6 +405,8 @@ pub enum LocationError {
     },
     #[error("room does not belong to the specified site")]
     RoomNotInSite,
+    #[error("{0}")]
+    InvalidBatch(&'static str),
 }
 
 /// Validate `change` against `catalog` without performing I/O.
@@ -533,33 +568,7 @@ pub fn plan_change(
             site_id,
             room_id,
         } => {
-            let before = *catalog
-                .placements
-                .get(device_id)
-                .ok_or(LocationError::NotFound("device not found"))?;
-            let after = match (*site_id, *room_id) {
-                (None, None) => Placement::Unassigned,
-                (None, Some(_)) => return Err(LocationError::RoomNotInSite),
-                (Some(sid), None) => {
-                    if !catalog.sites.contains_key(&sid) {
-                        return Err(LocationError::NotFound("site not found"));
-                    }
-                    Placement::Site(sid)
-                }
-                (Some(sid), Some(rid)) => {
-                    if !catalog.sites.contains_key(&sid) {
-                        return Err(LocationError::NotFound("site not found"));
-                    }
-                    let room = catalog
-                        .rooms
-                        .get(&rid)
-                        .ok_or(LocationError::NotFound("room not found"))?;
-                    if room.site_id != sid {
-                        return Err(LocationError::RoomNotInSite);
-                    }
-                    Placement::Room(sid, rid)
-                }
-            };
+            let (before, after) = resolve_place_target(catalog, *device_id, *site_id, *room_id)?;
             if before == after {
                 return Ok(PlanOutcome::NoOp { id: device_id.0 });
             }
@@ -569,7 +578,104 @@ pub fn plan_change(
                 after,
             }))
         }
+        LocationChange::PlaceMany { placements } => {
+            let plan = plan_place_many(catalog, placements)?;
+            if plan.moved.is_empty() {
+                return Ok(PlanOutcome::NoOp { id: plan.id });
+            }
+            Ok(PlanOutcome::Apply(LocationDelta::PlaceMany(plan)))
+        }
     }
+}
+
+fn resolve_place_target(
+    catalog: &Catalog,
+    device_id: DeviceId,
+    site_id: Option<SiteId>,
+    room_id: Option<RoomId>,
+) -> Result<(Placement, Placement), LocationError> {
+    let before = *catalog
+        .placements
+        .get(&device_id)
+        .ok_or(LocationError::NotFound("device not found"))?;
+    let after = match (site_id, room_id) {
+        (None, None) => Placement::Unassigned,
+        (None, Some(_)) => return Err(LocationError::RoomNotInSite),
+        (Some(sid), None) => {
+            if !catalog.sites.contains_key(&sid) {
+                return Err(LocationError::NotFound("site not found"));
+            }
+            Placement::Site(sid)
+        }
+        (Some(sid), Some(rid)) => {
+            if !catalog.sites.contains_key(&sid) {
+                return Err(LocationError::NotFound("site not found"));
+            }
+            let room = catalog
+                .rooms
+                .get(&rid)
+                .ok_or(LocationError::NotFound("room not found"))?;
+            if room.site_id != sid {
+                return Err(LocationError::RoomNotInSite);
+            }
+            Placement::Room(sid, rid)
+        }
+    };
+    Ok((before, after))
+}
+
+/// Validate a bulk `place_many` request against `catalog` without performing I/O.
+///
+/// Validates 1–64 entries with distinct `device_id`s, checks every entry with the
+/// exact rules of `place`, skips unchanged entries, and orders both `moved` and
+/// `unchanged` by ascending `device_id`.
+pub fn plan_place_many(
+    catalog: &Catalog,
+    placements: &[PlaceEntry],
+) -> Result<PlaceManyPlan, LocationError> {
+    if placements.is_empty() {
+        return Err(LocationError::InvalidBatch(
+            "placements must contain between 1 and 64 entries",
+        ));
+    }
+    if placements.len() > MAX_PLACE_MANY {
+        return Err(LocationError::InvalidBatch(
+            "placements must contain at most 64 entries",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    for entry in placements {
+        if !seen.insert(entry.device_id) {
+            return Err(LocationError::InvalidBatch(
+                "duplicate device_id in placements",
+            ));
+        }
+    }
+    let mut moved = Vec::new();
+    let mut unchanged = Vec::new();
+    for entry in placements {
+        let (before, after) =
+            resolve_place_target(catalog, entry.device_id, entry.site_id, entry.room_id)?;
+        if before == after {
+            unchanged.push(entry.device_id);
+        } else {
+            moved.push(PlaceDelta {
+                device_id: entry.device_id,
+                before,
+                after,
+            });
+        }
+    }
+    moved.sort_by_key(|d| d.device_id);
+    unchanged.sort();
+    let id = moved
+        .first()
+        .map_or(placements[0].device_id.0, |d| d.device_id.0);
+    Ok(PlaceManyPlan {
+        moved,
+        unchanged,
+        id,
+    })
 }
 
 /// Shared verification helpers used by both pure (`penatia-core`) and durable
@@ -738,6 +844,7 @@ pub mod verify_support {
         },
         InvalidName,
         RoomNotInSite,
+        InvalidBatch,
     }
 
     impl From<LocationError> for ModelError {
@@ -755,6 +862,7 @@ pub mod verify_support {
                     room_count,
                 },
                 LocationError::RoomNotInSite => Self::RoomNotInSite,
+                LocationError::InvalidBatch(_) => Self::InvalidBatch,
             }
         }
     }
@@ -1014,6 +1122,60 @@ pub mod verify_support {
                         id: device_id.0,
                     })
                 }
+                LocationChange::PlaceMany { placements } => {
+                    if placements.is_empty() || placements.len() > MAX_PLACE_MANY {
+                        return Err(ModelError::InvalidBatch);
+                    }
+                    let mut seen = BTreeSet::new();
+                    for e in placements {
+                        if !seen.insert(e.device_id) {
+                            return Err(ModelError::InvalidBatch);
+                        }
+                    }
+                    let mut changed_ids = Vec::new();
+                    for e in placements {
+                        let Some(current) = self.devices.get(&e.device_id).copied() else {
+                            return Err(ModelError::NotFound);
+                        };
+                        let target = match (e.site_id, e.room_id) {
+                            (None, None) => Placement::Unassigned,
+                            (None, Some(_)) => return Err(ModelError::RoomNotInSite),
+                            (Some(sid), None) => {
+                                if !self.sites.contains_key(&sid) {
+                                    return Err(ModelError::NotFound);
+                                }
+                                Placement::Site(sid)
+                            }
+                            (Some(sid), Some(rid)) => {
+                                if !self.sites.contains_key(&sid) {
+                                    return Err(ModelError::NotFound);
+                                }
+                                let Some((parent_sid, _)) = self.rooms.get(&rid) else {
+                                    return Err(ModelError::NotFound);
+                                };
+                                if *parent_sid != sid {
+                                    return Err(ModelError::RoomNotInSite);
+                                }
+                                Placement::Room(sid, rid)
+                            }
+                        };
+                        if current != target {
+                            changed_ids.push(e.device_id);
+                        }
+                    }
+                    changed_ids.sort();
+                    if let Some(first) = changed_ids.first() {
+                        Ok(ModelOutcome {
+                            changed: true,
+                            id: first.0,
+                        })
+                    } else {
+                        Ok(ModelOutcome {
+                            changed: false,
+                            id: placements[0].device_id.0,
+                        })
+                    }
+                }
             }
         }
 
@@ -1028,6 +1190,8 @@ pub mod verify_support {
             if !outcome.changed {
                 return Ok(outcome);
             }
+            let mut delta_rev = 1i64;
+            let mut delta_events = 1usize;
             match change {
                 LocationChange::CreateSite { name } => {
                     let parsed = LocationName::parse(name).expect("validated in expect");
@@ -1069,9 +1233,26 @@ pub mod verify_support {
                     };
                     self.devices.insert(*device_id, target);
                 }
+                LocationChange::PlaceMany { placements } => {
+                    let mut count = 0usize;
+                    for e in placements {
+                        let target = match (e.site_id, e.room_id) {
+                            (None, None) => Placement::Unassigned,
+                            (Some(sid), None) => Placement::Site(sid),
+                            (Some(sid), Some(rid)) => Placement::Room(sid, rid),
+                            (None, Some(_)) => unreachable!("rejected in expect"),
+                        };
+                        if self.devices[&e.device_id] != target {
+                            self.devices.insert(e.device_id, target);
+                            count += 1;
+                        }
+                    }
+                    delta_rev = i64::try_from(count).expect("batch <= 64");
+                    delta_events = count;
+                }
             }
-            self.revision += 1;
-            self.success_events += 1;
+            self.revision += delta_rev;
+            self.success_events += delta_events;
             self.assert_invariants();
             Ok(outcome)
         }
@@ -1546,7 +1727,24 @@ mod tests {
                             device_id, after, ..
                         } => {
                             self.catalog.placements.insert(device_id, after);
-                            device_id.0
+                            self.revision += 1;
+                            self.success_events += 1;
+                            return Ok(ModelOutcome {
+                                changed: true,
+                                id: device_id.0,
+                            });
+                        }
+                        LocationDelta::PlaceMany(plan) => {
+                            let count = plan.moved.len();
+                            for d in &plan.moved {
+                                self.catalog.placements.insert(d.device_id, d.after);
+                            }
+                            self.revision += i64::try_from(count).unwrap();
+                            self.success_events += count;
+                            return Ok(ModelOutcome {
+                                changed: true,
+                                id: plan.id,
+                            });
                         }
                     };
                     self.revision += 1;
@@ -1833,5 +2031,260 @@ mod tests {
             "location_model_sequences: depth=3 enumerated={enumerated}, seed={MODEL_SEED:#x}, steps={steps}, applied={applied_count}, final_rev={}",
             model.revision
         );
+    }
+
+    #[test]
+    fn place_many_properties_against_reference_model() {
+        // Explicit boundary checks: 0 entries, 65 entries, duplicate device_id,
+        // atomicity on one invalid entry, skip-unchanged, and ascending device ordering.
+        let mut catalog = Catalog::default();
+        catalog.sites.insert(
+            SiteId(1),
+            Site {
+                id: SiteId(1),
+                name: LocationName::parse("Home").unwrap(),
+            },
+        );
+        catalog.sites.insert(
+            SiteId(2),
+            Site {
+                id: SiteId(2),
+                name: LocationName::parse("Office").unwrap(),
+            },
+        );
+        catalog.rooms.insert(
+            RoomId(1),
+            Room {
+                id: RoomId(1),
+                site_id: SiteId(1),
+                name: LocationName::parse("Study").unwrap(),
+            },
+        );
+        catalog.rooms.insert(
+            RoomId(2),
+            Room {
+                id: RoomId(2),
+                site_id: SiteId(2),
+                name: LocationName::parse("Lab").unwrap(),
+            },
+        );
+        for id in 1..=65 {
+            catalog
+                .placements
+                .insert(DeviceId(id), Placement::Unassigned);
+        }
+
+        // 0 entries -> InvalidBatch
+        assert!(matches!(
+            plan_place_many(&catalog, &[]),
+            Err(LocationError::InvalidBatch(_))
+        ));
+
+        // 65 entries -> InvalidBatch
+        let too_many: Vec<PlaceEntry> = (1..=65)
+            .map(|id| PlaceEntry {
+                device_id: DeviceId(id),
+                site_id: Some(SiteId(1)),
+                room_id: None,
+            })
+            .collect();
+        assert!(matches!(
+            plan_place_many(&catalog, &too_many),
+            Err(LocationError::InvalidBatch(_))
+        ));
+
+        // 64 entries -> accepted and sorted ascending
+        let max_batch: Vec<PlaceEntry> = (1..=64)
+            .rev()
+            .map(|id| PlaceEntry {
+                device_id: DeviceId(id),
+                site_id: Some(SiteId(1)),
+                room_id: None,
+            })
+            .collect();
+        let plan = plan_place_many(&catalog, &max_batch).unwrap();
+        assert_eq!(plan.moved.len(), 64);
+        assert!(plan.unchanged.is_empty());
+        assert_eq!(plan.id, 1);
+        assert!(
+            plan.moved
+                .windows(2)
+                .all(|w| w[0].device_id < w[1].device_id)
+        );
+
+        // Duplicate device_id -> InvalidBatch
+        assert!(matches!(
+            plan_place_many(
+                &catalog,
+                &[
+                    PlaceEntry {
+                        device_id: DeviceId(5),
+                        site_id: Some(SiteId(1)),
+                        room_id: None,
+                    },
+                    PlaceEntry {
+                        device_id: DeviceId(5),
+                        site_id: Some(SiteId(2)),
+                        room_id: None,
+                    },
+                ],
+            ),
+            Err(LocationError::InvalidBatch(_))
+        ));
+
+        // All unchanged -> moved empty, id = first request entry
+        let noop = plan_place_many(
+            &catalog,
+            &[
+                PlaceEntry {
+                    device_id: DeviceId(9),
+                    site_id: None,
+                    room_id: None,
+                },
+                PlaceEntry {
+                    device_id: DeviceId(3),
+                    site_id: None,
+                    room_id: None,
+                },
+            ],
+        )
+        .unwrap();
+        assert!(noop.moved.is_empty());
+        assert_eq!(noop.unchanged, vec![DeviceId(3), DeviceId(9)]);
+        assert_eq!(noop.id, 9);
+
+        // Randomized property test: 5,000 steps mixing single ops and PlaceMany batches
+        // (valid, mixed unchanged, invalid entries, duplicates, stale revisions).
+        let mut rng = StdRng::seed_from_u64(MODEL_SEED ^ 0x2121_2121);
+        let mut model = ReferenceModel::new();
+        let mut sut = PureSut::new();
+        for id in 1..=12 {
+            model.declare(DeviceId(id));
+            sut.declare(DeviceId(id));
+        }
+        // Seed 3 sites and 4 rooms
+        for name in ["Home", "Office", "Annex"] {
+            let rev = model.revision;
+            let c = LocationChange::CreateSite { name: name.into() };
+            assert_eq!(model.apply_location(rev, &c), sut.apply_location(rev, &c));
+        }
+        for (sid, name) in [(1, "Study"), (1, "Studio"), (2, "Lab"), (3, "Bay")] {
+            let rev = model.revision;
+            let c = LocationChange::CreateRoom {
+                site_id: SiteId(sid),
+                name: name.into(),
+            };
+            assert_eq!(model.apply_location(rev, &c), sut.apply_location(rev, &c));
+        }
+
+        let mut batches_applied = 0usize;
+        let mut batches_noop = 0usize;
+        let mut batches_rejected = 0usize;
+        for step in 0..5_000usize {
+            let before_rev = model.revision;
+            let before_events = model.success_events;
+            let before_catalog = sut.catalog.clone();
+
+            let sites: Vec<SiteId> = model.sites.keys().copied().collect();
+            let rooms: Vec<(RoomId, SiteId)> = model
+                .rooms
+                .iter()
+                .map(|(rid, (sid, _))| (*rid, *sid))
+                .collect();
+
+            let count = if rng.random_range(0..20) == 0 {
+                0
+            } else {
+                rng.random_range(1..=8)
+            };
+            let mut entries: Vec<PlaceEntry> = Vec::with_capacity(count);
+            let mut used = BTreeSet::new();
+            let inject_dup = count >= 2 && rng.random_range(0..15) == 0;
+            for i in 0..count {
+                let dev_id = if inject_dup && i == count - 1 {
+                    entries[0].device_id
+                } else {
+                    let mut candidate = DeviceId(rng.random_range(1..=14));
+                    if !inject_dup {
+                        while !used.insert(candidate) {
+                            candidate = DeviceId(rng.random_range(1..=16));
+                        }
+                    }
+                    candidate
+                };
+                let (site_id, room_id) = match rng.random_range(0..6) {
+                    0 => (None, None),
+                    1 => (Some(sites[rng.random_range(0..sites.len())]), None),
+                    2 | 3 => {
+                        let (rid, sid) = rooms[rng.random_range(0..rooms.len())];
+                        (Some(sid), Some(rid))
+                    }
+                    4 => {
+                        // Potentially cross-site or nonexistent room/site.
+                        let sid = SiteId(rng.random_range(1..=4));
+                        let rid = RoomId(rng.random_range(1..=5));
+                        (Some(sid), Some(rid))
+                    }
+                    _ => (None, Some(RoomId(1))), // room without site
+                };
+                entries.push(PlaceEntry {
+                    device_id: dev_id,
+                    site_id,
+                    room_id,
+                });
+            }
+
+            let expected_rev = if rng.random_range(0..12) == 0 {
+                before_rev.saturating_sub(1).max(0) + i64::from(before_rev == 0)
+            } else {
+                before_rev
+            };
+
+            let change = LocationChange::PlaceMany {
+                placements: entries.clone(),
+            };
+            let m = model.apply_location(expected_rev, &change);
+            let s = sut.apply_location(expected_rev, &change);
+            assert_eq!(m, s, "step {step}: {entries:?}");
+            assert_eq!(model.to_catalog(), sut.catalog, "step {step}");
+            assert_eq!(model.revision, sut.revision, "step {step}");
+            assert_eq!(model.success_events, sut.success_events, "step {step}");
+
+            match m {
+                Ok(ModelOutcome { changed: true, id }) => {
+                    batches_applied += 1;
+                    let moved_count = sut.revision - before_rev;
+                    assert!(moved_count >= 1 && moved_count <= count as i64);
+                    assert_eq!(sut.success_events - before_events, moved_count as usize);
+                    // `id` must be the smallest moved device id.
+                    let min_changed = before_catalog
+                        .placements
+                        .iter()
+                        .filter(|(did, before)| sut.catalog.placements.get(did) != Some(*before))
+                        .map(|(did, _)| did.0)
+                        .min()
+                        .unwrap();
+                    assert_eq!(id, min_changed, "step {step}");
+                }
+                Ok(ModelOutcome { changed: false, id }) => {
+                    batches_noop += 1;
+                    assert_eq!(sut.revision, before_rev);
+                    assert_eq!(sut.success_events, before_events);
+                    assert_eq!(sut.catalog, before_catalog);
+                    assert_eq!(id, entries[0].device_id.0);
+                }
+                Err(_) => {
+                    batches_rejected += 1;
+                    // Atomicity: any error leaves catalog, revision and events untouched.
+                    assert_eq!(sut.revision, before_rev);
+                    assert_eq!(sut.success_events, before_events);
+                    assert_eq!(sut.catalog, before_catalog);
+                }
+            }
+            model.assert_invariants();
+        }
+        assert!(batches_applied > 500, "applied={batches_applied}");
+        assert!(batches_noop > 20, "noop={batches_noop}");
+        assert!(batches_rejected > 500, "rejected={batches_rejected}");
     }
 }

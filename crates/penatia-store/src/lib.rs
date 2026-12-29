@@ -26,8 +26,15 @@ pub mod insights;
 pub mod locations;
 
 pub use crate::locations::{
-    LocationAuditEvent, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
-    LocationDenialOp, LocationMutation, LocationSnapshot, LocationStoreError,
+    LocationAuditEvent, LocationAuditPage, LocationAuditQuery, LocationAuditRef,
+    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
+    LocationSnapshot, LocationStoreError, MAX_PLACEMENT_SPANS, MAX_TELEMETRY_DEVICES,
+    MeasurementStats, MovedDevice, PlaceBucketDevice, PlaceBucketPoint, PlaceBucketsQuery,
+    PlaceBucketsResult, PlaceFilter, PlaceManyMutation, PlaceOccupancy, PlacePointsQuery,
+    PlacePointsResult, PlaceTelemetrySeries, PlacementCaller, PlacementClock, PlacementSpan,
+    PlacementSpanKind, PlacementsQuery, PlacementsResult, PlacementsTarget, PointMoment,
+    PointMomentDevice, PointReading, PointReadingReason, RatioSpec, TelemetrySeriesKind,
+    UnknownBounds, VisitBounds,
 };
 
 /// SQL migrations, embedded so the binary can always say what schema it

@@ -50,9 +50,14 @@ pub use crate::agent_updates::{
     UpdateServiceError, supported_targets,
 };
 pub use crate::locations::{
-    DENIAL_LOG_TIMEOUT, LOCATIONS_TIMEOUT, LocationAuditEvent, LocationAuditRef,
-    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
-    LocationServiceError, LocationSnapshot, LocationsService,
+    DENIAL_LOG_TIMEOUT, LOCATIONS_TIMEOUT, LocationAuditEvent, LocationAuditPage,
+    LocationAuditQuery, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
+    LocationDenialOp, LocationMutation, LocationServiceError, LocationSnapshot, LocationsService,
+    MeasurementStats, MovedDevice, PlaceBucketDevice, PlaceBucketPoint, PlaceBucketsQuery,
+    PlaceBucketsResult, PlaceFilter, PlaceManyMutation, PlaceOccupancy, PlacePointsQuery,
+    PlacePointsResult, PlaceTelemetrySeries, PlacementCaller, PlacementSpan, PlacementSpanKind,
+    PlacementsQuery, PlacementsResult, PlacementsTarget, PointMoment, PointMomentDevice,
+    PointReading, PointReadingReason, RatioSpec, TelemetrySeriesKind, UnknownBounds, VisitBounds,
 };
 
 /// Maps a bearer token to a principal. Tokens are compared by SHA-256, the way
@@ -144,12 +149,24 @@ pub fn router(app: App) -> Router {
         .route("/api/v1/devices/{id}", get(device))
         .route("/api/v1/devices/{id}/telemetry", get(telemetry))
         .route(
+            "/api/v1/devices/{id}/measurements",
+            get(locations::get_device_measurements),
+        )
+        .route(
             "/api/v1/locations",
             get(locations::get_locations).post(locations::post_locations),
         )
         .route(
             "/api/v1/locations/audit",
             get(locations::get_locations_audit),
+        )
+        .route(
+            "/api/v1/locations/placements",
+            get(locations::get_placements),
+        )
+        .route(
+            "/api/v1/locations/telemetry",
+            get(locations::get_place_telemetry),
         )
         .route(
             "/api/v1/agent-releases",

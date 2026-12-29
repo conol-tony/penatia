@@ -10,19 +10,22 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
 use http_body_util::BodyExt;
 use penatia_app_http::{
-    App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditRef,
-    LocationAuditSnapshot, LocationAuditTarget, LocationDenialOp, LocationMutation,
-    LocationServiceError, LocationSnapshot, LocationsService, Tokens, router, serve,
+    App, Dispatch, History, HistoryBucket, HistoryQuery, LocationAuditEvent, LocationAuditPage,
+    LocationAuditQuery, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
+    LocationDenialOp, LocationMutation, LocationServiceError, LocationSnapshot, LocationsService,
+    MeasurementStats, MovedDevice, PlaceBucketsQuery, PlaceBucketsResult, PlaceFilter,
+    PlaceManyMutation, PlacePointsQuery, PlacePointsResult, PlacementsQuery, PlacementsResult,
+    Tokens, router, serve,
 };
 use penatia_core::Core;
 use penatia_core::grants::Scope;
 use penatia_core::locations::{
-    Catalog, LocationChange, LocationDelta, LocationError, LocationName, Placement, PlanOutcome,
-    Room, RoomId, Site, SiteId, plan_change,
+    Catalog, LocationChange, LocationDelta, LocationError, LocationName, PlaceEntry, Placement,
+    PlanOutcome, Room, RoomId, Site, SiteId, plan_change, plan_place_many,
 };
 use penatia_core::model::{
-    Access, CapabilityId, CapabilitySchema, DeviceId, Fidelity, Principal, Privilege, Value,
-    ValueType,
+    Access, CapabilityId, CapabilitySchema, DeviceId, Fidelity, Principal, Privilege, SeriesId,
+    UnixMillis, Value, ValueType,
 };
 use penatia_core::registry::{DeviceSpec, EndpointSpec};
 use serde_json::{Value as Json_, json};
@@ -64,6 +67,15 @@ struct MemoryLocationsState {
     entered_stall: Option<Arc<Notify>>,
     /// Devices in `Core` that have NOT yet been durably written to `app.devices`.
     pending_devices: Vec<DeviceId>,
+    /// Optional canned results for C1/C2/C3 HTTP contract & authorization tests.
+    canned_placements: Option<Result<PlacementsResult, LocationServiceError>>,
+    canned_buckets: Option<Result<PlaceBucketsResult, LocationServiceError>>,
+    canned_points: Option<Result<PlacePointsResult, LocationServiceError>>,
+    canned_measurements: Option<Result<Vec<MeasurementStats>, LocationServiceError>>,
+    last_placements_query: Option<PlacementsQuery>,
+    last_buckets_query: Option<PlaceBucketsQuery>,
+    last_points_query: Option<PlacePointsQuery>,
+    last_audit_query: Option<LocationAuditQuery>,
 }
 
 #[derive(Clone)]
@@ -110,6 +122,7 @@ fn map_err(err: LocationError) -> LocationServiceError {
             room_count,
         },
         LocationError::RoomNotInSite => LocationServiceError::RoomNotInSite,
+        LocationError::InvalidBatch(m) => LocationServiceError::InvalidBatch(m.to_owned()),
     }
 }
 
@@ -330,6 +343,7 @@ impl LocationsService for MemoryLocations {
                     st.catalog.placements.insert(device_id, after);
                     ("place", "device", device_id.0, Some(bsnap), Some(asnap))
                 }
+                LocationDelta::PlaceMany(_) => unreachable!("use place_many"),
             };
 
             st.revision = next_rev;
@@ -353,6 +367,272 @@ impl LocationsService for MemoryLocations {
                 changed: true,
                 id,
             })
+        })
+    }
+
+    fn place_many(
+        &self,
+        principal: Principal,
+        expected_revision: i64,
+        placements: Vec<PlaceEntry>,
+    ) -> Pin<Box<dyn Future<Output = Result<PlaceManyMutation, LocationServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let mut st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            if expected_revision != st.revision {
+                return Err(LocationServiceError::StaleRevision);
+            }
+            for e in &placements {
+                if st.pending_devices.contains(&e.device_id) {
+                    return Err(LocationServiceError::RegistrationPending);
+                }
+            }
+            let plan = plan_place_many(&st.catalog, &placements).map_err(map_err)?;
+            if plan.moved.is_empty() {
+                return Ok(PlaceManyMutation {
+                    revision: st.revision,
+                    changed: false,
+                    id: plan.id,
+                    moved: Vec::new(),
+                    unchanged: plan.unchanged,
+                });
+            }
+            let site_snap = |id: SiteId, name: &LocationName| LocationAuditSnapshot {
+                site: Some(LocationAuditRef {
+                    id: id.0,
+                    name: name.as_str().to_owned(),
+                }),
+                room: None,
+            };
+            let room_snap =
+                |sid: SiteId, sname: &LocationName, rid: RoomId, rname: &LocationName| {
+                    LocationAuditSnapshot {
+                        site: Some(LocationAuditRef {
+                            id: sid.0,
+                            name: sname.as_str().to_owned(),
+                        }),
+                        room: Some(LocationAuditRef {
+                            id: rid.0,
+                            name: rname.as_str().to_owned(),
+                        }),
+                    }
+                };
+            let place_snap = |cat: &Catalog, p: Placement| match p {
+                Placement::Unassigned => LocationAuditSnapshot {
+                    site: None,
+                    room: None,
+                },
+                Placement::Site(sid) => site_snap(sid, &cat.sites[&sid].name),
+                Placement::Room(sid, rid) => {
+                    room_snap(sid, &cat.sites[&sid].name, rid, &cat.rooms[&rid].name)
+                }
+            };
+            let mut moved = Vec::new();
+            let batch_at = 1_800_000_000_000 + st.next_seq;
+            for delta in &plan.moved {
+                st.revision += 1;
+                let rev = st.revision;
+                let seq = st.next_seq;
+                st.next_seq += 1;
+                let bsnap = place_snap(&st.catalog, delta.before);
+                let asnap = place_snap(&st.catalog, delta.after);
+                st.catalog.placements.insert(delta.device_id, delta.after);
+                st.events.push(LocationAuditEvent {
+                    seq,
+                    at: batch_at,
+                    principal: principal_text(&principal),
+                    outcome: "changed".into(),
+                    op: "place".into(),
+                    revision: Some(rev),
+                    target: Some(LocationAuditTarget {
+                        kind: "device".into(),
+                        id: delta.device_id.0,
+                    }),
+                    before: Some(bsnap),
+                    after: Some(asnap),
+                    reason: None,
+                });
+                moved.push(MovedDevice {
+                    device_id: delta.device_id,
+                    from: delta.before,
+                });
+            }
+            Ok(PlaceManyMutation {
+                revision: st.revision,
+                changed: true,
+                id: plan.id,
+                moved,
+                unchanged: plan.unchanged,
+            })
+        })
+    }
+
+    fn placements(
+        &self,
+        query: PlacementsQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<PlacementsResult, LocationServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let mut st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            st.last_placements_query = Some(query.clone());
+            if let Some(res) = &st.canned_placements {
+                return res.clone();
+            }
+            Ok(PlacementsResult {
+                known_since: 1_798_000_000_000,
+                from: query.from.unwrap_or(1_798_000_000_000),
+                to: query.to.unwrap_or(query.now),
+                spans: Vec::new(),
+                place: None,
+                truncated: false,
+            })
+        })
+    }
+
+    fn place_buckets(
+        &self,
+        query: PlaceBucketsQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<PlaceBucketsResult, LocationServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let mut st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            st.last_buckets_query = Some(query.clone());
+            if let Some(res) = &st.canned_buckets {
+                return res.clone();
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let bucket_ms = (query.to - query.from) as f64 / f64::from(query.buckets);
+            Ok(PlaceBucketsResult {
+                place: query.place.canonical_string(),
+                from: query.from,
+                to: query.to,
+                bucket_ms,
+                devices: Vec::new(),
+                next_after_device: None,
+            })
+        })
+    }
+
+    fn place_points(
+        &self,
+        query: PlacePointsQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<PlacePointsResult, LocationServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let mut st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            st.last_points_query = Some(query.clone());
+            if let Some(res) = &st.canned_points {
+                return res.clone();
+            }
+            Ok(PlacePointsResult {
+                place: query.place.canonical_string(),
+                max_age_ms: query.max_age_ms,
+                moments: Vec::new(),
+                next_after_device: None,
+            })
+        })
+    }
+
+    fn device_measurements(
+        &self,
+        _device: DeviceId,
+        _series: Vec<SeriesId>,
+        _from: UnixMillis,
+        _to: UnixMillis,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<Vec<MeasurementStats>, LocationServiceError>> + Send + '_>,
+    > {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            if let Some(res) = &st.canned_measurements {
+                return res.clone();
+            }
+            Ok(Vec::new())
         })
     }
 
@@ -390,6 +670,106 @@ impl LocationsService for MemoryLocations {
                 .collect();
             out.shrink_to_fit();
             Ok(out)
+        })
+    }
+
+    fn audit_filtered(
+        &self,
+        query: LocationAuditQuery,
+    ) -> Pin<Box<dyn Future<Output = Result<LocationAuditPage, LocationServiceError>> + Send + '_>>
+    {
+        Box::pin(async move {
+            let (delay, stall, entered) = {
+                let st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+            };
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            if let Some(n) = stall {
+                let waiter = n.notified();
+                if let Some(e) = entered {
+                    e.notify_one();
+                }
+                waiter.await;
+            }
+            let mut st = self.0.lock().unwrap();
+            if st.fail_all {
+                return Err(LocationServiceError::Unavailable);
+            }
+            st.last_audit_query = Some(query);
+            let mut matched: Vec<LocationAuditEvent> = st
+                .events
+                .iter()
+                .rev()
+                .filter(|e| {
+                    if let Some(b) = query.before
+                        && e.seq >= b
+                    {
+                        return false;
+                    }
+                    if let Some(a) = query.after
+                        && e.seq <= a
+                    {
+                        return false;
+                    }
+                    let Some(pf) = query.place else {
+                        return true;
+                    };
+                    if e.outcome != "changed" {
+                        return false;
+                    }
+                    let snap_site = |s: &Option<LocationAuditSnapshot>| {
+                        s.as_ref().and_then(|x| x.site.as_ref()).map(|r| r.id)
+                    };
+                    let snap_room = |s: &Option<LocationAuditSnapshot>| {
+                        s.as_ref().and_then(|x| x.room.as_ref()).map(|r| r.id)
+                    };
+                    match pf {
+                        PlaceFilter::Site(sid) => {
+                            e.target
+                                .as_ref()
+                                .is_some_and(|t| t.kind == "site" && t.id == sid.0)
+                                || snap_site(&e.before) == Some(sid.0)
+                                || snap_site(&e.after) == Some(sid.0)
+                        }
+                        PlaceFilter::Room(sid, rid) => {
+                            (e.target
+                                .as_ref()
+                                .is_some_and(|t| t.kind == "room" && t.id == rid.0)
+                                && (snap_site(&e.before) == Some(sid.0)
+                                    || snap_site(&e.after) == Some(sid.0)))
+                                || (snap_site(&e.before) == Some(sid.0)
+                                    && snap_room(&e.before) == Some(rid.0))
+                                || (snap_site(&e.after) == Some(sid.0)
+                                    && snap_room(&e.after) == Some(rid.0))
+                        }
+                        PlaceFilter::Direct(sid) => {
+                            e.op == "place"
+                                && ((snap_site(&e.before) == Some(sid.0)
+                                    && snap_room(&e.before).is_none())
+                                    || (snap_site(&e.after) == Some(sid.0)
+                                        && snap_room(&e.after).is_none()))
+                        }
+                        PlaceFilter::Unassigned => {
+                            e.op == "place"
+                                && (snap_site(&e.before).is_none() || snap_site(&e.after).is_none())
+                        }
+                    }
+                })
+                .cloned()
+                .collect();
+            let has_more = matched.len() > query.limit as usize;
+            matched.truncate(query.limit as usize);
+            let next_before = if has_more {
+                matched.last().map(|e| e.seq)
+            } else {
+                None
+            };
+            Ok(LocationAuditPage {
+                events: matched,
+                next_before,
+            })
         })
     }
 
