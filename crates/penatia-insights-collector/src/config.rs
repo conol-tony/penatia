@@ -58,6 +58,10 @@ pub struct InsightsConfig {
     #[serde(default)]
     pub coingecko: TokenSourceConfig,
 
+    /// Days the owner does not expect from a provider any more.
+    #[serde(default, rename = "accepted_gap")]
+    pub accepted_gaps: Vec<AcceptedGapConfig>,
+
     #[serde(default, rename = "budget")]
     pub budgets: Vec<BudgetConfig>,
 
@@ -142,6 +146,34 @@ impl Default for AwsConfig {
 pub struct ToggleSourceConfig {
     #[serde(default)]
     pub enabled: bool,
+}
+
+/// Closed days that a provider never answers. They are not requested or reported as an open gap any
+/// more; their coverage stays as it is, so totals still name them.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptedGapConfig {
+    pub source: String,
+    pub from: String,
+    pub to: String,
+}
+
+impl AcceptedGapConfig {
+    fn parse(&self) -> Result<(SourceId, Date, Date), String> {
+        let source = SourceId::parse(&self.source)
+            .map_err(|_| "accepted_gap.source is not a known source".to_owned())?;
+        let day = |key: &str, text: &str| {
+            parse_date(text).map_err(|_| format!("accepted_gap.{key} is not a date (YYYY-MM-DD)"))
+        };
+        let (from, to) = (day("from", &self.from)?, day("to", &self.to)?);
+        if source == SourceId::Fixed {
+            return Err("accepted_gap.source must be a provider, not 'fixed'".to_owned());
+        }
+        if from > to {
+            return Err("accepted_gap.from must be on or before accepted_gap.to".to_owned());
+        }
+        Ok((source, from, to))
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -359,10 +391,21 @@ impl InsightsConfig {
         None
     }
 
+    /// Whether the owner accepted that `source` has no whole answer for `day`.
+    pub fn is_gap_accepted(&self, source: SourceId, day: Date) -> bool {
+        self.accepted_gaps
+            .iter()
+            .filter_map(|gap| gap.parse().ok())
+            .any(|(id, from, to)| id == source && (from..=to).contains(&day))
+    }
+
     /// Validate all structural and business rules (no DB, no token file reads).
     pub fn validate(&self) -> Result<Vec<String>, String> {
         let mut warnings = Vec::new();
         let _offset = self.local_utc_offset_minutes()?;
+        for gap in &self.accepted_gaps {
+            gap.parse()?;
+        }
 
         // GitHub repos & actor
         let repos = self.resolved_github_repos()?;
@@ -977,6 +1020,33 @@ token_file = "relative/path/token"
 "#;
         let err3 = InsightsConfig::parse_and_validate(cfg3).unwrap_err();
         assert!(err3.contains("anthropic.token_file"));
+    }
+
+    #[test]
+    fn accepted_gaps_are_inclusive_and_validated() {
+        let gap = |source: &str, from: &str, to: &str| {
+            InsightsConfig::parse_and_validate(&format!(
+                "[[accepted_gap]]\nsource = \"{source}\"\nfrom = \"{from}\"\nto = \"{to}\"\n"
+            ))
+            .map(|(cfg, _)| cfg)
+        };
+        let cfg = gap("openai", "2026-03-08", "2026-03-10").unwrap();
+        for (source, day, accepted) in [
+            (SourceId::OpenAi, "2026-03-07", false),
+            (SourceId::OpenAi, "2026-03-08", true),
+            (SourceId::OpenAi, "2026-03-10", true),
+            (SourceId::OpenAi, "2026-03-11", false),
+            (SourceId::Anthropic, "2026-03-08", false),
+        ] {
+            assert_eq!(
+                cfg.is_gap_accepted(source, parse_date(day).unwrap()),
+                accepted
+            );
+        }
+        assert!(gap("nowhere", "2026-03-08", "2026-03-10").is_err());
+        assert!(gap("fixed", "2026-03-08", "2026-03-10").is_err());
+        assert!(gap("openai", "2026-03-10", "2026-03-08").is_err());
+        assert!(gap("openai", "2026-03-32", "2026-04-01").is_err());
     }
 
     #[test]

@@ -72,6 +72,13 @@ effective_from = "2026-01-01"
 amount = "1000.00"
 ccy = "SGD"
 
+# Older days that a provider never answers. They are not requested or reported as an
+# open gap any more; their coverage stays incomplete.
+# [[accepted_gap]]
+# source = "openai"
+# from = "2026-01-01"
+# to = "2026-01-31"
+
 # Example fixed bill version (USD only; posted once on its charge date).
 [[bill]]
 id = "example-subscription"
