@@ -206,6 +206,9 @@ Example response `200 OK`:
 - `points` rows are `[index, avg, min, max, n]` for non-empty buckets only, ascending by `index`.
 - `peak_at` is parallel to `points` and carries the timestamp of the reading that produced `max` (on a tie, the latest timestamp).
 - A capability or ratio a device lacks, that the caller may not read, or that has no admitted samples in the window has no `series` entry.
+- Every value is computed from all admitted samples. Nothing is sampled or estimated, and a ratio is formed per pair of samples before it is averaged.
+
+Cost: a bucket request reads one index entry per admitted sample (two per ratio pair) and nothing of other devices, so its time grows with *visits × series × window ÷ reporting interval*. The index `telemetry.telemetry_series_value` holds the values, so table rows are visited only in pages that autovacuum has not processed yet, normally the newest part of today's partition. Right after a bulk load, run `VACUUM telemetry.telemetry`: until then the same request takes about two to three times as long. A request with several times more samples than six hosts at a 6-second interval over seven days with four series (about 3 million index entries) can still exceed the 4-second limit and return `503`. Ask for fewer series or a shorter window.
 
 #### Point Mode
 
@@ -383,7 +386,7 @@ When any of `place`, `before`, or `after` is supplied, the response includes `"n
 Add directly after the `0006_agent_updates.sql` row (or `0007_insights.sql` once integrated):
 
 ```markdown
-| `0008_placement_history.sql` | `app`: placement interval history (`device_placements`), history-start metadata (`placement_history_start`), durable retirement times (`device_removals`) with `trg_devices_record_late_removal` (`app.record_late_device_removal()`), persisted reconciliation gaps (`placement_unknown`), and audit backfill |
+| `0008_placement_history.sql` | `app`: placement interval history (`device_placements`), history-start metadata (`placement_history_start`), durable retirement times (`device_removals`) with `trg_devices_record_late_removal` (`app.record_late_device_removal()`), persisted reconciliation gaps (`placement_unknown`), audit backfill, and the bucket aggregate `app.place_series_buckets(…)`. `telemetry`: covering index `telemetry_series_value`, which replaces `telemetry_series` |
 ```
 
 ### `README.md` note
