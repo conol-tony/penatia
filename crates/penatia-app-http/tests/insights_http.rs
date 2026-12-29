@@ -4176,9 +4176,7 @@ async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
     .unwrap();
     let refused = add(3).await;
     tx.rollback().await.unwrap();
-    let fallback = h.send(h.owner_req(Method::POST, "/api/v1/nope")).await;
-    assert_eq!(fallback.0, StatusCode::NOT_FOUND);
-    assert_eq_fallback(&refused, &fallback, "a write that waits too long");
+    assert_unavailable(&refused, "a write that waits too long");
     let stored: i64 = owner
         .query_one(
             "SELECT count(*) FROM ledger.transaction WHERE merchant = 'Endless'",
@@ -4191,6 +4189,232 @@ async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
     assert_eq!(asset().await.0, StatusCode::OK, "the ticket still works");
 
     drop(owner);
+    h.teardown().await;
+    lock.release().await;
+}
+
+// ============================================================================
+// 5b. A database that cannot answer the owner's check is not a refusal
+// ============================================================================
+
+fn assert_unavailable(resp: &(StatusCode, HeaderMap, Vec<u8>), label: &str) {
+    let text = String::from_utf8_lossy(&resp.2);
+    assert_eq!(resp.0, StatusCode::SERVICE_UNAVAILABLE, "{label}: {text}");
+    let body: Value = serde_json::from_slice(&resp.2).unwrap();
+    assert_eq!(
+        body,
+        json!({ "error": "insights data temporarily unavailable", "code": "unavailable" }),
+        "{label}"
+    );
+    assert_eq!(resp.1[header::CACHE_CONTROL], "no-store", "{label}");
+    assert!(
+        !resp.1.contains_key(header::RETRY_AFTER),
+        "{label}: the contract names no retry time"
+    );
+}
+
+/// What the database says when the owner is checked.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum OwnerAnswer {
+    Live,
+    Refused,
+    Broken,
+    Silent,
+}
+
+/// Answers the first check, every later check and the lock separately.
+struct ScriptedOwnerPort {
+    inner: Arc<Store>,
+    script: Mutex<(OwnerAnswer, OwnerAnswer, OwnerAnswer)>,
+    calls: AtomicU64,
+}
+
+impl ScriptedOwnerPort {
+    fn set(&self, first: OwnerAnswer, later: OwnerAnswer, hold: OwnerAnswer) {
+        *self.script.lock().unwrap() = (first, later, hold);
+        self.calls.store(0, Ordering::SeqCst);
+    }
+}
+
+impl OwnerLivePort for ScriptedOwnerPort {
+    fn owner_live(
+        &self,
+        owner_id: i64,
+        token_digest: Option<[u8; 32]>,
+        now_ms: i64,
+    ) -> BoxFuture<'_, Result<bool, InsightsError>> {
+        let script = *self.script.lock().unwrap();
+        let answer = if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            script.0
+        } else {
+            script.1
+        };
+        Box::pin(async move {
+            match answer {
+                OwnerAnswer::Live => self.inner.owner_live(owner_id, token_digest, now_ms).await,
+                OwnerAnswer::Refused => Ok(false),
+                OwnerAnswer::Broken => Err(InsightsError::Unavailable("driver text".to_owned())),
+                OwnerAnswer::Silent => std::future::pending().await,
+            }
+        })
+    }
+
+    fn owner_hold(
+        &self,
+        owner_id: i64,
+        token_digest: [u8; 32],
+        clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    ) -> BoxFuture<'_, Result<OwnerHoldResult, InsightsError>> {
+        let answer = self.script.lock().unwrap().2;
+        Box::pin(async move {
+            match answer {
+                OwnerAnswer::Live => self.inner.owner_hold(owner_id, token_digest, clock).await,
+                OwnerAnswer::Refused => Ok(None),
+                OwnerAnswer::Broken => Err(InsightsError::Unavailable("driver text".to_owned())),
+                OwnerAnswer::Silent => std::future::pending().await,
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn review_round4_a_database_without_an_answer_is_unavailable_not_absent() {
+    use OwnerAnswer::{Broken, Live, Refused, Silent};
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let pdir = TempDir::new("mod_down");
+    std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    let mut h = Harness::build("r4_down", true, None, None, None)
+        .await
+        .unwrap();
+    let port = Arc::new(ScriptedOwnerPort {
+        inner: Arc::new(h.store.clone()),
+        script: Mutex::new((Live, Live, Live)),
+        calls: AtomicU64::new(0),
+    });
+    let state = InsightsState::with_clock(
+        h.app.clone(),
+        port.clone(),
+        Arc::new(h.idb.clone()),
+        h.owner_id,
+        ORIGIN.to_owned(),
+        Some(pdir.path().to_path_buf()),
+        Arc::new(|| T_MS),
+    );
+    h.router =
+        penatia_app_http::router(h.app.clone()).merge(penatia_app_http::insights::router(state));
+    let owner = h.db.connect_owner().await;
+    let stored = || async {
+        owner
+            .query_one(
+                "SELECT count(*) FROM ledger.transaction WHERE merchant = 'Down'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let add = |n: u32| {
+        let body = json!({
+            "client_id": format!("00000000-0000-4000-8000-0000000078{n:02}"),
+            "merchant": "Down", "amount": "1.00", "day": "2026-12-28",
+            "flow": "spend", "category": null, "note": "", "account": "dbs-savings"
+        });
+        h.send(h.owner_json(Method::POST, "/api/v1/insights/ledger/transactions", &body))
+    };
+    let fallback = h.send(h.owner_req(Method::GET, "/api/v1/nope")).await;
+    assert_eq!(fallback.0, StatusCode::NOT_FOUND);
+
+    let (_, _, raw) = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
+    let modules: Value = serde_json::from_slice(&raw).unwrap();
+    let script = modules["modules"][0]["script"].as_str().unwrap().to_owned();
+    let asset = || {
+        h.send(
+            Request::builder()
+                .uri(&script)
+                .header(header::HOST, HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+
+    let reads = [
+        "/api/v1/insights/sources",
+        "/api/v1/insights/today",
+        "/api/v1/insights/sources?unknown=1",
+        "/api/v1/modules",
+    ];
+    // The first check and the repeated one, each with an error.
+    for script in [(Broken, Live, Live), (Live, Broken, Live)] {
+        for path in reads {
+            port.set(script.0, script.1, script.2);
+            let resp = h.send(h.owner_req(Method::GET, path)).await;
+            assert_unavailable(&resp, &format!("{path} {script:?}"));
+        }
+        port.set(script.0, script.1, script.2);
+        assert_unavailable(&asset().await, &format!("module file {script:?}"));
+    }
+    // No answer within the time of the request.
+    for script in [(Silent, Live, Live), (Live, Silent, Live)] {
+        port.set(script.0, script.1, script.2);
+        let resp = h
+            .send(h.owner_req(Method::GET, "/api/v1/insights/sources"))
+            .await;
+        assert_unavailable(&resp, &format!("sources {script:?}"));
+    }
+    // The lock before a commit: nothing is stored.
+    port.set(Live, Live, Broken);
+    assert_unavailable(&add(1).await, "write, lock fails");
+    port.set(Broken, Broken, Broken);
+    assert_unavailable(&add(2).await, "write, first check fails");
+    assert_eq!(stored().await, 0);
+
+    // The earlier parts of the check still decide first.
+    port.set(Broken, Broken, Broken);
+    for (host, origin, token) in [
+        (HOST, None, "wrong"),
+        (HOST, None, ADMIN2_TOKEN),
+        (HOST, None, READER_TOKEN),
+        ("example.org", None, OWNER_TOKEN),
+        (HOST, Some("http://example.org"), OWNER_TOKEN),
+    ] {
+        let mut req = Request::builder()
+            .uri("/api/v1/insights/sources")
+            .header(header::HOST, host)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(origin) = origin {
+            req = req.header(header::ORIGIN, origin);
+        }
+        let resp = h.send(req.body(Body::empty()).unwrap()).await;
+        assert_eq_fallback(&resp, &fallback, &format!("{host} {origin:?} {token}"));
+    }
+
+    // None of this counted against the owner's ticket; a real refusal does.
+    port.set(Live, Live, Live);
+    assert_eq!(asset().await.0, StatusCode::OK, "the ticket still works");
+    port.set(Live, Live, Refused);
+    assert_eq_fallback(&add(3).await, &fallback, "write, lock refuses");
+    port.set(Live, Live, Live);
+    assert_eq_fallback(&asset().await, &fallback, "ticket after a refusal");
+    for script in [(Refused, Live, Live), (Live, Refused, Live)] {
+        port.set(script.0, script.1, script.2);
+        let resp = h
+            .send(h.owner_req(Method::GET, "/api/v1/insights/sources"))
+            .await;
+        assert_eq_fallback(&resp, &fallback, &format!("sources {script:?}"));
+    }
+    assert_eq!(stored().await, 0);
+    port.set(Live, Live, Live);
+    assert_eq!(add(4).await.0, StatusCode::CREATED);
+
+    drop(owner);
+    drop(port);
     h.teardown().await;
     lock.release().await;
 }

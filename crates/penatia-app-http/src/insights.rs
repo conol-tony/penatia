@@ -346,15 +346,6 @@ impl VerifiedOwner {
             .checked_sub(FINALIZE_RESERVE)
             .unwrap_or(self.deadline)
     }
-
-    /// Deadline for the wait on the owner's rows before a commit. It ends before
-    /// the work around it does, so that a wait that is too long is refused by the
-    /// gate with the fallback, and the write can still be rolled back.
-    fn hold_deadline(&self) -> Instant {
-        self.work_deadline()
-            .checked_sub(FINALIZE_RESERVE)
-            .unwrap_or(self.deadline)
-    }
 }
 
 /// Self-contained state for the Insights router (A5).
@@ -429,17 +420,18 @@ impl InsightsState {
 
     /// Re-verify conditions (c)–(e) (and ticket liveness when present) at a
     /// freshly sampled clock within the request's single deadline (§2.1 step 3,
-    /// Findings 1 & 4). Discards affected tickets when a check fails.
-    pub(crate) async fn recheck_read(&self, owner: &VerifiedOwner) -> bool {
+    /// Findings 1 & 4). Discards affected tickets when a check fails. A database
+    /// that gives no answer is [`InsightsError::Unavailable`], not a refusal.
+    pub(crate) async fn recheck_read(&self, owner: &VerifiedOwner) -> Result<(), InsightsError> {
         let at_ms = self.now_ms();
         if let Some(ref ticket) = owner.ticket
             && self.tickets.lookup(ticket, at_ms).is_none()
         {
-            return false;
+            return Err(InsightsError::GateRejected);
         }
         if !self.check_memory_admin(at_ms) {
             self.tickets.discard_all_for_owner(self.owner_id);
-            return false;
+            return Err(InsightsError::GateRejected);
         }
         match tokio::time::timeout_at(
             owner.deadline,
@@ -448,13 +440,13 @@ impl InsightsState {
         )
         .await
         {
-            Ok(Ok(true)) => true,
+            Ok(Ok(true)) => Ok(()),
             Ok(Ok(false)) => {
                 self.tickets.discard_for(owner.owner_id, owner.token_sha256);
-                false
+                Err(InsightsError::GateRejected)
             }
-            // Refuse without an answer, but no check failed: keep the tickets.
-            Ok(Err(_)) | Err(_) => false,
+            // No check failed: keep the tickets.
+            Ok(Err(_)) | Err(_) => Err(owner_check_unavailable()),
         }
     }
 
@@ -462,13 +454,14 @@ impl InsightsState {
     /// acquires `FOR SHARE` on `app.principals` and `app.grants` within the
     /// request's deadline for that wait, samples the clock *after* locks return,
     /// checks (d) and (e) against the locked rows, and holds the lock through
-    /// the Insights commit. Any identity check or hold failure fails closed as
-    /// [`InsightsError::GateRejected`].
+    /// the Insights commit. A check that fails is [`InsightsError::GateRejected`];
+    /// a hold that gets no answer is [`InsightsError::Unavailable`]. Either way
+    /// nothing is committed.
     pub(crate) fn make_commit_gate(&self, owner: &VerifiedOwner) -> CommitGate {
         let state = self.clone();
         let owner_id = owner.owner_id;
         let token_sha256 = owner.token_sha256;
-        let deadline = owner.hold_deadline();
+        let deadline = owner.work_deadline();
         Box::new(move || {
             Box::pin(async move {
                 let clock = state.clock.clone();
@@ -482,9 +475,8 @@ impl InsightsState {
                 .await
                 {
                     Ok(Ok(h)) => h,
-                    // No check was made, so none failed: refuse the write, but keep
-                    // the owner's tickets.
-                    Ok(Err(_)) | Err(_) => return Err(InsightsError::GateRejected),
+                    // No check was made, so none failed: keep the tickets.
+                    Ok(Err(_)) | Err(_) => return Err(owner_check_unavailable()),
                 };
                 match held {
                     Some((sampled_ms, guard)) => {
@@ -513,6 +505,13 @@ impl InsightsState {
         self.tickets
             .mint(owner.owner_id, owner.token_sha256, now_ms)
     }
+}
+
+/// The database did not say whether the owner still has access: it failed, or did
+/// not answer in time. This refuses nobody, so it must not look like the fallback,
+/// which the web application takes to mean that Insights is switched off.
+fn owner_check_unavailable() -> InsightsError {
+    InsightsError::Unavailable("insights data temporarily unavailable".to_owned())
 }
 
 /// Ordinary fallback 404 identical to the base router's `/api/v1/nope` answer (§2.1).
@@ -618,7 +617,8 @@ async fn gate_middleware(
                 .discard_for(verified.owner_id, verified.token_sha256);
             return fallback_not_found();
         }
-        Ok(Err(_)) | Err(_) => return fallback_not_found(),
+        // Everything the request itself proves has passed, so this is the owner.
+        Ok(Err(_)) | Err(_) => return handlers::map_error(owner_check_unavailable()),
     }
 
     req.extensions_mut().insert(verified);

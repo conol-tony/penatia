@@ -30,7 +30,7 @@ const MAX_CSV_BYTES: usize = 1024 * 1024;
 // Error & centralized §2.1 response finalization helpers
 // ============================================================================
 
-fn map_error(err: InsightsError) -> Response {
+pub(super) fn map_error(err: InsightsError) -> Response {
     match err {
         InsightsError::GateRejected => fallback_not_found(),
         InsightsError::BadRequest { field, message } => {
@@ -172,8 +172,8 @@ async fn finalize_response(
     owner: &VerifiedOwner,
     resp: Response,
 ) -> Response {
-    if !state.recheck_read(owner).await {
-        return fallback_not_found();
+    if let Err(e) = state.recheck_read(owner).await {
+        return map_error(e);
     }
     with_no_store(resp)
 }
@@ -581,8 +581,8 @@ pub(crate) async fn modules_descriptor(
     };
 
     // Recheck (c)-(e) BEFORE publishing any ticket (§2.1 step 3)
-    if !state.recheck_read(&owner).await {
-        return fallback_not_found();
+    if let Err(e) = state.recheck_read(&owner).await {
+        return map_error(e);
     }
 
     if !has_js {
@@ -651,8 +651,8 @@ pub(crate) async fn module_asset(State(state): State<InsightsState>, req: Reques
         };
 
     // Recheck (c)-(e) after reading and before releasing bytes (§2.1 step 3)
-    if !state.recheck_read(&owner).await {
-        return fallback_not_found();
+    if let Err(e) = state.recheck_read(&owner).await {
+        return map_error(e);
     }
 
     let mut resp = (StatusCode::OK, bytes).into_response();

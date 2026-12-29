@@ -1207,6 +1207,148 @@ origin = "http://127.0.0.1:{PORT}"
 }
 
 // ============================================================================
+// 2b. The database stops while Insights is enabled
+// ============================================================================
+
+#[tokio::test]
+async fn gateway_enabled_answers_unavailable_while_the_database_is_down() {
+    let Some(db) = TestDb::create("down").await else {
+        return;
+    };
+    let lock = RoleLock::acquire(&db.admin_url).await;
+    let enabled_toml = r#"
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "OWNER_TOK"
+grant = "admin"
+
+[[principal]]
+name = "admin2"
+kind = "user"
+token_env = "ADMIN2_TOK"
+grant = "admin"
+
+[insights]
+enabled = true
+owner = "owner"
+origin = "http://127.0.0.1:{PORT}"
+"#;
+    let gw = SpawnedGateway::start(
+        &db.owner_url,
+        enabled_toml,
+        Some((
+            &[("index.html", "<!doctype html><h1>Public</h1>")],
+            &[("module.js", "export default {};")],
+        )),
+        &[("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        &[],
+    );
+    let port = gw.port;
+    let owner_auth = format!("Bearer {OWNER_TOKEN}");
+    let admin2_auth = format!("Bearer {ADMIN2_TOKEN}");
+    let origin = format!("http://127.0.0.1:{port}");
+    let get = |path: &str, headers: &[(&str, &str)]| http_request(port, "GET", path, headers, &[]);
+    let owner = [("Authorization", owner_auth.as_str())];
+    let fallback = get("/api/v1/nope", &[]);
+    assert_eq!(fallback.status, 404);
+    let modules = get("/api/v1/modules", &owner);
+    assert_eq!(modules.status, 200);
+    let modules: Value = serde_json::from_slice(&modules.body).unwrap();
+    let script = modules["modules"][0]["script"].as_str().unwrap().to_owned();
+    assert_eq!(get(&script, &[]).status, 200);
+
+    // Take the database away: no new session, and the present ones end.
+    let (admin, conn) = tokio_postgres::connect(&db.admin_url, NoTls).await.unwrap();
+    tokio::spawn(conn);
+    let allow = |yes: bool| {
+        format!(
+            "ALTER DATABASE \"{}\" WITH ALLOW_CONNECTIONS {yes}",
+            db.db_name
+        )
+    };
+    admin.batch_execute(&allow(false)).await.unwrap();
+    admin
+        .execute(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+            &[&db.db_name],
+        )
+        .await
+        .unwrap();
+
+    let expected = serde_json::json!({
+        "error": "insights data temporarily unavailable",
+        "code": "unavailable",
+    });
+    let check = |resp: &HttpResp, label: &str| {
+        let text = String::from_utf8_lossy(&resp.body);
+        assert_eq!(resp.status, 503, "{label}: {text}");
+        let body: Value = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(body, expected, "{label}");
+        assert_eq!(resp.headers["cache-control"], ["no-store"], "{label}");
+        assert!(!resp.headers.contains_key("retry-after"), "{label}");
+    };
+    for path in [
+        "/api/v1/insights/sources",
+        "/api/v1/insights/today",
+        "/api/v1/insights/activity",
+        "/api/v1/insights/spending/work",
+        "/api/v1/insights/spending/personal",
+        "/api/v1/insights/wealth",
+        "/api/v1/modules",
+    ] {
+        check(&get(path, &owner), path);
+        // Only the owner learns that there is something to be unavailable.
+        for (label, headers) in [
+            ("no token", vec![]),
+            ("wrong token", vec![("Authorization", "Bearer wrong")]),
+            (
+                "second admin",
+                vec![("Authorization", admin2_auth.as_str())],
+            ),
+            ("foreign host", vec![owner[0], ("Host", "example.org")]),
+            (
+                "foreign origin",
+                vec![owner[0], ("Origin", "http://example.org")],
+            ),
+        ] {
+            let resp = get(path, &headers);
+            assert_eq_fallback(&resp, &fallback, &format!("{label} {path}"));
+        }
+    }
+    check(&get(&script, &[]), "module file");
+    let unknown = script.replace(|c: char| c.is_ascii_digit(), "f");
+    assert_eq_fallback(&get(&unknown, &[]), &fallback, "unknown ticket");
+    let write = http_request(
+        port,
+        "POST",
+        "/api/v1/insights/ledger/transactions",
+        &[
+            owner[0],
+            ("Origin", &origin),
+            ("Content-Type", "application/json"),
+        ],
+        b"{}",
+    );
+    check(&write, "write");
+
+    // The database returns: so do the pages, with the same ticket.
+    admin.batch_execute(&allow(true)).await.unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while get("/api/v1/insights/sources", &owner).status != 200 {
+        assert!(Instant::now() < until, "the pages did not come back");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(get("/api/v1/modules", &owner).status, 200);
+    assert_eq!(get(&script, &[]).status, 200, "the ticket still works");
+
+    drop(gw);
+    drop(admin);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
 // 3. Startup validation failures leave app.principals & app.grants unchanged
 // ============================================================================
 
