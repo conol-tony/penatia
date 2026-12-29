@@ -250,7 +250,8 @@ async fn upgrade_from_0005_preserves_every_existing_row() {
         .collect();
 
     let (store, applied) = db.connect_store().await;
-    assert_eq!(applied, vec!["0006_agent_updates.sql"]);
+    let expected: Vec<&str> = MIGRATIONS[5..].iter().map(|(name, _)| *name).collect();
+    assert_eq!(applied, expected);
     let (_, applied_again) = db.connect_store().await;
     assert!(applied_again.is_empty());
     // Direct re-execution of 0006 is idempotent.
