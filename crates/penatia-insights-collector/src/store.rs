@@ -317,14 +317,11 @@ pub struct SourceRow {
 }
 
 impl SourceRow {
-    /// Outcome time of a run that starts at `now`.
+    /// Outcome times of a run that starts at `now`.
     pub fn outcome_times(&self, now: OffsetDateTime) -> OutcomeTimes {
-        let latest = self
-            .last_success_at
-            .max(self.last_failure_at)
-            .max(self.last_incomplete_at);
         OutcomeTimes {
-            at: latest.map_or(now, |time| now.max(time + time::Duration::MICROSECOND)),
+            now,
+            success_before: self.last_success_at,
             failure_before: self.last_failure_at,
             incomplete_before: self.last_incomplete_at,
         }
@@ -376,17 +373,35 @@ pub struct RunStatus<'a> {
     pub times: OutcomeTimes,
 }
 
-/// When the outcome of a run counts as reached, fixed once at the start of the run.
+/// The time of a run and the outcome times stored before it, read once at its start.
 ///
 /// §2.2 derives the status from the order of three stored times. So that the latest run always
-/// decides it, its outcome is later than every outcome stored before, also when two runs have
-/// the same time or the clock was set back: then by one microsecond.
+/// decides it, its outcome is later than every stored outcome of another kind, also when two runs
+/// have the same time or the clock was set back: then by one microsecond.
 #[derive(Debug, Clone, Copy)]
 pub struct OutcomeTimes {
-    pub at: OffsetDateTime,
-    /// `last_failure_at` and `last_incomplete_at` before the run.
+    pub now: OffsetDateTime,
+    pub success_before: Option<OffsetDateTime>,
     pub failure_before: Option<OffsetDateTime>,
     pub incomplete_before: Option<OffsetDateTime>,
+}
+
+impl OutcomeTimes {
+    fn at(&self, outcome: &LiveOutcome<'_>) -> OffsetDateTime {
+        let (success, failure, incomplete) = (
+            self.success_before,
+            self.failure_before,
+            self.incomplete_before,
+        );
+        let (same, others) = match outcome {
+            LiveOutcome::Complete { .. } => (success, failure.max(incomplete)),
+            LiveOutcome::Incomplete { .. } => (incomplete, success.max(failure)),
+            LiveOutcome::Failed { .. } => (failure, success.max(incomplete)),
+        };
+        let after_others = others.map(|time| time + time::Duration::MICROSECOND);
+        same.max(after_others)
+            .map_or(self.now, |time| time.max(self.now))
+    }
 }
 
 /// Which columns of `activity.source` a batch updates in its transaction.
@@ -1211,7 +1226,7 @@ async fn update_run_status(
             &status_code,
             &message,
             &data_as_of.map(format_rfc3339),
-            &format_rfc3339(status.times.at),
+            &format_rfc3339(status.times.at(&status.outcome)),
             &status.times.failure_before.map(format_rfc3339),
         ],
     )

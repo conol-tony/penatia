@@ -596,6 +596,7 @@ async fn long_repository_names_do_not_roll_back_the_incomplete_day() {
         let (names, more) = named(&rig).await;
         assert_eq!((names.len() + more, &names[0]), (4, &repos[0]));
         assert_eq!(shown(&rig, Github).await, "error");
+        mode.store(0, Ordering::SeqCst);
         restart(&mut rig, &db).await;
         assert_eq!(
             rig.run(Github, "2026-12-29T02:05:00Z").await.unwrap(),
