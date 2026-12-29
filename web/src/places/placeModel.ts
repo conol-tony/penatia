@@ -6,6 +6,7 @@ import type { Device } from "../api.ts";
 import type { Catalog, Placement, Room, Site } from "../locations.ts";
 import {
   DEFAULT_MAX_AGE_MS,
+  HOST_LIVE_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   type HostMetricKey,
   type PlaceHours,
@@ -301,22 +302,43 @@ export function describeBucketSpan(
   const overlapping = visits.filter((v) => visitOverlapsBucket(v, bucketStart, bucketEnd));
   const cappedEnd = now > bucketStart && now < bucketEnd ? now : bucketEnd;
 
+  // Clip each overlapping visit individually and merge only contiguous/overlapping segments so
+  // disjoint visits inside one bucket stay separate instead of pretending to be continuous (A8).
+  const clippedSegments: { start: number; end: number }[] = [];
+  if (overlapping.length > 0) {
+    const raw = overlapping
+      .map((v) => {
+        const s = Math.max(bucketStart, v.from);
+        const e = Math.min(cappedEnd, v.to === null ? cappedEnd : v.to);
+        return { start: s, end: Math.max(s, e) };
+      })
+      .sort((a, b) => a.start - b.start);
+    for (const seg of raw) {
+      const prev = clippedSegments[clippedSegments.length - 1];
+      if (prev && seg.start <= prev.end) {
+        prev.end = Math.max(prev.end, seg.end);
+      } else {
+        clippedSegments.push({ ...seg });
+      }
+    }
+  }
+
   let effectiveStart = bucketStart;
   let effectiveEnd = cappedEnd;
-  if (overlapping.length > 0) {
-    const earliestFrom = Math.min(...overlapping.map((v) => v.from));
-    const latestTo = Math.max(...overlapping.map((v) => (v.to === null ? Infinity : v.to)));
-    effectiveStart = Math.max(bucketStart, earliestFrom);
-    effectiveEnd = Math.min(cappedEnd, latestTo);
-    if (effectiveEnd < effectiveStart) effectiveEnd = effectiveStart;
+  if (clippedSegments.length > 0) {
+    effectiveStart = clippedSegments[0]!.start;
+    effectiveEnd = clippedSegments[clippedSegments.length - 1]!.end;
   }
 
   const clippedStart = effectiveStart > bucketStart;
   const clippedEnd = effectiveEnd < bucketEnd;
-  const isPartial = clippedStart || clippedEnd;
+  const hasDisjointVisits = clippedSegments.length > 1;
+  const isPartial = clippedStart || clippedEnd || hasDisjointVisits;
 
   let clipNote: string | null = null;
-  if (clippedStart && clippedEnd) {
+  if (hasDisjointVisits) {
+    clipNote = clippedSegments.map((s) => `${fmtTime(s.start)}–${fmtTime(s.end)}`).join(", ");
+  } else if (clippedStart && clippedEnd) {
     clipNote = `from ${fmtTime(effectiveStart)} until ${fmtTime(effectiveEnd)}`;
   } else if (clippedStart) {
     clipNote = `from ${fmtTime(effectiveStart)}`;
@@ -606,7 +628,12 @@ export function buildBucketSeries(
     const info = deviceById.get(dev.device);
     const deviceName = info?.name ?? `Device #${dev.device}`;
     const matching = dev.series.filter((s) => s.capability === capability);
-    const multiEp = matching.length > 1;
+    // Derive multi-endpoint labelling from ALL declared endpoints on the device so a silent probe
+    // never strips the probe name from the remaining reporting probe (A7).
+    const declaredEpCount = info
+      ? info.endpoints.filter((ep) => ep.capabilities.some((c) => c.id === capability)).length
+      : 0;
+    const multiEp = declaredEpCount > 1 || matching.length > 1;
     for (const s of matching) {
       const epLabel = info?.endpoints.find((e) => e.number === s.endpoint)?.label;
       const label = multiEp ? `${deviceName} · ${epLabel ?? `EP ${s.endpoint}`}` : deviceName;
@@ -789,7 +816,8 @@ export function readCurrentHostMetric(
   opts: CurrentMetricOptions,
 ): { value: number; unit: string | null; reportedAt: number } | null {
   const connected = opts.connected ?? true;
-  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  // Live host eligibility uses HOST_LIVE_MAX_AGE_MS (90 s, matching host.ts:CPU_SAMPLE_TTL_MS, A2).
+  const maxAgeMs = opts.maxAgeMs ?? HOST_LIVE_MAX_AGE_MS;
   if (!connected || device.availability !== "available") return null;
 
   const isFreshReported = (c: { fidelity?: string; value: unknown; reported_at: number | null }) =>
@@ -880,16 +908,20 @@ export interface ClimateReadingValue {
 export interface ClimateEndpointState {
   endpoint: number;
   label: string;
+  hasTempCap: boolean;
+  hasHumidityCap: boolean;
   temp: ClimateReadingValue | null;
   humidity: ClimateReadingValue | null;
   latestAt: number | null;
   fresh: boolean;
+  anyStale: boolean;
 }
 
 /**
  * Per-endpoint, per-capability climate sensor state.
  * A reading is fresh ONLY when gateway is connected, device is `available`, fidelity is `reported`,
  * value is a finite number (never null), and `now - reported_at <= maxAgeMs`.
+ * `anyStale` is true if any declared temperature or humidity capability is missing a fresh reading.
  */
 export function climateSensorState(
   device: Device,
@@ -899,16 +931,22 @@ export function climateSensorState(
 ): {
   hasClimate: boolean;
   fresh: boolean;
+  anyStale: boolean;
   latestAt: number | null;
+  staleAt: number | null;
   endpoints: ClimateEndpointState[];
 } {
   const endpoints: ClimateEndpointState[] = [];
   let latestAt: number | null = null;
+  let staleAt: number | null = null;
   let hasClimate = false;
   let anyFresh = false;
+  let anyStale = false;
   const deviceLive = connected && device.availability === "available";
 
-  const readCap = (cap: { fidelity?: string; value: unknown; unit: string | null; reported_at: number | null } | undefined): ClimateReadingValue | null => {
+  const readCap = (
+    cap: { fidelity?: string; value: unknown; unit: string | null; reported_at: number | null } | undefined,
+  ): ClimateReadingValue | null => {
     if (!cap) return null;
     if (typeof cap.value !== "number" || !Number.isFinite(cap.value)) return null;
     const isReported = cap.fidelity === undefined || cap.fidelity === "reported";
@@ -937,12 +975,32 @@ export function climateSensorState(
       if (r !== null && (epLatest === null || r > epLatest)) epLatest = r;
       if (r !== null && (latestAt === null || r > latestAt)) latestAt = r;
     }
+    const tempStale = Boolean(tCap && !temp?.fresh);
+    const humStale = Boolean(hCap && !humidity?.fresh);
+    const epAnyStale = tempStale || humStale;
+    if (tempStale && temp?.reportedAt !== null && temp?.reportedAt !== undefined) {
+      if (staleAt === null || temp.reportedAt < staleAt) staleAt = temp.reportedAt;
+    }
+    if (humStale && humidity?.reportedAt !== null && humidity?.reportedAt !== undefined) {
+      if (staleAt === null || humidity.reportedAt < staleAt) staleAt = humidity.reportedAt;
+    }
     const epFresh = Boolean(temp?.fresh || humidity?.fresh);
     if (epFresh) anyFresh = true;
-    endpoints.push({ endpoint: ep.number, label: ep.label, temp, humidity, latestAt: epLatest, fresh: epFresh });
+    if (epAnyStale) anyStale = true;
+    endpoints.push({
+      endpoint: ep.number,
+      label: ep.label,
+      hasTempCap: Boolean(tCap),
+      hasHumidityCap: Boolean(hCap),
+      temp,
+      humidity,
+      latestAt: epLatest,
+      fresh: epFresh,
+      anyStale: epAnyStale,
+    });
   }
 
-  return { hasClimate, fresh: hasClimate && anyFresh, latestAt, endpoints };
+  return { hasClimate, fresh: hasClimate && anyFresh, anyStale: hasClimate && anyStale, latestAt, staleAt, endpoints };
 }
 
 /** Placement lookup helpers for catalog places. */

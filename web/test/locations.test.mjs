@@ -199,6 +199,19 @@ test("state machine locks edits after 409 stale_revision and treats 404 disabled
   s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: s.fetchEpoch });
   assert.equal(canEditLocations(s), true);
 
+  // 409 registration_pending also closes draft, triggers refresh, and locks edits until refresh lands (A4).
+  const epochBeforeRegPending = s.fetchEpoch;
+  s = reduceLocationState(s, { type: "open", editor: { op: "place", device: { id: 1, name: "Remote" } } });
+  s = reduceLocationState(s, { type: "submit_start" });
+  s = reduceLocationState(s, { type: "submit_error", error: { status: 409, code: "registration_pending", message: "pending" } });
+  assert.equal(s.draft, undefined);
+  assert.equal(s.refreshingAfterWrite, true);
+  assert.equal(canEditLocations(s), false);
+  assert.ok(s.fetchEpoch > epochBeforeRegPending);
+  assert.match(s.notice, /still registering/);
+  s = reduceLocationState(s, { type: "poll_ok", catalog: { ...catalog, revision: 6 }, epoch: s.fetchEpoch });
+  assert.equal(canEditLocations(s), true);
+
   // 404 disabled on write drops catalog, advances fetchEpoch, and ignores late GETs from older epochs.
   const epochBeforeDisabled = s.fetchEpoch;
   s = reduceLocationState(s, { type: "open", editor: { op: "create_site" } });

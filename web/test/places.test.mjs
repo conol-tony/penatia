@@ -235,6 +235,15 @@ test("aligned bucket windows and clipped bucket labels use visit bounds and mark
     formatBucketMaximumLabel(lastSpan, Date.parse("2026-12-28T01:05:00Z"), SGT_FMT),
     "Maximum during 09:00–10:00 (until 09:12) at 09:05",
   );
+
+  // Disjoint visits within the same bucket MUST stay separate, never merged into one continuous span (A8).
+  const v1From = Date.parse("2026-12-27T12:05:00Z"); // 20:05
+  const v1To = Date.parse("2026-12-27T12:20:00Z");   // 20:20
+  const v2From = Date.parse("2026-12-27T12:40:00Z"); // 20:40
+  const v2To = Date.parse("2026-12-27T12:55:00Z");   // 20:55
+  const disjoint = describeBucketSpan(bStart, bEnd, T, [{ from: v1From, to: v1To }, { from: v2From, to: v2To }], SGT_FMT);
+  assert.equal(disjoint.clipNote, "20:05–20:20, 20:40–20:55");
+  assert.equal(formatBucketAverageLabel(disjoint, 4), "Average during 20:00–21:00 (20:05–20:20, 20:40–20:55) · 4 readings");
 });
 
 test("empty bucket classification distinguishes No reading, Not known, and Outside placement", () => {
@@ -523,7 +532,7 @@ test("current extremes name every tied leader, exclude stale/offline/mismatched-
   const d1 = makeHostDevice(1, "alpha", 24, 50, 60);
   const d2 = makeHostDevice(2, "beta", 24, 40, 67);
   const d3 = makeHostDevice(3, "gamma", 90, 50, 95, { availability: "unavailable" });
-  const staleHost = makeHostDevice(4, "stale-host", 99, 50, 80, { reportedAt: T - 9 * 3_600_000 });
+  const staleHost = makeHostDevice(4, "stale-host", 99, 50, 80, { reportedAt: T - 10 * 60_000 }); // 10 min > 90s CPU_SAMPLE_TTL_MS (A2)
   // Mismatched disk pair on different endpoints / timestamps must NOT count as Disk reading (A2).
   const mismatchedDiskHost = {
     id: 5,
@@ -576,6 +585,56 @@ test("current extremes name every tied leader, exclude stale/offline/mismatched-
   assert.equal(readCurrentHostMetric(staleHost, "CPU", { now: T, connected: true }), null);
   assert.equal(readCurrentHostMetric(mismatchedDiskHost, "Disk", { now: T, connected: true }), null);
   assert.equal(climateSensorState(nullClimate, T, 900_000, true).fresh, false);
+
+  // Mixed-age Daikin (temp 07:12 stale, humidity 09:12 fresh) tracks per-capability freshness (A7).
+  const mixedAgeClimate = {
+    id: 9,
+    name: "Mixed Daikin",
+    model: null,
+    vendor: null,
+    plugin: "daikin",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [
+      {
+        number: 1,
+        device_type: 0x0302,
+        label: "Climate",
+        capabilities: [
+          { id: "0x0402/0x0000", type: "float", unit: "°C", min: null, max: null, writable: false, can_set: false, nullable: false, label: "Temp", choices: [], fidelity: "reported", value: 24.6, reported_at: T - 120 * 60_000, pending: false },
+          { id: "0x0405/0x0000", type: "float", unit: "%", min: null, max: null, writable: false, can_set: false, nullable: false, label: "Hum", choices: [], fidelity: "reported", value: 56, reported_at: T, pending: false },
+        ],
+      },
+    ],
+  };
+  const mixedCs = climateSensorState(mixedAgeClimate, T, 900_000, true);
+  assert.equal(mixedCs.anyStale, true);
+  assert.equal(mixedCs.endpoints[0].temp.fresh, false);
+  assert.equal(mixedCs.endpoints[0].humidity.fresh, true);
+
+  // Silent second probe preserves probe label on reporting first probe (A7).
+  const dualProbe = {
+    id: 2,
+    name: "zspace-t2",
+    model: null,
+    vendor: null,
+    plugin: "host",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [
+      { number: 2, device_type: 0x0302, label: "Desk probe", capabilities: [{ id: "0x0402/0x0000", type: "float", unit: "°C", min: null, max: null, writable: false, can_set: false, nullable: false, label: "Temp", choices: [], fidelity: "reported", value: 23.4, reported_at: T, pending: false }] },
+      { number: 3, device_type: 0x0302, label: "Rack probe", capabilities: [{ id: "0x0402/0x0000", type: "float", unit: "°C", min: null, max: null, writable: false, can_set: false, nullable: false, label: "Temp", choices: [], fidelity: "reported", value: 25.1, reported_at: T, pending: false }] },
+    ],
+  };
+  const oneProbeResp = {
+    mode: "buckets", format: "compact-v1", place: "1/2", from: T - 3_600_000, to: T, bucket_ms: 300_000, next_after_device: null,
+    devices: [{
+      device: 2, current: true, retired: false, visits: [{ from: T - 3_600_000, to: null }], unknown: [],
+      series: [{ kind: "capability", endpoint: 2, capability: "0x0402/0x0000", unit: "°C", samples: 1, last_at: T, points: [[11, 23.4, 23.4, 23.4, 1]], peak_at: [T] }],
+    }],
+  };
+  const builtDual = buildBucketSeries(oneProbeResp, "0x0402/0x0000", new Map([[2, dualProbe]]));
+  assert.equal(builtDual.series[0].label, "zspace-t2 · Desk probe");
 
   const ext = computeCurrentExtremes([d1, d2, d3, staleHost, mismatchedDiskHost, nullClimate], { now: T, connected: true });
   assert.equal(ext.totalDevices, 6);

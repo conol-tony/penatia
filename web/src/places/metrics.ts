@@ -64,8 +64,11 @@ export const ALL_CLIMATE_CAPABILITIES = [
   CLIMATE_METRIC_SPECS.humidity.capability,
 ] as const;
 
-/** Default freshness window for moment comparisons (15 minutes, matching the gateway default). */
+/** Default freshness window for moment comparisons and climate sensors (15 minutes, matching gateway default). */
 export const DEFAULT_MAX_AGE_MS = 900_000;
+
+/** Live host reading freshness lifetime (90 seconds, matching CPU_SAMPLE_TTL_MS in web/src/host.ts). */
+export const HOST_LIVE_MAX_AGE_MS = 90_000;
 
 export const SERIES_PALETTE = [
   "var(--s1)",

@@ -327,12 +327,14 @@ export function reduceLocationState(state: LocationClientState, action: Location
           fetchEpoch: state.fetchEpoch + 1,
         };
       }
-      if (error.code === "stale_revision" || error.status === 404 || error.status === 0 || error.status >= 500) {
+      if (error.status === 409 || error.status === 404 || error.status === 0 || error.status >= 500) {
         const minRevision = error.code === "stale_revision" && state.draft ? state.draft.snapshot.revision + 1 : null;
         const notice =
           error.code === "stale_revision" || error.status === 404
             ? "Locations changed. Review the refreshed list before trying again."
-            : "Could not confirm the change. Check the refreshed locations before retrying.";
+            : error.status === 409
+              ? formatLocationProblem(error, op)
+              : "Could not confirm the change. Check the refreshed locations before retrying.";
         return {
           ...state,
           busy: false,
