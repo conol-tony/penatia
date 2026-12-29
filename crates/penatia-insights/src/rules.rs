@@ -1,10 +1,10 @@
 //! Rule matching, merchant key normalization, and pattern derivation.
 
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::dates::Day;
 use crate::money::Money;
+use crate::pairing::{BANK, MANUAL, PairRow, Pairing};
 
 /// Validate an account alias (Contract §2.3 Ledger writes):
 /// 1..=40 ASCII lowercase letters, digits, or `-`, starting with `[a-z0-9]`.
@@ -62,10 +62,6 @@ pub struct DupTransition {
     pub bank: Option<DupBankKey>,
 }
 
-/// Preference of one possible pair: closest date, then lowest bank row, then
-/// lowest manual row. Smaller is better, and no two pairs compare equal.
-type DupWeight = (u64, DupBankKey, i64);
-
 /// Maximum distance in days between the two rows of a pair (Contract §2.3).
 pub const DUPLICATE_MAX_DAYS: i64 = 2;
 
@@ -83,9 +79,12 @@ pub const DUPLICATE_MAX_DAYS: i64 = 2;
 /// better pair is reconsidered in turn, until nothing changes. Every other pair
 /// is left alone, and a bank row is never given to two manual rows.
 ///
-/// The caller must supply every row reachable from the touched rows through
-/// possible pairs, and every manual row that currently claims a supplied bank
-/// row. Returns only the manual rows whose pairing changes, by ascending id.
+/// The best pair is the closest in days, then the lowest bank row, then the
+/// lowest manual row.
+///
+/// The caller must supply the rows within [`DUPLICATE_MAX_DAYS`] of every row in
+/// [`DupPlan::reached`], and the partner of every supplied row. Returns only the
+/// manual rows whose pairing changes, by ascending id.
 pub fn plan_duplicate_changes(
     manuals: &[DupManual],
     banks: &[DupBank],
@@ -93,149 +92,160 @@ pub fn plan_duplicate_changes(
     touched_manuals: &HashSet<i64>,
     touched_banks: &HashSet<DupBankKey>,
 ) -> Vec<DupTransition> {
+    plan_duplicates(
+        manuals,
+        banks,
+        excluded_pairs,
+        touched_manuals,
+        touched_banks,
+    )
+    .changes
+}
+
+/// The result of [`plan_duplicates`].
+#[derive(Debug, Default)]
+pub struct DupPlan {
+    pub changes: Vec<DupTransition>,
+    /// Amount in cents and day of every row that was reconsidered. The plan holds
+    /// only if all rows near these were supplied.
+    pub reached: BTreeSet<(i64, Day)>,
+}
+
+/// [`plan_duplicate_changes`], and which rows the answer depends on.
+pub fn plan_duplicates(
+    manuals: &[DupManual],
+    banks: &[DupBank],
+    excluded_pairs: &HashSet<(i64, i64)>,
+    touched_manuals: &HashSet<i64>,
+    touched_banks: &HashSet<DupBankKey>,
+) -> DupPlan {
     type Group<'a> = (&'a str, &'a str, Money);
-    let mut manuals_by_group: HashMap<Group<'_>, BTreeMap<Day, Vec<usize>>> = HashMap::new();
-    for (i, m) in manuals.iter().enumerate() {
-        manuals_by_group
-            .entry((&m.account, &m.merchant_key, m.amount))
-            .or_default()
-            .entry(m.booked_on)
-            .or_default()
-            .push(i);
+    let mut groups: HashMap<Group<'_>, (Vec<&DupManual>, Vec<&DupBank>)> = HashMap::new();
+    for m in manuals {
+        let group = groups.entry((&m.account, &m.merchant_key, m.amount));
+        group.or_default().0.push(m);
     }
-    let mut banks_by_group: HashMap<Group<'_>, BTreeMap<Day, Vec<usize>>> = HashMap::new();
-    for (i, b) in banks.iter().enumerate() {
-        banks_by_group
-            .entry((&b.account, &b.merchant_key, b.amount))
-            .or_default()
-            .entry(b.booked_on)
-            .or_default()
-            .push(i);
+    for b in banks {
+        let group = groups.entry((&b.account, &b.merchant_key, b.amount));
+        group.or_default().1.push(b);
     }
-    let bank_index: HashMap<DupBankKey, usize> =
-        banks.iter().enumerate().map(|(i, b)| (b.key, i)).collect();
-
-    // Without its bank row an untouched pair cannot be judged, so it stays as it is.
-    let unknown_partner: Vec<bool> = manuals
+    // A pair whose rows no longer share a group was broken by an edit. Its bank
+    // row is free for others, unless the edited row was not named as touched.
+    let group_of_bank: HashMap<DupBankKey, (&str, &str, Money)> = banks
         .iter()
-        .map(|m| {
-            !touched_manuals.contains(&m.id)
-                && m.current_duplicate_of
-                    .is_some_and(|id| !bank_index.contains_key(&DupBankKey::Existing(id)))
+        .map(|b| {
+            (
+                b.key,
+                (b.account.as_str(), b.merchant_key.as_str(), b.amount),
+            )
         })
         .collect();
-
-    let weight = |mi: usize, bi: usize| -> Option<DupWeight> {
-        let (m, b) = (&manuals[mi], &banks[bi]);
-        if unknown_partner[mi] {
-            return None;
-        }
-        if m.account != b.account || m.amount != b.amount || m.merchant_key != b.merchant_key {
-            return None;
-        }
-        let distance = m.booked_on.days_since(b.booked_on).unsigned_abs();
-        if distance > DUPLICATE_MAX_DAYS.unsigned_abs() {
-            return None;
-        }
-        if let DupBankKey::Existing(bank_id) = b.key
-            && excluded_pairs.contains(&(m.id, bank_id))
-        {
-            return None;
-        }
-        Some((distance, b.key, m.id))
-    };
-    // A recorded pair that is no longer a possible one still holds its bank row
-    // until the manual row itself is touched; any possible pair is better.
-    let held_weight = |mi: usize, bi: usize| -> DupWeight {
-        weight(mi, bi).unwrap_or((u64::MAX, banks[bi].key, manuals[mi].id))
-    };
-    let near = |day: Day| day.sub_days(DUPLICATE_MAX_DAYS)..=day.add_days(DUPLICATE_MAX_DAYS);
-    let pairs_of_manual = |mi: usize| -> Vec<(DupWeight, usize, usize)> {
-        let m = &manuals[mi];
-        banks_by_group
-            .get(&(m.account.as_str(), m.merchant_key.as_str(), m.amount))
-            .into_iter()
-            .flat_map(|days| days.range(near(m.booked_on)))
-            .flat_map(|(_, rows)| rows)
-            .filter_map(|&bi| weight(mi, bi).map(|w| (w, mi, bi)))
-            .collect()
-    };
-    let pairs_of_bank = |bi: usize| -> Vec<(DupWeight, usize, usize)> {
-        let b = &banks[bi];
-        manuals_by_group
-            .get(&(b.account.as_str(), b.merchant_key.as_str(), b.amount))
-            .into_iter()
-            .flat_map(|days| days.range(near(b.booked_on)))
-            .flat_map(|(_, rows)| rows)
-            .filter_map(|&mi| weight(mi, bi).map(|w| (w, mi, bi)))
-            .collect()
-    };
-
-    let mut bank_of: Vec<Option<usize>> = vec![None; manuals.len()];
-    let mut manual_of: Vec<Option<usize>> = vec![None; banks.len()];
-    for (mi, m) in manuals.iter().enumerate() {
-        if let Some(bank_id) = m.current_duplicate_of
-            && let Some(&bi) = bank_index.get(&DupBankKey::Existing(bank_id))
-            && manual_of[bi].is_none()
-        {
-            bank_of[mi] = Some(bi);
-            manual_of[bi] = Some(mi);
-        }
-    }
-
-    let mut open: BinaryHeap<Reverse<(DupWeight, usize, usize)>> = BinaryHeap::new();
-    for (mi, m) in manuals.iter().enumerate() {
-        if !touched_manuals.contains(&m.id) {
+    let mut freed_banks: HashSet<DupBankKey> = HashSet::new();
+    let mut frozen_banks: HashSet<DupBankKey> = HashSet::new();
+    for m in manuals {
+        let Some(key) = m.current_duplicate_of.map(DupBankKey::Existing) else {
             continue;
-        }
-        if let Some(bi) = bank_of[mi] {
-            if weight(mi, bi).is_none() {
-                bank_of[mi] = None;
-                manual_of[bi] = None;
+        };
+        let group = (m.account.as_str(), m.merchant_key.as_str(), m.amount);
+        if group_of_bank.get(&key).is_some_and(|g| *g != group) {
+            if touched_manuals.contains(&m.id) {
+                freed_banks.insert(key);
+            } else {
+                frozen_banks.insert(key);
             }
-            // Released, or now at another distance: others may want this bank row.
-            open.extend(pairs_of_bank(bi).into_iter().map(Reverse));
-        }
-        open.extend(pairs_of_manual(mi).into_iter().map(Reverse));
-    }
-    for (bi, b) in banks.iter().enumerate() {
-        if touched_banks.contains(&b.key) {
-            open.extend(pairs_of_bank(bi).into_iter().map(Reverse));
         }
     }
-
-    // Best open pair first. A pair is made only when both rows prefer it to what
-    // they have, so every step strictly improves the pairing and this ends.
-    while let Some(Reverse((w, mi, bi))) = open.pop() {
-        let manual_prefers = bank_of[mi].is_none_or(|held| w < held_weight(mi, held));
-        let bank_prefers = manual_of[bi].is_none_or(|held| w < held_weight(held, bi));
-        if !manual_prefers || !bank_prefers {
-            continue;
-        }
-        if let Some(old_bank) = bank_of[mi].replace(bi) {
-            manual_of[old_bank] = None;
-            open.extend(pairs_of_bank(old_bank).into_iter().map(Reverse));
-        }
-        if let Some(old_manual) = manual_of[bi].replace(mi) {
-            bank_of[old_manual] = None;
-            open.extend(pairs_of_manual(old_manual).into_iter().map(Reverse));
-        }
+    let mut excluded_by_manual: HashMap<i64, Vec<i64>> = HashMap::new();
+    for &(manual_id, bank_id) in excluded_pairs {
+        excluded_by_manual
+            .entry(manual_id)
+            .or_default()
+            .push(bank_id);
     }
 
-    let mut changes: Vec<DupTransition> = manuals
-        .iter()
-        .enumerate()
-        .filter(|&(mi, _)| !unknown_partner[mi])
-        .filter_map(|(mi, m)| {
-            let bank = bank_of[mi].map(|bi| banks[bi].key);
-            (bank != m.current_duplicate_of.map(DupBankKey::Existing)).then_some(DupTransition {
-                manual_id: m.id,
-                bank,
+    let mut plan = DupPlan::default();
+    for ((_, _, amount), (mut manuals, mut banks)) in groups {
+        manuals.sort_by_key(|m| m.id);
+        banks.sort_by_key(|b| b.key);
+        let bank_rank: HashMap<DupBankKey, usize> =
+            banks.iter().enumerate().map(|(i, b)| (b.key, i)).collect();
+
+        let mut excluded_manuals = vec![HashSet::new(); banks.len()];
+        let mut manual_of: Vec<Option<usize>> = vec![None; banks.len()];
+        let mut manual_rows = Vec::with_capacity(manuals.len());
+        for (rank, m) in manuals.iter().enumerate() {
+            let mut excluded = HashSet::new();
+            for bank_id in excluded_by_manual.get(&m.id).into_iter().flatten() {
+                if let Some(&bank) = bank_rank.get(&DupBankKey::Existing(*bank_id)) {
+                    excluded.insert(bank);
+                    excluded_manuals[bank].insert(rank);
+                }
+            }
+            let recorded = m.current_duplicate_of.map(DupBankKey::Existing);
+            let held = recorded
+                .and_then(|key| bank_rank.get(&key).copied())
+                .filter(|&bank| manual_of[bank].is_none());
+            if let Some(bank) = held {
+                manual_of[bank] = Some(rank);
+            }
+            manual_rows.push(PairRow {
+                day: m.booked_on,
+                held,
+                excluded,
+                // Without its bank row an untouched pair cannot be judged, so it
+                // stays as it is.
+                closed: !touched_manuals.contains(&m.id)
+                    && recorded.is_some_and(|key| !bank_rank.contains_key(&key)),
+            });
+        }
+        let closed: Vec<bool> = manual_rows.iter().map(|r| r.closed).collect();
+        let bank_rows = banks
+            .iter()
+            .zip(excluded_manuals)
+            .zip(manual_of)
+            .map(|((b, excluded), held)| PairRow {
+                day: b.booked_on,
+                held,
+                excluded,
+                closed: frozen_banks.contains(&b.key),
             })
-        })
-        .collect();
-    changes.sort_unstable();
-    changes
+            .collect();
+        let mut pairing = Pairing::new(manual_rows, bank_rows, DUPLICATE_MAX_DAYS.unsigned_abs());
+
+        for (rank, m) in manuals.iter().enumerate() {
+            if !touched_manuals.contains(&m.id) {
+                continue;
+            }
+            // Released, or now at another distance: others may want its bank row.
+            if let Some(bank) = pairing.held(MANUAL, rank) {
+                if !pairing.is_possible(MANUAL, rank, bank) {
+                    pairing.release(MANUAL, rank);
+                }
+                pairing.open(BANK, bank);
+            }
+            pairing.open(MANUAL, rank);
+        }
+        for (rank, b) in banks.iter().enumerate() {
+            if touched_banks.contains(&b.key) || freed_banks.contains(&b.key) {
+                pairing.open(BANK, rank);
+            }
+        }
+        pairing.settle();
+
+        let reached = pairing.reached().iter().map(|day| (amount.cents(), *day));
+        plan.reached.extend(reached);
+        for (rank, m) in manuals.iter().enumerate() {
+            let bank = pairing.held(MANUAL, rank).map(|b| banks[b].key);
+            if !closed[rank] && bank != m.current_duplicate_of.map(DupBankKey::Existing) {
+                plan.changes.push(DupTransition {
+                    manual_id: m.id,
+                    bank,
+                });
+            }
+        }
+    }
+    plan.changes.sort_unstable();
+    plan
 }
 
 /// `merchant_key` = the merchant upper-cased with runs of whitespace collapsed

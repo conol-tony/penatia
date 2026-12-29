@@ -14,7 +14,8 @@ use penatia_insights::money::{
 };
 use penatia_insights::personal::{
     BatchRow, LedgerFacts, LedgerMeta, PersonalComputed, SubscriptionDecisionRow, TxRow,
-    compute_month_coverage, compute_personal, is_verified_prefix, latest_verified_day,
+    compute_coverage_after, compute_month_coverage, compute_personal, is_verified_prefix,
+    latest_verified_day,
 };
 use penatia_insights::rules::{
     DupBank, DupBankKey, DupManual, DupTransition, RuleMatchType, StoredRule, find_matching_rule,
@@ -93,15 +94,16 @@ fn personal_view(
     let mut subscriptions = SubscriptionFacts::default();
     for (key, mut charges) in by_key {
         charges.sort_by_key(|c| std::cmp::Reverse((c.booked_on, c.id)));
+        let months: HashSet<Month> = charges.iter().map(|c| c.booked_on.month()).collect();
         let history = SubscriptionHistory {
             latest: charges[0].clone(),
             previous: charges.get(1).cloned(),
-            months: charges.iter().map(|c| c.booked_on.month()).collect(),
+            consecutive: months.iter().any(|m| months.contains(&m.prev())),
             key,
         };
         if subscriptions.candidate.is_none()
             && !decided.contains(history.key.as_str())
-            && history.may_be_candidate()
+            && !history.is_subscription_category()
         {
             subscriptions.candidate = find_subscription_candidate(&history.key, &charges)?;
         }
@@ -3222,4 +3224,339 @@ fn fixed_parts_after_a_failed_run_and_over_a_coverage_gap() {
         ("2026-12-21", "2026-12-23"),
         ExcludeReason::Missing,
     );
+}
+
+// ============================================================================
+// Review round 3
+// ============================================================================
+
+/// Run `work` on its own thread and fail if it has not finished within `secs`:
+/// a computation that never ends must not hang the suite.
+fn finishes_within<T: Send + 'static>(
+    secs: u64,
+    what: &str,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || tx.send(work()));
+    match rx.recv_timeout(std::time::Duration::from_secs(secs)) {
+        Ok(value) => value,
+        Err(e) => panic!("{what} did not finish: {e}"),
+    }
+}
+
+#[test]
+fn day_ranges_end_at_the_last_supported_day() {
+    let max = Day::parse("9999-12-31").unwrap();
+    for from in ["9999-12-31", "9999-12-29", "9999-02-27"] {
+        let from = Day::parse(from).unwrap();
+        let days = finishes_within(3, "a range ending on the last day", move || {
+            Day::range_inclusive(from, max)
+        });
+        assert_eq!(days.len() as i64, max.days_since(from) + 1);
+        assert_eq!((days[0], *days.last().unwrap()), (from, max));
+        assert!(days.windows(2).all(|w| w[1].days_since(w[0]) == 1));
+    }
+    assert!(Day::range_inclusive(max, Day::parse("9999-12-30").unwrap()).is_empty());
+}
+
+#[test]
+fn personal_finishes_for_the_last_supported_month() {
+    let month = Month::parse("9999-12").unwrap();
+    let view = finishes_within(3, "Personal for 9999-12", move || {
+        let facts = LedgerFacts {
+            batches: Vec::new(),
+            transactions: Vec::new(),
+            decisions: Vec::new(),
+            categories: Vec::new(),
+            budget: None,
+            meta: LedgerMeta::default(),
+        };
+        let today = today_t();
+        compute_personal(&facts, empty_envelope(today), today.local, month)
+            .map(|p| (p.response, p.today_personal.daily.values))
+            .unwrap()
+    });
+    assert_eq!(view.0.month, month);
+    assert_eq!(view.0.summary.spent, None);
+    assert_eq!(view.1, vec![None; 31]);
+
+    // The months an import touches, when its period ends in the last month.
+    let from = Day::parse("9999-11-30").unwrap();
+    let to = Day::parse("9999-12-31").unwrap();
+    let after = finishes_within(3, "coverage of the last months", move || {
+        compute_coverage_after(&[], &[], "dbs", Some((from, to)), true, &[])
+    });
+    let after: Vec<_> = after
+        .iter()
+        .map(|c| (c.month.to_string(), c.through))
+        .collect();
+    assert_eq!(
+        after,
+        [
+            ("9999-11".to_owned(), None),
+            ("9999-12".to_owned(), Some(to))
+        ]
+    );
+}
+
+/// Near-equal, all different amounts on the 1st, 1st and 6th of three months:
+/// any two of them are close enough, but no three share a day of month.
+#[test]
+fn a_dense_month_triple_without_a_match_is_decided_quickly() {
+    let charges: Vec<Charge> = [(9, 1), (10, 1), (11, 6)]
+        .into_iter()
+        .enumerate()
+        .flat_map(|(n, (month, day))| {
+            (0..3000).map(move |i| Charge {
+                id: (n * 10_000 + i) as i64,
+                merchant: "Busy Shop".to_owned(),
+                booked_on: Day::from_ymd(2026, month, day).unwrap(),
+                amount: Money(-(100_000 + i as i64)),
+                category: None,
+            })
+        })
+        .collect();
+    let mut matching = charges.clone();
+    let candidate = finishes_within(20, "a dense month triple without a match", move || {
+        find_subscription_candidate("BUSY SHOP", &charges).unwrap()
+    });
+    assert_eq!(candidate, None);
+
+    // One charge on the 4th joins them: 1, 4 and 6 are within three days of 4.
+    matching.push(Charge {
+        id: 99_999,
+        merchant: "Busy Shop".to_owned(),
+        booked_on: Day::parse("2026-10-04").unwrap(),
+        amount: Money(-100_000),
+        category: None,
+    });
+    let candidate = finishes_within(20, "a dense month triple with one match", move || {
+        find_subscription_candidate("BUSY SHOP", &matching).unwrap()
+    })
+    .unwrap();
+    assert_eq!(
+        candidate.charges,
+        ["2026-09-01", "2026-10-04", "2026-11-06"].map(|d| Day::parse(d).unwrap())
+    );
+}
+
+#[test]
+fn days_and_months_before_1900_are_refused_with_a_reason() {
+    for year in ["0000", "0001", "1899"] {
+        for text in [format!("{year}-01-31"), format!("{year}-12-01")] {
+            assert_eq!(
+                Day::parse(&text),
+                Err("year must be 1900 or later"),
+                "{text}"
+            );
+        }
+        assert_eq!(
+            Month::parse(&format!("{year}-12")),
+            Err("year must be 1900 or later")
+        );
+    }
+    assert!(Day::parse("1900-01-01").is_ok());
+    assert!(Month::parse("1900-01").is_ok());
+    // A date that is wrong in another way keeps its own message.
+    assert_eq!(Day::parse("0001-1-1"), Err("expected YYYY-MM-DD"));
+}
+
+/// The pairing rule stated plainly: among all possible pairs with an open row,
+/// make the best one that both rows prefer to what they have; rows that lose
+/// their partner are open again; stop when there is none.
+fn exhaustive_duplicate_plan(
+    manuals: &[DupManual],
+    banks: &[DupBank],
+    excluded: &HashSet<(i64, i64)>,
+    touched_manuals: &HashSet<i64>,
+    touched_banks: &HashSet<DupBankKey>,
+) -> Vec<DupTransition> {
+    let weight = |m: &DupManual, b: &DupBank| {
+        let distance = m.booked_on.days_since(b.booked_on).unsigned_abs();
+        let excluded = matches!(b.key, DupBankKey::Existing(id) if excluded.contains(&(m.id, id)));
+        let same = (m.amount, &m.merchant_key) == (b.amount, &b.merchant_key);
+        (same && distance <= 2 && !excluded).then_some((distance, b.key, m.id))
+    };
+    let mut held: Vec<Option<usize>> = manuals
+        .iter()
+        .map(|m| {
+            let id = m.current_duplicate_of?;
+            banks.iter().position(|b| b.key == DupBankKey::Existing(id))
+        })
+        .collect();
+    let mut open_m: HashSet<usize> = HashSet::new();
+    let mut open_b: HashSet<usize> = HashSet::new();
+    for (mi, m) in manuals.iter().enumerate() {
+        if touched_manuals.contains(&m.id) {
+            open_m.insert(mi);
+            if let Some(bi) = held[mi] {
+                open_b.insert(bi);
+                if weight(m, &banks[bi]).is_none() {
+                    held[mi] = None;
+                }
+            }
+        }
+    }
+    open_b.extend((0..banks.len()).filter(|&bi| touched_banks.contains(&banks[bi].key)));
+    loop {
+        let current = |mi: usize, bi: usize| {
+            weight(&manuals[mi], &banks[bi]).unwrap_or((u64::MAX, banks[bi].key, manuals[mi].id))
+        };
+        let mut best: Option<((u64, DupBankKey, i64), usize, usize, Option<usize>)> = None;
+        for (mi, m) in manuals.iter().enumerate() {
+            for (bi, b) in banks.iter().enumerate() {
+                let Some(w) = weight(m, b) else { continue };
+                let holder = held.iter().position(|h| *h == Some(bi));
+                let wanted = held[mi].is_none_or(|x| w < current(mi, x))
+                    && holder.is_none_or(|x| w < current(x, bi));
+                if wanted
+                    && (open_m.contains(&mi) || open_b.contains(&bi))
+                    && best.is_none_or(|(x, ..)| w < x)
+                {
+                    best = Some((w, mi, bi, holder));
+                }
+            }
+        }
+        let Some((_, mi, bi, holder)) = best else {
+            break;
+        };
+        if let Some(loser) = holder {
+            held[loser] = None;
+            open_m.insert(loser);
+        }
+        if let Some(released) = held[mi].replace(bi) {
+            open_b.insert(released);
+        }
+    }
+    let mut changes: Vec<DupTransition> = manuals
+        .iter()
+        .zip(&held)
+        .map(|(m, h)| (m, h.map(|bi| banks[bi].key)))
+        .filter(|(m, bank)| *bank != m.current_duplicate_of.map(DupBankKey::Existing))
+        .map(|(m, bank)| DupTransition {
+            manual_id: m.id,
+            bank,
+        })
+        .collect();
+    changes.sort_unstable();
+    changes
+}
+
+#[test]
+fn duplicate_planner_matches_the_exhaustive_rule() {
+    let mut state = 11_u64;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    let mut changed = 0;
+    for case in 0..1500 {
+        // Few days and two merchants: many equal distances and competing rows.
+        let span = 1 + next(9);
+        let (n_manuals, n_banks) = (1 + next(8), 1 + next(8));
+        let mut manuals: Vec<DupManual> = (0..n_manuals)
+            .map(|i| {
+                let day = format!("2026-12-{:02}", 1 + next(span));
+                let mut m = dup_manual(1 + ((i * 5) % 8) as i64, &day, None);
+                m.merchant_key = format!("SHOP {}", next(5) / 4);
+                m
+            })
+            .collect();
+        let banks: Vec<DupBank> = (0..n_banks)
+            .map(|i| {
+                let day = format!("2026-12-{:02}", 1 + next(span));
+                let mut b = dup_bank(100 + i as i64, &day);
+                if next(4) == 0 {
+                    b.key = DupBankKey::PendingLine(i as usize);
+                }
+                b.merchant_key = format!("SHOP {}", next(5) / 4);
+                b
+            })
+            .collect();
+        // Recorded pairs, some of them no longer possible. One whose merchant now
+        // differs was just edited, so its manual row is always reconsidered.
+        for (m, b) in manuals.iter_mut().zip(&banks) {
+            if let DupBankKey::Existing(id) = b.key
+                && next(2) == 0
+            {
+                m.current_duplicate_of = Some(id);
+            }
+        }
+        let excluded: HashSet<(i64, i64)> = (0..next(6))
+            .map(|_| (1 + next(8) as i64, 100 + next(8) as i64))
+            .collect();
+        let touched_manuals: HashSet<i64> = manuals
+            .iter()
+            .filter(|m| {
+                let edited = banks.iter().any(|b| {
+                    m.current_duplicate_of.map(DupBankKey::Existing) == Some(b.key)
+                        && m.merchant_key != b.merchant_key
+                });
+                edited || next(3) == 0
+            })
+            .map(|m| m.id)
+            .collect();
+        let touched_banks: HashSet<DupBankKey> = banks
+            .iter()
+            .map(|b| b.key)
+            .filter(|k| matches!(k, DupBankKey::PendingLine(_)) || next(3) == 0)
+            .collect();
+        let expected = exhaustive_duplicate_plan(
+            &manuals,
+            &banks,
+            &excluded,
+            &touched_manuals,
+            &touched_banks,
+        );
+        changed += expected.len();
+        assert_eq!(
+            plan_duplicate_changes(
+                &manuals,
+                &banks,
+                &excluded,
+                &touched_manuals,
+                &touched_banks
+            ),
+            expected,
+            "case {case}: {manuals:?} {banks:?} {excluded:?} {touched_manuals:?} {touched_banks:?}"
+        );
+    }
+    assert!(changed > 1000, "only {changed} changes were exercised");
+}
+
+/// Identical purchases on one day: every manual row could pair with every bank
+/// row, but the work must follow the number of rows.
+#[test]
+fn duplicate_planner_handles_a_dense_single_day() {
+    const N: i64 = 3000;
+    let manuals: Vec<DupManual> = (1..=N).map(|i| dup_manual(i, "2026-12-10", None)).collect();
+    let banks: Vec<DupBank> = (1..=N)
+        .map(|i| dup_bank(10_000 + i, "2026-12-10"))
+        .collect();
+    let touched: HashSet<DupBankKey> = banks.iter().map(|b| b.key).collect();
+    let all_manuals: HashSet<i64> = manuals.iter().map(|m| m.id).collect();
+    for (touched_manuals, touched_banks) in [
+        (HashSet::new(), touched.clone()),
+        (all_manuals.clone(), HashSet::new()),
+        (all_manuals, touched),
+    ] {
+        let (manuals, banks) = (manuals.clone(), banks.clone());
+        let plan = finishes_within(4, "a dense day of duplicates", move || {
+            plan_duplicate_changes(
+                &manuals,
+                &banks,
+                &HashSet::new(),
+                &touched_manuals,
+                &touched_banks,
+            )
+        });
+        assert_eq!(plan.len() as i64, N);
+        assert!(
+            plan.iter()
+                .all(|t| t.bank == Some(DupBankKey::Existing(10_000 + t.manual_id)))
+        );
+    }
 }

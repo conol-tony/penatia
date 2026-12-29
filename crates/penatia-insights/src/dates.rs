@@ -315,8 +315,8 @@ pub fn parse_dbs_date(s: &str) -> Result<Day, &'static str> {
         return Err("invalid date");
     }
     let year: i32 = parts[2].parse().map_err(|_| "invalid date")?;
-    if !(MIN_YEAR..=9999).contains(&year) {
-        return Err("invalid date");
+    if year < MIN_YEAR {
+        return Err(YEAR_TOO_EARLY);
     }
     Day::from_ymd(year, month, day)
 }

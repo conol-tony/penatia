@@ -8,6 +8,7 @@ pub mod csv_dbs;
 pub mod dates;
 pub mod digest;
 pub mod money;
+pub(crate) mod pairing;
 pub mod personal;
 pub mod ports;
 pub mod rules;

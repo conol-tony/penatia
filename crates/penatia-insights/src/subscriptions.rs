@@ -3,7 +3,7 @@
 //! Works on compact per-merchant evidence, so a caller can judge the whole
 //! history up to the viewed month without loading every transaction.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::dates::{Day, Month};
 use crate::money::Money;
@@ -13,7 +13,7 @@ use crate::types::{
     SubscriptionsBlock, SubscriptionsState,
 };
 
-const SUBSCRIPTIONS_CATEGORY: &str = "Subscriptions";
+pub const SUBSCRIPTIONS_CATEGORY: &str = "Subscriptions";
 /// Most days between two charges that can both be within 3 days of a third.
 const PAIR_DAY_SPREAD: u8 = 6;
 
@@ -34,43 +34,20 @@ pub struct SubscriptionHistory {
     pub key: String,
     pub latest: Charge,
     pub previous: Option<Charge>,
-    /// Every month with at least one charge.
-    pub months: BTreeSet<Month>,
+    /// Whether it charged in two consecutive months.
+    pub consecutive: bool,
 }
 
 impl SubscriptionHistory {
-    /// Add evidence about another spelling of the same merchant key.
-    pub fn merge(&mut self, other: Self) {
-        self.months.extend(other.months);
-        let mut newest: Vec<Charge> = [
-            Some(self.latest.clone()),
-            self.previous.take(),
-            Some(other.latest),
-            other.previous,
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        newest.sort_by_key(|c| std::cmp::Reverse((c.booked_on, c.id)));
-        let mut newest = newest.into_iter();
-        if let Some(latest) = newest.next() {
-            self.latest = latest;
-        }
-        self.previous = newest.next();
-    }
-
-    fn is_subscription_category(&self) -> bool {
+    /// Whether the newest charge is in the category "Subscriptions". Such a
+    /// merchant is never offered as a candidate.
+    pub fn is_subscription_category(&self) -> bool {
         self.latest.category.as_deref() == Some(SUBSCRIPTIONS_CATEGORY)
-    }
-
-    /// Whether the merchant could be offered as a candidate, given that
-    /// nothing has been decided about it.
-    pub fn may_be_candidate(&self) -> bool {
-        !self.is_subscription_category() && has_consecutive_months(&self.months, 3)
     }
 }
 
-/// Evidence for the `subscriptions` block, histories ascending by key.
+/// Evidence for the `subscriptions` block, histories ascending by key. Only the
+/// merchants that may be listed, and the last one decided, need a history.
 #[derive(Clone, Debug, Default)]
 pub struct SubscriptionFacts {
     pub histories: Vec<SubscriptionHistory>,
@@ -104,9 +81,7 @@ pub fn compute_subscriptions(
         let listed = match decision_by_key.get(history.key.as_str()) {
             Some(SubscriptionDecisionKind::Confirmed) => true,
             Some(SubscriptionDecisionKind::Dismissed) => false,
-            None => {
-                history.is_subscription_category() && has_consecutive_months(&history.months, 2)
-            }
+            None => history.is_subscription_category() && history.consecutive,
         };
         if !listed {
             continue;
@@ -166,114 +141,219 @@ pub fn compute_subscriptions(
     })
 }
 
-fn has_consecutive_months(months: &BTreeSet<Month>, needed: usize) -> bool {
-    let mut run = 0;
-    let mut previous: Option<Month> = None;
-    for &m in months {
-        run = match previous {
-            Some(p) if m.months_since(p) == 1 => run + 1,
-            _ => 1,
-        };
-        if run >= needed {
-            return true;
-        }
-        previous = Some(m);
-    }
-    false
-}
+/// The charges of one day of month in one month, ascending by amount. Of equal
+/// charges only the newest is kept: they qualify alike.
+type DayCharges<'a> = Vec<(i64, &'a Charge)>;
 
-/// One calendar month's charges, by day of month and then by amount. Of equal
-/// charges on one day only the newest is kept: they qualify alike.
-#[derive(Default)]
-struct MonthIndex<'a> {
-    by_day: BTreeMap<u8, Vec<(i64, &'a Charge)>>,
-}
+/// One calendar month's charges by day of month.
+type MonthCharges<'a> = BTreeMap<u8, DayCharges<'a>>;
 
-impl<'a> MonthIndex<'a> {
-    fn add(&mut self, cents: i64, charge: &'a Charge) {
-        self.by_day
+fn index_month<'a>(charges: &[&'a Charge]) -> Result<MonthCharges<'a>, String> {
+    let mut by_day = MonthCharges::new();
+    for &charge in charges {
+        by_day
             .entry(charge.booked_on.day())
             .or_default()
-            .push((cents, charge));
+            .push((cost(charge)?.cents(), charge));
+    }
+    for list in by_day.values_mut() {
+        list.sort_by_key(|(cents, c)| (*cents, std::cmp::Reverse(c.id)));
+        list.dedup_by_key(|(cents, _)| *cents);
+    }
+    Ok(by_day)
+}
+
+fn newest_first<'a>(list: &[(i64, &'a Charge)]) -> DayCharges<'a> {
+    let mut all = list.to_vec();
+    all.sort_by_key(|(_, c)| std::cmp::Reverse(c.id));
+    all
+}
+
+/// Whether `other` is within 10 % of the median `median`.
+fn within(median: i64, other: i64) -> bool {
+    (i128::from(median) - i128::from(other)).abs() * 10 <= i128::from(median)
+}
+
+/// The amounts that are neither `below` nor `above`, in an ascending list.
+fn slice<'l, 'a>(
+    list: &'l [(i64, &'a Charge)],
+    below: impl Fn(i64) -> bool,
+    above: impl Fn(i64) -> bool,
+) -> &'l [(i64, &'a Charge)] {
+    let from = list.partition_point(|(a, _)| below(*a));
+    let to = list.partition_point(|(a, _)| !above(*a));
+    list.get(from..to).unwrap_or_default()
+}
+
+/// The amounts within 10 % of `median`: from it up, or from it down.
+fn beside<'l, 'a>(list: &'l [(i64, &'a Charge)], median: i64, up: bool) -> &'l [(i64, &'a Charge)] {
+    if up {
+        slice(list, |a| a < median, |a| a > median && !within(median, a))
+    } else {
+        slice(list, |a| a < median && !within(median, a), |a| a > median)
+    }
+}
+
+/// The amounts that qualify together with both `x` and `y`: a contiguous range,
+/// whether the third amount is the smallest, the median or the largest.
+fn completing<'l, 'a>(list: &'l [(i64, &'a Charge)], x: i64, y: i64) -> &'l [(i64, &'a Charge)] {
+    let (low, high) = (x.min(y), x.max(y));
+    let below = |a: i64| {
+        if a <= low {
+            !(within(low, high) && within(low, a))
+        } else {
+            a < high && !within(a, high)
+        }
+    };
+    let above = |a: i64| {
+        if a >= high {
+            !(within(high, low) && within(high, a))
+        } else {
+            a > low && !within(a, low)
+        }
+    };
+    slice(list, below, above)
+}
+
+/// For every charge of one list taken as the median, whether another list has a
+/// charge beside it, as running counts: `[below, above]`.
+struct Beside([Vec<usize>; 2]);
+
+impl Beside {
+    fn new(medians: &[(i64, &Charge)], others: &[(i64, &Charge)]) -> Self {
+        Self([false, true].map(|up| {
+            let mut counts = vec![0];
+            let mut count = 0;
+            for (median, _) in medians {
+                count += usize::from(!beside(others, *median, up).is_empty());
+                counts.push(count);
+            }
+            counts
+        }))
     }
 
-    fn finish(&mut self) {
-        for list in self.by_day.values_mut() {
-            list.sort_by_key(|(cents, c)| (*cents, std::cmp::Reverse(c.id)));
-            list.dedup_by_key(|(cents, _)| *cents);
+    /// Whether `x` lies on one side of some median, and the other list on its
+    /// other side.
+    fn completes(&self, medians: &[(i64, &Charge)], x: i64) -> bool {
+        let any =
+            |from: usize, to: usize, up: usize| from < to && self.0[up][to] > self.0[up][from];
+        let from = medians.partition_point(|(m, _)| *m < x && !within(*m, x));
+        let at = medians.partition_point(|(m, _)| *m < x);
+        let past = medians.partition_point(|(m, _)| *m <= x);
+        let to = medians.partition_point(|(m, _)| *m <= x || within(*m, x));
+        any(from, past, 0) || any(at, to, 1)
+    }
+}
+
+/// Whether three days of month are within 3 days of their median.
+fn days_qualify(mut days: [u8; 3]) -> bool {
+    days.sort_unstable();
+    days[1] - days[0] <= 3 && days[2] - days[1] <= 3
+}
+
+/// The three charges of a qualifying run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubscriptionRun {
+    /// As the newest charge spells it.
+    pub merchant: String,
+    /// Positive amount of the newest charge.
+    pub amount: Money,
+    /// Oldest first.
+    pub charges: [Day; 3],
+}
+
+impl SubscriptionRun {
+    pub fn into_candidate(self, key: &str) -> SubscriptionCandidate {
+        SubscriptionCandidate {
+            merchant: self.merchant,
+            merchant_key: key.to_owned(),
+            amount: self.amount,
+            charges: self.charges.to_vec(),
         }
     }
-
-    /// Charges near `day` whose amount could share a median with `cents`,
-    /// newest first.
-    fn near(&self, day: u8, cents: i64) -> impl Iterator<Item = (i64, &'a Charge)> {
-        let days = day.saturating_sub(PAIR_DAY_SPREAD)..=day.saturating_add(PAIR_DAY_SPREAD);
-        self.by_day.range(days).rev().flat_map(move |(_, list)| {
-            // Both within 10 % of one median: 9 * larger <= 11 * smaller.
-            let lo = list.partition_point(|(a, _)| i128::from(*a) * 11 < i128::from(cents) * 9);
-            let hi = list.partition_point(|(a, _)| i128::from(*a) * 9 <= i128::from(cents) * 11);
-            let mut hits = list.get(lo..hi).unwrap_or_default().to_vec();
-            hits.sort_by_key(|(_, c)| std::cmp::Reverse(c.id));
-            hits
-        })
-    }
-
-    fn newest_first(&self) -> impl Iterator<Item = (i64, &'a Charge)> {
-        self.by_day.values().rev().flat_map(|list| {
-            let mut all = list.clone();
-            all.sort_by_key(|(_, c)| std::cmp::Reverse(c.id));
-            all
-        })
-    }
 }
 
-/// Whether the three charges have the same amount (within 10 % of their median)
-/// on the same day of month (± 3 days).
-fn qualifies(charges: [(i64, &Charge); 3]) -> bool {
-    let mut amounts = charges.map(|(cents, _)| i128::from(cents));
-    amounts.sort_unstable();
-    let mut days = charges.map(|(_, c)| i32::from(c.booked_on.day()));
-    days.sort_unstable();
-    amounts
-        .iter()
-        .all(|a| (a - amounts[1]).abs() * 10 <= amounts[1])
-        && days.iter().all(|d| (d - days[1]).abs() <= 3)
-}
-
-/// Find three qualifying charges in three consecutive months among one merchant
-/// key's `charges`. The newest months win, then the newest charges in them.
-pub fn find_subscription_candidate(
-    key: &str,
-    charges: &[Charge],
-) -> Result<Option<SubscriptionCandidate>, String> {
-    let mut months: BTreeMap<Month, MonthIndex<'_>> = BTreeMap::new();
-    for charge in charges {
-        months
-            .entry(charge.booked_on.month())
-            .or_default()
-            .add(cost(charge)?.cents(), charge);
-    }
-    for index in months.values_mut() {
-        index.finish();
-    }
-    for (&m2, last) in months.iter().rev() {
-        let (Some(middle), Some(first)) = (months.get(&m2.prev()), months.get(&m2.prev().prev()))
+/// Find three charges, one in each of three consecutive months, of the same
+/// amount (within 10 % of their median) on the same day of month (± 3 days).
+/// The newest charge of the last month wins, then of the middle, then of the
+/// first. The work is `n log n` in the number of charges.
+pub fn find_subscription_run(
+    first: &[&Charge],
+    middle: &[&Charge],
+    last: &[&Charge],
+) -> Result<Option<SubscriptionRun>, String> {
+    let (first, middle, last) = (
+        index_month(first)?,
+        index_month(middle)?,
+        index_month(last)?,
+    );
+    let mut links: HashMap<(u8, u8), [Beside; 2]> = HashMap::new();
+    for (&d2, newest) in last.iter().rev() {
+        let near = d2.saturating_sub(PAIR_DAY_SPREAD)..=d2.saturating_add(PAIR_DAY_SPREAD);
+        let mut pairs = Vec::new();
+        for (&d1, mid) in middle.range(near.clone()).rev() {
+            for (&d0, old) in first.range(near.clone()).rev() {
+                if days_qualify([d0, d1, d2]) {
+                    links
+                        .entry((d1, d0))
+                        .or_insert_with(|| [Beside::new(mid, old), Beside::new(old, mid)]);
+                    pairs.push((d1, mid, d0, old));
+                }
+            }
+        }
+        // First decide whether a charge takes part at all. Only the newest that
+        // does is then tried with each charge of the middle month.
+        let takes_part = |x: i64| {
+            pairs.iter().any(|(d1, mid, d0, old)| {
+                let has = |list: &[(i64, &Charge)], up| !beside(list, x, up).is_empty();
+                (has(mid, false) && has(old, true))
+                    || (has(mid, true) && has(old, false))
+                    || links.get(&(*d1, *d0)).is_some_and(|[by_mid, by_old]| {
+                        by_mid.completes(mid, x) || by_old.completes(old, x)
+                    })
+            })
+        };
+        let Some((x, c2)) = newest_first(newest)
+            .into_iter()
+            .find(|(x, _)| takes_part(*x))
         else {
             continue;
         };
-        for c2 in last.newest_first() {
-            for c1 in middle.near(c2.1.booked_on.day(), c2.0) {
-                for c0 in first.near(c2.1.booked_on.day(), c2.0) {
-                    if qualifies([c0, c1, c2]) {
-                        return Ok(Some(SubscriptionCandidate {
-                            merchant: c2.1.merchant.clone(),
-                            merchant_key: key.to_owned(),
-                            amount: Money(c2.0),
-                            charges: vec![c0.1.booked_on, c1.1.booked_on, c2.1.booked_on],
+        for (&d1, mid) in middle.range(near).rev() {
+            for (y, c1) in newest_first(mid) {
+                for (_, _, _, old) in pairs.iter().filter(|p| p.0 == d1) {
+                    let fits = completing(old, x, y).iter().max_by_key(|(_, c)| c.id);
+                    if let Some((_, c0)) = fits {
+                        return Ok(Some(SubscriptionRun {
+                            merchant: c2.merchant.clone(),
+                            amount: Money(x),
+                            charges: [c0.booked_on, c1.booked_on, c2.booked_on],
                         }));
                     }
                 }
             }
+        }
+    }
+    Ok(None)
+}
+
+/// The newest qualifying run among one merchant key's `charges`.
+pub fn find_subscription_candidate(
+    key: &str,
+    charges: &[Charge],
+) -> Result<Option<SubscriptionCandidate>, String> {
+    let mut months: BTreeMap<Month, Vec<&Charge>> = BTreeMap::new();
+    for charge in charges {
+        let month = months.entry(charge.booked_on.month()).or_default();
+        month.push(charge);
+    }
+    for (m, last) in months.iter().rev() {
+        let (Some(middle), Some(first)) = (months.get(&m.prev()), months.get(&m.prev().prev()))
+        else {
+            continue;
+        };
+        if let Some(run) = find_subscription_run(first, middle, last)? {
+            return Ok(Some(run.into_candidate(key)));
         }
     }
     Ok(None)
