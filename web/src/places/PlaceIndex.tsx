@@ -6,6 +6,7 @@ import {
   ALL_CLIMATE_CAPABILITIES,
   CLIMATE_METRIC_SPECS,
   DEFAULT_MAX_AGE_MS,
+  HOST_LIVE_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   HOST_METRICS,
   type HostMetricKey,
@@ -90,6 +91,7 @@ export function PlaceIndex({
   dialogError,
   undo,
   refreshKey,
+  onClearDialogError,
   onMoveMany,
   onUndoMove,
   onDismissUndo,
@@ -109,6 +111,7 @@ export function PlaceIndex({
   dialogError: string;
   undo: UndoMoveState | null;
   refreshKey: number;
+  onClearDialogError: () => void;
   onMoveMany: (
     placements: PlaceManyEntry[],
     destinationLabel: string,
@@ -307,18 +310,23 @@ export function PlaceIndex({
     [view, onReplaceHash],
   );
 
-  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: DEFAULT_MAX_AGE_MS }), [now, connected]);
+  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: HOST_LIVE_MAX_AGE_MS }), [now, connected]);
   const hostDevices = devices.filter((d) => isHost(d));
-  const reportingHosts = hostDevices.filter((d) => {
+  const onlineHosts = hostDevices.filter((d) => {
     const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
-    return !st.offline && !st.noData && !st.unknown;
+    return !st.offline && !st.unknown;
+  });
+  const reportingMetricHosts = hostDevices.filter((d) => {
+    const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
+    return !st.offline && !st.noData && !st.unknown && readCurrentHostMetric(d, view.metric, metricOpts) !== null;
   });
   const climateDevices = devices.filter(
     (d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate,
   );
-  const anyStaleClimate = climateDevices.some(
-    (d) => !climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).fresh,
-  );
+  const anyStaleClimate = climateDevices.some((d) => {
+    const c = climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected);
+    return !c.fresh || c.anyStale;
+  });
 
   const hostSpec = HOST_METRIC_SPECS[view.metric];
 
@@ -360,48 +368,66 @@ export function PlaceIndex({
       }
       return (
         <div key={ep.endpoint}>
-          {ep.temp && ep.temp.fresh && (
-            <div className="plc-sensors-row">
-              <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
-              {tileStatus === "loaded" ? (
-                <MiniSpark
-                  values={sparkValuesFromBuckets(
-                    resp,
-                    device.id,
-                    CLIMATE_METRIC_SPECS.temperature.capability,
-                    bucketWindow.buckets,
-                    ep.endpoint,
-                  )}
-                  color="var(--temperature)"
-                  ariaLabel={`${device.name} temperature ${view.hours}h bucket average`}
-                />
-              ) : (
-                <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
-              )}
-              <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
-            </div>
-          )}
-          {ep.humidity && ep.humidity.fresh && (
-            <div className="plc-sensors-row">
-              <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
-              {tileStatus === "loaded" ? (
-                <MiniSpark
-                  values={sparkValuesFromBuckets(
-                    resp,
-                    device.id,
-                    CLIMATE_METRIC_SPECS.humidity.capability,
-                    bucketWindow.buckets,
-                    ep.endpoint,
-                  )}
-                  color="var(--humidity)"
-                  ariaLabel={`${device.name} humidity ${view.hours}h bucket average`}
-                />
-              ) : (
-                <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
-              )}
-              <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
-            </div>
-          )}
+          {ep.temp &&
+            (ep.temp.fresh ? (
+              <div className="plc-sensors-row">
+                <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
+                {tileStatus === "loaded" ? (
+                  <MiniSpark
+                    values={sparkValuesFromBuckets(
+                      resp,
+                      device.id,
+                      CLIMATE_METRIC_SPECS.temperature.capability,
+                      bucketWindow.buckets,
+                      ep.endpoint,
+                    )}
+                    color="var(--temperature)"
+                    ariaLabel={`${device.name} temperature ${view.hours}h bucket average`}
+                  />
+                ) : (
+                  <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
+                )}
+                <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
+              </div>
+            ) : (
+              <div className="plc-sensors-row">
+                <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
+                <span className="quiet small">
+                  {ep.temp.reportedAt !== null ? `Stale · ${formatClock(ep.temp.reportedAt)}` : "Stale"}
+                </span>
+                <b className="num">—</b>
+              </div>
+            ))}
+          {ep.humidity &&
+            (ep.humidity.fresh ? (
+              <div className="plc-sensors-row">
+                <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
+                {tileStatus === "loaded" ? (
+                  <MiniSpark
+                    values={sparkValuesFromBuckets(
+                      resp,
+                      device.id,
+                      CLIMATE_METRIC_SPECS.humidity.capability,
+                      bucketWindow.buckets,
+                      ep.endpoint,
+                    )}
+                    color="var(--humidity)"
+                    ariaLabel={`${device.name} humidity ${view.hours}h bucket average`}
+                  />
+                ) : (
+                  <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
+                )}
+                <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
+              </div>
+            ) : (
+              <div className="plc-sensors-row">
+                <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
+                <span className="quiet small">
+                  {ep.humidity.reportedAt !== null ? `Stale · ${formatClock(ep.humidity.reportedAt)}` : "Stale"}
+                </span>
+                <b className="num">—</b>
+              </div>
+            ))}
         </div>
       );
     });
@@ -443,14 +469,26 @@ export function PlaceIndex({
               {climate.endpoints.map((ep) => (
                 <span key={ep.endpoint} className="plc-inline">
                   {ep.label}:{" "}
-                  {ep.fresh ? (
-                    <>
-                      {ep.temp ? formatMetricNumber(ep.temp.value, ep.temp.unit) : ""}
-                      {ep.temp && ep.humidity ? " · " : ""}
-                      {ep.humidity ? formatMetricNumber(ep.humidity.value, ep.humidity.unit) : ""}
-                    </>
-                  ) : (
+                  {st.offline ? (
+                    "Offline"
+                  ) : !ep.temp && !ep.humidity ? (
                     "No current climate"
+                  ) : (
+                    <>
+                      {ep.temp &&
+                        (ep.temp.fresh
+                          ? formatMetricNumber(ep.temp.value, ep.temp.unit)
+                          : ep.temp.reportedAt !== null
+                            ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
+                            : "Temp stale")}
+                      {ep.temp && ep.humidity ? " · " : ""}
+                      {ep.humidity &&
+                        (ep.humidity.fresh
+                          ? formatMetricNumber(ep.humidity.value, ep.humidity.unit)
+                          : ep.humidity.reportedAt !== null
+                            ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
+                            : "Humidity stale")}
+                    </>
                   )}
                 </span>
               ))}
@@ -499,7 +537,10 @@ export function PlaceIndex({
               className="plc-link-btn"
               disabled={!canEdit}
               aria-label={`Add devices · ${p.label}`}
-              onClick={() => setBulkTarget({ mode: "in", place: p })}
+              onClick={() => {
+                onClearDialogError();
+                setBulkTarget({ mode: "in", place: p });
+              }}
             >
               <PlaceIcon name="plus" size={14} /> Add devices
             </button>
@@ -511,7 +552,7 @@ export function PlaceIndex({
     const tileHosts = tileDevs.filter((d) => isHost(d));
     const reportingTileHosts = tileHosts.filter((d) => {
       const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
-      return !st.offline && !st.noData && !st.unknown;
+      return !st.offline && !st.noData && !st.unknown && readCurrentHostMetric(d, view.metric, metricOpts) !== null;
     });
     const missingSomeHosts = tileHosts.length > 0 && reportingTileHosts.length < tileHosts.length;
     const tStatus = getTileStatus(p.path);
@@ -544,7 +585,7 @@ export function PlaceIndex({
         {tileDevs.map((d) => renderDevicePreview(d, p))}
         {missingSomeHosts && (
           <p className="plc-tile-note">
-            {reportingTileHosts.length} of {tileHosts.length} hosts reporting
+            {reportingTileHosts.length} of {tileHosts.length} hosts reporting {view.metric}
           </p>
         )}
       </section>
@@ -629,7 +670,8 @@ export function PlaceIndex({
             <div>
               <h2>Device readings</h2>
               <p>
-                {reportingHosts.length} of {hostDevices.length} hosts reporting ·{" "}
+                {onlineHosts.length} of {hostDevices.length} hosts online ·{" "}
+                {reportingMetricHosts.length} of {hostDevices.length} reporting {view.metric} ·{" "}
                 {climateDevices.length === 0
                   ? "No climate sensors"
                   : anyStaleClimate
@@ -719,7 +761,10 @@ export function PlaceIndex({
               type="button"
               className="button plc-site-end"
               disabled={!canEdit}
-              onClick={() => setBulkTarget({ mode: "out", place: unassignedPlace })}
+              onClick={() => {
+                onClearDialogError();
+                setBulkTarget({ mode: "out", place: unassignedPlace });
+              }}
             >
               <PlaceIcon name="move" size={15} /> Move devices
             </button>
@@ -780,12 +825,26 @@ export function PlaceIndex({
                       climate.endpoints.map((ep) => (
                         <span key={ep.endpoint} className="plc-inline">
                           {climate.endpoints.length > 1 && <span>{ep.label}</span>}
-                          {ep.temp && ep.temp.fresh && (
-                            <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
-                          )}
-                          {ep.humidity && ep.humidity.fresh && (
-                            <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
-                          )}
+                          {ep.temp &&
+                            (ep.temp.fresh ? (
+                              <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
+                            ) : (
+                              <span className="quiet small">
+                                {ep.temp.reportedAt !== null
+                                  ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
+                                  : "Temp stale"}
+                              </span>
+                            ))}
+                          {ep.humidity &&
+                            (ep.humidity.fresh ? (
+                              <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
+                            ) : (
+                              <span className="quiet small">
+                                {ep.humidity.reportedAt !== null
+                                  ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
+                                  : "Humidity stale"}
+                              </span>
+                            ))}
                         </span>
                       ))
                     ) : (
@@ -801,7 +860,10 @@ export function PlaceIndex({
                     className="button"
                     disabled={!canEdit}
                     aria-label={`Set location for ${device.name}`}
-                    onClick={() => setMoveDevice(device)}
+                    onClick={() => {
+                      onClearDialogError();
+                      setMoveDevice(device);
+                    }}
                   >
                     Set location
                   </button>
@@ -840,9 +902,15 @@ export function PlaceIndex({
           error={dialogError}
           onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
             const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
-            if (res.ok || res.conflict) setMoveDevice(null);
+            if (res.ok || res.conflict) {
+              onClearDialogError();
+              setMoveDevice(null);
+            }
           }}
-          onClose={() => setMoveDevice(null)}
+          onClose={() => {
+            onClearDialogError();
+            setMoveDevice(null);
+          }}
         />
       )}
 
@@ -856,9 +924,15 @@ export function PlaceIndex({
           error={dialogError}
           onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
             const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
-            if (res.ok || res.conflict) setBulkTarget(null);
+            if (res.ok || res.conflict) {
+              onClearDialogError();
+              setBulkTarget(null);
+            }
           }}
-          onClose={() => setBulkTarget(null)}
+          onClose={() => {
+            onClearDialogError();
+            setBulkTarget(null);
+          }}
         />
       )}
     </div>

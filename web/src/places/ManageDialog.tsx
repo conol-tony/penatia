@@ -233,6 +233,11 @@ export function ManageDialog({
       {step === "rename" && (
         <form onSubmit={handleRenameSubmit}>
           <p className="quiet small">{place.label}</p>
+          {externallyChanged && (
+            <p className="plc-err" role="alert">
+              Locations changed while this dialog was open. Close and reopen to review the refreshed list.
+            </p>
+          )}
           <label className="plc-field">
             {isRoom ? "Room name" : "Site name"}
             <input
@@ -267,6 +272,11 @@ export function ManageDialog({
       {step === "add_room" && (
         <form onSubmit={handleAddRoomSubmit}>
           <p className="quiet small">Site · {site.name}</p>
+          {externallyChanged && (
+            <p className="plc-err" role="alert">
+              Locations changed while this dialog was open. Close and reopen to review the refreshed list.
+            </p>
+          )}
           <label className="plc-field">
             Room name
             <input
@@ -303,6 +313,11 @@ export function ManageDialog({
           <p>
             Delete <strong>{place.label}</strong>? Only empty {isRoom ? "rooms" : "sites"} can be deleted.
           </p>
+          {externallyChanged && (
+            <p className="plc-err" role="alert">
+              Locations changed while this dialog was open. Close and reopen to review the refreshed list.
+            </p>
+          )}
           {placementsLoading ? (
             <p className="quiet small" role="status">
               Checking placement history…

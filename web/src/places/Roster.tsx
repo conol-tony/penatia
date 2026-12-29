@@ -4,6 +4,7 @@ import { type HostHealth, isHost } from "../host";
 import type { Catalog } from "../locations";
 import {
   DEFAULT_MAX_AGE_MS,
+  HOST_LIVE_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   formatMetricNumber,
   type HostMetricKey,
@@ -27,6 +28,11 @@ import {
   TrackBar,
 } from "./ui";
 
+export type DeviceMeasurementsState = {
+  status: "loading" | "error" | "loaded";
+  resp: DeviceMeasurementsResponse | null;
+};
+
 export function Roster({
   place,
   catalog,
@@ -37,6 +43,7 @@ export function Roster({
   canEdit,
   view,
   measurementsByDevice,
+  onRetryMeasurements,
   onCompareNow,
   onMoveDevice,
   onBulkMoveOut,
@@ -50,7 +57,8 @@ export function Roster({
   healthOf: (d: Device) => HostHealth | undefined;
   canEdit: boolean;
   view: PlaceViewQuery;
-  measurementsByDevice?: ReadonlyMap<number, DeviceMeasurementsResponse>;
+  measurementsByDevice?: ReadonlyMap<number, DeviceMeasurementsState>;
+  onRetryMeasurements?: (deviceId: number) => void;
   onCompareNow: () => void;
   onMoveDevice: (device: Device) => void;
   onBulkMoveOut: () => void;
@@ -67,7 +75,7 @@ export function Roster({
     () => devices.filter((d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate).length,
     [devices, now, connected],
   );
-  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: DEFAULT_MAX_AGE_MS }), [now, connected]);
+  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: HOST_LIVE_MAX_AGE_MS }), [now, connected]);
   const extremes = useMemo(() => computeCurrentExtremes(devices, metricOpts), [devices, metricOpts]);
 
   const editable = catalog.can_manage;
@@ -85,6 +93,7 @@ export function Roster({
     for (const d of devices) {
       const s = statusList.get(d.id);
       if (s?.offline) notes.push(`${d.name} offline${s.reportAt ? ` since ${formatClock(s.reportAt)}` : ""}`);
+      else if (s?.unknown) notes.push(`${d.name} availability unknown`);
       else if (s?.noData) notes.push(`${d.name} connected, telemetry unavailable`);
       else if (s?.staleClimate) notes.push(`${d.name} climate stale${s.reportAt ? ` since ${formatClock(s.reportAt)}` : ""}`);
     }
@@ -95,22 +104,27 @@ export function Roster({
     !editable ? " plc-readonly-sheet" : place.unassigned ? " plc-unplaced-sheet" : ""
   }`;
 
-  // Use C3 measurements (falling back to declared capabilities) to explain why a host metric is "—".
-  const missingMetricReason = (device: Device, metric: HostMetricKey): string => {
-    const c3 = measurementsByDevice?.get(device.id);
-    const hasCapInDevice = (id: string) =>
-      device.endpoints.some((ep) => ep.capabilities.some((c) => c.id === id));
+  // Use keyed per-device C3 measurement state before claiming a host metric is missing or unsupported (A3).
+  const missingMetricReason = (
+    device: Device,
+    metric: HostMetricKey,
+  ): { text: string; retryable?: boolean } => {
+    const entry = measurementsByDevice?.get(device.id);
+    if (!entry || entry.status === "loading") {
+      return { text: "Checking…" };
+    }
+    if (entry.status === "error" || !entry.resp) {
+      return { text: "Unavailable", retryable: true };
+    }
+    const c3 = entry.resp;
     const hasCapInC3 = (id: string) =>
-      Boolean(c3?.measurements.some((m) => m.capability === id));
+      c3.measurements.some((m) => m.capability === id);
     if (metric === "Disk") {
-      const supported = c3
-        ? hasCapInC3("x.host.disk-used") && hasCapInC3("x.host.disk-total")
-        : hasCapInDevice("x.host.disk-used") && hasCapInDevice("x.host.disk-total");
-      return supported ? "No reading" : "Not measured by this device";
+      const supported = hasCapInC3("x.host.disk-used") && hasCapInC3("x.host.disk-total");
+      return { text: supported ? "No reading" : "Not measured by this device" };
     }
     const capId = HOST_METRIC_SPECS[metric].capability;
-    const supported = c3 ? hasCapInC3(capId) : hasCapInDevice(capId);
-    return supported ? "No reading" : "Not measured by this device";
+    return { text: hasCapInC3(capId) ? "No reading" : "Not measured by this device" };
   };
 
   return (
@@ -244,19 +258,33 @@ export function Roster({
                     {climate.endpoints.map((ep) => (
                       <span key={ep.endpoint} className="plc-inline">
                         <span>{ep.label}:</span>
-                        {ep.fresh ? (
-                          <>
-                            {ep.temp && <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>}
-                            {ep.humidity && <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>}
-                          </>
+                        {st.offline ? (
+                          <span>Offline</span>
+                        ) : !ep.temp && !ep.humidity ? (
+                          <span>No current climate readings</span>
                         ) : (
-                          <span>
-                            {st.offline
-                              ? "Offline"
-                              : ep.latestAt
-                                ? `Stale · ${formatClock(ep.latestAt)}`
-                                : "No current climate readings"}
-                          </span>
+                          <>
+                            {ep.temp &&
+                              (ep.temp.fresh ? (
+                                <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
+                              ) : (
+                                <span>
+                                  {ep.temp.reportedAt !== null
+                                    ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
+                                    : "Temp stale"}
+                                </span>
+                              ))}
+                            {ep.humidity &&
+                              (ep.humidity.fresh ? (
+                                <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
+                              ) : (
+                                <span>
+                                  {ep.humidity.reportedAt !== null
+                                    ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
+                                    : "Humidity stale"}
+                                </span>
+                              ))}
+                          </>
                         )}
                       </span>
                     ))}
@@ -284,13 +312,28 @@ export function Roster({
                           <span className="plc-reading-label" aria-hidden="true">
                             {metricLabel}
                           </span>
-                          <span className="num" title={reason ?? undefined}>
+                          <span className="num" title={reason?.text}>
                             {readingVal !== null ? formatMetricNumber(readingVal.value, readingVal.unit) : "—"}
                           </span>
                           {readingVal !== null && readingVal.unit === "%" ? (
                             <TrackBar percent={readingVal.value} />
                           ) : reason ? (
-                            <span className="plc-roster-sub quiet">{reason}</span>
+                            <span className="plc-roster-sub quiet">
+                              {reason.text}
+                              {reason.retryable && onRetryMeasurements && (
+                                <>
+                                  {" "}
+                                  <button
+                                    type="button"
+                                    className="plc-link-btn"
+                                    aria-label={`Retry ${metricLabel} availability for ${device.name}`}
+                                    onClick={() => onRetryMeasurements(device.id)}
+                                  >
+                                    Retry
+                                  </button>
+                                </>
+                              )}
+                            </span>
                           ) : null}
                         </div>
                       );
@@ -306,30 +349,44 @@ export function Roster({
                       "No data · connected, telemetry unavailable"
                     ) : climate.hasClimate ? (
                       !climate.fresh ? (
-                        "No current climate readings"
+                        climate.latestAt
+                          ? `No current climate readings · last report ${formatClock(climate.latestAt)}`
+                          : "No current climate readings"
                       ) : (
                         climate.endpoints.map((ep) => (
                           <span key={ep.endpoint} className="plc-inline">
                             {climate.endpoints.length > 1 && <span>{ep.label}</span>}
-                            {ep.fresh ? (
-                              <>
-                                {ep.temp && (
-                                  <span>
-                                    Temperature{" "}
-                                    <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
-                                  </span>
-                                )}
-                                {ep.humidity && (
-                                  <span>
-                                    Humidity{" "}
-                                    <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
-                                  </span>
-                                )}
-                              </>
+                            {!ep.temp && !ep.humidity ? (
+                              <span className="quiet">No current readings</span>
                             ) : (
-                              <span className="quiet">
-                                {ep.latestAt ? `Stale · ${formatClock(ep.latestAt)}` : "No current readings"}
-                              </span>
+                              <>
+                                {ep.temp &&
+                                  (ep.temp.fresh ? (
+                                    <span>
+                                      Temperature{" "}
+                                      <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="quiet">
+                                      {ep.temp.reportedAt !== null
+                                        ? `Temperature stale · ${formatClock(ep.temp.reportedAt)}`
+                                        : "Temperature stale"}
+                                    </span>
+                                  ))}
+                                {ep.humidity &&
+                                  (ep.humidity.fresh ? (
+                                    <span>
+                                      Humidity{" "}
+                                      <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
+                                    </span>
+                                  ) : (
+                                    <span className="quiet">
+                                      {ep.humidity.reportedAt !== null
+                                        ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
+                                        : "Humidity stale"}
+                                    </span>
+                                  ))}
+                              </>
                             )}
                           </span>
                         ))

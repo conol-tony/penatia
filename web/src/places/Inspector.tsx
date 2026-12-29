@@ -34,6 +34,7 @@ import {
   formatClock,
   formatDayClock,
   formatDayClockWithTz,
+  latestDeviceReportAt,
 } from "./ui";
 
 const POINT_CAPABILITIES = [...ALL_HOST_CAPABILITIES, ...ALL_CLIMATE_CAPABILITIES];
@@ -59,6 +60,8 @@ export function InspectorDialog({
   initialAt,
   initialMetric,
   forceExact = false,
+  catalogKey = "",
+  visibleIdsKey = "",
   onUnauthorized,
   onClose,
 }: {
@@ -71,6 +74,8 @@ export function InspectorDialog({
   initialAt: number;
   initialMetric?: FocusMetric;
   forceExact?: boolean;
+  catalogKey?: string;
+  visibleIdsKey?: string;
   onUnauthorized: () => void;
   onClose: () => void;
 }) {
@@ -162,7 +167,7 @@ export function InspectorDialog({
         else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, moments, refreshNonce, onUnauthorized]);
+  }, [token, place.path, moments, refreshNonce, catalogKey, visibleIdsKey, onUnauthorized]);
 
   // Exact single-instant query for peaks and off-grid bucket selections. Never falls back to moments[0].
   useEffect(() => {
@@ -202,7 +207,7 @@ export function InspectorDialog({
         else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, exactOverrideAt, refreshNonce, onUnauthorized]);
+  }, [token, place.path, exactOverrideAt, refreshNonce, catalogKey, visibleIdsKey, onUnauthorized]);
 
   const matchedGrid = useMemo(
     () => (loadedGrid ? matchMomentsByTimestamp(loadedGrid.moments, loadedGrid.data) : []),
@@ -234,6 +239,13 @@ export function InspectorDialog({
   const canStepEarlier = displayMoments.length > 0 && activeAt > displayMoments[0]!;
   const canStepLater = displayMoments.length > 0 && activeAt < displayMoments[displayMoments.length - 1]!;
 
+  // Retry reissues the EXACT same grid and exact instant without advancing the clock (A1).
+  const handleRetry = () => {
+    setError("");
+    setRefreshNonce((n) => n + 1);
+  };
+
+  // Explicit Refresh advances the window base to the current clock.
   const handleRefresh = () => {
     setError("");
     setBaseNow(now);
@@ -444,14 +456,14 @@ export function InspectorDialog({
         {error && !activeMoment ? (
           <div className="plc-chart-state" role="alert">
             <p className="plc-err">{error}</p>
-            <button type="button" className="button" onClick={handleRefresh}>
+            <button type="button" className="button" onClick={handleRetry}>
               Retry
             </button>
           </div>
         ) : activeMissing ? (
           <div className="plc-chart-state" role="alert">
             <p className="plc-err">Readings for this moment are unavailable.</p>
-            <button type="button" className="button" onClick={handleRefresh}>
+            <button type="button" className="button" onClick={handleRetry}>
               Retry
             </button>
           </div>
@@ -464,7 +476,7 @@ export function InspectorDialog({
             {error && (
               <div className="plc-between" role="alert">
                 <p className="plc-err">{error}</p>
-                <button type="button" className="plc-link-btn" onClick={handleRefresh}>
+                <button type="button" className="plc-link-btn" onClick={handleRetry}>
                   Retry
                 </button>
               </div>
@@ -474,6 +486,7 @@ export function InspectorDialog({
                 const info = deviceById.get(dev.device);
                 const name = info?.name ?? `Device #${dev.device}`;
                 const isOfflineNow = info?.availability === "unavailable";
+                const offlineAt = isOfflineNow && info ? latestDeviceReportAt(info) : null;
 
                 // Always place the selected focus metric FIRST, then every other supported reading once.
                 const focusReadings = dev.readings.filter((r) => r.capability === focusCapability);
@@ -559,7 +572,10 @@ export function InspectorDialog({
                       </a>
                       {isOfflineNow && (
                         <div className="plc-sample-meta">
-                          <StatusBadge tone="crit" label="Offline now" />
+                          <StatusBadge
+                            tone="crit"
+                            label={offlineAt !== null ? `Offline now · last report ${formatClock(offlineAt)}` : "Offline now"}
+                          />
                         </div>
                       )}
                       {dev.inside === false && (

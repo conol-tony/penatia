@@ -102,14 +102,14 @@ export function ClimateHistory({
       if (!info) continue;
       const cs = climateSensorState(info, now, DEFAULT_MAX_AGE_MS, connected);
       if (!cs.hasClimate) continue;
+      const declaredCapEps = info.endpoints.filter((e) => e.capabilities.some((c) => c.id === spec.capability)).length;
       for (const ep of cs.endpoints) {
         const key = `${d.device}:${ep.endpoint}`;
         if (listedKeys.has(key)) continue;
-        // Skip only if this device had a single unnamed endpoint already listed.
-        if (cs.endpoints.length === 1 && listedDevices.has(d.device)) continue;
+        if (declaredCapEps <= 1 && cs.endpoints.length === 1 && listedDevices.has(d.device)) continue;
         out.push({
           key,
-          label: cs.endpoints.length > 1 ? `${info.name} · ${ep.label}` : info.name,
+          label: declaredCapEps > 1 || cs.endpoints.length > 1 ? `${info.name} · ${ep.label}` : info.name,
           color: spec.color ?? "var(--temperature)",
           unit: spec.defaultUnit,
           comparable: true,
@@ -136,19 +136,20 @@ export function ClimateHistory({
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
   const windowFrom = bucketsResponse?.from ?? now - view.hours * 3_600_000;
 
+  const notesWindowFrom = placementsResponse?.from ?? windowFrom;
   const visitNotes = useMemo(
     () =>
       buildC1VisitNotes(
         placementsResponse,
         currentIds,
         (id) => deviceById.get(id)?.name ?? `Device #${id}`,
-        windowFrom,
+        notesWindowFrom,
         (id) => {
           const d = deviceById.get(id);
           return !d || climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate;
         },
       ),
-    [placementsResponse, currentIds, deviceById, windowFrom, now, connected],
+    [placementsResponse, currentIds, deviceById, notesWindowFrom, now, connected],
   );
 
   const [yMin, yMax] = useMemo(() => {
@@ -178,9 +179,11 @@ export function ClimateHistory({
     onInspectAt(Math.min(bucketEnd, now), view.climate === "humidity" ? "Humidity" : "Temperature");
   };
 
-  const anyStale = currentClimateEntries.some((x) => !x.state.fresh);
-  const allStale = currentClimateEntries.length > 0 && currentClimateEntries.every((x) => !x.state.fresh);
-  const firstStaleAt = currentClimateEntries.find((x) => !x.state.fresh)?.state.latestAt ?? null;
+  const anyStale = currentClimateEntries.some((x) => x.state.anyStale);
+  const firstStaleAt =
+    currentClimateEntries.find((x) => x.state.anyStale)?.state.staleAt ??
+    currentClimateEntries.find((x) => x.state.anyStale)?.state.latestAt ??
+    null;
   const hasAnyPoints = comparableSeries.some((s) => s.byBucket.size > 0);
 
   const footNote = !hasAnyPoints
@@ -201,7 +204,7 @@ export function ClimateHistory({
           <p className="quiet">
             {currentClimateEntries.length === 0 ? (
               "Former climate sensor"
-            ) : allStale && firstStaleAt ? (
+            ) : anyStale && firstStaleAt ? (
               <StatusBadge tone="warn" label={`Stale · ${formatClock(firstStaleAt)}`} />
             ) : (
               <>
@@ -301,37 +304,39 @@ export function ClimateHistory({
           {currentClimateEntries.map(({ device, state }) =>
             state.endpoints.map((ep) => {
               const epOffline = device.availability === "unavailable";
-              const epStatusLabel = !connected
-                ? "Unknown"
-                : epOffline
-                  ? ep.latestAt
-                    ? `Offline · last report ${formatClock(ep.latestAt)}`
-                    : "Offline"
-                  : !ep.fresh
-                    ? ep.latestAt
-                      ? `Stale · last report ${formatClock(ep.latestAt)}`
-                      : "No current report"
-                    : ep.latestAt
-                      ? `Latest · ${formatClock(ep.latestAt)}`
-                      : "No current report";
+              const capMeta = (r: typeof ep.temp) => {
+                if (!connected) return "Unknown";
+                if (epOffline) return r?.reportedAt ? `Offline · ${formatClock(r.reportedAt)}` : "Offline";
+                if (!r) return "No reading";
+                if (!r.fresh) return r.reportedAt ? `Stale · ${formatClock(r.reportedAt)}` : "Stale";
+                return r.reportedAt ? `Latest · ${formatClock(r.reportedAt)}` : "Latest";
+              };
               return (
                 <div key={`${device.id}:${ep.endpoint}`}>
                   <small>
                     <strong>{device.name}</strong>
-                    {state.endpoints.length > 1 ? ` · ${ep.label}` : ""} · {epStatusLabel}
+                    {state.endpoints.length > 1 ? ` · ${ep.label}` : ""}
                   </small>
-                  <div>
-                    <small>Temperature</small>
-                    <strong className="num">
-                      {ep.temp ? formatMetricNumber(ep.temp.value, ep.temp.unit) : "—"}
-                    </strong>
-                  </div>
-                  <div>
-                    <small>Humidity</small>
-                    <strong className="num">
-                      {ep.humidity ? formatMetricNumber(ep.humidity.value, ep.humidity.unit) : "—"}
-                    </strong>
-                  </div>
+                  {ep.hasTempCap && (
+                    <div>
+                      <small>
+                        Temperature · {capMeta(ep.temp)}
+                      </small>
+                      <strong className="num">
+                        {ep.temp && ep.temp.fresh ? formatMetricNumber(ep.temp.value, ep.temp.unit) : "—"}
+                      </strong>
+                    </div>
+                  )}
+                  {ep.hasHumidityCap && (
+                    <div>
+                      <small>
+                        Humidity · {capMeta(ep.humidity)}
+                      </small>
+                      <strong className="num">
+                        {ep.humidity && ep.humidity.fresh ? formatMetricNumber(ep.humidity.value, ep.humidity.unit) : "—"}
+                      </strong>
+                    </div>
+                  )}
                 </div>
               );
             }),

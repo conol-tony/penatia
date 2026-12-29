@@ -14,7 +14,7 @@ import {
   readCurrentHostMetric,
   type PlacePlacementsResponse,
 } from "./placeModel";
-import { DEFAULT_MAX_AGE_MS } from "./metrics";
+import { DEFAULT_MAX_AGE_MS, HOST_LIVE_MAX_AGE_MS } from "./metrics";
 
 export { formatClock };
 
@@ -544,7 +544,7 @@ export function summarizeDevicePlaceStatus(
       label: "Pending",
       offline: false,
       unknown: true,
-      noData: true,
+      noData: false,
       staleClimate: false,
       hasIssue: false,
       detail: "Waiting for first report",
@@ -556,7 +556,8 @@ export function summarizeDevicePlaceStatus(
   const climate = climateSensorState(device, now, maxAgeMs, connected);
 
   if (host) {
-    const opts = { now, connected, maxAgeMs };
+    // Live host eligibility uses HOST_LIVE_MAX_AGE_MS (90 s, matching host.ts:CPU_SAMPLE_TTL_MS, A2).
+    const opts = { now, connected, maxAgeMs: HOST_LIVE_MAX_AGE_MS };
     const hasFreshCore =
       readCurrentHostMetric(device, "CPU", opts) !== null ||
       readCurrentHostMetric(device, "RAM", opts) !== null ||
@@ -583,14 +584,15 @@ export function summarizeDevicePlaceStatus(
         offline: false,
         unknown: false,
         noData: false,
-        staleClimate: climate.hasClimate && !climate.fresh,
+        staleClimate: climate.hasClimate && climate.anyStale,
         hasIssue: true,
         detail: bad.map((s) => s.phrase).join(" · "),
         reportAt,
       };
     }
-    if (climate.hasClimate && !climate.fresh) {
-      const lastStr = climate.latestAt ? `Stale · ${formatClock(climate.latestAt)}` : "Stale";
+    if (climate.hasClimate && climate.anyStale) {
+      const staleTime = climate.staleAt ?? climate.latestAt;
+      const lastStr = staleTime ? `Stale · ${formatClock(staleTime)}` : "Stale";
       return {
         tone: "warn",
         label: lastStr,
@@ -599,8 +601,8 @@ export function summarizeDevicePlaceStatus(
         noData: false,
         staleClimate: true,
         hasIssue: true,
-        detail: climate.latestAt ? `Climate last report ${formatClock(climate.latestAt)}` : "No current climate readings",
-        reportAt,
+        detail: staleTime ? `Climate last report ${formatClock(staleTime)}` : "No current climate readings",
+        reportAt: staleTime,
       };
     }
     return {
@@ -616,8 +618,9 @@ export function summarizeDevicePlaceStatus(
     };
   }
 
-  if (climate.hasClimate && !climate.fresh) {
-    const lastStr = climate.latestAt ? `Stale · ${formatClock(climate.latestAt)}` : "Stale";
+  if (climate.hasClimate && climate.anyStale) {
+    const staleTime = climate.staleAt ?? climate.latestAt;
+    const lastStr = staleTime ? `Stale · ${formatClock(staleTime)}` : "Stale";
     return {
       tone: "warn",
       label: lastStr,
@@ -626,8 +629,8 @@ export function summarizeDevicePlaceStatus(
       noData: false,
       staleClimate: true,
       hasIssue: true,
-      detail: climate.latestAt ? `Last report ${formatClock(climate.latestAt)}` : "No current climate readings",
-      reportAt: climate.latestAt,
+      detail: staleTime ? `Last report ${formatClock(staleTime)}` : "No current climate readings",
+      reportAt: staleTime,
     };
   }
 

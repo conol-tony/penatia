@@ -14,7 +14,6 @@ import {
   climateSensorState,
   placementPathOf,
   resolvePlace,
-  type DeviceMeasurementsResponse,
   type PlaceManyEntry,
   type PlacePlacementsResponse,
   type PlaceTelemetryBucketsResponse,
@@ -37,8 +36,9 @@ import { InspectorDialog } from "./Inspector";
 import { LocalChanges } from "./LocalChanges";
 import { ManageDialog } from "./ManageDialog";
 import { MoveDialog } from "./MoveDialog";
-import { Roster } from "./Roster";
+import { Roster, type DeviceMeasurementsState } from "./Roster";
 import {
+  buildC1VisitNotes,
   formatClockWithTz,
   MoveUndoBanner,
   PlaceHealthSummary,
@@ -62,6 +62,10 @@ export function PlacePage({
   dialogError,
   undo,
   refreshKey,
+  rememberedTraceKey,
+  onRememberTraceKey,
+  onClearDialogError,
+  onRequestFocusHeading,
   onMoveMany,
   onUndoMove,
   onDismissUndo,
@@ -85,6 +89,10 @@ export function PlacePage({
   dialogError: string;
   undo: UndoMoveState | null;
   refreshKey: number;
+  rememberedTraceKey: string;
+  onRememberTraceKey: (key: string) => void;
+  onClearDialogError: () => void;
+  onRequestFocusHeading: () => void;
   onMoveMany: (
     placements: PlaceManyEntry[],
     destinationLabel: string,
@@ -97,7 +105,7 @@ export function PlacePage({
   onSaveCatalogChange: (
     change: LocationChange,
     expectedRevision: number,
-  ) => Promise<{ ok: boolean; conflict?: boolean }>;
+  ) => Promise<{ ok: boolean; conflict?: boolean; id?: number }>;
   onUnauthorized: () => void;
   onAuditForbidden: () => void;
   onNavigateHash: (hash: string) => void;
@@ -147,12 +155,10 @@ export function PlacePage({
     asOf: number | null;
   }>({ key: "", state: "loading", resp: null, asOf: null });
 
-  const [measurementsByDevice, setMeasurementsByDevice] = useState<Map<number, DeviceMeasurementsResponse>>(
+  const [measurementsByDevice, setMeasurementsByDevice] = useState<Map<number, DeviceMeasurementsState>>(
     () => new Map(),
   );
-
-  // Component-scoped per-place trace selection (replaces module-level global Map, F22).
-  const [rememberedTraces, setRememberedTraces] = useState<Record<string, string>>({});
+  const measurementControllersRef = useRef<Map<number, AbortController>>(new Map());
 
   // Modal state
   const [showFind, setShowFind] = useState(false);
@@ -169,7 +175,7 @@ export function PlacePage({
   const manageBtnRef = useRef<HTMLButtonElement>(null);
   const roomsNavRef = useRef<HTMLElement>(null);
   const pendingFocusRef = useRef<
-    { kind: "manage" } | { kind: "room"; name: string } | { kind: "heading" } | null
+    { kind: "manage" } | { kind: "room"; id?: number; name: string } | { kind: "heading" } | null
   >(null);
 
   // Restore focus cleanly after management save/refresh (A11).
@@ -182,10 +188,18 @@ export function PlacePage({
         pendingFocusRef.current = null;
       }
     } else if (pending.kind === "room") {
-      const links = roomsNavRef.current?.querySelectorAll<HTMLAnchorElement>("a");
-      const target = links
-        ? [...links].find((a) => a.textContent?.includes(pending.name))
-        : null;
+      const nav = roomsNavRef.current;
+      let target: HTMLAnchorElement | null = null;
+      if (nav && pending.id !== undefined) {
+        target = nav.querySelector<HTMLAnchorElement>(`a[data-room-id="${pending.id}"]`);
+      }
+      if (!target && nav) {
+        const links = [...nav.querySelectorAll<HTMLAnchorElement>("a")];
+        target =
+          links.find((a) => a.dataset.roomName === pending.name) ??
+          links.find((a) => a.textContent?.trim() === pending.name) ??
+          null;
+      }
       if (target) {
         target.focus({ preventScroll: true });
         pendingFocusRef.current = null;
@@ -304,7 +318,7 @@ export function PlacePage({
     return place.deviceIds.map((id) => deviceById.get(id)).filter((d): d is Device => Boolean(d));
   }, [place, catalog, visibleIds, deviceById]);
 
-  // Fetch C3 measurements for current hosts in this place so Roster explains unsupported vs missing metrics (F25/A2).
+  // Fetch C3 measurements per current host with keyed loading/error/loaded state and individual retry (A3).
   const currentHostIdsKey = useMemo(
     () =>
       currentDevices
@@ -314,33 +328,79 @@ export function PlacePage({
         .join(","),
     [currentDevices],
   );
+
+  const fetchSingleMeasurements = useCallback(
+    (id: number) => {
+      measurementControllersRef.current.get(id)?.abort();
+      const controller = new AbortController();
+      measurementControllersRef.current.set(id, controller);
+      setMeasurementsByDevice((prev) => {
+        const next = new Map(prev);
+        next.set(id, { status: "loading", resp: null });
+        return next;
+      });
+      api
+        .deviceMeasurements(token, id, {}, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          if (Array.isArray(res?.measurements)) {
+            setMeasurementsByDevice((prev) => {
+              const next = new Map(prev);
+              next.set(id, { status: "loaded", resp: res });
+              return next;
+            });
+          } else {
+            setMeasurementsByDevice((prev) => {
+              const next = new Map(prev);
+              next.set(id, { status: "error", resp: null });
+              return next;
+            });
+          }
+        })
+        .catch((e) => {
+          if (controller.signal.aborted) return;
+          if (e instanceof ApiError && e.status === 401) onUnauthorized();
+          setMeasurementsByDevice((prev) => {
+            const next = new Map(prev);
+            next.set(id, { status: "error", resp: null });
+            return next;
+          });
+        })
+        .finally(() => {
+          if (measurementControllersRef.current.get(id) === controller) {
+            measurementControllersRef.current.delete(id);
+          }
+        });
+    },
+    [token, onUnauthorized],
+  );
+
   useEffect(() => {
+    const controllers = measurementControllersRef.current;
+    for (const c of controllers.values()) c.abort();
+    controllers.clear();
     if (!currentHostIdsKey) {
       setMeasurementsByDevice(new Map());
       return;
     }
     const ids = currentHostIdsKey.split(",").map(Number);
-    const controller = new AbortController();
-    Promise.all(
-      ids.map(async (id) => {
-        try {
-          const res = await api.deviceMeasurements(token, id, {}, controller.signal);
-          return Array.isArray(res?.measurements) ? ([id, res] as const) : null;
-        } catch (e) {
-          if (e instanceof ApiError && e.status === 401) onUnauthorized();
-          return null;
-        }
-      }),
-    ).then((pairs) => {
-      if (controller.signal.aborted) return;
-      const map = new Map<number, DeviceMeasurementsResponse>();
-      for (const p of pairs) {
-        if (p) map.set(p[0], p[1]);
-      }
-      setMeasurementsByDevice(map);
-    });
-    return () => controller.abort();
-  }, [token, currentHostIdsKey, refreshKey, onUnauthorized]);
+    const loadingMap = new Map<number, DeviceMeasurementsState>();
+    for (const id of ids) loadingMap.set(id, { status: "loading", resp: null });
+    setMeasurementsByDevice(loadingMap);
+    for (const id of ids) {
+      fetchSingleMeasurements(id);
+    }
+    return () => {
+      for (const c of controllers.values()) c.abort();
+      controllers.clear();
+    };
+  }, [currentHostIdsKey, refreshKey, fetchSingleMeasurements]);
+
+  // Keep ALL hooks above any conditional return so removing the open place on refresh never crashes React (New #1).
+  const placementByDevice = useMemo(
+    () => new Map(catalog.placements.map((p) => [p.device_id, p])),
+    [catalog.placements],
+  );
 
   const currentHostIds = useMemo(
     () => new Set(currentDevices.filter((d) => isHost(d)).map((d) => d.id)),
@@ -369,7 +429,9 @@ export function PlacePage({
     return (
       <section className="panel empty">
         <h1 tabIndex={-1}>Place unavailable</h1>
-        <p className="quiet">This place could not be found. It may have been deleted, or the saved link may be out of date.</p>
+        <p className="quiet">
+          This place no longer exists or is no longer visible to you.
+        </p>
         <a className="plc-link" href={locationsIndexHash(view)}>
           All locations <PlaceIcon name="arrow" size={14} />
         </a>
@@ -397,11 +459,6 @@ export function PlacePage({
       ]
     : [];
 
-  const placementByDevice = useMemo(
-    () => new Map(catalog.placements.map((p) => [p.device_id, p])),
-    [catalog.placements],
-  );
-
   const canAddCandidates =
     catalog.can_manage &&
     place.site !== null &&
@@ -412,7 +469,9 @@ export function PlacePage({
   const hostSpec = HOST_METRIC_SPECS[view.metric];
   const hasCurrentHosts = currentDevices.some((d) => isHost(d));
   const hasHistoricalHostSeries = Boolean(
-    bucketsResp?.devices.some((d) => d.series.some((s) => s.capability === hostSpec.capability)),
+    bucketsResp?.devices.some((d) =>
+      d.series.some((s) => s.capability === hostSpec.capability && s.points.length > 0),
+    ),
   );
   const showHostHistory =
     hasCurrentHosts ||
@@ -424,11 +483,24 @@ export function PlacePage({
   );
   const hasHistoricalClimateSeries = Boolean(
     bucketsResp?.devices.some((d) =>
-      d.series.some((s) => (ALL_CLIMATE_CAPABILITIES as readonly string[]).includes(s.capability)),
+      d.series.some(
+        (s) => (ALL_CLIMATE_CAPABILITIES as readonly string[]).includes(s.capability) && s.points.length > 0,
+      ),
     ),
   );
   const showClimateHistory = hasCurrentClimate || hasHistoricalClimateSeries;
-  const hasAnyHistory = showHostHistory || showClimateHistory || (placementsResp?.spans.length ?? 0) > 0;
+  // Promise "Past readings remain available below." ONLY when actual telemetry samples exist (A8).
+  const hasActualPastReadings = hasHistoricalHostSeries || hasHistoricalClimateSeries;
+  const currentDeviceIdsSet = new Set(currentDevices.map((d) => d.id));
+  const standaloneVisitNotes =
+    !showHostHistory && !showClimateHistory
+      ? buildC1VisitNotes(
+          placementsResp,
+          currentDeviceIdsSet,
+          (id) => deviceById.get(id)?.name ?? `Device #${id}`,
+          placementsResp?.from ?? bucketWindow.from,
+        )
+      : [];
 
   const everOccupied: boolean | null =
     activePlacements.state === "loaded" && placementsResp?.place != null
@@ -487,7 +559,10 @@ export function PlacePage({
                   className="button"
                   aria-haspopup="dialog"
                   disabled={!canEdit}
-                  onClick={() => setShowManage(true)}
+                  onClick={() => {
+                    onClearDialogError();
+                    setShowManage(true);
+                  }}
                 >
                   <PlaceIcon name="room" size={15} /> Manage
                 </button>
@@ -502,7 +577,10 @@ export function PlacePage({
                 className="button button-primary"
                 disabled={!canEdit}
                 aria-label={`Add devices · ${place.label}`}
-                onClick={() => setBulkMode("in")}
+                onClick={() => {
+                  onClearDialogError();
+                  setBulkMode("in");
+                }}
               >
                 <PlaceIcon name="plus" size={15} /> Add devices
               </button>
@@ -523,7 +601,12 @@ export function PlacePage({
         <div className="plc-rooms-nav">
           <nav ref={roomsNavRef} aria-label="Rooms and site-only devices">
             {childPlaces.map((child) => (
-              <a key={child.path} href={placeHash(child.path, view)}>
+              <a
+                key={child.path}
+                href={placeHash(child.path, view)}
+                data-room-id={child.room?.id}
+                data-room-name={child.name}
+              >
                 <PlaceIcon name={child.direct ? "home" : "door"} size={15} />
                 <span>{child.name}</span>
                 <span className="plc-count">{child.deviceIds.length}</span>
@@ -535,7 +618,10 @@ export function PlacePage({
               type="button"
               className="plc-link-btn"
               disabled={!canEdit}
-              onClick={() => setShowManage(true)}
+              onClick={() => {
+                onClearDialogError();
+                setShowManage(true);
+              }}
             >
               <PlaceIcon name="plus" size={14} /> Add room
             </button>
@@ -554,9 +640,16 @@ export function PlacePage({
           canEdit={canEdit}
           view={view}
           measurementsByDevice={measurementsByDevice}
+          onRetryMeasurements={fetchSingleMeasurements}
           onCompareNow={() => setInspector({ at: now, metric: hasCurrentHosts ? view.metric : "Temperature" })}
-          onMoveDevice={(dev) => setMoveDevice(dev)}
-          onBulkMoveOut={() => setBulkMode("out")}
+          onMoveDevice={(dev) => {
+            onClearDialogError();
+            setMoveDevice(dev);
+          }}
+          onBulkMoveOut={() => {
+            onClearDialogError();
+            setBulkMode("out");
+          }}
           onJumpHistory={() => {
             const el = document.getElementById("plc-readings") ?? readingsRef.current;
             el?.focus({ preventScroll: true });
@@ -569,7 +662,7 @@ export function PlacePage({
           <p className="quiet">
             {place.unassigned
               ? "Every device has a site."
-              : hasAnyHistory
+              : hasActualPastReadings
                 ? "Past readings remain available below."
                 : place.direct
                   ? "Devices assigned to this site without a room appear here."
@@ -580,7 +673,10 @@ export function PlacePage({
               type="button"
               className="button"
               disabled={!canEdit || !canAddCandidates}
-              onClick={() => setBulkMode("in")}
+              onClick={() => {
+                onClearDialogError();
+                setBulkMode("in");
+              }}
             >
               Move devices here
             </button>
@@ -593,6 +689,26 @@ export function PlacePage({
       )}
 
       <div ref={readingsRef} className="plc-stack">
+        {!showHostHistory && !showClimateHistory && (standaloneVisitNotes.length > 0 || activePlacements.state === "error") && (
+          <section className="panel" aria-label="Placement history notes">
+            {activePlacements.state === "error" ? (
+              <div className="plc-box plc-between" role="alert">
+                <span className="plc-err">Placement history could not be loaded.</span>
+                <button type="button" className="plc-link-btn" onClick={() => setPlacementsRetry((n) => n + 1)}>
+                  Retry
+                </button>
+              </div>
+            ) : (
+              standaloneVisitNotes.map((note) => (
+                <p key={note} className="plc-history-note">
+                  <PlaceIcon name="info" size={14} />
+                  <span>{note}</span>
+                </p>
+              ))
+            )}
+          </section>
+        )}
+
         {showHostHistory && (
           <HostHistory
             place={place}
@@ -610,10 +726,8 @@ export function PlacePage({
             healthOf={healthOf}
             view={view}
             urlHostId={validHostId}
-            rememberedTraceKey={rememberedTraces[place.path] ?? ""}
-            onRememberTraceKey={(key) =>
-              setRememberedTraces((prev) => ({ ...prev, [place.path]: key }))
-            }
+            rememberedTraceKey={rememberedTraceKey}
+            onRememberTraceKey={onRememberTraceKey}
             onChangeMetric={(metric) => updateView({ metric })}
             onChangeHours={(hours) => updateView({ hours })}
             onChangeHostId={(hostId) => updateView({}, hostId)}
@@ -655,7 +769,7 @@ export function PlacePage({
       )}
 
       <div className="plc-place-foot">
-        <p>{hasAnyHistory ? `Readings during placement only · ${formatClockWithTz(now)}` : `Checked ${formatClockWithTz(now)}`}</p>
+        <p>{hasActualPastReadings || showHostHistory || showClimateHistory ? `Readings during placement only · ${formatClockWithTz(now)}` : `Checked ${formatClockWithTz(now)}`}</p>
         <a className="plc-link" href={overviewHash(place.path)}>
           See on Overview <PlaceIcon name="arrow" size={14} />
         </a>
@@ -683,13 +797,16 @@ export function PlacePage({
           onSave={async (change, expectedRevision, meta) => {
             const res = await onSaveCatalogChange(change, expectedRevision);
             if (res.conflict) {
+              onClearDialogError();
               setShowManage(false);
               return;
             }
             if (res.ok) {
+              onClearDialogError();
               if (meta.createdRoomName) {
-                pendingFocusRef.current = { kind: "room", name: meta.createdRoomName };
+                pendingFocusRef.current = { kind: "room", id: res.id, name: meta.createdRoomName };
               } else if (meta.afterDeletePath !== undefined) {
+                onRequestFocusHeading();
                 pendingFocusRef.current = { kind: "heading" };
               } else {
                 pendingFocusRef.current = { kind: "manage" };
@@ -702,7 +819,10 @@ export function PlacePage({
               }
             }
           }}
-          onClose={() => setShowManage(false)}
+          onClose={() => {
+            onClearDialogError();
+            setShowManage(false);
+          }}
         />
       )}
 
@@ -714,9 +834,15 @@ export function PlacePage({
           error={dialogError}
           onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
             const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
-            if (res.ok || res.conflict) setMoveDevice(null);
+            if (res.ok || res.conflict) {
+              onClearDialogError();
+              setMoveDevice(null);
+            }
           }}
-          onClose={() => setMoveDevice(null)}
+          onClose={() => {
+            onClearDialogError();
+            setMoveDevice(null);
+          }}
         />
       )}
 
@@ -730,9 +856,15 @@ export function PlacePage({
           error={dialogError}
           onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
             const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
-            if (res.ok || res.conflict) setBulkMode(null);
+            if (res.ok || res.conflict) {
+              onClearDialogError();
+              setBulkMode(null);
+            }
           }}
-          onClose={() => setBulkMode(null)}
+          onClose={() => {
+            onClearDialogError();
+            setBulkMode(null);
+          }}
         />
       )}
 
@@ -747,6 +879,8 @@ export function PlacePage({
           initialAt={inspector.at}
           initialMetric={inspector.metric}
           forceExact={Boolean(inspector.exact)}
+          catalogKey={catKey}
+          visibleIdsKey={visibleIdsKey}
           onUnauthorized={onUnauthorized}
           onClose={() => setInspector(null)}
         />

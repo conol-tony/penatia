@@ -2,6 +2,7 @@ import { useMemo } from "react";
 import type { Device } from "../api";
 import { type HostHealth, isHost } from "../host";
 import {
+  HOST_LIVE_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   HOST_METRICS,
   type HostMetricKey,
@@ -14,6 +15,7 @@ import {
   computePeaks,
   describeBucketSpan,
   formatBucketMaximumLabel,
+  readCurrentHostMetric,
   type PlacePlacementsResponse,
   type PlaceTelemetryBucketsResponse,
   type ResolvedPlace,
@@ -113,6 +115,11 @@ export function HostHistory({
 
   const selectedSeriesKey = useMemo(() => {
     if (urlHostId !== null) {
+      // Prefer the remembered endpoint within urlHostId when a device has multiple endpoints (New #2).
+      if (rememberedTraceKey) {
+        const epMatch = built.series.find((s) => s.deviceId === urlHostId && s.key === rememberedTraceKey);
+        if (epMatch) return epMatch.key;
+      }
       const match = built.series.find((s) => s.deviceId === urlHostId);
       if (match) return match.key;
     }
@@ -153,14 +160,17 @@ export function HostHistory({
   };
 
   const currentHosts = currentDevices.filter((d) => isHost(d));
-  const reportingNow = currentHosts.filter((d) => {
+  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: HOST_LIVE_MAX_AGE_MS }), [now, connected]);
+  const onlineHosts = currentHosts.filter((d) => {
     const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
-    return !st.offline && !st.noData;
+    return !st.offline && !st.unknown;
   });
+  const reportingMetricNow = currentHosts.filter((d) => readCurrentHostMetric(d, view.metric, metricOpts) !== null);
   const missingHostNotes = currentHosts
     .map((d) => {
       const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
       if (st.offline) return `${d.name} offline${st.reportAt ? ` since ${formatClock(st.reportAt)}` : ""}`;
+      if (st.unknown) return `${d.name} availability unknown`;
       if (st.noData) return `${d.name} connected, telemetry unavailable`;
       return null;
     })
@@ -168,7 +178,7 @@ export function HostHistory({
 
   const subtitle =
     currentHosts.length > 0
-      ? `${reportingNow.length} of ${currentHosts.length} ${currentHosts.length === 1 ? "host" : "hosts"} reporting now${missingHostNotes.length ? ` · ${missingHostNotes.join(" · ")}` : ""}`
+      ? `${onlineHosts.length} of ${currentHosts.length} ${currentHosts.length === 1 ? "host" : "hosts"} online · ${reportingMetricNow.length} of ${currentHosts.length} reporting ${spec.label} now${missingHostNotes.length ? ` · ${missingHostNotes.join(" · ")}` : ""}`
       : "No hosts here now";
 
   const bucketCount = bucketsResponse
@@ -179,19 +189,20 @@ export function HostHistory({
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
   const windowFrom = bucketsResponse?.from ?? now - view.hours * 3_600_000;
 
+  const notesWindowFrom = placementsResponse?.from ?? windowFrom;
   const visitNotes = useMemo(
     () =>
       buildC1VisitNotes(
         placementsResponse,
         currentHostIds,
         (id) => deviceById.get(id)?.name ?? `Device #${id}`,
-        windowFrom,
+        notesWindowFrom,
         (id) => {
           const d = deviceById.get(id);
           return !d || isHost(d);
         },
       ),
-    [placementsResponse, currentHostIds, deviceById, windowFrom],
+    [placementsResponse, currentHostIds, deviceById, notesWindowFrom],
   );
 
   // Use real unit from plotted series (preserving null units; never hard-coding "%").

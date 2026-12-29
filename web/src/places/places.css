@@ -947,12 +947,44 @@
   .plc-field select,
   .plc-trace-bar select,
   .plc-dialog .button,
-  .plc-actions .button { min-height: 44px; }
-  .plc-iconbtn { min-width: 44px; }
+  .plc-actions .button,
+  .plc-fleet-group-head a,
+  .location-site h2 a,
+  .location-row a,
+  .location-actions .button,
+  .location-actions a {
+    min-height: 44px;
+    min-width: 44px;
+    box-sizing: border-box;
+  }
+  .plc-link,
+  .plc-link-btn,
+  .plc-crumbs a,
+  .plc-fleet-group-head a,
+  .location-site h2 a,
+  .location-row a,
+  .location-actions a {
+    display: inline-flex;
+    align-items: center;
+    padding-inline: 4px;
+  }
+  .plc-seg button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 10px;
+  }
   .plc-switcher-row { flex-wrap: wrap; gap: 6px; }
-  .plc-switcher-row > .switcher-home { min-height: 44px; flex: 0 0 auto; }
+  .plc-switcher-row > .switcher-home {
+    min-height: 44px;
+    min-width: 44px;
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
   .plc-switcher-row > .switcher { flex: 1 1 130px; min-width: 110px; }
-  .plc-switcher-row > .switcher summary { min-height: 44px; }
+  .plc-switcher-row > .switcher summary { min-height: 44px; min-width: 44px; }
 }
 
 @media (max-width: 730px) {
