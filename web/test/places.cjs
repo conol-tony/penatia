@@ -1212,6 +1212,8 @@ async function runSuite() {
       const { context, page, assertClean } = await openContext(browser, h);
       await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/4`);
       await page.locator("h1", { hasText: "Bedroom" }).waitFor();
+      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
+      await page.waitForLoadState("networkidle");
       // External client deletes Bedroom (rev 12 -> 13)
       h.world.handleCatalogWrite({ op: "delete_room", revision: 12, room_id: 4 }, "admin");
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -1239,6 +1241,8 @@ async function runSuite() {
       const { context, page, assertClean } = await openContext(browser, h);
       await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/3`);
       await page.locator("h1", { hasText: "Living room" }).waitFor();
+      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
+      await page.waitForLoadState("networkidle");
       // Admin empties Living room (rev 12 -> 13) -> disappears from reader's catalogue
       const outRes = h.world.handleCatalogWrite({ op: "place_many", revision: 12, placements: [{ device_id: 7, site_id: null, room_id: null }] }, "admin");
       assert.equal(outRes.status, 200);
@@ -1660,6 +1664,8 @@ async function runSuite() {
       assert.equal(made.json.id, 5);
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Attic" }).waitFor();
+      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
+      await page.waitForLoadState("networkidle");
       h.world.handleCatalogWrite({ op: "delete_room", revision: 13, room_id: 5 }, "admin");
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
