@@ -1,5 +1,21 @@
 import { DeviceLocation, LocationProvider, LocationsPage, useLocations } from "./LocationsPage";
 import { groupDevices } from "./locations";
+import {
+  clearLegacyOverviewPrefs,
+  DEFAULT_VIEW_QUERY,
+  deviceHash,
+  locationsIndexHash,
+  overviewHash,
+  parseHashRoute,
+  placeHash,
+  readOverviewResume,
+  resolveOverviewScope,
+  writeOverviewResume,
+  type AppRoute,
+  type PlaceViewQuery,
+} from "./places/routes";
+import { allCatalogPlaces, resolvePlace } from "./places/placeModel";
+import { PlaceIcon, plural } from "./places/ui";
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
 import { UpdatesPage } from "./Updates";
 import { describeAgentUpdate } from "./agentUpdates";
@@ -52,8 +68,6 @@ import { useTelemetryWindow } from "./useTelemetryWindow";
 
 const TOKEN_KEY = "penatia.token";
 const RANGE_KEY = "penatia.range";
-const LOCATION_FILTER_KEY = "penatia.locations.filter";
-const LOCATION_GROUPED_KEY = "penatia.locations.grouped";
 
 function readStored(key: string): string | null {
   try {
@@ -69,23 +83,6 @@ function store(key: string, value: string | null) {
     else window.localStorage.setItem(key, value);
   } catch {
     // Private mode: the token lasts for this page only.
-  }
-}
-
-function readSession(key: string): string | null {
-  try {
-    return window.sessionStorage.getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function storeSession(key: string, value: string | null) {
-  try {
-    if (value === null) window.sessionStorage.removeItem(key);
-    else window.sessionStorage.setItem(key, value);
-  } catch {
-    // Private mode: filter state lasts for this view only.
   }
 }
 
@@ -136,6 +133,10 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const [hash, setHash] = useState(location.hash);
 
   useEffect(() => {
+    clearLegacyOverviewPrefs(window.sessionStorage);
+  }, []);
+
+  useEffect(() => {
     const navigate = () => {
       setHash(location.hash);
       window.scrollTo(0, 0);
@@ -147,12 +148,42 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
     if (unauthorized(registry.error)) onUnauthorized();
   }, [registry.error, onUnauthorized]);
 
+  const replaceHash = useCallback((nextHash: string) => {
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(window.history.state, "", nextHash);
+      setHash(nextHash);
+    }
+  }, []);
+
+  const navigateHash = useCallback((nextHash: string) => {
+    if (window.location.hash !== nextHash) {
+      window.location.hash = nextHash;
+    }
+  }, []);
+
+  const route = parseHashRoute(hash);
+
+  useEffect(() => {
+    if (route.needsReplace) {
+      replaceHash(route.canonical);
+    }
+  }, [route.needsReplace, route.canonical, replaceHash]);
+
   const devices = registry.data;
-  const isUpdatesRoute = hash === "#/updates";
+  const isUpdatesRoute = route.kind === "updates";
   const [updatesDenied, setUpdatesDenied] = useState(false);
   const canShowUpdates = provisioning.data?.agent_updates === true && !updatesDenied;
-  const id = /^#\/devices\/(\d+)$/.exec(hash)?.[1];
-  const locationsPage = hash === "#/locations";
+  const id = route.kind === "device" ? String(route.deviceId) : undefined;
+  const locationsPage =
+    route.kind === "locations_index" ||
+    route.kind === "locations_manage" ||
+    route.kind === "locations_audit" ||
+    route.kind === "place" ||
+    route.kind === "place_unknown";
+  const activeView: PlaceViewQuery =
+    route.kind === "locations_index" || route.kind === "place" || route.kind === "device"
+      ? route.view
+      : DEFAULT_VIEW_QUERY;
   const selected = devices?.find((d) => String(d.id) === id);
   const failed = registry.error !== undefined;
   const link = failed ? "offline" : devices ? "live" : "connecting";
@@ -160,31 +191,57 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const healthOf = (d: Device): HostHealth | undefined =>
     isHost(d) ? (hostHealth[d.id] ?? fallbackHealth(d, now)) : undefined;
 
+  const [placeTitle, setPlaceTitle] = useState<string | null>(null);
+  const [railDevicesOpen, setRailDevicesOpen] = useState(true);
+  const [placesRailDevicesOpen, setPlacesRailDevicesOpen] = useState(false);
+  const devicesExpanded = locationsPage ? placesRailDevicesOpen : railDevicesOpen;
+  const overviewResumeAt = readOverviewResume(window.sessionStorage);
+  const overviewResumeHref = overviewHash(overviewResumeAt);
+
   useEffect(() => {
-    document.title = `${isUpdatesRoute ? "Updates" : locationsPage ? "Locations" : selected?.name ?? "Overview"} · Penatia`;
-  }, [isUpdatesRoute, locationsPage, selected?.name]);
+    document.title = `${
+      isUpdatesRoute
+        ? "Updates"
+        : locationsPage
+          ? placeTitle
+            ? `${placeTitle} · Locations`
+            : route.kind === "locations_manage"
+              ? "Manage · Locations"
+              : route.kind === "locations_audit"
+                ? "Audit · Locations"
+                : "Locations"
+          : selected?.name ?? "Overview"
+    } · Penatia`;
+  }, [isUpdatesRoute, locationsPage, placeTitle, route.kind, selected?.name]);
   useEffect(() => {
     document.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }, [id, isUpdatesRoute, locationsPage, selected?.id]);
+  }, [id, isUpdatesRoute, locationsPage, selected?.id, hash]);
 
   const [menu, setMenu] = useState(false);
   const [switcher, setSwitcher] = useState(false);
+  const [placeSwitcher, setPlaceSwitcher] = useState(false);
   const menuRef = useRef<HTMLDetailsElement>(null);
   const switcherRef = useRef<HTMLDetailsElement>(null);
-  useEffect(() => setSwitcher(false), [hash]);
+  const placeSwitcherRef = useRef<HTMLDetailsElement>(null);
+  useEffect(() => {
+    setSwitcher(false);
+    setPlaceSwitcher(false);
+  }, [hash]);
 
   useEffect(() => {
-    if (!menu && !switcher) return;
+    if (!menu && !switcher && !placeSwitcher) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setMenu(false);
         setSwitcher(false);
+        setPlaceSwitcher(false);
       }
     };
     const onPointer = (e: PointerEvent) => {
       const target = e.target as Node;
       if (menu && menuRef.current && !menuRef.current.contains(target)) setMenu(false);
       if (switcher && switcherRef.current && !switcherRef.current.contains(target)) setSwitcher(false);
+      if (placeSwitcher && placeSwitcherRef.current && !placeSwitcherRef.current.contains(target)) setPlaceSwitcher(false);
     };
     document.addEventListener("keydown", onKey);
     document.addEventListener("pointerdown", onPointer);
@@ -192,10 +249,12 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       document.removeEventListener("keydown", onKey);
       document.removeEventListener("pointerdown", onPointer);
     };
-  }, [menu, switcher]);
+  }, [menu, switcher, placeSwitcher]);
 
   return (
     <div className="app">
+      <LocationProvider token={token} devices={devices} onUnauthorized={onUnauthorized}>
+      <PlaceTitleTracker route={route} onTitle={setPlaceTitle} />
       <header className="top">
         <a className="brand" href="#/">
           <img src="/favicon.svg" width="32" height="32" alt="" />
@@ -224,8 +283,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
         </div>
       </header>
       <div className="workspace">
-        <nav className="rail" aria-label="Devices">
-          <a href="#/" aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
+        <nav className="rail" aria-label="Monitoring">
+          <div className="rail-label">Monitoring</div>
+          <a href={overviewResumeHref} aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
             <svg
               width="16"
               height="16"
@@ -239,13 +299,56 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             </svg>
             Overview
           </a>
-          <a href="#/locations" aria-current={locationsPage ? "page" : undefined}>
+          <a
+            href={locationsIndexHash(activeView)}
+            aria-current={
+              locationsPage && route.kind !== "place" ? "page" : undefined
+            }
+          >
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">
               <path d="M13.3 6.4C13.3 10 8 15 8 15S2.7 10 2.7 6.4a5.3 5.3 0 1 1 10.6 0Z" />
               <circle cx="8" cy="6.4" r="1.8" />
             </svg>
             Locations
           </a>
+          {locationsPage && (
+            <RailPlaceTree
+              devices={devices}
+              activePath={route.kind === "place" ? route.place.path : null}
+              view={activeView}
+            />
+          )}
+          <button
+            type="button"
+            className="plc-rail-disclosure"
+            aria-expanded={devicesExpanded}
+            onClick={() => {
+              if (locationsPage) setPlacesRailDevicesOpen((v) => !v);
+              else setRailDevicesOpen((v) => !v);
+            }}
+          >
+            <PlaceIcon name="devices" size={16} />
+            <span>Devices · {devices?.length ?? 0}</span>
+            <PlaceIcon name="down" size={14} className="plc-chev" />
+          </button>
+          {devicesExpanded && (
+            <div className="plc-rail-devices">
+              {devices?.map((device) => {
+                const h = healthOf(device);
+                const desc = statusDescription(device, !failed, h);
+                return (
+                  <a
+                    key={device.id}
+                    href={deviceHash(device.id, activeView)}
+                    aria-current={device === selected ? "page" : undefined}
+                  >
+                    <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-label={desc} />
+                    <span>{device.name}</span>
+                  </a>
+                );
+              })}
+            </div>
+          )}
           {canShowUpdates && (
             <a href="#/updates" aria-current={isUpdatesRoute ? "page" : undefined}>
               <svg
@@ -262,25 +365,28 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               Updates
             </a>
           )}
-          <div className="rail-label">
-            Devices <span>{devices?.length}</span>
-          </div>
-          {devices?.map((device) => {
-            const h = healthOf(device);
-            const desc = statusDescription(device, !failed, h);
-            return (
-              <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
-                <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-label={desc} />
-                <span>{device.name}</span>
-              </a>
-            );
-          })}
         </nav>
         <div className="switcher-row">
-          <a href="#/" className="switcher-home" aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
+          <a href={overviewResumeHref} className="switcher-home" aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
             Overview
           </a>
-          <a href="#/locations" className="switcher-home" aria-current={locationsPage ? "page" : undefined}>Locations</a>
+          <a
+            href={locationsIndexHash(activeView)}
+            className="switcher-home"
+            aria-current={locationsPage ? "page" : undefined}
+          >
+            Locations
+          </a>
+          {locationsPage && (
+            <MobilePlaceTree
+              devices={devices}
+              activePath={route.kind === "place" ? route.place.path : null}
+              view={activeView}
+              open={placeSwitcher}
+              onToggle={setPlaceSwitcher}
+              detailsRef={placeSwitcherRef}
+            />
+          )}
           {canShowUpdates && (
             <a href="#/updates" className="switcher-home" aria-current={isUpdatesRoute ? "page" : undefined}>
               Updates
@@ -305,7 +411,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 {devices.map((device) => {
                   const h = healthOf(device);
                   return (
-                    <a key={device.id} href={`#/devices/${device.id}`} aria-current={device === selected ? "page" : undefined}>
+                    <a key={device.id} href={deviceHash(device.id, activeView)} aria-current={device === selected ? "page" : undefined}>
                       <span className={`link-dot ${dotOf(device, !failed, h)}`} aria-hidden="true" />
                       <span className="switcher-item-text">
                         <span className="switcher-item-name">{device.name}</span>
@@ -319,7 +425,6 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           )}
         </div>
         <main>
-          <LocationProvider token={token} devices={devices} onUnauthorized={onUnauthorized}>
             {failed && (
               <p className="notice notice-problem" role="alert">
                 The gateway is unreachable. Retrying automatically.
@@ -336,7 +441,17 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             ) : !devices ? (
               !failed && <p className="quiet">Loading devices…</p>
             ) : locationsPage ? (
-              <LocationsPage token={token} devices={devices} onUnauthorized={onUnauthorized} />
+              <LocationsPage
+                token={token}
+                devices={devices}
+                route={route}
+                now={now}
+                connected={!failed}
+                healthOf={healthOf}
+                onUnauthorized={onUnauthorized}
+                onNavigateHash={navigateHash}
+                onReplaceHash={replaceHash}
+              />
             ) : !devices.length ? (
               <section className="empty panel">
                 <h1>No devices yet</h1>
@@ -349,6 +464,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 connected={!failed}
                 token={token}
                 healthOf={healthOf}
+                scopeAt={route.kind === "overview" ? route.at : null}
+                onScopeChange={(nextAt) => {
+                  writeOverviewResume(window.sessionStorage, nextAt);
+                  replaceHash(overviewHash(nextAt));
+                }}
                 discovery={
                   discoveryActive(provisioning, devices, !failed) && (
                     <Provisioning
@@ -365,10 +485,15 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               <DevicePage
                 key={selected.id}
                 device={selected}
+                devices={devices}
                 token={token}
                 now={now}
                 connected={!failed}
                 health={healthOf(selected)}
+                routeView={route.kind === "device" ? route.view : DEFAULT_VIEW_QUERY}
+                hasExplicitHours={route.kind === "device" ? route.hasExplicitHours : false}
+                overviewHref={overviewResumeHref}
+                onReplaceHash={replaceHash}
                 reload={registry.reload}
                 onUnauthorized={onUnauthorized}
                 settings={<DeviceSettings state={provisioning} device={selected} token={token} reload={registry.reload} />}
@@ -376,7 +501,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             ) : (
               <section className="empty panel">
                 <h1>Device no longer visible</h1>
-                <a href="#/">Return to overview</a>
+                <a href={overviewResumeHref}>Return to overview</a>
               </section>
             )}
             {devices && !id && !locationsPage && !isUpdatesRoute && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
@@ -388,10 +513,111 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 connected={!failed}
               />
             )}
-          </LocationProvider>
         </main>
       </div>
+      </LocationProvider>
     </div>
+  );
+}
+
+function PlaceTitleTracker({ route, onTitle }: { route: AppRoute; onTitle: (t: string | null) => void }) {
+  const { catalog } = useLocations();
+  useEffect(() => {
+    if (route.kind === "place" && catalog) {
+      const resolved = resolvePlace(catalog, route.place.path);
+      onTitle(resolved?.label ?? null);
+    } else {
+      onTitle(null);
+    }
+  }, [route, catalog, onTitle]);
+  return null;
+}
+
+function RailPlaceTree({
+  devices,
+  activePath,
+  view,
+}: {
+  devices: Device[] | undefined;
+  activePath: string | null;
+  view: PlaceViewQuery;
+}) {
+  const { catalog } = useLocations();
+  if (!catalog) return null;
+  const visibleIds = devices ? new Set(devices.map((d) => d.id)) : undefined;
+  const places = allCatalogPlaces(catalog, visibleIds).filter(
+    (p) => !p.direct || p.deviceIds.length > 0 || p.path === activePath,
+  );
+  return (
+    <div className="plc-rail-tree" aria-label="Places">
+      {places.map((p) => (
+        <a
+          key={p.path}
+          href={placeHash(p.path, view)}
+          aria-current={activePath === p.path ? "page" : undefined}
+          className={p.room || p.direct ? "plc-leaf" : "plc-branch"}
+          aria-label={`${p.label} · ${plural(p.deviceIds.length, "device")}`}
+        >
+          {p.site && !p.room && !p.direct && <PlaceIcon name="home" size={14} />}
+          {p.unassigned && <PlaceIcon name="pending" size={14} />}
+          <span>{p.name}</span>
+          <span className="plc-count">{p.deviceIds.length}</span>
+        </a>
+      ))}
+    </div>
+  );
+}
+
+function MobilePlaceTree({
+  devices,
+  activePath,
+  view,
+  open,
+  onToggle,
+  detailsRef,
+}: {
+  devices: Device[] | undefined;
+  activePath: string | null;
+  view: PlaceViewQuery;
+  open: boolean;
+  onToggle: (open: boolean) => void;
+  detailsRef: React.RefObject<HTMLDetailsElement | null>;
+}) {
+  const { catalog } = useLocations();
+  if (!catalog) return null;
+  const visibleIds = devices ? new Set(devices.map((d) => d.id)) : undefined;
+  const places = allCatalogPlaces(catalog, visibleIds).filter(
+    (p) => !p.direct || p.deviceIds.length > 0 || p.path === activePath,
+  );
+  const active = activePath ? places.find((p) => p.path === activePath) : null;
+  return (
+    <details
+      className="switcher"
+      ref={detailsRef}
+      open={open}
+      onToggle={(e) => onToggle(e.currentTarget.open)}
+    >
+      <summary aria-label="Choose a place">
+        <span className="switcher-name">{active ? active.name : "Places"}</span>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+          <path d="m3 4.5 3 3 3-3" />
+        </svg>
+      </summary>
+      <div className="switcher-list">
+        {places.map((p) => (
+          <a
+            key={p.path}
+            href={placeHash(p.path, view)}
+            aria-current={activePath === p.path ? "page" : undefined}
+          >
+            <span className="switcher-item-text">
+              <span className="switcher-item-name">{p.label}</span>
+              <span className="switcher-item-status quiet small">{plural(p.deviceIds.length, "device")}</span>
+            </span>
+          </a>
+        ))}
+      </div>
+    </details>
   );
 }
 
@@ -485,26 +711,31 @@ function Overview(props: {
   connected: boolean;
   token: string;
   healthOf: (d: Device) => HostHealth | undefined;
+  scopeAt: string | null;
+  onScopeChange: (nextAt: string | null) => void;
   discovery: ReactNode;
 }) {
-  const { now, connected, healthOf } = props;
+  const { now, connected, healthOf, scopeAt, onScopeChange } = props;
   const { catalog, index } = useLocations();
-  const [filter, setFilterState] = useState(() => readSession(LOCATION_FILTER_KEY) ?? "");
-  const [grouped, setGroupedState] = useState(() => readSession(LOCATION_GROUPED_KEY) === "1");
-  const setFilter = (next: string) => {
-    storeSession(LOCATION_FILTER_KEY, next || null);
-    setFilterState(next);
-  };
-  const setGrouped = (next: boolean) => {
-    storeSession(LOCATION_GROUPED_KEY, next ? "1" : null);
-    setGroupedState(next);
-  };
-  const active = catalog?.sites.length && (filter === "unassigned" ||
-    catalog.sites.some(s => filter === `site-${s.id}`) || catalog.rooms.some(r => filter === `room-${r.id}`)) ? filter : "";
-  const devices = active ? props.devices.filter(d => {
-    const location = index.get(d.id);
-    return location?.siteKey === active || location?.key === active;
-  }) : props.devices;
+
+  // Validate URL scope against loaded catalog; drop unknown/stale places.
+  const validAt = resolveOverviewScope(scopeAt, catalog);
+  useEffect(() => {
+    if (catalog && scopeAt !== null && validAt === null) {
+      onScopeChange(null);
+    } else if (catalog) {
+      writeOverviewResume(window.sessionStorage, validAt);
+    }
+  }, [catalog, scopeAt, validAt, onScopeChange]);
+
+  const visibleIds = new Set(props.devices.map((d) => d.id));
+  const activePlace = catalog && validAt ? resolvePlace(catalog, validAt, visibleIds) : null;
+  const activeDeviceSet = activePlace ? new Set(activePlace.deviceIds) : null;
+
+  const devices = activeDeviceSet
+    ? props.devices.filter((d) => activeDeviceSet.has(d.id))
+    : props.devices;
+
   const sorted = [...devices].sort(
     (a, b) =>
       severityRank(a, connected, healthOf(a)) - severityRank(b, connected, healthOf(b)) ||
@@ -527,7 +758,31 @@ function Overview(props: {
   const allHealthy =
     connected &&
     reasons.length === 0 &&
-    devices.length > 0 && devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
+    devices.length > 0 &&
+    devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
+
+  const hasCatalog = Boolean(catalog && catalog.sites.length > 0);
+  const scopePlaces = hasCatalog
+    ? allCatalogPlaces(catalog!, visibleIds).filter(
+        (p) => !p.direct || p.deviceIds.length > 0 || p.path === activePlace?.path,
+      )
+    : [];
+
+  // Map each group key to a place path when grouped by location.
+  const placePathForGroupKey = (groupKey: string): string | null => {
+    if (!catalog) return null;
+    if (groupKey === "unassigned") return "unassigned";
+    if (groupKey.startsWith("room-")) {
+      const roomId = Number(groupKey.slice(5));
+      const room = catalog.rooms.find((r) => r.id === roomId);
+      return room ? `${room.site_id}/${room.id}` : null;
+    }
+    if (groupKey.startsWith("site-")) {
+      const siteId = Number(groupKey.slice(5));
+      return `${siteId}/direct`;
+    }
+    return null;
+  };
 
   return (
     <>
@@ -535,7 +790,9 @@ function Overview(props: {
         <div>
           <h1>Overview</h1>
           <p className="quiet">
-            {devices.length} {devices.length === 1 ? "device" : "devices"}
+            {activePlace
+              ? `${devices.length} of ${props.devices.length} devices · ${activePlace.label}`
+              : `${devices.length} ${devices.length === 1 ? "device" : "devices"}`}
             {connected &&
               (reasons.length
                 ? ` · ${reasons.length} ${reasons.length === 1 ? "needs" : "need"} attention`
@@ -544,25 +801,41 @@ function Overview(props: {
                   : "")}
           </p>
         </div>
-        {!!catalog?.sites.length && (
+        {hasCatalog && (
           <div className="location-actions">
-            <select className="location-filter" value={active} aria-label="Filter by location" onChange={e => setFilter(e.target.value)}>
+            <select
+              className="location-filter"
+              value={activePlace?.path ?? ""}
+              aria-label="Location scope"
+              onChange={(e) => onScopeChange(e.target.value || null)}
+            >
               <option value="">All locations</option>
-              <option value="unassigned">Unassigned</option>
-              {catalog.sites.map(site => (
-                <optgroup key={site.id} label={site.name}>
-                  <option value={`site-${site.id}`}>{site.name} · Entire site</option>
-                  {catalog.rooms.filter(r => r.site_id === site.id).map(r => (
-                    <option key={r.id} value={`room-${r.id}`}>{site.name} / {r.name}</option>
-                  ))}
-                </optgroup>
+              {scopePlaces.map((p) => (
+                <option key={p.path} value={p.path}>
+                  {p.label}
+                </option>
               ))}
             </select>
-            <button className="button" aria-pressed={grouped} onClick={() => setGrouped(!grouped)}>Group by location</button>
+            {activePlace ? (
+              <a className="plc-link" href={placeHash(activePlace.path)}>
+                Open place <PlaceIcon name="arrow" size={14} />
+              </a>
+            ) : (
+              <a className="plc-link" href={locationsIndexHash()}>
+                Locations <PlaceIcon name="arrow" size={14} />
+              </a>
+            )}
           </div>
         )}
       </header>
-      {!devices.length && <p className="notice">No devices in this location. <button className="button button-quiet" onClick={() => setFilter("")}>Clear filter</button></p>}
+      {!devices.length && (
+        <p className="notice">
+          No devices in this location.{" "}
+          <button type="button" className="button button-quiet" onClick={() => onScopeChange(null)}>
+            All locations
+          </button>
+        </p>
+      )}
       {connected && reasons.length > 0 && (
         <ul className="attention">
           {reasons.map(({ d, why, sev }) => (
@@ -573,27 +846,41 @@ function Overview(props: {
         </ul>
       )}
       {props.discovery}
-      {groupDevices(sorted, index, grouped && !!catalog?.sites.length).map(group => (
-        <div key={group.key} className="location-group">
-          {group.label && <h2>{group.label} <span className="quiet small">{group.devices.length}</span></h2>}
-          <div className="tiles">
-            {group.devices.map((device) =>
-              isHost(device) ? (
-                <HostTile
-                  key={device.id}
-                  device={device}
-                  now={now}
-                  connected={connected}
-                  token={props.token}
-                  health={healthOf(device)!}
-                />
-              ) : (
-                <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
-              ),
+      {groupDevices(sorted, index, hasCatalog).map((group) => {
+        const groupPath = placePathForGroupKey(group.key);
+        return (
+          <div key={group.key} className="location-group">
+            {group.label && (
+              <div className="plc-fleet-group-head">
+                {groupPath ? (
+                  <a href={placeHash(groupPath)}>
+                    {group.label} <PlaceIcon name="next" size={14} />
+                  </a>
+                ) : (
+                  <h2>{group.label}</h2>
+                )}
+                <span className="quiet small">{group.devices.length}</span>
+              </div>
             )}
+            <div className="tiles">
+              {group.devices.map((device) =>
+                isHost(device) ? (
+                  <HostTile
+                    key={device.id}
+                    device={device}
+                    now={now}
+                    connected={connected}
+                    token={props.token}
+                    health={healthOf(device)!}
+                  />
+                ) : (
+                  <DeviceTile key={device.id} device={device} now={now} connected={connected} token={props.token} />
+                ),
+              )}
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
     </>
   );
 }
@@ -923,19 +1210,33 @@ function initialRange(device: number): Range {
 
 function DevicePage(props: {
   device: Device;
+  devices: readonly Device[];
   token: string;
   now: number;
   connected: boolean;
   health?: HostHealth;
+  routeView: PlaceViewQuery;
+  hasExplicitHours: boolean;
+  overviewHref: string;
+  onReplaceHash: (hash: string) => void;
   reload: () => void;
   onUnauthorized: () => void;
   settings: ReactNode;
 }) {
-  const { device, token, now, health } = props;
+  const { device, devices, token, now, health, routeView, hasExplicitHours, overviewHref, onReplaceHash } = props;
   const { sensor, battery, ac, host, other } = presentation(device);
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
-  const [range, setRange] = useState<Range>(() => initialRange(device.id));
+  const [range, setRange] = useState<Range>(() => {
+    if (hasExplicitHours) return RANGES[1]; // 1h
+    if (routeView.metric !== "CPU" || routeView.climate !== "temperature") return RANGES[3]; // 24h
+    return initialRange(device.id);
+  });
+  useEffect(() => {
+    if (hasExplicitHours && range.key !== "1h") {
+      setRange(RANGES[1]);
+    }
+  }, [hasExplicitHours]);
   const [climateCursorState, setClimateCursorState] = useState<{ key: string; cursor: Cursor } | null>(null);
   const [climateLockedState, setClimateLockedState] = useState<{
     key: string;
@@ -1037,6 +1338,11 @@ function DevicePage(props: {
   const pickRange = (next: Range) => {
     store(`${RANGE_KEY}.${device.id}`, next.key);
     setRange(next);
+    if (next.key === "1h" || next.key === "24h") {
+      const nextHours = next.key === "1h" ? 1 : 24;
+      const nextView: PlaceViewQuery = { ...routeView, hours: nextHours };
+      onReplaceHash(deviceHash(device.id, nextView));
+    }
   };
   const actions = {
     device,
@@ -1208,7 +1514,13 @@ function DevicePage(props: {
               </>
             }
           />
-          <DeviceLocation device={device} />
+          <DeviceLocation
+            device={device}
+            token={token}
+            devices={devices}
+            view={routeView}
+            onUnauthorized={props.onUnauthorized}
+          />
           {ident && <p className="quiet small">{ident}</p>}
           {!host && live && <Alerts device={device} />}
         </div>
@@ -1298,6 +1610,11 @@ function DevicePage(props: {
       </div>
       {host && <AllReadings device={device} now={now} live={live} />}
       {props.settings}
+      <div className="plc-place-foot" style={{ marginTop: 18 }}>
+        <a className="plc-link" href={overviewHref}>
+          Overview <PlaceIcon name="arrow" size={14} />
+        </a>
+      </div>
     </>
   );
 }
