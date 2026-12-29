@@ -3889,10 +3889,32 @@ const regressionCases = [
   }],
 
   ["16 a style sheet that takes longer than ten seconds ends in the neutral message, and Retry brings the pages", async (browser) => {
-    const fix = makeFixture({ cssDelayMs: 11_000, expectedFailPaths: START_PATHS });
+    // No failure is allowed for: every request succeeds, only the style sheet comes after the page has given up.
+    const fix = makeFixture({ cssDelayMs: 11_000 });
+    const seen = [];
+    const handle = fix.handleRoute;
+    fix.handleRoute = (route) => {
+      const { pathname } = new URL(route.request().url());
+      if (pathname.startsWith("/api/v1/modules")) seen.push({ pathname, at: Date.now(), request: route.request() });
+      return handle(route);
+    };
+    const outcome = async ({ pathname, request }) =>
+      [pathname, request.failure()?.errorText ?? (await request.response())?.status()];
+    const [MODULES, JS, CSS] = START_PATHS;
     const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
     await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 14_000 });
+    const shownAt = Date.now();
+    const answered = fix.state.orderLog.filter((x) => x.startsWith("m2:css:"));
+    const sheet = seen.find((r) => r.pathname === CSS);
+    assert.ok(sheet, `the style sheet was requested: ${seen.map((r) => r.pathname)}`);
+    assert.ok(shownAt - sheet.at >= 9_500, `the message waits for the 10 s limit, came after ${shownAt - sheet.at} ms`);
+    assert.deepEqual(answered, ["m2:css:start"], "the style sheet is still on its way when the message appears");
     await page.waitForTimeout(1_500);
+    assert.deepEqual(
+      (await Promise.all(seen.map(outcome))).sort(),
+      [[MODULES, 200], [JS, 200], [CSS, 200]].sort(),
+      "one descriptor, the script, and a style sheet that arrives too late to change anything",
+    );
     assert.equal(await page.locator(".ins-page, .ins-top-tools").count(), 0);
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0);
     assert.equal(fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/")).length, 0);
@@ -3907,9 +3929,15 @@ const regressionCases = [
     // The style sheet arrives in time again.
     fix.state.cssDelayMs = 0;
     startWorks(fix);
+    seen.length = 0;
     await retry.click();
     await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 1);
+    assert.deepEqual(
+      (await Promise.all(seen.map(outcome))).sort(),
+      [MODULES, JS, CSS].map((p) => [p.replace(VALID_TICKET, fix.state.ticket), 200]).sort(),
+      "Retry loads everything once with a new ticket",
+    );
     assert.equal(await retry.count(), 0);
     await assertClean("r2:css-timeout");
     await context.close();
