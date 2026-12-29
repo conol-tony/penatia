@@ -623,6 +623,10 @@
   color: var(--accent);
 }
 
+.ins-place-crumbs .ins-place-link:not(:last-child)::after {
+  content: none;
+}
+
 .ins-place-link:hover {
   color: var(--accent);
 }
@@ -706,24 +710,18 @@
   color: var(--accent);
 }
 
-/* Swatches, tracks, fragments (M13: trailing middot never wraps onto the start of the next line) */
+/* Swatches, tracks, fragments (M13: inline trailing middot never wraps onto the start of the next line or floats off-edge) */
 .ins-fragments {
   display: inline-flex;
   flex-wrap: wrap;
   align-items: baseline;
-  column-gap: 1em;
-}
-
-.ins-fragments > span {
-  position: relative;
+  column-gap: 0.45em;
 }
 
 .ins-fragments > span:not(:last-child)::after {
-  content: "·";
-  position: absolute;
-  inset-inline-start: 100%;
-  width: 1em;
-  text-align: center;
+  content: " ·";
+  margin-inline-start: 0.3em;
+  color: var(--muted);
 }
 
 .ins-count-warn {
