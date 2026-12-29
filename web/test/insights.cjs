@@ -279,6 +279,17 @@ function makeFixture(opts = {}) {
     });
   }
 
+  /** From now on every read answers with one generated state (step `browser-state-<name>`), never with a mix of two. */
+  function enterState(name, overlay = state.overlay) {
+    const step = `browser-state-${name}`;
+    const entries = manifestLoader.manifest.entries.filter((e) => e.step === step && e.overlay === overlay && e.role === state.role);
+    assert.ok(entries.length >= 3, `no fixture state ${name} in ${overlay}`);
+    for (const e of entries) {
+      const hit = manifestLoader.lookup({ overlay, role: state.role, method: "GET", path: e.path, query: e.query, step });
+      state.stickyGets.set(`GET ${e.path}?${e.query}`, { status: hit.entry.status, body: hit.body });
+    }
+  }
+
   async function handleRoute(routeObj) {
     const req = routeObj.request();
     const urlStr = req.url();
@@ -551,18 +562,7 @@ function makeFixture(opts = {}) {
           state.protocolErrors.push(String(err));
         }
 
-        if (stepSpec.stickyAfter) {
-          const afterHit = manifestLoader.lookup({
-            overlay: stepSpec.stickyAfter.overlay ?? state.overlay,
-            role: state.role,
-            method: "GET",
-            path: stepSpec.stickyAfter.path,
-            query: stepSpec.stickyAfter.query,
-            step: stepSpec.stickyAfter.step,
-          });
-          const k = `GET ${stepSpec.stickyAfter.path}?${canonicalQuery(stepSpec.stickyAfter.path, stepSpec.stickyAfter.query)}`;
-          state.stickyGets.set(k, { status: afterHit.entry.status, body: afterHit.body });
-        }
+        if (stepSpec.after) enterState(stepSpec.after, stepSpec.overlay);
         return routeObj.fulfill({ status: hit.entry.status, json: hit.body });
       }
 
@@ -586,7 +586,7 @@ function makeFixture(opts = {}) {
     return routeObj.fulfill({ status: 404, json: { error: `unhandled ${pathname}` } });
   }
 
-  return { state, handleRoute, releaseHeld };
+  return { state, handleRoute, releaseHeld, enterState };
 }
 
 async function openApp(browser, fixture, opts = {}) {
@@ -1936,7 +1936,7 @@ async function runWriteFlowsSuite(browser) {
           path: "/api/v1/insights/ledger/transactions",
           step: "a09-success/002",
           ignoreFields: ["client_id"],
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a09-success/003" },
+          after: "a09",
         },
       ],
     });
@@ -1966,17 +1966,6 @@ async function runWriteFlowsSuite(browser) {
 
   // 2. Edit tx 108: background refresh v1->v2 MUST NOT silently overwrite category (Astra #2 / Fable #3) + real invalid_transition!
   {
-    const baseP = manifestLoader.lookup({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "" }).body;
-    const refreshedV2 = structuredClone(baseP);
-    const tx108V2 = refreshedV2.transactions.find((t) => t.id === "108");
-    tx108V2.version = 2;
-    tx108V2.category = "Dining";
-    tx108V2.category_source = { by: "manual" };
-
-    const tx108V3 = { ...tx108V2, version: 3, note: "Gift" };
-    const afterV3 = structuredClone(refreshedV2);
-    Object.assign(afterV3.transactions.find((t) => t.id === "108"), tx108V3);
-
     const fix = makeFixture({
       overlay: "base",
       expectedFailPaths: ["/api/v1/insights/ledger/transactions/108"],
@@ -2005,11 +1994,8 @@ async function runWriteFlowsSuite(browser) {
         {
           method: "PATCH",
           path: "/api/v1/insights/ledger/transactions/108",
-          statusOverride: 200,
-          bodyOverride: { tx: tx108V3, possible_duplicate: false, review_total: 5 },
-          validateRequest: (rec) => {
-            assert.deepEqual(JSON.parse(rec.postText), { expected_version: 2, note: "Gift" });
-          },
+          step: "browser-noted/001",
+          after: "noted",
         },
       ],
     });
@@ -2023,7 +2009,7 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
 
     // Background refresh updates tx 108 to v2 (category = Dining) WHILE dialog is open!
-    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-12", { status: 200, body: refreshedV2 });
+    fix.enterState("elsewhere");
     await page.evaluate(() => {
       Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
       document.dispatchEvent(new Event("visibilitychange"));
@@ -2047,10 +2033,10 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("debit bank row"), null, { timeout: 3000 });
 
     // Switch flow back to "spend" -> succeeds on v2 without wiping Dining!
-    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-12", { status: 200, body: afterV3 });
     await page.locator('.ins-dialog select[name="flow"]').selectOption("spend");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await assertLedger(page, "noted");
     await assertClean("write:a10-bg-refresh-conflict-transition");
     await context.close();
   }
@@ -2093,7 +2079,7 @@ async function runWriteFlowsSuite(browser) {
           method: "POST",
           path: "/api/v1/insights/ledger/transactions/93/category",
           step: "a11-success/003",
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a11-success/004" },
+          after: "a11",
         },
       ],
     });
@@ -2124,11 +2110,12 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
     await page.waitForFunction(() => document.body.innerText.includes("S$389.50"), null, { timeout: 5000 });
     assert.ok(previewCalls >= 2, "preview_changed must trigger a fresh /rules/preview");
+    await assertLedger(page, "a11");
     await assertClean("write:a11-categorise");
     await context.close();
   }
 
-  // 4. Duplicate resolve (a12-success) & Subscription confirm (a13-success)
+  // 4a. Duplicate resolve (a12-success)
   {
     const fix = makeFixture({
       overlay: "base",
@@ -2137,13 +2124,7 @@ async function runWriteFlowsSuite(browser) {
           method: "POST",
           path: "/api/v1/insights/ledger/transactions/116/duplicate",
           step: "a12-success/002",
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a12-success/003" },
-        },
-        {
-          method: "PUT",
-          path: "/api/v1/insights/ledger/subscriptions/SIMPLY%20FITNESS",
-          step: "a13-success/002",
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a13-success/003" },
+          after: "a12",
         },
       ],
     });
@@ -2157,10 +2138,34 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog").getByRole("button", { name: /Same purchase/i }).click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await assertLedger(page, "a12");
+    await assertClean("write:a12-duplicate");
+    await context.close();
+  }
 
+  // 4b. Subscription confirm (a13-success), on the untouched ledger
+  {
+    const fix = makeFixture({
+      overlay: "base",
+      stepQueue: [
+        {
+          method: "PUT",
+          path: "/api/v1/insights/ledger/subscriptions/SIMPLY%20FITNESS",
+          step: "a13-success/002",
+          after: "a13",
+        },
+      ],
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/spending/personal",
+    });
+    await waitText(page, "Is Simply Fitness recurring?");
     await page.getByRole("button", { name: "Confirm" }).click();
     await page.waitForFunction(() => document.body.innerText.includes("S$122.78"), null, { timeout: 5000 });
-    await assertClean("write:a12-a13");
+    await assertLedger(page, "a13");
+    await assertClean("write:a13-subscription");
     await context.close();
   }
 
@@ -2172,14 +2177,7 @@ async function runWriteFlowsSuite(browser) {
       stepQueue: [
         { method: "POST", path: "/api/v1/insights/ledger/imports/preview", step: "browser-unsupported-csv/001" },
         { method: "POST", path: "/api/v1/insights/ledger/imports/preview", step: "browser-dirty-import/001" },
-        { method: "POST", path: "/api/v1/insights/ledger/imports", step: "browser-dirty-import/002" },
-        { method: "POST", path: "/api/v1/insights/ledger/imports/preview", step: "a15-success/002" },
-        {
-          method: "POST",
-          path: "/api/v1/insights/ledger/imports",
-          step: "a15-success/003",
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a15-success/004" },
-        },
+        { method: "POST", path: "/api/v1/insights/ledger/imports", step: "browser-dirty-import/002", after: "dirty" },
       ],
     });
     const { context, page, assertClean } = await openApp(browser, fix, {
@@ -2223,7 +2221,21 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
     await page.waitForFunction(() => document.body.innerText.includes("not recorded"), null, { timeout: 3000 });
 
-    // Clean CSV -> verified income S$7,200.00
+    await assertLedger(page, "dirty");
+    await assertClean("write:dirty-import");
+    await context.close();
+  }
+
+  // 5b. Clean CSV into the same untouched ledger -> verified income S$7,200.00
+  {
+    const fix = makeFixture({
+      overlay: "base",
+      stepQueue: [
+        { method: "POST", path: "/api/v1/insights/ledger/imports/preview", step: "a15-success/002" },
+        { method: "POST", path: "/api/v1/insights/ledger/imports", step: "a15-success/003", after: "a15" },
+      ],
+    });
+    const { context, page, assertClean } = await openPersonal(browser, fix);
     await page.getByRole("button", { name: "Import CSV" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec-clean.csv"));
@@ -2238,7 +2250,8 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForFunction(() => document.body.innerText.includes("S$2,122.15"), null, { timeout: 5000 });
     const afterText = await page.locator("main").innerText();
     assert.ok(afterText.includes("S$7,200.00") && !afterText.includes("Income recorded"));
-    await assertClean("write:a15-imports");
+    await assertLedger(page, "a15");
+    await assertClean("write:a15-import");
     await context.close();
   }
 
@@ -2275,17 +2288,14 @@ async function runWriteFlowsSuite(browser) {
         {
           method: "POST",
           path: "/api/v1/insights/wealth/balances",
-          statusOverride: 200,
-          bodyOverride: { holding: null },
-          validateRequest: (rec) => {
-            assert.deepEqual(JSON.parse(rec.postText), { holding_id: "prop", amount: "121000.00", day: "2026-12-28" });
-          },
+          step: "browser-equity/001",
+          after: "equity",
         },
         {
           method: "POST",
           path: "/api/v1/insights/wealth/balances",
-          step: "a17-success/002",
-          stickyAfter: { path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a17-success/003" },
+          step: "browser-equity/002",
+          after: "equity-cpf",
         },
       ],
     });
@@ -2310,14 +2320,18 @@ async function runWriteFlowsSuite(browser) {
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
 
-    // Now update CPF (a17-success strictly validated against manifest)
+    await waitText(page, "S$299,179.55");
+    await waitText(page, "1 to check");
+
+    // Now update CPF: the total holds both balances
     await page.getByRole("button", { name: /Update CPF/i }).first().click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[name="amount"]').fill("52000.00");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$299,179.55"), null, { timeout: 5000 });
-    await assertClean("write:a17-balance-and-draft-safety");
+    await waitText(page, "S$300,179.55");
+    await waitText(page, "Sources current");
+    await assertClean("write:balances-and-draft-safety");
     await context.close();
   }
 
@@ -2331,7 +2345,7 @@ async function runWriteFlowsSuite(browser) {
           path: "/api/v1/insights/wealth/prices",
           overlay: "partial-qqq",
           step: "a18-success/002",
-          stickyAfter: { overlay: "partial-qqq", path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a18-success/003" },
+          after: "a18",
         },
       ],
     });
@@ -2781,10 +2795,11 @@ async function runBackendInteropSuite(browser) {
   }
 }
 
-// ---- SUITE 10: Round 2 regressions. Every case runs, then all failures are reported together ----
+// ---- SUITE 10: Review regressions. Every case runs, then all failures are reported together ----
 const PERSONAL = "/api/v1/insights/spending/personal";
 const PERSONAL_DEC = "GET /api/v1/insights/spending/personal?month=2026-12";
 const LEDGER = "/api/v1/insights/ledger";
+const WEALTH = "/api/v1/insights/wealth";
 
 function fixtureBody(pathname, query = "", { overlay = "base", step = "" } = {}) {
   return structuredClone(manifestLoader.lookup({ overlay, method: "GET", path: pathname, query, step }).body);
@@ -2792,6 +2807,46 @@ function fixtureBody(pathname, query = "", { overlay = "base", step = "" } = {})
 
 async function waitText(page, text, timeout = 5000) {
   await page.waitForFunction((t) => document.body.innerText.includes(t), text, { timeout });
+}
+
+/**
+ * The open month and the frame around it agree with one ledger state: spend, every category, the review figures, the
+ * review badge, and every row with its counted flag.
+ */
+async function assertLedger(page, name, { overlay = "base", month = "2026-12" } = {}) {
+  const step = `browser-state-${name}`;
+  const body = fixtureBody(PERSONAL, `month=${month}`, { overlay, step });
+  const { review } = fixtureBody("/api/v1/insights/sources", "", { overlay, step });
+  assert.equal(review.total, body.review.total_all_months, `${name}: the fixture itself must be one state`);
+  const all = page.getByRole("button", { name: /^Show all \d+/ });
+  if (await all.count()) await all.click();
+  const money = (v) => `S$${v.replace(/\B(?=(\d{3})+(?!\d))/g, ",")}`;
+  const expected = {
+    spent: money(body.summary.spent),
+    review: String(body.review.total_all_months),
+    badge: body.review.total_all_months > 0 ? String(body.review.total_all_months) : "",
+    categories: body.categories.map((c) => `${c.name} ${money(c.spent)}`),
+    items: body.review.items.length,
+    rows: body.transactions.map((t) => `${t.merchant}${t.duplicate_of ? " (duplicate)" : ""}`),
+  };
+  const read = () =>
+    page.evaluate(() => {
+      const metric = (label) => [...document.querySelectorAll(".ins-metric")].find((m) => m.innerText.includes(label))?.querySelector(".ins-value")?.textContent;
+      return {
+        spent: document.querySelector(".ins-personal-kpis .ins-metric .ins-value")?.textContent,
+        review: metric("To review"),
+        badge: document.querySelector('.ins-count[aria-label$="transactions to review"]')?.textContent ?? "",
+        categories: [...document.querySelectorAll(".ins-category")].map((c) => `${c.children[0].textContent} ${c.querySelector(".num").textContent}`),
+        items: document.querySelectorAll("#ins-review .ins-row").length,
+        rows: [...document.querySelectorAll('table[aria-label="Transactions"] tbody tr')].map((r) => `${r.querySelector(".ins-expand").innerText.trim()}${r.innerText.includes("Possible duplicate") ? " (duplicate)" : ""}`),
+      };
+    });
+  let shown = await read();
+  for (let i = 0; i < 60 && JSON.stringify(shown) !== JSON.stringify(expected); i++) {
+    await page.waitForTimeout(80);
+    shown = await read();
+  }
+  assert.deepEqual(shown, expected, `${name}: the page must show one ledger state`);
 }
 
 async function dialogText(page) {
@@ -2851,6 +2906,22 @@ async function openImport(page, { period = true } = {}) {
     await page.locator('.ins-dialog input[type="checkbox"]').uncheck();
   }
 }
+
+const sliceNames = (page) => page.locator(".ins-arcs button > span:first-child").allInnerTexts();
+const refreshNow = (page) => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+const openCrypto = async (page) => {
+  const ring = page.locator("svg.ins-ring");
+  await ring.focus();
+  await page.keyboard.press("Home");
+  for (let i = 0; i < 8 && (await ring.locator(".ins-ring-name").textContent()) !== "Crypto"; i++) await page.keyboard.press("ArrowRight");
+  await page.keyboard.press("Enter");
+  await page.locator(".ins-dialog h2", { hasText: "Crypto" }).waitFor();
+};
+const wealthIntact = async (page, label) => {
+  assert.equal(await page.locator("main .ins-page").count(), 1, `${label}: the page must stay`);
+  assert.ok((await page.locator("svg.ins-ring .ins-ring-name").textContent()).length > 0, `${label}: the ring names a slice`);
+};
+const wealthBody = (query, overlay = "base") => fixtureBody(WEALTH, query, { overlay });
 
 const regressionCases = [
   ["new-1 search never shows or finds an amount while hidden", async (browser) => {
@@ -3283,8 +3354,6 @@ const regressionCases = [
   }],
 
   ["6 a dialog stays open until its save is answered, and the page then shows the result", async (browser) => {
-    const WEALTH = "/api/v1/insights/wealth";
-    const wealthAfter = { path: WEALTH, query: "ccy=SGD&range=12m&scope=all" };
     /** Everything a person can do to close a dialog. The second Escape in a row cannot be prevented by script. */
     const tryToClose = async (page, label) => {
       await page.waitForTimeout(80);
@@ -3308,7 +3377,7 @@ const regressionCases = [
       let holdRead = false;
       const fix = makeFixture({
         overlay,
-        stepQueue: [{ method: "POST", overlay, path: path_, step: `${steps}/002`, hold: "post", validateRequest: () => { holdRead = true; }, stickyAfter: { ...wealthAfter, overlay, step: `${steps}/003` } }],
+        stepQueue: [{ method: "POST", overlay, path: path_, step: `${steps}/002`, hold: "post", validateRequest: () => { holdRead = true; }, after: steps.slice(0, 3) }],
         customInsightsHandler: async ({ pathname, waitIfHeld }) => {
           if (pathname === WEALTH && holdRead) {
             holdRead = false;
@@ -3337,7 +3406,7 @@ const regressionCases = [
       }, "Save transaction", "S$2,072.65", ""],
       ["a12-success", `${LEDGER}/transactions/116/duplicate`, {}, (page) => page.getByRole("button", { name: "Compare" }).click(), "Same purchase", "5 in December", ""],
     ]) {
-      const fix = makeFixture({ stepQueue: [{ method: "POST", path: path_, step: `${step}/002`, ...extra, hold: "post", stickyAfter: { path: PERSONAL, query: "month=2026-12", step: `${step}/003` } }] });
+      const fix = makeFixture({ stepQueue: [{ method: "POST", path: path_, step: `${step}/002`, ...extra, hold: "post", after: step.slice(0, 3) }] });
       const { context, page, assertClean } = await openPersonal(browser, fix);
       await open(page);
       await page.locator(".ins-dialog").getByRole("button", { name: submit }).click();
@@ -3505,8 +3574,8 @@ const regressionCases = [
       stepQueue: [
         { method: "GET", path: `${LEDGER}/rules/preview`, step: "a11-success/002" },
         { method: "POST", path: `${LEDGER}/transactions/93/category`, step: "browser-rule-exists-flow/001" },
-        { method: "POST", path: `${LEDGER}/transactions/93/category`, statusOverride: 200, bodyOverride: { tx: null, rule_applied_to: 0, review_total: 5 }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { category: "Dining", rule: false, expected_version: 1 }) },
-        { method: "POST", path: `${LEDGER}/transactions/116/duplicate`, statusOverride: 200, bodyOverride: { kept: [], review_total: 4 }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { resolution: "both", expected_version: 1, original_expected_version: 1 }) },
+        { method: "POST", path: `${LEDGER}/transactions/93/category`, step: "browser-no-rule/001", after: "no-rule" },
+        { method: "POST", path: `${LEDGER}/transactions/116/duplicate`, step: "browser-keep-both/001", after: "keep-both" },
       ],
     });
     const { context, page, assertClean } = await openPersonal(browser, fix);
@@ -3518,36 +3587,28 @@ const regressionCases = [
     await dlg.getByRole("button", { name: "Save category without a rule" }).click();
     await waitText(page, "Category saved · 5 left to review");
     await dlg.waitFor({ state: "detached" });
-    const both = fixtureBody(PERSONAL, "month=2026-12");
-    both.transactions.find((t) => t.id === "116").duplicate_of = null;
-    both.review.items = both.review.items.filter((i) => i.kind !== "duplicate");
-    both.summary.spent = "2252.45";
-    fix.state.stickyGets.set(PERSONAL_DEC, { status: 200, body: both });
+    await assertLedger(page, "no-rule");
+    const burnt = page.locator('table[aria-label="Transactions"] tr', { hasText: "Burnt Ends" });
+    assert.equal(await burnt.filter({ hasText: "excluded" }).count(), 1, "one entry of the pair is not counted yet");
     await page.getByRole("button", { name: "Compare" }).click();
     await dlg.getByRole("button", { name: "Keep both" }).click();
     await waitText(page, "Both purchases counted");
     await waitText(page, "S$2,252.45");
+    await assertLedger(page, "keep-both");
+    assert.equal(await burnt.count(), 2);
+    assert.equal(await burnt.filter({ hasText: "excluded" }).count(), 0, "both entries count");
     assert.equal(await page.getByRole("button", { name: "Compare" }).count(), 0);
     await assertClean("r2:no-rule-keep-both");
     await context.close();
   }],
 
   ["16 dismissing a subscription suggestion can be undone", async (browser) => {
-    const base = fixtureBody(PERSONAL, "month=2026-12");
-    const dismissed = structuredClone(base);
-    dismissed.subscriptions.candidate = { merchant: "Singtel", merchant_key: "SINGTEL", amount: "57.80", charges: ["2026-10-06", "2026-11-06", "2026-12-06"] };
-    dismissed.subscriptions.decided = { merchant: "Simply Fitness", merchant_key: "SIMPLY FITNESS", decision: "dismissed" };
-    let now = base;
-    const decisions = [];
+    const put = { method: "PUT", path: `${LEDGER}/subscriptions/SIMPLY%20FITNESS`, query: "month=2026-12" };
     const fix = makeFixture({
-      customInsightsHandler: ({ method, pathname, rawQuery, rec }) => {
-        if (pathname === PERSONAL) return { body: now };
-        if (method !== "PUT") return null;
-        const { decision } = JSON.parse(rec.postText);
-        decisions.push(`${pathname.split("/").at(-1)}?${rawQuery} ${decision}`);
-        now = decision === "undo" ? base : dismissed;
-        return { body: { subscriptions: now.subscriptions, review_total: 6 } };
-      },
+      stepQueue: [
+        { ...put, step: "browser-dismiss/001", after: "dismissed" },
+        { ...put, step: "browser-dismiss/002", after: "undone" },
+      ],
     });
     const { context, page, assertClean } = await openPersonal(browser, fix);
     await waitText(page, "Is Simply Fitness recurring?");
@@ -3556,7 +3617,7 @@ const regressionCases = [
     await waitText(page, "Simply Fitness dismissed.");
     await page.getByRole("button", { name: "Undo" }).click();
     await waitText(page, "Is Simply Fitness recurring?");
-    assert.deepEqual(decisions, ["SIMPLY%20FITNESS?month=2026-12 dismissed", "SIMPLY%20FITNESS?month=2026-12 undo"]);
+    await assertLedger(page, "undone");
     await assertClean("r2:dismiss-undo");
     await context.close();
   }],
@@ -3571,7 +3632,7 @@ const regressionCases = [
         overlay,
         stepQueue: [
           { method: "POST", path: `${LEDGER}/imports/preview`, step: `${slug}/001` },
-          { method: "POST", path: `${LEDGER}/imports`, step: `${slug}/002`, stickyAfter: { path: PERSONAL, query: "month=2026-12", step: `${slug}/003` } },
+          { method: "POST", path: `${LEDGER}/imports`, step: `${slug}/002`, after: slug.replace(/^browser-|-import$/g, "") },
         ],
       });
       const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal?all=1" });
@@ -3585,6 +3646,7 @@ const regressionCases = [
       for (const text of checks) await waitText(page, text);
       const main = await page.locator("main").innerText();
       for (const text of absent) assert.ok(!main.includes(text), `${slug}: must not say "${text}"`);
+      await assertLedger(page, slug.replace(/^browser-|-import$/g, ""), { overlay });
       await assertClean(`r2:${slug}`);
       await context.close();
     }
@@ -3593,9 +3655,6 @@ const regressionCases = [
   ["16 an import whose preview drifted is previewed again with the same bytes", async (browser) => {
     const query = "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28";
     const first = manifestLoader.lookup({ overlay: "base", method: "POST", path: `${LEDGER}/imports/preview`, query, step: "a15-success/002" }).body;
-    const second = structuredClone(first);
-    second.preview = "9".repeat(64);
-    Object.assign(second.items.find((i) => i.merchant === "SHOPEE SG"), { category: "Shopping", rule: { id: "29", pattern: "SHOPEE" } });
     const clean = fs.readFileSync(CLEAN_FILE);
     const same = (rec, buf) => assert.equal(Buffer.compare(buf, clean), 0);
     const confirmWith = (digest) => (rec, buf) => {
@@ -3607,8 +3666,8 @@ const regressionCases = [
       stepQueue: [
         { method: "POST", path: `${LEDGER}/imports/preview`, step: "a15-success/002" },
         { method: "POST", path: `${LEDGER}/imports`, statusOverride: 409, bodyOverride: { error: "changed", code: "preview_changed" }, validateRequest: confirmWith(first.preview) },
-        { method: "POST", path: `${LEDGER}/imports/preview`, statusOverride: 200, bodyOverride: second, validateRequest: same },
-        { method: "POST", path: `${LEDGER}/imports`, statusOverride: 201, bodyOverride: { batch_id: 4, rows_new: 3, rows_duplicate: 5, rows_rejected: 0, period_certified: true, warning: null, coverage: null, review_total: 6 }, validateRequest: confirmWith(second.preview) },
+        { method: "POST", path: `${LEDGER}/imports/preview`, step: "browser-drift/001" },
+        { method: "POST", path: `${LEDGER}/imports`, step: "browser-drift/002", after: "drift" },
       ],
     });
     const { context, page, assertClean } = await openPersonal(browser, fix);
@@ -3620,21 +3679,18 @@ const regressionCases = [
     await page.waitForFunction(() => /changed since preview/.test(document.querySelector(".ins-dialog").innerText) && document.querySelector(".ins-dialog").innerText.includes("SHOPEE”"));
     await confirm.click();
     await waitText(page, "3 transactions imported");
+    await assertLedger(page, "drift");
     await assertClean("r2:import-drift");
     await context.close();
   }],
 
   ["16 backdated entries land in their own month and day", async (browser) => {
-    const tx = { ...fixtureBody(PERSONAL, "month=2026-12").transactions.find((t) => t.id === "108"), id: "1001", version: 1, day: "2026-11-15", merchant: "Toast Box", description: "Toast Box", amount: "-6.40", origin: "manual", provisional: true, note: "" };
-    const nov = fixtureBody(PERSONAL, "month=2026-11");
-    nov.transactions.unshift(tx);
     const fix = makeFixture({
       stepQueue: [
-        { method: "POST", path: `${LEDGER}/transactions`, statusOverride: 201, bodyOverride: { tx, possible_duplicate: false, review_total: 7 }, validateRequest: (rec) => assert.equal(JSON.parse(rec.postText).day, "2026-11-15") },
-        { method: "POST", path: "/api/v1/insights/wealth/balances", statusOverride: 200, bodyOverride: { holding: null }, validateRequest: (rec) => assert.deepEqual(JSON.parse(rec.postText), { holding_id: "cpf", amount: "51500.00", day: "2026-11-30" }) },
+        { method: "POST", path: `${LEDGER}/transactions`, step: "browser-backdated/001", ignoreFields: ["client_id"], after: "backdated" },
+        { method: "POST", path: "/api/v1/insights/wealth/balances", step: "browser-cpf-nov/001", after: "cpf-nov" },
       ],
     });
-    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-11", { status: 200, body: nov });
     const { context, page, assertClean } = await openPersonal(browser, fix);
     await page.getByRole("button", { name: "Add transaction" }).click();
     await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
@@ -3642,13 +3698,16 @@ const regressionCases = [
     await page.locator('.ins-dialog input[name="day"]').fill("2026-11-15");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => location.hash.includes("month=2026-11") && !document.querySelector(".ins-dialog"));
-    await page.locator('table[aria-label="Transactions"] tr', { hasText: "Toast Box" }).waitFor();
+    await assertLedger(page, "backdated", { month: "2026-11" });
+    assert.equal(await page.locator('table[aria-label="Transactions"] tr', { hasText: "Toast Box" }).count(), 1);
     await page.evaluate(() => { location.hash = "#/insights/wealth"; });
     await page.getByRole("button", { name: /Update CPF/i }).first().click();
     await page.locator('.ins-dialog input[name="amount"]').fill("51500.00");
     await page.locator('.ins-dialog input[name="day"]').fill("2026-11-30");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await waitText(page, "saved for 30 Nov");
+    await waitText(page, "S$298,679.55");
+    await waitText(page, "Sources current");
     await assertClean("r2:backdated");
     await context.close();
   }],
@@ -3750,24 +3809,37 @@ const regressionCases = [
   }],
 
   ["f-new-2 a refresh of Activity or Personal never moves focus or scroll", async (browser) => {
-    for (const [hash, marker, detail] of [
-      ["#/insights/activity?range=30d&day=2026-12-27&focus=events", "Pull requests", "/api/v1/insights/activity/day"],
-      ["#/insights/spending/personal?month=2026-12&focus=review", "Bank data covered", PERSONAL],
+    const activity = "/api/v1/insights/activity";
+    for (const [hash, marker, detail, change] of [
+      ["#/insights/activity?range=30d&day=2026-12-27&focus=events", "Pull requests", `${activity}/day`, (body) => { body.pull_requests[0].title = "second answer"; }],
+      ["#/insights/spending/personal?month=2026-12&focus=review", "Bank data covered", PERSONAL, (body) => { body.review.items[0].tx.merchant = "second answer"; }],
     ]) {
-      const fix = makeFixture();
+      // The second round of answers takes two seconds, and the detail in it is visibly different.
+      const seen = {};
+      const fix = makeFixture({
+        customInsightsHandler: ({ pathname, rawQuery }) => {
+          seen[pathname] = (seen[pathname] ?? 0) + 1;
+          if (seen[pathname] !== 2 || (pathname !== detail && pathname !== activity)) return null;
+          const body = fixtureBody(pathname, rawQuery);
+          if (pathname === detail) change(body);
+          return { body, delayMs: 2_000 };
+        },
+      });
       const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash });
       await waitText(page, marker);
       const target = hash.includes("activity") ? "ins-events" : "ins-review";
       await page.waitForFunction((id) => document.activeElement?.id === id, target);
+      await settled(page);
       await page.locator(".ins-privacy-btn").focus();
       await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
       const before = await page.evaluate(() => scrollY);
       assert.ok(before > 300);
-      const count = () => fix.state.requests.filter((r) => r.pathname === detail).length;
-      const n = count();
+      assert.ok(!(await page.locator("main").innerText()).includes("second answer"));
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await until(page, () => count() >= n + 1, 400);
-      assert.equal(count(), n + 1, "the open detail is read again, once");
+      await waitText(page, "second answer", 15_000);
+      // The answer is on the page; let the effects, animation frames and timers that follow a render run.
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done, 300)))));
+      assert.equal(seen[detail], 2, "the open detail is read again, once");
       assert.equal(await page.evaluate(() => scrollY), before, `${hash}: the refresh scrolled the page`);
       assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("ins-privacy-btn")), `${hash}: the refresh took the focus`);
       await assertClean("r2:refresh-focus");
@@ -3951,12 +4023,275 @@ const regressionCases = [
     await assertClean("r2:hide-all");
     await context.close();
   }],
+
+  // ---- Round 3 ----
+  ["r3-1a an opened allocation, then Back to a shorter list, keeps the page", async (browser) => {
+    // End, Enter and Escape leave the last of five slices remembered; the liquid list has three.
+    const fix = makeFixture();
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth?scope=liquid" });
+    await page.waitForFunction(() => document.querySelectorAll(".ins-arcs button").length === 3);
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.waitForFunction(() => document.querySelectorAll(".ins-arcs button").length === 5);
+    await page.locator("svg.ins-ring").focus();
+    for (const key of ["End", "Enter"]) await page.keyboard.press(key);
+    await page.waitForSelector(".ins-dialog");
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+    await page.goBack();
+    await page.waitForFunction(() => document.querySelectorAll(".ins-arcs button").length !== 5);
+    await wealthIntact(page, "Back to Liquid");
+    assert.equal((await sliceNames(page)).length, 3);
+    await page.locator("svg.ins-ring").focus();
+    await page.keyboard.press("ArrowRight");
+    await wealthIntact(page, "arrows after Back");
+    await assertClean("r3:alloc-back");
+    await context.close();
+  }],
+
+  ["r3-1b a refresh that removes the asset keeps the page and closes its details for good", async (browser) => {
+    for (const open of [false, true]) {
+      let now = wealthBody("ccy=SGD&range=12m&scope=all");
+      const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === WEALTH ? { body: now } : null) });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+      await waitText(page, "S$298,179.55");
+      await openCrypto(page);
+      if (!open) {
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      }
+      const full = now;
+      now = wealthBody("ccy=SGD&range=12m&scope=all", "missing-fx");
+      assert.ok(!now.allocation.some((a) => a.class === "crypto"));
+      await refreshNow(page);
+      await page.waitForFunction(() => document.querySelectorAll(".ins-arcs button").length !== 5);
+      await wealthIntact(page, `missing rate, details ${open}`);
+      assert.equal(await page.locator(".ins-dialog").count(), 0, "details of an asset that is gone close");
+      if (open) await waitText(page, "Crypto is no longer in this allocation");
+      assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("ins-ring")), "focus stays on the ring");
+      now = full;
+      await refreshNow(page);
+      await page.waitForFunction(() => document.querySelectorAll(".ins-arcs button").length === 5);
+      await page.waitForTimeout(150);
+      assert.equal(await page.locator(".ins-dialog").count(), 0, "they do not open again on their own");
+      await assertClean("r3:alloc-shrink");
+      await context.close();
+    }
+  }],
+
+  ["r3-1c a refresh that changes the order keeps the opened asset", async (browser) => {
+    let now = wealthBody("ccy=SGD&range=12m&scope=all");
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === WEALTH ? { body: now } : null) });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+    await waitText(page, "S$298,179.55");
+    const position = now.allocation.findIndex((a) => a.class === "crypto");
+    await openCrypto(page);
+    now = wealthBody("ccy=SGD&range=12m&scope=all", "partial-qqq");
+    assert.notEqual(now.allocation[position].class, "crypto", "the fixture must really move Crypto");
+    await refreshNow(page);
+    await page.waitForFunction(() => /Partial/.test(document.querySelector("#ins-allocation").innerText));
+    await page.waitForTimeout(100);
+    const text = await dialogText(page);
+    assert.ok(text.includes("Crypto") && text.includes("ETH") && !text.includes("DBS") && !text.includes("Equities"), text);
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+    assert.equal(await page.locator("svg.ins-ring .ins-ring-name").textContent(), "Crypto");
+    await page.keyboard.press("ArrowRight");
+    const order = now.allocation.map((a) => a.name);
+    assert.equal(await page.locator("svg.ins-ring .ins-ring-name").textContent(), order[(order.indexOf("Crypto") + 1) % order.length]);
+    await assertClean("r3:alloc-reorder");
+    await context.close();
+  }],
+
+  ["r3-2 nothing can be edited while a save is unanswered, and a failure gives the draft back", async (browser) => {
+    const add = async (page) => {
+      await page.getByRole("button", { name: "Add transaction" }).click();
+      await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
+      await page.locator('.ins-dialog input[name="amount"]').fill("6.40");
+    };
+    const typed = (page, selector, value) => page.locator(`.ins-dialog ${selector}`).fill(value);
+    for (const [name, overlay, hash, path_, open, field, value] of [
+      ["balance", "base", "#/insights/wealth", `${WEALTH}/balances`, async (page) => {
+        await page.getByRole("button", { name: /Update CPF/i }).first().click();
+        await typed(page, 'input[name="amount"]', "52000.00");
+      }, 'input[name="amount"]', "52000.00"],
+      ["price", "partial-qqq", "#/insights/wealth?holding=qqq", `${WEALTH}/prices`, async (page) => {
+        await page.getByRole("button", { name: "Set price" }).first().click();
+        await typed(page, 'input[name="price"]', "677.26");
+      }, 'input[name="price"]', "677.26"],
+      ["add", "base", "#/insights/spending/personal?all=1", `${LEDGER}/transactions`, add, 'input[name="amount"]', "6.40"],
+      ["edit", "base", "#/insights/spending/personal?all=1", `${LEDGER}/transactions/108`, async (page) => {
+        await page.locator("tr", { hasText: "AMZN MKTP SG" }).first().locator("button.ins-expand").click();
+        await typed(page, 'input[name="note"]', "Gift");
+      }, 'input[name="note"]', "Gift"],
+      ["category", "base", "#/insights/spending/personal?all=1", `${LEDGER}/transactions/93/category`, async (page) => {
+        await page.locator("#ins-review .ins-row", { hasText: "0174" }).getByRole("button").click();
+        await page.locator(".ins-dialog select").selectOption("Dining");
+      }, "select", "Dining"],
+    ]) {
+      const fix = makeFixture({
+        overlay,
+        expectedFailPaths: [path_],
+        stepQueue: [{ method: name === "edit" ? "PATCH" : "POST", path: path_, statusOverride: 503, bodyOverride: { error: "Try again" }, hold: "post" }],
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash });
+      await open(page);
+      const input = page.locator(`.ins-dialog ${field}`);
+      // Enter submits, so the keyboard is still in the field when the save starts.
+      if (field === "select") await page.locator('.ins-dialog button[type="submit"]').click();
+      else await input.press("Enter");
+      await until(page, () => fix.state.heldByTag.has("post"), 100);
+      const usable = await page.evaluate(() => [...document.querySelectorAll(".ins-dialog :is(input, select, textarea, button)")].filter((el) => !el.matches(":disabled")).map((el) => el.name || el.textContent));
+      assert.deepEqual(usable, [], `${name}: controls that still work while saving`);
+      await page.keyboard.type("99");
+      await page.keyboard.press("Tab");
+      await page.keyboard.type("77");
+      assert.ok(await page.evaluate(() => document.querySelector(".ins-dialog").contains(document.activeElement)), `${name}: focus stays in the dialog`);
+      assert.equal(await input.inputValue(), value, `${name}: a later edit must not be accepted`);
+      fix.releaseHeld("post");
+      await page.locator(".ins-dialog [role='alert']").waitFor();
+      assert.equal(await input.inputValue(), value, `${name}: the draft survives the failure`);
+      assert.ok(await input.isEnabled(), `${name}: it can be edited again`);
+      if (field !== "select") {
+        assert.equal(await page.evaluate(() => document.activeElement?.name ?? document.activeElement?.outerHTML.slice(0, 120)), await input.getAttribute("name"), `${name}: focus returns to the field`);
+        await input.fill("63.00");
+        assert.equal(await input.inputValue(), "63.00");
+      }
+      await assertClean(`r3:locked-${name}`);
+      await context.close();
+    }
+
+    // The follow-up read belongs to the save: the fields stay locked until it is answered.
+    let holdRead = false;
+    const fix = makeFixture({
+      stepQueue: [{ method: "POST", path: `${WEALTH}/balances`, step: "a17-success/002", validateRequest: () => { holdRead = true; }, after: "a17" }],
+      customInsightsHandler: async ({ pathname, waitIfHeld }) => {
+        if (pathname === WEALTH && holdRead) {
+          holdRead = false;
+          await waitIfHeld("read");
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+    await page.getByRole("button", { name: /Update CPF/i }).first().click();
+    await page.locator('.ins-dialog input[name="amount"]').fill("52000.00");
+    await page.locator('.ins-dialog input[name="amount"]').press("Enter");
+    await until(page, () => fix.state.heldByTag.has("read"), 100);
+    await page.keyboard.type("63000");
+    assert.equal(await page.locator('.ins-dialog input[name="amount"]').inputValue(), "52000.00");
+    assert.ok(await page.locator('.ins-dialog input[name="amount"]').isDisabled());
+    fix.releaseHeld("read");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+    await waitText(page, "S$299,179.55");
+    await assertClean("r3:locked-read");
+    await context.close();
+  }],
+
+  ["r3-7 the newer of Today and Sources decides everywhere, in both orders", async (browser) => {
+    const SOURCES = "/api/v1/insights/sources";
+    const TODAY = "/api/v1/insights/today";
+    const at = (body, seconds) => ({ ...body, as_of: body.as_of + seconds * 1000 });
+    const clear = (path_) => fixtureBody(path_, "", { overlay: "clear" });
+    const failed = (path_) => {
+      const body = clear(path_);
+      Object.assign(body.sources.find((s) => s.id === "aws"), { status: "error", last_failure_at: Date.parse("2026-12-28T01:02:00Z"), error: { kind: "auth", http_status: 401, message: "Unauthorized" } });
+      if (path_ === TODAY) body.attention = [{ key: "source:aws", kind: "source", level: "crit", source: "aws", name: "AWS", reason: "error", from: "2026-12-28", to: "2026-12-28", view: "work" }];
+      else Object.assign(body, { issues: [{ key: "source:aws", level: "crit", reason: "AWS fetch failed" }], to_check: 1, worst: "crit" });
+      return body;
+    };
+    const pill = (page) => page.locator(".ins-sources-btn").innerText();
+    const listed = (page) => page.locator("[data-attention-key]").evaluateAll((els) => els.map((el) => el.getAttribute("data-attention-key")));
+    const inDialog = async (page) => {
+      await page.locator(".ins-sources-btn").click();
+      const keys = await page.locator(".ins-dialog [data-to-check]").evaluateAll((els) => els.map((el) => el.getAttribute("data-issue-key")));
+      const text = await dialogText(page);
+      await page.keyboard.press("Escape");
+      return { keys, text };
+    };
+    const critical = async (page) => {
+      await waitText(page, "AWS fetch failed");
+      assert.ok(!(await page.locator("main").innerText()).includes("Nothing needs you"));
+      assert.deepEqual(await listed(page), ["source:aws"]);
+      assert.ok((await pill(page)).includes("1 to check"), await pill(page));
+      const { keys, text } = await inDialog(page);
+      assert.deepEqual(keys, ["source:aws"]);
+      assert.ok(text.includes("401") && text.includes("1 item to check"), text);
+    };
+    const allClear = async (page) => {
+      await waitText(page, "Nothing needs you");
+      assert.deepEqual(await listed(page), []);
+      assert.ok((await pill(page)).includes("Sources current"));
+      assert.deepEqual((await inDialog(page)).keys, []);
+    };
+    const open = async (answers, hash) => {
+      const fix = makeFixture({ overlay: "clear", customInsightsHandler: ({ pathname, rawQuery }) => answers[pathname] ?? (pathname === "/api/v1/insights/activity" ? { body: fixtureBody(pathname, rawQuery) } : null) });
+      return { fix, ...(await openApp(browser, fix, { hash })) };
+    };
+
+    // Sources first and clear, then a newer Today with a failure.
+    {
+      const { context, page, assertClean } = await open({ [SOURCES]: { body: clear(SOURCES) }, [TODAY]: { body: at(failed(TODAY), 25) } }, "#/insights/activity");
+      await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("Sources current"));
+      await page.evaluate(() => { location.hash = "#/insights"; });
+      await critical(page);
+      // The status stays known when the person moves on.
+      await page.evaluate(() => { location.hash = "#/insights/activity"; });
+      await waitText(page, "Contributions");
+      assert.ok((await pill(page)).includes("1 to check"));
+      await assertClean("r3:today-newer-second");
+      await context.close();
+    }
+    // The newer Today first; the older, clear Sources arrives after it.
+    {
+      const { fix, context, page, assertClean } = await open({ [SOURCES]: { body: clear(SOURCES), hold: "sources" }, [TODAY]: { body: at(failed(TODAY), 25) } }, "#/insights");
+      await waitText(page, "AWS fetch failed");
+      assert.ok((await pill(page)).includes("Checking"));
+      await until(page, () => fix.state.heldByTag.has("sources"), 0);
+      fix.releaseHeld("sources");
+      await page.waitForFunction(() => !document.querySelector(".ins-sources-btn").innerText.includes("Checking"));
+      await critical(page);
+      await assertClean("r3:today-newer-first");
+      await context.close();
+    }
+    // A newer Sources with a failure over an older, clear Today, in both orders.
+    for (const held of [SOURCES, TODAY]) {
+      const answers = { [SOURCES]: { body: at(failed(SOURCES), 25) }, [TODAY]: { body: clear(TODAY) } };
+      answers[held].hold = "late";
+      const { fix, context, page, assertClean } = await open(answers, "#/insights");
+      await until(page, () => fix.state.heldByTag.has("late"), 200);
+      assert.ok(!(await page.locator("main").innerText()).includes("Nothing needs you"));
+      fix.releaseHeld("late");
+      await critical(page);
+      await assertClean("r3:sources-newer");
+      await context.close();
+    }
+    // A failure that is over: the newer answer clears it, whichever one that is.
+    {
+      const { context, page, assertClean } = await open({ [SOURCES]: { body: failed(SOURCES) }, [TODAY]: { body: at(clear(TODAY), 25) } }, "#/insights");
+      await allClear(page);
+      await assertClean("r3:today-clears");
+      await context.close();
+    }
+    {
+      const answers = { [SOURCES]: { body: at(clear(SOURCES), 25) }, [TODAY]: { body: failed(TODAY) } };
+      const { context, page, assertClean } = await open(answers, "#/insights");
+      await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("Sources current"));
+      await waitText(page, "the rest of Today is older");
+      assert.deepEqual(await listed(page), []);
+      assert.ok(!(await page.locator("main").innerText()).includes("Nothing needs you"), "§2.3: only an empty attention list allows the claim");
+      answers[TODAY] = { body: at(clear(TODAY), 30) };
+      await page.getByRole("button", { name: "Refresh Today" }).click();
+      await allClear(page);
+      await assertClean("r3:sources-clears");
+      await context.close();
+    }
+  }],
 ];
 
 const REGRESSION_WORKERS = 5;
 
 async function runRegressionSuite(browser) {
-  console.log("Suite 10: Round 2 regressions (privacy search, CSV binding, conflicts, races, coverage, focus)");
+  console.log("Suite 10: Review regressions (privacy search, CSV binding, conflicts, races, coverage, focus, allocation, source status)");
   const pattern = process.env.INSIGHTS_ONLY_CASE ? new RegExp(process.env.INSIGHTS_ONLY_CASE) : null;
   const queue = regressionCases.filter(([name]) => !pattern || pattern.test(name));
   const total = queue.length;

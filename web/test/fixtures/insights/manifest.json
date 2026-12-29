@@ -306,6 +306,21 @@
       "role": "owner",
       "method": "POST",
       "path": "/api/v1/insights/ledger/imports",
+      "query": "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28&preview=f11eb433d4f81355cc1ac20144ef4762ac49d487a158cf7587844b5cb33c48d5&sha256=6a24d7ea15ccb32ecda34552dc320edb3e31259e84a280530f982b8f90363d02",
+      "step": "browser-drift/002",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec-clean.csv"
+      },
+      "status": 201,
+      "file": "6b66dacfe8b0f9e5cde01802a85099e89bb77c964a4611f32d15cf8086309081.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports",
       "query": "account=dbs-savings&name=dbs-savings-dec.csv&period_from=2026-12-24&period_to=2026-12-28&preview=32fec122a725cd40cafd875ae19d1240f419dc17774a7da58daf9ef7f5172858&sha256=1129c192f59e82d8719a5fba0e18886fb53436213c4ae6c1f480a921f5ca7db6",
       "step": "browser-dirty-import/002",
       "request": {
@@ -330,6 +345,21 @@
       },
       "status": 200,
       "file": "8eb3094d14833a5ab3249b3ed5657ea2176ffc048b2b1c8885eda85ca1f4a998.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports/preview",
+      "query": "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28",
+      "step": "browser-drift/001",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec-clean.csv"
+      },
+      "status": 200,
+      "file": "35021866e63412d8a9cf285e100a6f50d963aeb835299bc571b15e9699c1786f.json"
     },
     {
       "overlay": "base",
@@ -396,6 +426,40 @@
     {
       "overlay": "base",
       "role": "owner",
+      "method": "PUT",
+      "path": "/api/v1/insights/ledger/subscriptions/SIMPLY%20FITNESS",
+      "query": "month=2026-12",
+      "step": "browser-dismiss/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "decision": "dismissed"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "36ae83ecd2624ba79a32eafb33fb9b34a5d77dc2f69d3bc490a7670f03cc908d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "PUT",
+      "path": "/api/v1/insights/ledger/subscriptions/SIMPLY%20FITNESS",
+      "query": "month=2026-12",
+      "step": "browser-dismiss/002",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "decision": "undo"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0dddb437174a280bc8f625a592a4b66ad5070898aa698840a5439d18185b9835.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
       "method": "POST",
       "path": "/api/v1/insights/ledger/transactions",
       "query": "",
@@ -416,6 +480,30 @@
       },
       "status": 201,
       "file": "24c0c40dfc32235891f6b71d55a24e2c218b8fcd3624514ab229d6a605b6af1e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/transactions",
+      "query": "",
+      "step": "browser-backdated/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "client_id": "00000000-0000-4000-8000-000000000029",
+          "merchant": "Toast Box",
+          "amount": "6.40",
+          "day": "2026-11-15",
+          "flow": "spend",
+          "category": null,
+          "note": "",
+          "account": "dbs-savings"
+        },
+        "body_file": null
+      },
+      "status": 201,
+      "file": "e13f351b0ce316877308c40f5df285672f4d29be1e7b50748f5f2b8b1bc35bce.json"
     },
     {
       "overlay": "base",
@@ -540,6 +628,24 @@
     {
       "overlay": "base",
       "role": "owner",
+      "method": "PATCH",
+      "path": "/api/v1/insights/ledger/transactions/108",
+      "query": "",
+      "step": "browser-noted/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "expected_version": 2,
+          "note": "Gift"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "944b60590cc35b0556081e7e666d764fa5f7e30996162f8b4d26ece1c360c219.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
       "method": "POST",
       "path": "/api/v1/insights/ledger/transactions/116/duplicate",
       "query": "",
@@ -560,6 +666,25 @@
       "overlay": "base",
       "role": "owner",
       "method": "POST",
+      "path": "/api/v1/insights/ledger/transactions/116/duplicate",
+      "query": "",
+      "step": "browser-keep-both/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "resolution": "both",
+          "expected_version": 1,
+          "original_expected_version": 1
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c2c87052dd49593e45ceade3e9a96fad2a6048018909061b40bcd7a3725b1f64.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
       "path": "/api/v1/insights/ledger/transactions/93/category",
       "query": "",
       "step": "a11-success/003",
@@ -575,6 +700,25 @@
       },
       "status": 200,
       "file": "f63d805f2967f9000342e73726fa53de34e9abf1b7cbaf0d3a7c12d61227c811.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/transactions/93/category",
+      "query": "",
+      "step": "browser-no-rule/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "category": "Dining",
+          "rule": false,
+          "expected_version": 1
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7fe4e868f8ad7df1e3f0eec899d5d9805f7c0ae0a0822f5eef903cde1137b128.json"
     },
     {
       "overlay": "base",
@@ -655,6 +799,276 @@
       "overlay": "base",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a09",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "17756929e66e029b56bc6a9488399328189bd75633ccba277f3432009e21d927.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a11",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c209bf0c43fb386b452a67c6afe3742542a470b8565ee5ad0823ad5604e0ec7b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a12",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "56e54f58f055e1fefc2a597e1205b5c8534d41ef37be683a5bb7c93f87a74269.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a13",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d0ea50c947ae79db4e61d1194688bb03f1c8d6e893a5ec847e0ece92a7aac3e1.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a15",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9a0b5242966a1e89327abacfff60a5b4eef025a0f9196e66602e265353c5eb65.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a17",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "1190c7757d669d99b45ff10a660ca66e522654b78bc8dbac04746319f762b4aa.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-backdated",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "07a1eb34dc1ae0f2b93602c577f77cdec0c9f633c29b724283e7ba83fbc67a3b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-cpf-nov",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9bcb6f55cebd00f45d0196a9ca471bf475a423874074925a323b4a01c27e3b17.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "bd7b2ddce39c0ca80e5b268e74a3f0576247ee407306b8d72d962015f8b90784.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-dismissed",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7167ad42f4d929db92ac897bce75745d563403271a9889bc272c398a648f442d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-drift",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "1cebfac45523579946a52f24d69391c5583d31633af93dc5e36f60fe82007617.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-elsewhere",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "ab9feaf70418f90f752bdda2573573dacefe312fb32b486f5e8811dd332817c4.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-equity",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8fe01d0d17c3a062a61afe0eab3a0ec78b648d8ad34a7f2a9739b480d74cb02d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-equity-cpf",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9b231eef09520b0f810e4717e6a1ff30c744ea1315df3ec306493ea0c19b6141.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-keep-both",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b72e14027cb1d3c6d178044e5b95574abef6fd8987f0153d49e67c50e0c85c17.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-no-rule",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "76e95bdd04081edb70622ff84cf187233fa4bb1155beadc4b88a6d30bd02bb7a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-noted",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "45cec39a0b62a41f04f8b2a60c062a8d2c14b288f9c0765d22558140d68566ee.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-undone",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "297250633fd16507b62cf331ee6f6f0dec718130e9cd7b7072cb30ba4b9be37c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/spending/personal",
       "query": "month=2026-10",
       "step": "",
@@ -680,6 +1094,21 @@
       },
       "status": 200,
       "file": "02d3f9beec628828e97e2412c33a4309c534c6905bcf74965007e0d976b4171e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-11",
+      "step": "browser-state-backdated",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "07f3d9a523c7154ab0352f0fbae2cd449deeb3a5616ef81ef33b50510549432b.json"
     },
     {
       "overlay": "base",
@@ -897,6 +1326,276 @@
       "method": "GET",
       "path": "/api/v1/insights/spending/personal",
       "query": "month=2026-12",
+      "step": "browser-state-a09",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "3f469ac63e4b2b2e6099dbbd8a8d4a5c9cf0689ca5ce3320a7e158ab6a71d770.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a11",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5fdd08eca52806c336241d1fdf18e045e77eabfe7d68438b25f3f172507a254f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a12",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2252181e7ac643dd5eae4aa41cccdfd05adc5bb527bc4aea546f021b074f4a42.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a13",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "cc95910c59074b64fca8cecf3a92b289f4465966864783f9e9f7a064bc306482.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a15",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8a47cafd17e692b6627e42620c3bcda7f0ae2f129085a77fd0ae3a108ad866d3.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a17",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "43aecb8f9130b365a1628a1f36b0fd163cec4116dccf3585a54ec86940d17d30.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-backdated",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "903ac12a2957b7c6316e3e85ed1928f4e82461a26cf36a08887b88663db719b8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-cpf-nov",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "54c531ede3ab184dc248f59f9bec28420e8625a798f59969371dd55f9dc743eb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "37aa38babe9b23e1e0f7a3f459e6737d1432bdd56d329f09cf62919a2c363649.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-dismissed",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7040157542c5c0980eeeba2078fa29107c8b971d0745446ddeb55997bc5d4d33.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-drift",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0f8bf2eacbd333bf2fd654a28e83fa3716abab00ce6f902d913336c36c4dc017.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-elsewhere",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5e4d5634fdfd82e8d43aaf12b27ac934e642dedf0d0dfadbe34dd573e7075ad1.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-equity",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a3b2feada0d986617a1e0835e64b6d4b95d982bab57df13bc5738ee997229db3.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-equity-cpf",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2c2f69d3475fd8d223dcfa6a9e58645783ce816df5ceefef5ee71d8c8de64910.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-keep-both",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "65d4b708d907ab1f9cbe69ea023c37c922909fd54699aca4ae7d4b19e1e83f12.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-no-rule",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5925379ff0fb674f62e469098534a3259c476620b761481f3ac4347a2daf9634.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-noted",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c121121e208897dfde35a7be9a247c8f0a3affb5495df4acf1db1bd0203861a5.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-undone",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "40e28ccbf5f689a3990fdac763a5196bd1756793d1f9ffa3727a65cc35d460d3.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
       "step": "retry-add/004",
       "request": {
         "content_type": null,
@@ -1000,6 +1699,276 @@
       "overlay": "base",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a09",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f57d4f453dab3cbb316241e601b7e2d67097d8179c86f3ab95de4a5687fb2035.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a11",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "05cae3af811318701f23180755c8cfb125a7224c6d0ddd9a3522e0fad8c33ed1.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a12",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f309e00d1fec51a319eb24771615a62420637f367296a043666ea238514550e2.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a13",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c82abcaf5d51d0437d8d8e844e6c84cb2b5de4fc6048979ba298d9e3bb42f168.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a15",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "fb36e203b4cbf80d71d0f1859d6db59471b29d40de0726b27e2cb1bdec2ae8fb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a17",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "1ae0aff1b4ec4702d18afe9add968a3ef38e2ead4a5d7a3e2c93a1995c01fd94.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-backdated",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2237481204130d774525fd4d9a6bc80e7171bf2baf280b377356f6f070b763cf.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-cpf-nov",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2a13a392737db9b72b86017c505f41d49fe8b61c9ad565decb6a359b6351d5fa.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a02e3c52c8ea2af3c1462f8cb46f0af70d4030ce568f364872ac117ab1c84766.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-dismissed",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "54461c7d6cf99758fa3e5d248f9407a8fae1169dfb331ee6cd29d10aa9c003fb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-drift",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b35aa7d180aedd3af6ac14683bd557c18e5ac660638af7ae3e80f73a715c3050.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-elsewhere",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7348d9f113fc223f8fccfcc8d25197df3caadab95aee3dc7aa69fe2f8b648f2e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-equity",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "54cd7d47706e0fa9980f599b6d22a54902e2d722960128e54e66fe60e541251b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-equity-cpf",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a7d6f705e2981c642002c7592705ed9a7fbe2637d4b8eb7ec23cef3104e665cb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-keep-both",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "e50376bc6274f950db9e0dc77c4f48ad8c2cdc15f4fc21401b9cf5ca83626c53.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-no-rule",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "26bdd7d4d4fe1f9bb051e301fa0c024ab4bffd39ec31c7d2ceb18a1c2605a58d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-noted",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "73ff68285a4e631210cc75d184c274fda0518e111171f44c6522218854046797.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-undone",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b5d28dea8593d877d57cdad028468875b59ee94edec8a5800c7a1d878ca4715e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/wealth",
       "query": "ccy=SGD&range=12m&scope=all",
       "step": "",
@@ -1040,6 +2009,66 @@
       },
       "status": 200,
       "file": "3fcc2808809fd738877cf12432ed73d2b8fb95844ae73e491b4816782903bc0c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/wealth",
+      "query": "ccy=SGD&range=12m&scope=all",
+      "step": "browser-state-a17",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c99a9e52eccefb7e7bc2ee7a63efb88857e43844c9ce27836e3135fca8e748f8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/wealth",
+      "query": "ccy=SGD&range=12m&scope=all",
+      "step": "browser-state-cpf-nov",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "27cc27ad4c096a6aac8f3f35a3930954fe33af67f153fc28308eae4f715ec3de.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/wealth",
+      "query": "ccy=SGD&range=12m&scope=all",
+      "step": "browser-state-equity",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a262df82308640f201139a0543c5deb35279149054841f3ce91f873e99ddb7b9.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/wealth",
+      "query": "ccy=SGD&range=12m&scope=all",
+      "step": "browser-state-equity-cpf",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "416edd5a18a388986b4bdb586f33f7b7eec1204aea4e86b4a7d74ef83a40d096.json"
     },
     {
       "overlay": "base",
@@ -1134,6 +2163,63 @@
       },
       "status": 200,
       "file": "9b5f54f18e078fe87328827dd252db8b1e93cb0881f950efa58e7c89a064bb79.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/wealth/balances",
+      "query": "",
+      "step": "browser-cpf-nov/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "holding_id": "cpf",
+          "amount": "51500.00",
+          "day": "2026-11-30"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4d1f9610726d48526a8b868e7f084efff0c0749cbd60358ae3d4bac3460144bb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/wealth/balances",
+      "query": "",
+      "step": "browser-equity/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "holding_id": "prop",
+          "amount": "121000.00",
+          "day": "2026-12-28"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c258f91c28e28520b95256dc3020dc00afe593e1015b980e303799b0ef9bc3bd.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/wealth/balances",
+      "query": "",
+      "step": "browser-equity/002",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "holding_id": "cpf",
+          "amount": "52000.00",
+          "day": "2026-12-28"
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b6a0f54d291cadc73282c0a501d317b5dee9a353a8ddfee15ae35fd496f1d231.json"
     },
     {
       "overlay": "block-error-shipped",
@@ -1994,6 +3080,36 @@
       "overlay": "no-csv",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-empty-clean",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "40478fac8cf48d6212516371ebbd2f973a9743f0939e17cf41354364b23eef5a.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-empty-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "978857e68f92d0ab54b993931ad4d608159c144109156d1dd7d88f44d11850f9.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/spending/personal",
       "query": "month=2026-12",
       "step": "",
@@ -2039,6 +3155,36 @@
       "overlay": "no-csv",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-empty-clean",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c6d356f3bce086068c395df49b8298c55bfecf090f3c75bf6c308ba95638e3e8.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-empty-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "aadbe6747b97ab7c3c6697ba32427db07d1e084194dd2eb15a49c75bd1ca0e5b.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/today",
       "query": "",
       "step": "",
@@ -2049,6 +3195,36 @@
       },
       "status": 200,
       "file": "dc763c2d3ee1cb823b1695c030cde38f9ef8c26b7e4305c19bab2e9601fbb71e.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-empty-clean",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "10894bdf8a0d2ca17e2d9c92436fb3bc0771cab8c1d4d795affa718c3da8ce80.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-empty-dirty",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "350d375e7b5e8fb1796a47669734731884e9565ff2be3d404c347f0708461eb7.json"
     },
     {
       "overlay": "no-github",
@@ -2219,6 +3395,36 @@
       "overlay": "partial-qqq",
       "role": "owner",
       "method": "GET",
+      "path": "/api/v1/insights/sources",
+      "query": "",
+      "step": "browser-state-a18",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "dcd477857c9569aca7f5e7b7c889cf5b08f12b2946d695ef2091a97b493ee310.json"
+    },
+    {
+      "overlay": "partial-qqq",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-state-a18",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "52ebdd33289e719e8445c38925b156ad0a473197b83aabe6e1d4329a5ae0eb47.json"
+    },
+    {
+      "overlay": "partial-qqq",
+      "role": "owner",
+      "method": "GET",
       "path": "/api/v1/insights/today",
       "query": "",
       "step": "",
@@ -2229,6 +3435,21 @@
       },
       "status": 200,
       "file": "5b29923d0c4a2b5d9713d3517264407e312c83ef3249b861c067d53544e389a7.json"
+    },
+    {
+      "overlay": "partial-qqq",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/today",
+      "query": "",
+      "step": "browser-state-a18",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8728cda2770cc53d9e9f62fed5269823215c20435009a0cb4212325dd9754f05.json"
     },
     {
       "overlay": "partial-qqq",
@@ -2274,6 +3495,21 @@
       },
       "status": 200,
       "file": "69ec2be9246f005421ebfa65898f3113b60e7ab0b67f59bf56bfc1c8396ffe93.json"
+    },
+    {
+      "overlay": "partial-qqq",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/wealth",
+      "query": "ccy=SGD&range=12m&scope=all",
+      "step": "browser-state-a18",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "eb94f793deceb5beb97b13919c80e6972e534dccb73168155e5042ef761ef89d.json"
     },
     {
       "overlay": "partial-qqq",

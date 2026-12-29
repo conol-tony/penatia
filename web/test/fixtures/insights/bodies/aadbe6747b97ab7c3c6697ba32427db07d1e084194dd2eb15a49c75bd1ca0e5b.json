@@ -1,0 +1,348 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "dbs_csv",
+      "name": "DBS CSV",
+      "kind": "ledger",
+      "status": "partial",
+      "flags": [
+        "incomplete"
+      ],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "months": [
+    "2026-12"
+  ],
+  "month": "2026-12",
+  "ccy": "SGD",
+  "state": "partial",
+  "coverage": {
+    "ranges": [],
+    "through": null,
+    "last_row": "2026-12-28",
+    "accounts": [
+      {
+        "account": "dbs-savings",
+        "through": null,
+        "rows_only": true
+      }
+    ]
+  },
+  "summary": {
+    "spent": "473.25",
+    "budget": "3400.00",
+    "percent": 14,
+    "compared": null,
+    "later": "0.00",
+    "income": null,
+    "after_spending": null,
+    "income_recorded": null
+  },
+  "review": {
+    "total_all_months": 3,
+    "in_month": 3,
+    "next_month": null,
+    "items": [
+      {
+        "kind": "uncategorised",
+        "tx": {
+          "id": "6",
+          "version": 1,
+          "account": "dbs-savings",
+          "day": "2026-12-28",
+          "merchant": "SHOPEE SG",
+          "description": "SHOPEE SG",
+          "amount": "-32.90",
+          "ccy": "SGD",
+          "flow": "spend",
+          "category": null,
+          "category_source": null,
+          "origin": "csv",
+          "provisional": false,
+          "duplicate_of": null,
+          "counted": true,
+          "note": ""
+        }
+      },
+      {
+        "kind": "uncategorised",
+        "tx": {
+          "id": "2",
+          "version": 1,
+          "account": "dbs-savings",
+          "day": "2026-12-26",
+          "merchant": "PAYNOW 8841 LIM",
+          "description": "PAYNOW 8841 LIM",
+          "amount": "-128.00",
+          "ccy": "SGD",
+          "flow": "spend",
+          "category": null,
+          "category_source": null,
+          "origin": "csv",
+          "provisional": false,
+          "duplicate_of": null,
+          "counted": true,
+          "note": ""
+        }
+      },
+      {
+        "kind": "uncategorised",
+        "tx": {
+          "id": "5",
+          "version": 1,
+          "account": "dbs-savings",
+          "day": "2026-12-24",
+          "merchant": "SQ *KIOSK 0291",
+          "description": "SQ *KIOSK 0291",
+          "amount": "-19.90",
+          "ccy": "SGD",
+          "flow": "spend",
+          "category": null,
+          "category_source": null,
+          "origin": "csv",
+          "provisional": false,
+          "duplicate_of": null,
+          "counted": true,
+          "note": ""
+        }
+      }
+    ]
+  },
+  "categories": [
+    {
+      "name": "Dining",
+      "spent": "194.60",
+      "previous": null,
+      "matched": null,
+      "refund": false
+    },
+    {
+      "name": "Uncategorised",
+      "spent": "180.80",
+      "previous": null,
+      "matched": null,
+      "refund": false
+    },
+    {
+      "name": "Groceries",
+      "spent": "64.85",
+      "previous": null,
+      "matched": null,
+      "refund": false
+    },
+    {
+      "name": "Transport",
+      "spent": "33.00",
+      "previous": null,
+      "matched": null,
+      "refund": false
+    }
+  ],
+  "subscriptions": {
+    "state": "need_history",
+    "monthly_total": null,
+    "items": [],
+    "candidate": null,
+    "decided": null
+  },
+  "category_options": [
+    "Groceries",
+    "Dining",
+    "Transport",
+    "Utilities",
+    "Subscriptions",
+    "Health",
+    "Shopping",
+    "Travel"
+  ],
+  "merchants_recent": [
+    "NTUC FairPrice",
+    "PAYNOW 8841 LIM",
+    "Grab ride",
+    "Burnt Ends",
+    "SQ *KIOSK 0291",
+    "SHOPEE SG",
+    "Ya Kun Kaya Toast"
+  ],
+  "accounts": [
+    "dbs-savings"
+  ],
+  "transactions": [
+    {
+      "id": "6",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-28",
+      "merchant": "SHOPEE SG",
+      "description": "SHOPEE SG",
+      "amount": "-32.90",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": null,
+      "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "8",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-27",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-8.40",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "7",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-27",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-14.60",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "2",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-26",
+      "merchant": "PAYNOW 8841 LIM",
+      "description": "PAYNOW 8841 LIM",
+      "amount": "-128.00",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": null,
+      "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "1",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-26",
+      "merchant": "NTUC FairPrice",
+      "description": "NTUC FairPrice",
+      "amount": "-64.85",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "NTUC"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "4",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-25",
+      "merchant": "Burnt Ends",
+      "description": "Burnt Ends",
+      "amount": "-186.20",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "BURNT ENDS"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "3",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-25",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-18.40",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "5",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-12-24",
+      "merchant": "SQ *KIOSK 0291",
+      "description": "SQ *KIOSK 0291",
+      "amount": "-19.90",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": null,
+      "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    }
+  ]
+}

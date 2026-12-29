@@ -1,0 +1,22 @@
+{
+  "tx": {
+    "id": "1001",
+    "version": 1,
+    "account": "dbs-savings",
+    "day": "2026-11-15",
+    "merchant": "Toast Box",
+    "description": "Toast Box",
+    "amount": "-6.40",
+    "ccy": "SGD",
+    "flow": "spend",
+    "category": null,
+    "category_source": null,
+    "origin": "manual",
+    "provisional": true,
+    "duplicate_of": null,
+    "counted": true,
+    "note": ""
+  },
+  "possible_duplicate": false,
+  "review_total": 7
+}

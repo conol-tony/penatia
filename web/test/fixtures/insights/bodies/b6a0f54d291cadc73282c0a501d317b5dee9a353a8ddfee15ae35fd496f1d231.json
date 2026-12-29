@@ -1,0 +1,46 @@
+{
+  "holding": {
+    "id": "cpf",
+    "name": "CPF",
+    "class": "cpf",
+    "ccy": "SGD",
+    "liquid": false,
+    "kind": "manual",
+    "opened_on": "2025-12-23",
+    "value": "52000.00",
+    "native_value": "52000.00",
+    "share": "17.3",
+    "state": "ok",
+    "quantity": null,
+    "unit_price": null,
+    "price_day": null,
+    "price_source": null,
+    "price_configured": null,
+    "cost": null,
+    "pl": null,
+    "overdue": null,
+    "history": [
+      {
+        "day": "2026-12-28",
+        "value": "52000.00"
+      },
+      {
+        "day": "2026-09-12",
+        "value": "51000.00"
+      },
+      {
+        "day": "2026-06-10",
+        "value": "48800.00"
+      },
+      {
+        "day": "2026-03-14",
+        "value": "46500.00"
+      },
+      {
+        "day": "2025-12-23",
+        "value": "44300.00"
+      }
+    ],
+    "last_good": null
+  }
+}

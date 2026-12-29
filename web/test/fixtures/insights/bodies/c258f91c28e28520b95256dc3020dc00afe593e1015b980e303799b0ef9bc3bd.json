@@ -1,0 +1,38 @@
+{
+  "holding": {
+    "id": "prop",
+    "name": "Home equity",
+    "class": "property",
+    "ccy": "SGD",
+    "liquid": false,
+    "kind": "manual",
+    "opened_on": "2025-12-23",
+    "value": "121000.00",
+    "native_value": "121000.00",
+    "share": "40.4",
+    "state": "ok",
+    "quantity": null,
+    "unit_price": null,
+    "price_day": null,
+    "price_source": null,
+    "price_configured": null,
+    "cost": null,
+    "pl": null,
+    "overdue": null,
+    "history": [
+      {
+        "day": "2026-12-28",
+        "value": "121000.00"
+      },
+      {
+        "day": "2026-12-01",
+        "value": "120000.00"
+      },
+      {
+        "day": "2025-12-23",
+        "value": "116000.00"
+      }
+    ],
+    "last_good": null
+  }
+}

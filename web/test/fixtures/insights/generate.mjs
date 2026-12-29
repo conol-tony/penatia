@@ -2529,6 +2529,15 @@ function buildTodayResponse(opts = {}) {
           })),
         };
 
+  // The summary spans every month; the items above it are December's. All duplicate pairs of §8.5 lie in December.
+  const reviewDuplicates = personal.review.items.filter((i) => i.kind === "duplicate").length;
+  const reviewSummary = {
+    total: personal.review.total_all_months,
+    uncategorised: personal.review.total_all_months - reviewDuplicates,
+    duplicates: reviewDuplicates,
+    first_month: personal.review.total_all_months > 0 ? personal.review.next_month ?? "2026-12" : null,
+  };
+
   // Attention items — derived with deduplicated server issue keys matching /sources
   const attention = opts.attention ?? (() => {
     const list = [];
@@ -2657,16 +2666,14 @@ function buildTodayResponse(opts = {}) {
       }
     }
     if (personal.review.total_all_months > 0) {
-      const u = personal.review.items.filter((i) => i.kind === "uncategorised").length;
-      const dup = personal.review.items.filter((i) => i.kind === "duplicate").length;
       pushItem({
         key: "review",
         kind: "review",
         level: "info",
-        total: personal.review.total_all_months,
-        uncategorised: u,
-        duplicates: dup,
-        month: "2026-12",
+        total: reviewSummary.total,
+        uncategorised: reviewSummary.uncategorised,
+        duplicates: reviewSummary.duplicates,
+        month: reviewSummary.first_month,
       });
     }
     const anth = work.providers.find((p) => p.id === "anthropic");
@@ -2692,13 +2699,6 @@ function buildTodayResponse(opts = {}) {
     list.sort((a, b) => rank[a.level] - rank[b.level]);
     return list;
   })();
-
-  const reviewSummary = {
-    total: personal.review.total_all_months,
-    uncategorised: personal.review.items.filter((i) => i.kind === "uncategorised").length,
-    duplicates: personal.review.items.filter((i) => i.kind === "duplicate").length,
-    first_month: personal.review.total_all_months > 0 ? "2026-12" : null,
-  };
 
   return {
     as_of: T_MS,
@@ -3280,6 +3280,35 @@ recordOverlay("no-balance-holding", {
   wealthOpts: { holdings: NO_BAL_HOLDINGS },
 });
 
+/**
+ * Everything the web app reads again after a write, built from one ledger and one set of holdings, so that the report,
+ * the review badge, the source list and Today always describe the same moment. Step: `browser-state-<name>`.
+ */
+function recordState(name, { overlay = "base", rows, personal = {}, wealth, months = ["2026-12"], sourcePatch, issues = BASE_ISSUES }) {
+  const step = `browser-state-${name}`;
+  const personalOpts = { sourcePatch, ...(rows ? { rows } : {}), ...personal };
+  const wealthOpts = { sourcePatch, ...wealth };
+  const today = buildTodayResponse({ sourcePatch, workOpts: { sourcePatch }, activityOpts: { sourcePatch }, personalOpts, wealthOpts });
+  const sources = buildSourcesResponse(makeBaseSources(sourcePatch ? { patch: sourcePatch } : {}), issues, today.review);
+  assertSnapshotConsistency(step, sources, today);
+  record({ overlay, path: "/api/v1/insights/sources", step, body: sources });
+  record({ overlay, path: "/api/v1/insights/today", step, body: today });
+  for (const month of months) {
+    record({ overlay, path: "/api/v1/insights/spending/personal", query: `month=${month}`, step, body: buildPersonalResponse({ month, ...personalOpts }) });
+  }
+  if (wealth) {
+    record({ overlay, path: "/api/v1/insights/wealth", query: "range=12m&ccy=SGD&scope=all", step, body: buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", ...wealthOpts }) });
+  }
+}
+
+const cpfUpdated = (day) => (list) => {
+  const cpf = list.find((s) => s.id === "manual:cpf");
+  Object.assign(cpf, { status: "current", flags: ["manual"], covered_through: day });
+};
+const bankThrough = (day) => (list) => {
+  list.find((s) => s.id === "dbs_csv").covered_through = day;
+};
+
 // ---- 8. SHARED WRITE SCRIPTS (§8.5 — 9 scripts, 30 operations, 18 shared GETs) ----
 
 const P_BASE = buildPersonalResponse({ month: "2026-12" });
@@ -3312,6 +3341,7 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a09-success/001", body: P_BASE });
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/ledger/transactions", step: "a09-success/002", status: 201, request: { content_type: "application/json", body: addBody, body_file: null }, body: { tx: toWireTx(newRow), possible_duplicate: false, review_total: 7 } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a09-success/003", body: pAfter });
+  recordState("a09", { rows: [...LEDGER_BASE, newRow] });
 }
 
 // Script 2: retry-add
@@ -3369,6 +3399,7 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/ledger/rules/preview", query: "category=Dining&transaction_id=93", step: "a11-success/002", body: { pattern: "SQ *KIOSK", matches: [toWireTx(row114)], preview: previewDigest } });
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "a11-success/003", status: 200, request: { content_type: "application/json", body: { category: "Dining", rule: true, expected_version: 1, preview: previewDigest }, body_file: null }, body: { tx: toWireTx(updated.find((r) => r.id === "93")), rule_applied_to: 1, review_total: 4 } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a11-success/004", body: pAfter });
+  recordState("a11", { rows: updated });
 }
 
 // Script 5: a12-success
@@ -3385,6 +3416,7 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a12-success/001", body: P_BASE });
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/ledger/transactions/116/duplicate", step: "a12-success/002", status: 200, request: { content_type: "application/json", body: { resolution: "same", expected_version: 1, original_expected_version: 1 }, body_file: null }, body: { kept: [toWireTx(updated.find((r) => r.id === "117"))], review_total: 5 } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a12-success/003", body: pAfter });
+  recordState("a12", { rows: updated });
 }
 
 // Script 6: a13-success
@@ -3396,6 +3428,7 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a13-success/001", body: P_BASE });
   record({ overlay: "base", method: "PUT", path: "/api/v1/insights/ledger/subscriptions/SIMPLY%20FITNESS", query: "month=2026-12", step: "a13-success/002", status: 200, request: { content_type: "application/json", body: { decision: "confirmed" }, body_file: null }, body: { subscriptions: pAfter.subscriptions, review_total: 6 } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a13-success/003", body: pAfter });
+  recordState("a13", { personal: { subDecision: { key: "SIMPLY FITNESS", decision: "confirmed" } } });
 }
 
 // Rows 27–28 Dec that both DBS files add to the base ledger.
@@ -3447,6 +3480,7 @@ const NEW_CSV_ROWS = [
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/ledger/imports/preview", query: "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28", step: "a15-success/002", status: 200, request: { content_type: "text/csv", body: null, body_file: "requests/dbs-savings-dec-clean.csv" }, body: previewBody });
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/ledger/imports", query: `account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28&preview=${cleanPreviewDigest}&sha256=${cleanSha}`, step: "a15-success/003", status: 201, request: { content_type: "text/csv", body: null, body_file: "requests/dbs-savings-dec-clean.csv" }, body: { batch_id: 4, rows_new: 3, rows_duplicate: 5, rows_rejected: 0, period_certified: true, warning: null, coverage: pAfter.coverage, review_total: 7 } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a15-success/004", body: pAfter });
+  recordState("a15", { rows: [...LEDGER_BASE, ...NEW_CSV_ROWS], personal: { decThrough: "2026-12-28" }, sourcePatch: bankThrough("2026-12-28") });
 }
 
 // Script 8: a17-success (manual balance CPF 52000.00)
@@ -3459,6 +3493,7 @@ const NEW_CSV_ROWS = [
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a17-success/001", body: W_BASE });
   record({ overlay: "base", method: "POST", path: "/api/v1/insights/wealth/balances", step: "a17-success/002", status: 200, request: { content_type: "application/json", body: { holding_id: "cpf", amount: "52000.00", day: "2026-12-28" }, body_file: null }, body: { holding: cpfHolding } });
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a17-success/003", body: wAfter });
+  recordState("a17", { wealth: { holdings: CLEAR_HOLDINGS }, sourcePatch: cpfUpdated("2026-12-28"), issues: [] });
 }
 
 // Script 9: a18-success (overlay partial-qqq, manual price QQQ 677.26 on 2026-12-28)
@@ -3473,6 +3508,7 @@ const NEW_CSV_ROWS = [
   record({ overlay: "partial-qqq", method: "GET", path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a18-success/001", body: W_PARTIAL });
   record({ overlay: "partial-qqq", method: "POST", path: "/api/v1/insights/wealth/prices", step: "a18-success/002", status: 200, request: { content_type: "application/json", body: { holding_id: "qqq", price: "677.26", day: "2026-12-28" }, body_file: null }, body: { holding: qqqHolding } });
   record({ overlay: "partial-qqq", method: "GET", path: "/api/v1/insights/wealth", query: "ccy=SGD&range=12m&scope=all", step: "a18-success/003", body: wAfter });
+  recordState("a18", { overlay: "partial-qqq", wealth: { qqqMap: QQQ_CUT, manualPrices } });
 }
 
 // ---- 9. Browser-only error, conflict & dirty-import scripts (distinct slugs) ----
@@ -3549,6 +3585,7 @@ const NEW_CSV_ROWS = [
   assert.equal(dirtyAfter.coverage.through, "2026-12-26");
   assert.deepEqual([dirtyAfter.summary.compared.current, dirtyAfter.summary.compared.previous], ["2066.25", "1328.40"]);
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "browser-dirty-import/003", body: dirtyAfter });
+  recordState("dirty", { rows: [...LEDGER_BASE, ...NEW_CSV_ROWS] });
 
   // §8.9: the same two files into an empty ledger (overlay no-csv).
   const FILE_ROWS = [
@@ -3612,6 +3649,13 @@ const NEW_CSV_ROWS = [
       },
     });
     record({ overlay: "no-csv", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: `${slug}/003`, body: after });
+    recordState(slug.replace("browser-", ""), {
+      overlay: "no-csv",
+      rows: FILE_ROWS,
+      personal: { months: ["2026-12"], state: "partial", canCompare: false, emptyLedger: true, coverage },
+      sourcePatch: (list) => Object.assign(list.find((s) => s.id === "dbs_csv"), { status: "partial", flags: ["incomplete"], covered_through: null }),
+      issues: [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Bank coverage incomplete" }],
+    });
   }
 
   // Unsupported CSV layout
@@ -3627,6 +3671,89 @@ const NEW_CSV_ROWS = [
       columns_required: ["Transaction Date", "Reference", "Debit Amount", "Credit Amount"],
     },
   });
+}
+
+// ---- 10. Browser-only writes: each response holds the changed rows, each state continues from the one before ----
+{
+  const LEDGER_PATH = "/api/v1/insights/ledger";
+  const json = (body) => ({ content_type: "application/json", body, body_file: null });
+  const row = (rows, id) => toWireTx(rows.find((r) => r.id === id));
+  const spentOf = (rows, name) => buildPersonalResponse({ rows }).categories.find((c) => c.name === name)?.spent;
+  const reviewOf = (rows) => buildPersonalResponse({ rows }).review.total_all_months;
+
+  // The category alone after rule_exists (row 93), then "Keep both" on the ledger that this left behind.
+  const noRule = LEDGER_BASE.map((r) => (r.id === "93" ? { ...r, version: 2, category: "Dining", category_source: { by: "manual" } } : r));
+  assert.deepEqual([spentOf(noRule, "Dining"), spentOf(noRule, "Uncategorised"), reviewOf(noRule)], ["369.60", "259.20", 5]);
+  record({ overlay: "base", method: "POST", path: `${LEDGER_PATH}/transactions/93/category`, step: "browser-no-rule/001", request: json({ category: "Dining", rule: false, expected_version: 1 }), body: { tx: row(noRule, "93"), rule_applied_to: 0, review_total: 5 } });
+  recordState("no-rule", { rows: noRule });
+
+  // `both` clears duplicate_of on the manual row; the bank row itself does not change (§2.3).
+  const keptBoth = noRule.map((r) => (r.id === "116" ? { ...r, version: 2, duplicate_of: null } : r));
+  assert.equal(buildPersonalResponse({ rows: keptBoth }).summary.spent, "2252.45");
+  assert.deepEqual([spentOf(keptBoth, "Dining"), reviewOf(keptBoth)], ["555.80", 4]);
+  record({ overlay: "base", method: "POST", path: `${LEDGER_PATH}/transactions/116/duplicate`, step: "browser-keep-both/001", request: json({ resolution: "both", expected_version: 1, original_expected_version: 1 }), body: { kept: [row(keptBoth, "116"), row(keptBoth, "117")], review_total: 4 } });
+  recordState("keep-both", { rows: keptBoth });
+
+  // Row 108 is categorised elsewhere, then gets a note here.
+  const elsewhere = LEDGER_BASE.map((r) => (r.id === "108" ? { ...r, version: 2, category: "Dining", category_source: { by: "manual" } } : r));
+  recordState("elsewhere", { rows: elsewhere });
+  const noted = elsewhere.map((r) => (r.id === "108" ? { ...r, version: 3, note: "Gift" } : r));
+  assert.deepEqual([spentOf(noted, "Dining"), reviewOf(noted)], ["420.60", 5]);
+  record({ overlay: "base", method: "PATCH", path: `${LEDGER_PATH}/transactions/108`, step: "browser-noted/001", request: json({ expected_version: 2, note: "Gift" }), body: { tx: row(noted, "108"), possible_duplicate: false, review_total: 5 } });
+  recordState("noted", { rows: noted });
+
+  // A dismissed suggestion, and its undo, which is base again.
+  const dismissed = { subDecision: { key: "SIMPLY FITNESS", decision: "dismissed" } };
+  const subscription = (n, decision, opts) =>
+    record({ overlay: "base", method: "PUT", path: `${LEDGER_PATH}/subscriptions/SIMPLY%20FITNESS`, query: "month=2026-12", step: `browser-dismiss/00${n}`, request: json({ decision }), body: { subscriptions: buildPersonalResponse(opts).subscriptions, review_total: 6 } });
+  subscription(1, "dismissed", dismissed);
+  recordState("dismissed", { personal: dismissed });
+  subscription(2, "undo", {});
+  recordState("undone", {});
+
+  // A SHOPEE rule added between preview and confirm.
+  const cleanSha = sha256Hex(CLEAN_CSV);
+  const driftRows = [
+    ...LEDGER_BASE,
+    ...NEW_CSV_ROWS.map((r) => (r.merchant === "SHOPEE SG" ? { ...r, category: "Shopping", category_source: { by: "rule", pattern: "SHOPEE" } } : r)),
+  ];
+  const query = "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28";
+  const before = JSON.parse(fs.readFileSync(path.join(BODIES_DIR, entryFileName({ overlay: "base", role: "owner", method: "POST", path: `${LEDGER_PATH}/imports/preview`, query: canonicalQuery(`${LEDGER_PATH}/imports/preview`, query, { materialiseDefaults: false }), step: "a15-success/002" })), "utf8"));
+  const preview = sha256Hex(`drift:${cleanSha}`);
+  const csv = { content_type: "text/csv", body: null, body_file: "requests/dbs-savings-dec-clean.csv" };
+  const drifted = { personal: { decThrough: "2026-12-28" }, rows: driftRows };
+  const driftAfter = buildPersonalResponse({ rows: driftRows, ...drifted.personal });
+  assert.deepEqual([driftAfter.review.total_all_months, spentOf(driftRows, "Shopping"), driftAfter.summary.after_spending], [6, "202.00", "5077.85"]);
+  record({ overlay: "base", method: "POST", path: `${LEDGER_PATH}/imports/preview`, query, step: "browser-drift/001", request: csv, body: { ...before, preview, items: before.items.map((i) => (i.merchant === "SHOPEE SG" ? { ...i, category: "Shopping", rule: { id: "29", pattern: "SHOPEE" } } : i)) } });
+  record({ overlay: "base", method: "POST", path: `${LEDGER_PATH}/imports`, query: `${query}&preview=${preview}&sha256=${cleanSha}`, step: "browser-drift/002", status: 201, request: csv, body: { batch_id: 4, rows_new: 3, rows_duplicate: 5, rows_rejected: 0, period_certified: true, warning: null, coverage: driftAfter.coverage, review_total: 6 } });
+  recordState("drift", { ...drifted, sourcePatch: bankThrough("2026-12-28") });
+
+  // A purchase of the month before: November changes, and so do December's comparison and the review badge.
+  const novRow = {
+    id: "1001", version: 1, account: "dbs-savings", day: "2026-11-15", merchant: "Toast Box", description: "Toast Box", amountCents: -640n,
+    ccy: "SGD", flow: "spend", category: null, category_source: null, origin: "manual", provisional: true, duplicate_of: null, superseded: false, note: "",
+  };
+  const backdated = [...LEDGER_BASE, novRow];
+  assert.deepEqual([buildPersonalResponse({ rows: backdated }).summary.compared.previous, reviewOf(backdated)], ["1334.80", 7]);
+  record({ overlay: "base", method: "POST", path: `${LEDGER_PATH}/transactions`, step: "browser-backdated/001", status: 201, request: json({ client_id: "00000000-0000-4000-8000-000000000029", merchant: "Toast Box", amount: "6.40", day: "2026-11-15", flow: "spend", category: null, note: "", account: "dbs-savings" }), body: { tx: toWireTx(novRow), possible_duplicate: false, review_total: 7 } });
+  recordState("backdated", { rows: backdated, months: ["2026-12", "2026-11"] });
+
+  // Manual balances. Home equity first; CPF then continues from it. CPF alone, entered for 30 November.
+  const balance = (list, id, day, cents) => list.map((h) => (h.id === id ? { ...h, balances: [...h.balances, [day, cents]] } : h));
+  const holdingOf = (holdings, id) => buildWealthResponse({ range: "12m", holdings }).accounts.flatMap((a) => a.holdings).find((h) => h.id === id);
+  const equityRow = (list) => { list.find((s) => s.id === "manual:prop").covered_through = "2026-12-28"; };
+  const equity = balance(HOLDINGS_BASE, "prop", "2026-12-28", 12100000n);
+  const both = balance(equity, "cpf", "2026-12-28", 5200000n);
+  const cpfNov = balance(HOLDINGS_BASE, "cpf", "2026-11-30", 5150000n);
+  const write = (step, body, holdings) =>
+    record({ overlay: "base", method: "POST", path: "/api/v1/insights/wealth/balances", step, request: json(body), body: { holding: holdingOf(holdings, body.holding_id) } });
+  assert.deepEqual([equity, both, cpfNov].map((holdings) => buildWealthResponse({ range: "12m", holdings }).total), ["299179.55", "300179.55", "298679.55"]);
+  write("browser-equity/001", { holding_id: "prop", amount: "121000.00", day: "2026-12-28" }, equity);
+  recordState("equity", { wealth: { holdings: equity }, sourcePatch: equityRow });
+  write("browser-equity/002", { holding_id: "cpf", amount: "52000.00", day: "2026-12-28" }, both);
+  recordState("equity-cpf", { wealth: { holdings: both }, sourcePatch: (list) => { equityRow(list); cpfUpdated("2026-12-28")(list); }, issues: [] });
+  write("browser-cpf-nov/001", { holding_id: "cpf", amount: "51500.00", day: "2026-11-30" }, cpfNov);
+  recordState("cpf-nov", { rows: backdated, wealth: { holdings: cpfNov }, sourcePatch: cpfUpdated("2026-11-30"), issues: [] });
 }
 
 // Pace, checked against pinned daily figures rather than against the trend it was built from (§2.3).
