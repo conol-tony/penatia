@@ -695,3 +695,66 @@ async fn an_accepted_gap_must_lie_in_the_past() {
     })
     .await;
 }
+
+/// Days without any row, accepted after the provider garbled them: removing the entry requests
+/// them again, also when the pass over older days has finished today (Fable R4-1).
+#[tokio::test]
+async fn accepted_days_without_a_row_are_requested_after_removal() {
+    with_test_db("norows", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let toml = openai_toml(&dir);
+        let mut rig = Rig::new(&db, &toml).await;
+        let garbled = Arc::new(AtomicBool::new(true));
+        let flag = garbled.clone();
+        rig.serve(
+            OpenAi,
+            openai_router(get(move |Query(q): Params| {
+                let from = openai_first_day(&q);
+                let bad = flag.load(Ordering::SeqCst)
+                    && ("2026-02-27".."2026-03-31").contains(&from.as_str());
+                async move {
+                    if bad {
+                        "not json".to_owned()
+                    } else {
+                        openai_costs(&q, "")
+                    }
+                }
+            })),
+        )
+        .await;
+        let first = "2026-12-28T01:02:00Z";
+        assert_eq!(rig.run(OpenAi, first).await.unwrap(), RunOutcome::Failed);
+        let missing = 365 - rig.count("activity.coverage").await;
+        assert!(missing > 0);
+        let (from, to) = ("2026-02-01", "2026-04-30");
+        let entry = format!("{toml}{}", accept("openai", from, to));
+        rig.cfg = sync(&mut rig.cfg_store, &entry, "2026-12-28T01:30:00Z").await;
+        let accepted = "2026-12-28T02:02:00Z";
+        assert_eq!(
+            rig.run(OpenAi, accepted).await.unwrap(),
+            RunOutcome::Succeeded
+        );
+        assert_eq!(365 - rig.count("activity.coverage").await, missing);
+
+        rig.cfg = sync(&mut rig.cfg_store, &toml, "2026-12-28T02:30:00Z").await;
+        assert_eq!(
+            rig.run(OpenAi, "2026-12-28T03:02:00Z").await.unwrap(),
+            RunOutcome::Failed
+        );
+        assert_eq!(
+            rig.time(OpenAi, "last_success_at").await.as_deref(),
+            Some(accepted)
+        );
+        garbled.store(false, Ordering::SeqCst);
+        assert_eq!(
+            rig.run(OpenAi, "2026-12-29T01:02:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+        assert_eq!(
+            rig.count("activity.coverage WHERE state = 'complete'")
+                .await,
+            365
+        );
+    })
+    .await;
+}
