@@ -43,6 +43,11 @@ function makeResponse({ status = 200, body = "", url = `${ORIGIN}/api/v1/modules
   };
 }
 
+/** Wait for a condition instead of a fixed pause, which is too short on a busy computer. The assertions follow it. */
+async function until(condition) {
+  for (let i = 0; i < 400 && !condition(); i++) await new Promise((r) => setTimeout(r, 5));
+}
+
 test("shell/routes: pendingClaimsHash claims empty and unknown segments, never shell segments", () => {
   assert.equal(firstHashSegment("#/devices/1"), "devices");
   assert.equal(firstHashSegment("#/locations?manage=1"), "locations");
@@ -224,7 +229,7 @@ test("shell/loader: CSS failure or late JS import disposes module without mounti
     loadStyle: async () => () => { styleRemoved++; },
   });
   const pending = s2.start();
-  await new Promise((r) => setTimeout(r, 15));
+  await until(() => resolveImport);
   s2.invalidate();
   assert.equal(s2.snapshot().state, "none");
   resolveImport({ default: mod2 });
@@ -245,7 +250,7 @@ test("shell/loader: CSS failure or late JS import disposes module without mounti
     assetTimeoutMs: 30,
   });
   const p3 = s3.start();
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => s3.snapshot().state !== "pending");
   assert.equal(s3.snapshot().state, "none");
   resolveSlow({ default: mod3 });
   await p3;
