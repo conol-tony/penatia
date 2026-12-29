@@ -35,6 +35,8 @@ import {
   type Site,
 } from "./locations";
 import {
+  catalogVersionKey,
+  placeDeleteLockReason,
   placementPathOf,
   resolvePlace,
   type DeviceMeasurementsResponse,
@@ -75,6 +77,11 @@ interface LocationsState {
   revalidatingAccess: boolean;
   error?: LocationErrorInfo;
   staleRefreshError?: LocationErrorInfo;
+  notice?: string;
+  noticeSeq: number;
+  dismissNotice: () => void;
+  restoredMessage: string;
+  dismissRestored: () => void;
   reload: () => void;
   auditForbidden: () => void;
   busy: boolean;
@@ -86,10 +93,14 @@ interface LocationsState {
     destinationLabel: string,
     destinationPath: string,
     deviceNames: string[],
-  ) => Promise<boolean>;
+    expectedRevision?: number,
+  ) => Promise<{ ok: boolean; conflict?: boolean }>;
   undoMove: () => Promise<void>;
   dismissUndo: () => void;
-  saveCatalogChange: (change: LocationChange) => Promise<boolean>;
+  saveCatalogChange: (
+    change: LocationChange,
+    expectedRevision?: number,
+  ) => Promise<{ ok: boolean; conflict?: boolean }>;
 }
 
 const Context = createContext<LocationsState | null>(null);
@@ -135,6 +146,7 @@ export function LocationProvider({
 
   const [undo, setUndo] = useState<UndoMoveState | null>(null);
   const undoSeqRef = useRef(0);
+  const [restoredMessage, setRestoredMessage] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
   const [actionBusy, setActionBusy] = useState(false);
   const [actionError, setActionError] = useState("");
@@ -152,9 +164,6 @@ export function LocationProvider({
   const openerRef = useRef<HTMLElement | null>(null);
   const fallbackContainerRef = useRef<HTMLElement | null>(null);
   const pendingFocusRestoreRef = useRef(false);
-  const noticeRef = useRef<HTMLDivElement | null>(null);
-  const dismissBtnRef = useRef<HTMLButtonElement | null>(null);
-  const lastFocusedNoticeSeqRef = useRef(0);
   const prevDraftRef = useRef<LocationDraft | undefined>(undefined);
 
   const abortFetch = useCallback(() => {
@@ -228,10 +237,11 @@ export function LocationProvider({
     startFetch(stateRef.current.fetchEpoch, !stateRef.current.blockedError);
   }, [membership, startFetch]);
 
-  // Undo survives navigation; only drafts/notices clear on route change.
+  // Undo survives navigation; only drafts/notices/restored confirmations clear on route change.
   useEffect(() => {
     const onHash = () => {
       setActionError("");
+      setRestoredMessage("");
       apply({ type: "route_change" });
     };
     window.addEventListener("hashchange", onHash);
@@ -267,17 +277,6 @@ export function LocationProvider({
     pendingFocusRestoreRef.current = false;
     focusMainHeading();
   }, []);
-
-  useEffect(() => {
-    if (state.notice && state.noticeSeq > lastFocusedNoticeSeqRef.current) {
-      lastFocusedNoticeSeqRef.current = state.noticeSeq;
-      pendingFocusRestoreRef.current = false;
-      noticeRef.current?.scrollIntoView({ block: "nearest" });
-      if (!focusElement(dismissBtnRef.current)) {
-        noticeRef.current?.focus();
-      }
-    }
-  }, [state.notice, state.noticeSeq]);
 
   useEffect(() => {
     const hadDraft = prevDraftRef.current !== undefined;
@@ -336,20 +335,27 @@ export function LocationProvider({
     setUndo(null);
   }, []);
 
-  /** Execute C4 place_many for single moves, bulk moves, and Undo. */
+  const dismissRestored = useCallback(() => {
+    setRestoredMessage("");
+    focusMainHeading();
+  }, []);
+
+  /** Execute C4 place_many for single moves, bulk moves, and Undo using the pinned revision. */
   const moveMany = useCallback(
     async (
       placements: PlaceManyEntry[],
       destinationLabel: string,
       destinationPath: string,
       deviceNames: string[],
-    ): Promise<boolean> => {
+      expectedRevision?: number,
+    ): Promise<{ ok: boolean; conflict?: boolean }> => {
       const current = stateRef.current;
       const snapshot = current.draft?.snapshot ?? (current.catalog?.can_manage ? current.catalog : null);
-      if (!snapshot || current.busy || actionBusy || current.revalidatingAccess) return false;
-      const revision = snapshot.revision;
+      if (!snapshot || current.busy || actionBusy || current.revalidatingAccess) return { ok: false };
+      const revision = expectedRevision ?? snapshot.revision;
       setActionBusy(true);
       setActionError("");
+      setRestoredMessage("");
       if (current.draft) apply({ type: "submit_start" });
       try {
         const res = await api.placeMany(token, revision, placements);
@@ -369,20 +375,26 @@ export function LocationProvider({
         const next = apply({ type: "submit_ok", revision: res.revision, changed: res.changed });
         setRefreshKey((k) => k + 1);
         startFetch(next.fetchEpoch, true);
-        return true;
+        return { ok: true };
       } catch (e) {
         setUndo(null);
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
         const errInfo = toLocationError(e);
+        const isConflict = errInfo.status === 409;
         const next = apply({ type: "submit_error", error: errInfo });
         if (next.revalidatingAccess || next.refreshingAfterWrite) {
           startFetch(next.fetchEpoch, true);
         } else if (next.blockedError || (e instanceof ApiError && e.status === 401)) {
           abortFetch();
-        } else if (!current.draft) {
+        }
+        if (isConflict) {
+          setActionError(formatLocationProblem(errInfo));
+          return { ok: false, conflict: true };
+        }
+        if (!current.draft) {
           setActionError(formatLocationProblem(errInfo));
         }
-        return false;
+        return { ok: false };
       } finally {
         setActionBusy(false);
       }
@@ -404,12 +416,15 @@ export function LocationProvider({
       }));
       const res = await api.placeMany(token, curUndo.revision, inverse);
       setUndo(null);
+      setRestoredMessage("Previous locations restored");
       const next = apply({ type: "submit_ok", revision: res.revision, changed: res.changed });
       setRefreshKey((k) => k + 1);
       startFetch(next.fetchEpoch, true);
+      queueMicrotask(() => focusMainHeading());
     } catch (e) {
       // On 409 (or any error), drop Undo and refresh. Never auto-retry.
       setUndo(null);
+      setRestoredMessage("");
       if (e instanceof ApiError && e.status === 401) onUnauthorized();
       const next = apply({ type: "submit_error", error: toLocationError(e) });
       if (next.revalidatingAccess || next.refreshingAfterWrite) {
@@ -422,15 +437,19 @@ export function LocationProvider({
     }
   }, [undo, token, actionBusy, onUnauthorized, apply, startFetch, abortFetch]);
 
-  /** Execute one of the six site/room catalogue ops (create/rename/delete). */
+  /** Execute one of the six site/room catalogue ops (create/rename/delete) using the pinned revision. */
   const saveCatalogChange = useCallback(
-    async (change: LocationChange): Promise<boolean> => {
+    async (
+      change: LocationChange,
+      expectedRevision?: number,
+    ): Promise<{ ok: boolean; conflict?: boolean }> => {
       const current = stateRef.current;
       const snapshot = current.draft?.snapshot ?? (current.catalog?.can_manage ? current.catalog : null);
-      if (!snapshot || current.busy || actionBusy || current.revalidatingAccess) return false;
-      const revision = snapshot.revision;
+      if (!snapshot || current.busy || actionBusy || current.revalidatingAccess) return { ok: false };
+      const revision = expectedRevision ?? snapshot.revision;
       setActionBusy(true);
       setActionError("");
+      setRestoredMessage("");
       if (current.draft) apply({ type: "submit_start" });
       try {
         const res = await api.changeLocation(token, revision, change);
@@ -438,20 +457,26 @@ export function LocationProvider({
         const next = apply({ type: "submit_ok", revision: res.revision, changed: res.changed });
         setRefreshKey((k) => k + 1);
         startFetch(next.fetchEpoch, true);
-        return true;
+        return { ok: true };
       } catch (e) {
         setUndo(null);
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
         const errInfo = toLocationError(e);
+        const isConflict = errInfo.status === 409;
         const next = apply({ type: "submit_error", error: errInfo });
         if (next.revalidatingAccess || next.refreshingAfterWrite) {
           startFetch(next.fetchEpoch, true);
         } else if (next.blockedError || (e instanceof ApiError && e.status === 401)) {
           abortFetch();
-        } else if (!current.draft) {
+        }
+        if (isConflict) {
+          setActionError(formatLocationProblem(errInfo, change.op === "place" ? "place" : change.op));
+          return { ok: false, conflict: true };
+        }
+        if (!current.draft) {
           setActionError(formatLocationProblem(errInfo, change.op === "place" ? "place" : change.op));
         }
-        return false;
+        return { ok: false };
       } finally {
         setActionBusy(false);
       }
@@ -461,30 +486,10 @@ export function LocationProvider({
 
   const save = useCallback(
     async (change: LocationChange) => {
-      if (change.op === "place") {
-        const current = stateRef.current;
-        const snapshot = current.draft?.snapshot;
-        if (!snapshot) return;
-        const devName =
-          current.draft?.editor.op === "place" ? current.draft.editor.device.name : `Device #${change.device_id}`;
-        const destPath =
-          change.site_id === null
-            ? "unassigned"
-            : change.room_id === null
-              ? `${change.site_id}/direct`
-              : `${change.site_id}/${change.room_id}`;
-        const destLabel = resolvePlace(snapshot, destPath)?.label ?? "Unassigned";
-        await moveMany(
-          [{ device_id: change.device_id, site_id: change.site_id, room_id: change.room_id }],
-          destLabel,
-          destPath,
-          [devName],
-        );
-        return;
-      }
-      await saveCatalogChange(change);
+      const revision = stateRef.current.draft?.snapshot.revision;
+      await saveCatalogChange(change, revision);
     },
-    [moveMany, saveCatalogChange],
+    [saveCatalogChange],
   );
 
   const catalog = state.catalog;
@@ -501,6 +506,11 @@ export function LocationProvider({
       revalidatingAccess: state.revalidatingAccess,
       error: state.pollError,
       staleRefreshError: state.staleRefreshError,
+      notice: state.notice,
+      noticeSeq: state.noticeSeq,
+      dismissNotice,
+      restoredMessage,
+      dismissRestored,
       reload,
       auditForbidden,
       busy: state.busy || actionBusy,
@@ -521,6 +531,11 @@ export function LocationProvider({
       state.revalidatingAccess,
       state.pollError,
       state.staleRefreshError,
+      state.notice,
+      state.noticeSeq,
+      dismissNotice,
+      restoredMessage,
+      dismissRestored,
       reload,
       auditForbidden,
       state.busy,
@@ -538,30 +553,6 @@ export function LocationProvider({
 
   return (
     <Context.Provider value={contextValue}>
-      {state.notice && (
-        <div ref={noticeRef} tabIndex={-1} className="notice notice-problem location-notice" role="alert">
-          <span>{state.notice}</span>
-          <button ref={dismissBtnRef} type="button" className="button button-quiet" onClick={dismissNotice}>
-            Dismiss
-          </button>
-        </div>
-      )}
-      {catalog && (state.staleRefreshError || state.refreshingAfterWrite) && (
-        <div className="notice location-refresh-hint" role="status">
-          <span>
-            {state.staleRefreshError
-              ? state.refreshingAfterWrite
-                ? "Locations could not be refreshed after your last change. Displayed placements and filters still show the previous snapshot until refreshed."
-                : "Locations could not be refreshed. Showing last known data."
-              : "Refreshing locations… Displayed placements and filters reflect the previous snapshot until updated."}
-          </span>
-          {state.staleRefreshError && (
-            <button type="button" className="button button-quiet" onClick={reload}>
-              Retry
-            </button>
-          )}
-        </div>
-      )}
       {children}
       {state.draft && catalog?.can_manage && (
         state.draft.editor.op === "place" ? (
@@ -570,18 +561,21 @@ export function LocationProvider({
             catalog={state.draft.snapshot}
             busy={state.busy || actionBusy}
             error={state.dialogError || actionError}
-            onSubmit={async (placements, destLabel, destPath, names) => {
-              await moveMany(placements, destLabel, destPath, names);
+            onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
+              const res = await moveMany(placements, destLabel, destPath, names, expectedRevision);
+              if (res.conflict) closeDraft();
             }}
             onClose={closeDraft}
           />
         ) : (
           <LocationDialog
+            token={token}
             draft={state.draft}
             targetMissing={draftTargetMissing(state.draft, catalog)}
             busy={state.busy || actionBusy}
             error={state.dialogError || actionError}
             save={save}
+            onUnauthorized={onUnauthorized}
             close={closeDraft}
           />
         )
@@ -590,19 +584,86 @@ export function LocationProvider({
   );
 }
 
+/** Banners rendered inside <main> so notices/refreshes/Undo confirmations never shift <header className="top">. */
+export function LocationBanners() {
+  const {
+    catalog,
+    notice,
+    noticeSeq,
+    dismissNotice,
+    restoredMessage,
+    dismissRestored,
+    staleRefreshError,
+    refreshing,
+    reload,
+  } = useLocations();
+  const noticeRef = useRef<HTMLDivElement>(null);
+  const lastSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (notice && noticeSeq > lastSeqRef.current) {
+      lastSeqRef.current = noticeSeq;
+      noticeRef.current?.focus({ preventScroll: true });
+    }
+  }, [notice, noticeSeq]);
+
+  return (
+    <>
+      {notice && (
+        <div ref={noticeRef} tabIndex={-1} className="notice notice-problem location-notice" role="alert">
+          <span>{notice}</span>
+          <button type="button" className="button button-quiet" onClick={dismissNotice}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {restoredMessage && (
+        <div className="plc-box plc-move-result" role="status">
+          <div className="plc-inline">
+            <StatusBadge tone="ok" label={restoredMessage} />
+          </div>
+          <button type="button" className="button button-quiet" onClick={dismissRestored}>
+            Dismiss
+          </button>
+        </div>
+      )}
+      {catalog && (staleRefreshError || refreshing) && (
+        <div className="notice location-refresh-hint" role="status">
+          <span>
+            {staleRefreshError
+              ? refreshing
+                ? "Locations could not be refreshed after your last change. Displayed placements and filters still show the previous snapshot until refreshed."
+                : "Locations could not be refreshed. Showing last known data."
+              : "Refreshing locations… Displayed placements and filters reflect the previous snapshot until updated."}
+          </span>
+          {staleRefreshError && (
+            <button type="button" className="button button-quiet" onClick={reload}>
+              Retry
+            </button>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
 function LocationDialog({
+  token,
   draft,
   targetMissing,
   busy,
   error,
   save,
+  onUnauthorized,
   close,
 }: {
+  token: string;
   draft: LocationDraft;
   targetMissing: boolean;
   busy: boolean;
   error: string;
   save: (change: LocationChange) => void;
+  onUnauthorized: () => void;
   close: () => void;
 }) {
   const { editor, snapshot } = draft;
@@ -621,12 +682,52 @@ function LocationDialog({
     close();
   };
 
+  const deleting = editor.op === "delete_site" || editor.op === "delete_room";
+  const deletePlacePath =
+    editor.op === "delete_room"
+      ? `${editor.room.site_id}/${editor.room.id}`
+      : editor.op === "delete_site"
+        ? String(editor.site.id)
+        : null;
+  const [occRetry, setOccRetry] = useState(0);
+  const [occState, setOccState] = useState<{
+    status: "idle" | "loading" | "loaded" | "error";
+    everOccupied: boolean | null;
+  }>({ status: deleting ? "loading" : "idle", everOccupied: null });
+
+  // Fetch C1 ever_occupied before confirming deletion from #/locations?manage=1 (A11).
+  useEffect(() => {
+    if (!deleting || !deletePlacePath) {
+      setOccState({ status: "idle", everOccupied: null });
+      return;
+    }
+    const controller = new AbortController();
+    setOccState({ status: "loading", everOccupied: null });
+    api
+      .locationPlacements(token, { place: deletePlacePath }, controller.signal)
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        const flag = res?.place?.ever_occupied;
+        if (typeof flag === "boolean") {
+          setOccState({ status: "loaded", everOccupied: flag });
+        } else {
+          // Graceful fallback for older mocks that omit `place` on 200.
+          setOccState({ status: "loaded", everOccupied: false });
+        }
+      })
+      .catch((e) => {
+        if (controller.signal.aborted) return;
+        if (e instanceof ApiError && e.status === 401) onUnauthorized();
+        else setOccState({ status: "error", everOccupied: null });
+      });
+    return () => controller.abort();
+  }, [deleting, deletePlacePath, token, occRetry, onUnauthorized]);
+
   const initial = "site" in editor ? editor.site.name : "room" in editor ? editor.room.name : "";
   const roomFullLabel = "room" in editor ? roomLabel(editor.room, snapshot.sites) : "";
   const [name, setName] = useState(editor.op.startsWith("rename") ? initial : "");
   const normalized = normalizeLocationName(name);
   const tooLong = Array.from(normalized).length > 64;
-  const deleting = editor.op === "delete_site" || editor.op === "delete_room";
   const title = {
     create_site: "New site",
     rename_site: "Rename site",
@@ -634,8 +735,7 @@ function LocationDialog({
     create_room: "New room",
     rename_room: "Rename room",
     delete_room: "Delete room",
-    place: "Set location",
-  }[editor.op];
+  }[editor.op as Exclude<LocationEditor["op"], "place">];
 
   function submit() {
     switch (editor.op) {
@@ -650,10 +750,10 @@ function LocationDialog({
         return save({ op: editor.op, room_id: editor.room.id, name: normalized });
       case "delete_room":
         return save({ op: editor.op, room_id: editor.room.id });
-      case "place":
-        return;
     }
   }
+
+  const deleteBlocked = deleting && (occState.status === "loading" || occState.status === "error");
 
   return (
     <dialog
@@ -668,15 +768,33 @@ function LocationDialog({
       <form
         onSubmit={(e) => {
           e.preventDefault();
-          submit();
+          if (!deleteBlocked) submit();
         }}
       >
         <h2 id="location-title">{title}</h2>
         {deleting ? (
-          <p>
-            Delete <strong>{editor.op === "delete_room" ? roomFullLabel : initial}</strong>?{" "}
-            {editor.op === "delete_room" ? "Only empty rooms can be deleted." : "Only empty sites can be deleted."}
-          </p>
+          <>
+            <p>
+              Delete <strong>{editor.op === "delete_room" ? roomFullLabel : initial}</strong>?{" "}
+              {editor.op === "delete_room" ? "Only empty rooms can be deleted." : "Only empty sites can be deleted."}
+            </p>
+            {occState.status === "loading" ? (
+              <p className="quiet small" role="status">
+                Checking placement history…
+              </p>
+            ) : occState.status === "error" ? (
+              <div className="plc-box plc-between" role="alert">
+                <span className="plc-err">Placement history could not be loaded.</span>
+                <button type="button" className="plc-link-btn" onClick={() => setOccRetry((n) => n + 1)}>
+                  Retry
+                </button>
+              </div>
+            ) : occState.everOccupied ? (
+              <p className="plc-box" role="note">
+                Devices were placed here before; their history stays with the devices.
+              </p>
+            ) : null}
+          </>
         ) : (
           <>
             {editor.op === "create_room" && <p className="quiet">{editor.site.name}</p>}
@@ -717,7 +835,7 @@ function LocationDialog({
           <button
             type="submit"
             className={`button ${deleting ? "location-delete" : "button-primary"}`}
-            disabled={busy || (!deleting && (!normalized || tooLong))}
+            disabled={busy || deleteBlocked || (!deleting && (!normalized || tooLong))}
           >
             {busy ? "Saving…" : deleting ? "Delete" : editor.op.startsWith("create") ? "Create" : "Save"}
           </button>
@@ -759,45 +877,66 @@ export function DeviceLocation({
   } = useLocations();
 
   const [placements, setPlacements] = useState<PlacePlacementsResponse | null>(null);
+  const [placementsErr, setPlacementsErr] = useState(false);
+  const [placementsRetry, setPlacementsRetry] = useState(0);
   const [measurements, setMeasurements] = useState<DeviceMeasurementsResponse | null>(null);
+  const [measurementsErr, setMeasurementsErr] = useState(false);
+  const [measurementsRetry, setMeasurementsRetry] = useState(0);
 
-  // Fetch C1 placement history for this device on full device page.
+  const catKey = catalogVersionKey(catalog);
+  // Fetch C1 placement history for this device on full device page (re-fetches when catalog changes).
   useEffect(() => {
     if (compact || !token || !catalog) {
       setPlacements(null);
+      setPlacementsErr(false);
       return;
     }
     const controller = new AbortController();
+    setPlacementsErr(false);
     api
       .locationPlacements(token, { device_id: device.id }, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted && Array.isArray(res?.spans)) setPlacements(res);
+        if (!controller.signal.aborted) {
+          setPlacements(Array.isArray(res?.spans) ? res : null);
+        }
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
+        else {
+          setPlacements(null);
+          setPlacementsErr(true);
+        }
       });
     return () => controller.abort();
-  }, [compact, token, catalog, device.id, refreshKey, onUnauthorized]);
+  }, [compact, token, catKey, device.id, refreshKey, placementsRetry, onUnauthorized]);
 
   // Fetch C3 measurements summary on full device page.
   useEffect(() => {
     if (compact || !token) {
       setMeasurements(null);
+      setMeasurementsErr(false);
       return;
     }
     const controller = new AbortController();
+    setMeasurementsErr(false);
     api
       .deviceMeasurements(token, device.id, {}, controller.signal)
       .then((res) => {
-        if (!controller.signal.aborted && Array.isArray(res?.measurements)) setMeasurements(res);
+        if (!controller.signal.aborted) {
+          setMeasurements(Array.isArray(res?.measurements) ? res : null);
+        }
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
         if (e instanceof ApiError && e.status === 401) onUnauthorized?.();
+        else {
+          setMeasurements(null);
+          setMeasurementsErr(true);
+        }
       });
     return () => controller.abort();
-  }, [compact, token, device.id, onUnauthorized]);
+  }, [compact, token, device.id, measurementsRetry, onUnauthorized]);
 
   if (compact) {
     if (!catalog) return null;
@@ -824,7 +963,7 @@ export function DeviceLocation({
   const placement = catalog.placements.find((p) => p.device_id === device.id);
   const currentPath = placementPathOf(placement);
   const visibleIds = devices ? new Set(devices.map((d) => d.id)) : undefined;
-  const resolved = resolvePlace(catalog, currentPath, visibleIds);
+  const resolved = currentPath ? resolvePlace(catalog, currentPath, visibleIds) : null;
 
   const neighbours =
     resolved && devices
@@ -834,23 +973,37 @@ export function DeviceLocation({
           .filter((d): d is Device => Boolean(d))
       : [];
 
-  // Derive placement timestamp / provenance note from C1 spans.
+  // Derive placement timestamp ONLY from an open (`to === null`) C1 span matching the current placement (A3, A9).
   const spans = Array.isArray(placements?.spans) ? placements.spans : [];
-  const latestSpan = spans.length ? spans[spans.length - 1] : null;
   const hasUnknownSpan = spans.some((s) => s.kind === "unknown");
+  const openSpan = spans.find((s) => s.to === null) ?? null;
+  const spanMatchesPlacement = (s: NonNullable<typeof openSpan>) => {
+    if (!placement) return false;
+    if (s.kind === "unknown") return true;
+    if (placement.site_id === null) return s.kind === "unassigned";
+    return s.kind === "placed" && s.site_id === placement.site_id && s.room_id === placement.room_id;
+  };
+
   let placedNote = "";
-  if (latestSpan) {
-    if (latestSpan.kind === "unknown") {
+  if (!placement) {
+    placedNote = "Location pending";
+  } else if (placementsErr) {
+    placedNote = "";
+  } else if (openSpan && spanMatchesPlacement(openSpan)) {
+    if (openSpan.kind === "unknown") {
       placedNote = "Not known";
-    } else if (latestSpan.kind === "unassigned") {
+    } else if (openSpan.kind === "unassigned") {
       placedNote = "Not assigned";
-    } else if (latestSpan.since_at_least) {
-      placedNote = `Here since at least ${formatPlacedAt(latestSpan.from)}`;
+    } else if (openSpan.since_at_least) {
+      placedNote = `Here since at least ${formatPlacedAt(openSpan.from)}`;
     } else {
-      placedNote = `Placed ${formatPlacedAt(latestSpan.from)}`;
+      placedNote = `Placed ${formatPlacedAt(openSpan.from)}`;
     }
   } else if (resolved?.unassigned) {
     placedNote = "Not assigned";
+  } else if (placements !== null) {
+    // C1 returned spans (e.g. a closed earlier visit), none open for the current placement yet.
+    placedNote = "Placement time pending";
   }
 
   const moveLabel = placement?.site_id != null ? "Move" : "Set location";
@@ -895,6 +1048,7 @@ export function DeviceLocation({
           </div>
 
           {catalog.can_manage &&
+            placement &&
             location &&
             (catalog.sites.length > 0 ? (
               <button
@@ -913,11 +1067,22 @@ export function DeviceLocation({
         </div>
 
         <div className="plc-neighbours">
-          {placedNote && <span>{placedNote}</span>}
-          {hasUnknownSpan && latestSpan?.kind !== "unknown" && (
-            <span>Earlier placement history: Not known</span>
+          {placementsErr ? (
+            <span className="plc-inline" role="alert">
+              <span className="plc-err">Placement history could not be loaded.</span>
+              <button type="button" className="plc-link-btn" onClick={() => setPlacementsRetry((n) => n + 1)}>
+                Retry
+              </button>
+            </span>
+          ) : (
+            <>
+              {placedNote && <span>{placedNote}</span>}
+              {hasUnknownSpan && openSpan?.kind !== "unknown" && (
+                <span>Earlier placement history: Not known</span>
+              )}
+            </>
           )}
-          {resolved?.unassigned ? (
+          {!placement ? null : resolved?.unassigned ? (
             <span>
               Outside all sites ·{" "}
               <a className="plc-link" href={placeHash("unassigned", view)}>
@@ -931,7 +1096,7 @@ export function DeviceLocation({
                   Also in {resolved.direct ? "this site without a room" : resolved.name}:
                 </span>
                 {neighbours.map((n) => (
-                  <a key={n.id} className="plc-link" href={deviceHash(n.id, view)}>
+                  <a key={n.id} className="plc-link" href={deviceHash(n.id, view, true)}>
                     {n.name}
                   </a>
                 ))}
@@ -942,34 +1107,48 @@ export function DeviceLocation({
           ) : null}
         </div>
 
-        {Array.isArray(measurements?.measurements) && measurements.measurements.length > 0 && (
-          <details className="plc-table-disclosure">
-            <summary>
-              Measurements ({measurements.measurements.length})
-            </summary>
-            <div className="plc-table-region">
-              <table className="plc-data-table" aria-label="Device measurements">
-                <thead>
-                  <tr>
-                    <th scope="col">Measurement</th>
-                    <th scope="col">Unit</th>
-                    <th scope="col">Fidelity</th>
-                    <th scope="col">Samples (24h)</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {measurements.measurements.map((m) => (
-                    <tr key={`${m.endpoint}:${m.capability}`}>
-                      <td>{m.label ?? m.capability}</td>
-                      <td>{m.unit ?? "—"}</td>
-                      <td>{m.fidelity}</td>
-                      <td className="num">{m.samples}</td>
+        {measurementsErr ? (
+          <div className="plc-between" role="alert">
+            <span className="plc-err">Measurement list could not be loaded.</span>
+            <button type="button" className="plc-link-btn" onClick={() => setMeasurementsRetry((n) => n + 1)}>
+              Retry
+            </button>
+          </div>
+        ) : (
+          Array.isArray(measurements?.measurements) &&
+          measurements.measurements.length > 0 && (
+            <details className="plc-table-disclosure">
+              <summary>Measurements ({measurements.measurements.length})</summary>
+              <div className="plc-table-region">
+                <table className="plc-data-table" aria-label="Device measurements">
+                  <thead>
+                    <tr>
+                      <th scope="col">Endpoint</th>
+                      <th scope="col">Measurement</th>
+                      <th scope="col">Unit</th>
+                      <th scope="col">Fidelity</th>
+                      <th scope="col">Samples (24h)</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </details>
+                  </thead>
+                  <tbody>
+                    {measurements.measurements.map((m) => {
+                      const epLabel =
+                        device.endpoints.find((ep) => ep.number === m.endpoint)?.label ?? `EP ${m.endpoint}`;
+                      return (
+                        <tr key={`${m.endpoint}:${m.capability}`}>
+                          <td>{epLabel}</td>
+                          <td>{m.label ?? m.capability}</td>
+                          <td>{m.unit ?? "—"}</td>
+                          <td>{m.fidelity}</td>
+                          <td className="num">{m.samples}</td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )
         )}
       </div>
     </div>
@@ -1070,7 +1249,7 @@ function AuditView({
             ))}
           </ul>
           {nextBefore !== null && (
-            <div className="plc-actions" style={{ marginTop: 14 }}>
+            <div className="plc-actions plc-mt-md">
               <button type="button" className="button" disabled={loadingMore} onClick={loadOlder}>
                 {loadingMore ? "Loading…" : "Load older"}
               </button>
@@ -1107,30 +1286,43 @@ function ManageCatalogView({
   onDismissUndo: () => void;
 }) {
   const { sites, rooms, placements } = catalog;
-  const siteActions = (site: Site) => (
-    <div className="location-actions">
-      <button
-        type="button"
-        className="button button-quiet"
-        aria-label={`Rename ${site.name}`}
-        disabled={!canEdit}
-        onClick={() => edit({ op: "rename_site", site })}
-      >
-        Rename
-      </button>
-      <button
-        type="button"
-        className="button button-quiet location-remove"
-        aria-label={`Delete ${site.name}`}
-        disabled={!canEdit}
-        onClick={() => edit({ op: "delete_site", site })}
-      >
-        Delete
-      </button>
-    </div>
-  );
+  const siteActions = (site: Site) => {
+    const lock = placeDeleteLockReason({ siteId: site.id, roomId: null }, catalog);
+    const lockId = `plc-lock-site-${site.id}`;
+    return (
+      <div className="location-actions">
+        <button
+          type="button"
+          className="button button-quiet"
+          aria-label={`Rename ${site.name}`}
+          disabled={!canEdit}
+          onClick={() => edit({ op: "rename_site", site })}
+        >
+          Rename
+        </button>
+        <button
+          type="button"
+          className="button button-quiet location-remove"
+          aria-label={`Delete ${site.name}`}
+          aria-describedby={lock ? lockId : undefined}
+          title={lock || undefined}
+          disabled={!canEdit || Boolean(lock)}
+          onClick={() => edit({ op: "delete_site", site })}
+        >
+          Delete
+        </button>
+        {lock && (
+          <span id={lockId} className="quiet small">
+            {lock}
+          </span>
+        )}
+      </div>
+    );
+  };
   const roomActions = (site: Site, room: Room) => {
     const label = `${site.name} / ${room.name}`;
+    const lock = placeDeleteLockReason({ siteId: site.id, roomId: room.id }, catalog);
+    const lockId = `plc-lock-room-${room.id}`;
     return (
       <div className="location-actions">
         <button
@@ -1146,11 +1338,18 @@ function ManageCatalogView({
           type="button"
           className="button button-quiet location-remove"
           aria-label={`Delete ${label}`}
-          disabled={!canEdit}
+          aria-describedby={lock ? lockId : undefined}
+          title={lock || undefined}
+          disabled={!canEdit || Boolean(lock)}
           onClick={() => edit({ op: "delete_room", room })}
         >
           Delete
         </button>
+        {lock && (
+          <span id={lockId} className="quiet small">
+            {lock}
+          </span>
+        )}
       </div>
     );
   };
@@ -1327,10 +1526,6 @@ export function LocationsPage({
     saveCatalogChange,
   } = useLocations();
 
-  const handleAuditForbidden = useCallback(() => {
-    auditForbidden();
-  }, [auditForbidden]);
-
   if (!catalog) {
     return (
       <section className="panel">
@@ -1341,7 +1536,7 @@ export function LocationsPage({
           <>
             <h2>Placements could not be loaded</h2>
             <p role="alert">{formatLocationProblem(error)}</p>
-            <div className="plc-actions" style={{ marginTop: 12 }}>
+            <div className="plc-actions plc-mt-sm">
               <button type="button" className="button" onClick={reload}>
                 Retry
               </button>
@@ -1395,7 +1590,7 @@ export function LocationsPage({
           token={token}
           devices={devices}
           onUnauthorized={onUnauthorized}
-          onForbidden={handleAuditForbidden}
+          onForbidden={auditForbidden}
         />
       </div>
     );
@@ -1464,7 +1659,7 @@ export function LocationsPage({
         onDismissUndo={dismissUndo}
         onSaveCatalogChange={saveCatalogChange}
         onUnauthorized={onUnauthorized}
-        onAuditForbidden={handleAuditForbidden}
+        onAuditForbidden={auditForbidden}
         onNavigateHash={onNavigateHash}
         onReplaceHash={onReplaceHash}
       />

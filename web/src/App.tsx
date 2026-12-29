@@ -1,4 +1,4 @@
-import { DeviceLocation, LocationProvider, LocationsPage, useLocations } from "./LocationsPage";
+import { DeviceLocation, LocationBanners, LocationProvider, LocationsPage, useLocations } from "./LocationsPage";
 import { groupDevices } from "./locations";
 import {
   clearLegacyOverviewPrefs,
@@ -15,7 +15,7 @@ import {
   type PlaceViewQuery,
 } from "./places/routes";
 import { allCatalogPlaces, resolvePlace } from "./places/placeModel";
-import { PlaceIcon, plural } from "./places/ui";
+import { PlaceIcon, plural, summarizeDevicePlaceStatus } from "./places/ui";
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
 import { UpdatesPage } from "./Updates";
 import { describeAgentUpdate } from "./agentUpdates";
@@ -180,10 +180,27 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
     route.kind === "locations_audit" ||
     route.kind === "place" ||
     route.kind === "place_unknown";
+  const [lastLocationsView, setLastLocationsView] = useState<PlaceViewQuery>(DEFAULT_VIEW_QUERY);
   const activeView: PlaceViewQuery =
     route.kind === "locations_index" || route.kind === "place" || route.kind === "device"
       ? route.view
-      : DEFAULT_VIEW_QUERY;
+      : lastLocationsView;
+  useEffect(() => {
+    if (route.kind === "locations_index" || route.kind === "place") {
+      setLastLocationsView((prev) =>
+        prev.hours === route.view.hours && prev.metric === route.view.metric && prev.climate === route.view.climate
+          ? prev
+          : route.view,
+      );
+    }
+  }, [route]);
+  const handleOverviewScopeChange = useCallback(
+    (nextAt: string | null) => {
+      writeOverviewResume(window.sessionStorage, nextAt);
+      replaceHash(overviewHash(nextAt));
+    },
+    [replaceHash],
+  );
   const selected = devices?.find((d) => String(d.id) === id);
   const failed = registry.error !== undefined;
   const link = failed ? "offline" : devices ? "live" : "connecting";
@@ -328,22 +345,24 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             }}
           >
             <PlaceIcon name="devices" size={16} />
-            <span>Devices · {devices?.length ?? 0}</span>
+            <span>{devices ? `Devices · ${devices.length}` : "Devices"}</span>
             <PlaceIcon name="down" size={14} className="plc-chev" />
           </button>
           {devicesExpanded && (
             <div className="plc-rail-devices">
               {devices?.map((device) => {
                 const h = healthOf(device);
+                const st = summarizeDevicePlaceStatus(device, !failed, h, now);
                 const desc = statusDescription(device, !failed, h);
                 return (
                   <a
                     key={device.id}
-                    href={deviceHash(device.id, activeView)}
+                    href={deviceHash(device.id, activeView, locationsPage)}
                     aria-current={device === selected ? "page" : undefined}
                   >
-                    <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-label={desc} />
+                    <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-hidden="true" />
                     <span>{device.name}</span>
+                    <span className="plc-rail-device-status">{st.label}</span>
                   </a>
                 );
               })}
@@ -366,7 +385,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             </a>
           )}
         </nav>
-        <div className="switcher-row">
+        <div className="switcher-row plc-switcher-row">
           <a href={overviewResumeHref} className="switcher-home" aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
             Overview
           </a>
@@ -425,6 +444,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
           )}
         </div>
         <main>
+            <LocationBanners />
             {failed && (
               <p className="notice notice-problem" role="alert">
                 The gateway is unreachable. Retrying automatically.
@@ -465,10 +485,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 token={token}
                 healthOf={healthOf}
                 scopeAt={route.kind === "overview" ? route.at : null}
-                onScopeChange={(nextAt) => {
-                  writeOverviewResume(window.sessionStorage, nextAt);
-                  replaceHash(overviewHash(nextAt));
-                }}
+                onScopeChange={handleOverviewScopeChange}
                 discovery={
                   discoveryActive(provisioning, devices, !failed) && (
                     <Provisioning
@@ -492,6 +509,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 health={healthOf(selected)}
                 routeView={route.kind === "device" ? route.view : DEFAULT_VIEW_QUERY}
                 hasExplicitHours={route.kind === "device" ? route.hasExplicitHours : false}
+                hasPlaceQuery={route.kind === "device" ? route.hasPlaceQuery : false}
                 overviewHref={overviewResumeHref}
                 onReplaceHash={replaceHash}
                 reload={registry.reload}
@@ -522,14 +540,15 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
 
 function PlaceTitleTracker({ route, onTitle }: { route: AppRoute; onTitle: (t: string | null) => void }) {
   const { catalog } = useLocations();
+  const placePath = route.kind === "place" ? route.place.path : null;
   useEffect(() => {
-    if (route.kind === "place" && catalog) {
-      const resolved = resolvePlace(catalog, route.place.path);
+    if (placePath && catalog) {
+      const resolved = resolvePlace(catalog, placePath);
       onTitle(resolved?.label ?? null);
     } else {
       onTitle(null);
     }
-  }, [route, catalog, onTitle]);
+  }, [placePath, catalog, onTitle]);
   return null;
 }
 
@@ -716,7 +735,7 @@ function Overview(props: {
   discovery: ReactNode;
 }) {
   const { now, connected, healthOf, scopeAt, onScopeChange } = props;
-  const { catalog, index } = useLocations();
+  const { catalog, index, error: catalogError, reload: reloadCatalog } = useLocations();
 
   // Validate URL scope against loaded catalog; drop unknown/stale places.
   const validAt = resolveOverviewScope(scopeAt, catalog);
@@ -727,6 +746,34 @@ function Overview(props: {
       writeOverviewResume(window.sessionStorage, validAt);
     }
   }, [catalog, scopeAt, validAt, onScopeChange]);
+
+  // Never substitute fleet devices when an Overview scope is requested and the catalogue has not loaded (A3).
+  if (scopeAt !== null && !catalog) {
+    return (
+      <section className="panel empty">
+        <h1>Overview</h1>
+        {catalogError ? (
+          <>
+            <p className="plc-err" role="alert">
+              Locations could not be loaded for this scope.
+            </p>
+            <div className="plc-actions plc-mt-sm">
+              <button type="button" className="button" onClick={reloadCatalog}>
+                Retry
+              </button>
+              <a className="plc-link" href="#/devices">
+                All devices <PlaceIcon name="arrow" size={14} />
+              </a>
+            </div>
+          </>
+        ) : (
+          <p className="quiet" role="status">
+            Loading location scope…
+          </p>
+        )}
+      </section>
+    );
+  }
 
   const visibleIds = new Set(props.devices.map((d) => d.id));
   const activePlace = catalog && validAt ? resolvePlace(catalog, validAt, visibleIds) : null;
@@ -744,14 +791,22 @@ function Overview(props: {
   const reasons = sorted
     .map((d) => {
       const h = healthOf(d);
-      const why =
+      const st = summarizeDevicePlaceStatus(d, connected, h, now);
+      const baseWhy =
         d.availability === "unavailable"
           ? [`Offline since ${latestReport(d) ? time(latestReport(d)) : "first start"}`, ...warnings(d, h)]
           : d.availability === "unknown"
             ? ["Waiting for the first report"]
             : warnings(d, h);
+      const why = [...baseWhy];
+      if (st.noData && !why.length) why.push("No data · connected, telemetry unavailable");
+      if (st.staleClimate && !why.some((w) => /stale/i.test(w))) why.push(st.label);
       const sev: "crit" | "warn" =
-        d.availability === "unavailable" || (isHost(d) && worst(h?.signals ?? []) === "crit") ? "crit" : "warn";
+        d.availability === "unavailable" ||
+        st.noData ||
+        (isHost(d) && worst(h?.signals ?? []) === "crit")
+          ? "crit"
+          : "warn";
       return { d, why, sev };
     })
     .filter((r) => r.why.length);
@@ -759,7 +814,11 @@ function Overview(props: {
     connected &&
     reasons.length === 0 &&
     devices.length > 0 &&
-    devices.every((d) => !isHost(d) || healthOf(d)?.canClaimHealthy);
+    devices.every((d) => {
+      const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
+      if (st.hasIssue || st.unknown) return false;
+      return !isHost(d) || healthOf(d)?.canClaimHealthy;
+    });
 
   const hasCatalog = Boolean(catalog && catalog.sites.length > 0);
   const scopePlaces = hasCatalog
@@ -905,7 +964,12 @@ function TileFrame(props: { device: Device; now: number; connected: boolean; chi
   );
 }
 
-const HOUR = RANGES[1];
+function rangeByKey(key: string): Range {
+  return RANGES.find((r) => r.key === key) ?? RANGES[0]!;
+}
+
+const HOUR = rangeByKey("1h");
+const DAY = rangeByKey("24h");
 
 function HostTile({
   device,
@@ -1205,7 +1269,7 @@ function ClimateTrend({ points: list, window: w, tone }: { points: ReturnType<ty
 
 function initialRange(device: number): Range {
   const stored = readStored(`${RANGE_KEY}.${device}`) ?? readStored(RANGE_KEY);
-  return RANGES.find((range) => range.key === stored) ?? RANGES[1];
+  return RANGES.find((range) => range.key === stored) ?? HOUR;
 }
 
 function DevicePage(props: {
@@ -1217,26 +1281,29 @@ function DevicePage(props: {
   health?: HostHealth;
   routeView: PlaceViewQuery;
   hasExplicitHours: boolean;
+  hasPlaceQuery: boolean;
   overviewHref: string;
   onReplaceHash: (hash: string) => void;
   reload: () => void;
   onUnauthorized: () => void;
   settings: ReactNode;
 }) {
-  const { device, devices, token, now, health, routeView, hasExplicitHours, overviewHref, onReplaceHash } = props;
+  const { device, devices, token, now, health, routeView, hasExplicitHours, hasPlaceQuery, overviewHref, onReplaceHash } = props;
   const { sensor, battery, ac, host, other } = presentation(device);
   const live = props.connected && device.availability === "available";
   const disabled = !live || device.lifecycle !== "ready";
   const [range, setRange] = useState<Range>(() => {
-    if (hasExplicitHours) return RANGES[1]; // 1h
-    if (routeView.metric !== "CPU" || routeView.climate !== "temperature") return RANGES[3]; // 24h
+    if (hasExplicitHours) return HOUR;
+    if (hasPlaceQuery) return DAY;
     return initialRange(device.id);
   });
   useEffect(() => {
-    if (hasExplicitHours && range.key !== "1h") {
-      setRange(RANGES[1]);
+    if (hasExplicitHours) {
+      setRange((cur) => (cur.key === "1h" ? cur : HOUR));
+    } else if (hasPlaceQuery) {
+      setRange((cur) => (cur.key === "24h" ? cur : DAY));
     }
-  }, [hasExplicitHours]);
+  }, [hasExplicitHours, hasPlaceQuery]);
   const [climateCursorState, setClimateCursorState] = useState<{ key: string; cursor: Cursor } | null>(null);
   const [climateLockedState, setClimateLockedState] = useState<{
     key: string;
@@ -1338,10 +1405,13 @@ function DevicePage(props: {
   const pickRange = (next: Range) => {
     store(`${RANGE_KEY}.${device.id}`, next.key);
     setRange(next);
-    if (next.key === "1h" || next.key === "24h") {
-      const nextHours = next.key === "1h" ? 1 : 24;
-      const nextView: PlaceViewQuery = { ...routeView, hours: nextHours };
-      onReplaceHash(deviceHash(device.id, nextView));
+    if (next.key === "1h") {
+      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 1 }));
+    } else if (next.key === "24h") {
+      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 24 }, hasPlaceQuery));
+    } else if (hasExplicitHours) {
+      // Clear contradictory `hours=1` when switching to 15m or 6h (A12).
+      onReplaceHash(deviceHash(device.id, { ...routeView, hours: 24 }, false));
     }
   };
   const actions = {
