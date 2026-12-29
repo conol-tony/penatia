@@ -1,6 +1,7 @@
 /* Private Insights stylesheet (bundled exclusively into dist-private/module.css).
    Uses untouched design tokens from styles.css; every selector is prefixed `ins-`
-   except the single narrow-screen switcher-row rule specified in CONTRACT.md §5.2. */
+   except two rules for the shell: the narrow-screen switcher-row rule specified in CONTRACT.md §5.2, and the brand
+   name on narrow phones while the gateway is offline (docs/insights-ui.md, decision 6). */
 
 .ins-page {
   --ins-pad: 22px;
