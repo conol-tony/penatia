@@ -87,6 +87,7 @@ fn allow_commit() -> CommitGate {
 /// Session-scoped cluster advisory lock (`7310017`) on `postgres` DB (§3.2).
 struct RoleLock {
     client: tokio_postgres::Client,
+    released: bool,
 }
 
 impl RoleLock {
@@ -98,7 +99,10 @@ impl RoleLock {
             .execute("SELECT pg_advisory_lock($1)", &[&ROLE_LOCK_KEY])
             .await
             .unwrap();
-        Self { client }
+        Self {
+            client,
+            released: false,
+        }
     }
 
     async fn establish_all_logins(&self) {
@@ -123,12 +127,21 @@ impl RoleLock {
             .unwrap();
     }
 
-    async fn release(self) {
+    async fn release(mut self) {
         self.restore_nologin().await;
         let _ = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&ROLE_LOCK_KEY])
             .await;
+        self.released = true;
+    }
+}
+
+impl Drop for RoleLock {
+    fn drop(&mut self) {
+        // Dropping `self.client` closes the PostgreSQL session, which automatically
+        // releases the session-scoped advisory lock even on panic (Fable minor 27).
+        let _ = self.released;
     }
 }
 
@@ -296,29 +309,80 @@ fn assert_query_perm_denied(
 
 #[tokio::test]
 async fn migration_upgrade_and_idempotent_reapplication() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    // Acquire both cluster RoleLock and local CONNECT_LOCK so 0007's cluster-wide
+    // ALTER ROLE statements never race with other tests (Fable finding 1).
+    let lock = RoleLock::acquire(&base_url).await;
     let Some(db) = TestDb::create("mig").await else {
+        lock.release().await;
         return;
     };
     let owner = db.connect_owner().await;
 
-    // Apply 0001..0006 first
-    for (name, sql) in &MIGRATIONS[..6] {
+    {
+        let _guard = CONNECT_LOCK.lock().await;
+        // Apply 0001..0006 first
+        for (name, sql) in &MIGRATIONS[..6] {
+            owner
+                .batch_execute(sql)
+                .await
+                .unwrap_or_else(|e| panic!("apply {name}: {e}"));
+        }
+
+        // Apply 0007 once
+        let (name7, sql7) = MIGRATIONS[6];
+        assert_eq!(name7, "0007_insights.sql");
+        owner.batch_execute(sql7).await.expect("first 0007 apply");
+
+        // Mutate state that re-application MUST preserve (Fable finding 1):
+        // configure one source and enable LOGIN on insights_web.
         owner
-            .batch_execute(sql)
+            .batch_execute(
+                "UPDATE activity.source SET configured = true WHERE id = 'github';
+                 ALTER ROLE insights_web LOGIN;",
+            )
             .await
-            .unwrap_or_else(|e| panic!("apply {name}: {e}"));
+            .expect("mutate state before second 0007 apply");
+
+        // Apply 0007 a second time (must be idempotent and preserve existing state)
+        owner
+            .batch_execute(sql7)
+            .await
+            .expect("second 0007 apply must succeed idempotently");
     }
 
-    // Apply 0007 once
-    let (name7, sql7) = MIGRATIONS[6];
-    assert_eq!(name7, "0007_insights.sql");
-    owner.batch_execute(sql7).await.expect("first 0007 apply");
-
-    // Apply 0007 a second time (must be idempotent)
-    owner
-        .batch_execute(sql7)
+    // Verify preserved state
+    let gh_configured: bool = owner
+        .query_one(
+            "SELECT configured FROM activity.source WHERE id = 'github'",
+            &[],
+        )
         .await
-        .expect("second 0007 apply must succeed idempotently");
+        .unwrap()
+        .get(0);
+    assert!(
+        gh_configured,
+        "re-applying 0007 must preserve source.configured"
+    );
+
+    let web_can_login: bool = owner
+        .query_one(
+            "SELECT rolcanlogin FROM pg_roles WHERE rolname = 'insights_web'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(
+        web_can_login,
+        "re-applying 0007 must preserve role LOGIN state"
+    );
 
     // Verify seeded counts
     let src_count: i64 = owner
@@ -349,6 +413,8 @@ async fn migration_upgrade_and_idempotent_reapplication() {
         .get(0);
     assert_eq!(state_count, 1);
 
+    drop(owner);
+    lock.release().await;
     db.drop_db().await;
 }
 
@@ -525,30 +591,113 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     .await
     .expect("collector bill_due_dates");
     col.query(
-        "SELECT activity.event_link('github', 'pull_request', 'fixture/p', 'pr:F1', '{\"number\":1}'::jsonb)",
+        "SELECT activity.event_link('github', 'fixture/p', 'pull_request', 'pr:F1', '{\"number\":1}'::jsonb)",
         &[],
     )
     .await
     .expect("collector event_link");
 
-    // put_price MUST refuse manual source and bal: subject
-    assert!(
-        col.execute(
-            "SELECT wealth.put_price('px:QQQ', DATE '2026-12-27', 'manual', 650.00, 'USD', TIMESTAMPTZ '2026-12-28T00:00:00Z')",
+    // Exercise collector UPDATE on event/observation/coverage and DELETE on coverage (Fable 11)
+    col.execute(
+        "UPDATE activity.event SET title = 'PR 1 updated' WHERE source = 'github' AND external_id = 'pr:F1'",
+        &[],
+    )
+    .await
+    .expect("collector update event");
+    col.execute(
+        "UPDATE activity.observation SET value = 3 WHERE source = 'github' AND metric = 'commits' AND entity = 'fixture/p' AND day = DATE '2026-12-27'",
+        &[],
+    )
+    .await
+    .expect("collector update observation");
+    col.execute(
+        "UPDATE activity.coverage SET state = 'partial', reason = 'incomplete' WHERE source = 'github' AND day = DATE '2026-12-27'",
+        &[],
+    )
+    .await
+    .expect("collector update coverage");
+    col.execute(
+        "DELETE FROM activity.coverage WHERE source = 'github' AND day = DATE '2026-12-27'",
+        &[],
+    )
+    .await
+    .expect("collector delete coverage");
+
+    // Exercise config UPDATE/upsert on repo, bill, budget, setting, wealth.account/holding/position (Fable 11)
+    cfg.execute(
+        "UPDATE activity.repo SET name = 'penatia-main' WHERE id = 'fixture/p'",
+        &[],
+    )
+    .await
+    .expect("config update repo");
+    cfg.execute(
+        "INSERT INTO activity.bill (id, starts_on, name, amount, ccy, interval, day_of_month)
+         VALUES ('b1', DATE '2026-01-01', 'Bill One Renamed', 10.00, 'USD', 'monthly', 15)
+         ON CONFLICT (id, starts_on) DO UPDATE SET name = EXCLUDED.name",
+        &[],
+    )
+    .await
+    .expect("config upsert bill");
+    cfg.execute(
+        "UPDATE activity.budget SET amount = 55.00 WHERE scope = 'anthropic' AND effective_from = DATE '2026-01-01'",
+        &[],
+    )
+    .await
+    .expect("config update budget");
+    cfg.execute(
+        "INSERT INTO activity.setting (key, value) VALUES ('test_key', 'test_val')
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+        &[],
+    )
+    .await
+    .expect("config insert/upsert setting");
+    cfg.execute(
+        "UPDATE wealth.account SET name = 'Account One' WHERE id = 'a1'",
+        &[],
+    )
+    .await
+    .expect("config update wealth.account");
+    cfg.execute(
+        "UPDATE wealth.holding SET name = 'Manual Holding' WHERE id = 'h_man'",
+        &[],
+    )
+    .await
+    .expect("config update wealth.holding");
+    cfg.execute(
+        "UPDATE wealth.position SET quantity = 11 WHERE holding_id = 'h_mkt' AND as_of = DATE '2025-12-23'",
+        &[],
+    )
+    .await
+    .expect("config update wealth.position");
+
+    // put_price MUST refuse manual source (valid unprefixed symbol 'QQQ', varying ONE condition at a time!)
+    // and bal: subject (valid 'yahoo' source) (Finding 17)
+    let err_man_src = col
+        .execute(
+            "SELECT wealth.put_price('QQQ', DATE '2026-12-27', 'manual', 650.00, 'USD', TIMESTAMPTZ '2026-12-28T00:00:00Z')",
             &[],
         )
         .await
-        .is_err(),
-        "put_price must reject manual source"
-    );
+        .expect_err("put_price must reject manual source");
+    let msg_man_src = err_man_src.as_db_error().map(|d| d.message()).unwrap_or("");
     assert!(
-        col.execute(
+        msg_man_src.contains("yahoo or coingecko"),
+        "unexpected error: {msg_man_src}"
+    );
+    let err_bal_subj = col
+        .execute(
             "SELECT wealth.put_price('bal:h_man', DATE '2026-12-27', 'yahoo', 500.00, 'SGD', TIMESTAMPTZ '2026-12-28T00:00:00Z')",
             &[],
         )
         .await
-        .is_err(),
-        "put_price must reject bal: subject"
+        .expect_err("put_price must reject bal: subject");
+    let msg_bal_subj = err_bal_subj
+        .as_db_error()
+        .map(|d| d.message())
+        .unwrap_or("");
+    assert!(
+        msg_bal_subj.contains("invalid"),
+        "unexpected error: {msg_bal_subj}"
     );
 
     // --- insights_web positive ---
@@ -1017,16 +1166,57 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
             .await,
             &format!("{rname} bill_schedule"),
         );
+        assert_perm_denied(
+            cli.execute(
+                "SELECT wealth.set_manual_balance('h_man', DATE '2026-12-27', 100.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:00:00Z')",
+                &[],
+            )
+            .await,
+            &format!("{rname} set_manual_balance"),
+        );
+        assert_perm_denied(
+            cli.execute(
+                "SELECT wealth.set_manual_price('h_mkt', DATE '2026-12-27', 100.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:00:00Z')",
+                &[],
+            )
+            .await,
+            &format!("{rname} set_manual_price"),
+        );
+        assert_perm_denied(
+            cli.execute(
+                "SELECT wealth.put_price('QQQ', DATE '2026-12-27', 'yahoo', 100.00, 'USD', TIMESTAMPTZ '2026-12-28T01:00:00Z')",
+                &[],
+            )
+            .await,
+            &format!("{rname} put_price"),
+        );
+        assert_query_perm_denied(
+            cli.query(
+                "SELECT * FROM activity.bill_due_dates(DATE '2026-01-01', NULL, 'monthly', 15, NULL, DATE '2026-12-01', DATE '2026-12-31')",
+                &[],
+            )
+            .await,
+            &format!("{rname} bill_due_dates"),
+        );
+        assert_query_perm_denied(
+            cli.query(
+                "SELECT activity.event_link('github', 'fixture/p', 'pull_request', 'pr:F1', '{\"number\":1}'::jsonb)",
+                &[],
+            )
+            .await,
+            &format!("{rname} event_link"),
+        );
     }
 
-    // --- Default privileges check (SET ROLE penatia_insights_owner) ---
+    // --- Default privileges check across all three schemas (tables, sequences, functions) ---
     owner
         .batch_execute(
             "SET ROLE penatia_insights_owner;
-             CREATE TABLE activity.future_tbl (id int);
+             CREATE TABLE activity.future_tbl (id bigint GENERATED BY DEFAULT AS IDENTITY);
              CREATE TABLE ledger.future_tbl (id bigint GENERATED BY DEFAULT AS IDENTITY);
-             CREATE TABLE wealth.future_tbl (id int);
+             CREATE TABLE wealth.future_tbl (id bigint GENERATED BY DEFAULT AS IDENTITY);
              CREATE FUNCTION activity.future_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION ledger.future_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
              CREATE FUNCTION wealth.future_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
              RESET ROLE;",
         )
@@ -1049,8 +1239,25 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     )
     .await
     .expect("web nextval ledger future sequence");
+    // insights_web cannot advance future sequences in activity or wealth
+    assert_query_perm_denied(
+        web.query(
+            "SELECT nextval(pg_get_serial_sequence('activity.future_tbl', 'id'))",
+            &[],
+        )
+        .await,
+        "web nextval activity.future_tbl",
+    );
+    assert_query_perm_denied(
+        web.query(
+            "SELECT nextval(pg_get_serial_sequence('wealth.future_tbl', 'id'))",
+            &[],
+        )
+        .await,
+        "web nextval wealth.future_tbl",
+    );
 
-    // PUBLIC, collector, config, web cannot execute future functions; collector/config/app cannot read future tables
+    // PUBLIC, collector, config, web, app cannot execute future functions in any schema
     for (rname, cli) in [
         ("insights_web", &web),
         ("insights_collector", &col),
@@ -1060,6 +1267,10 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         assert_query_perm_denied(
             cli.query("SELECT activity.future_fn()", &[]).await,
             &format!("{rname} exec activity.future_fn"),
+        );
+        assert_query_perm_denied(
+            cli.query("SELECT ledger.future_fn()", &[]).await,
+            &format!("{rname} exec ledger.future_fn"),
         );
         assert_query_perm_denied(
             cli.query("SELECT wealth.future_fn()", &[]).await,
@@ -3194,13 +3405,13 @@ async fn wealth_edge_cases_and_currency_isolation() {
             Some(Money(70000))
         );
 
-        // set_manual_price validation: <= 0 or future day -> Invalid; manual, closed, or unknown -> NotFound (§2.3)
+        // set_manual_price validation: <= 0, future day, manual holding, or closed holding -> Invalid; unknown -> NotFound (§2.3 & Finding 15)
         for (hid, price, day, expect_not_found) in [
             ("qqq", "0", "2026-12-28", false),
             ("qqq", "-10.00", "2026-12-28", false),
             ("qqq", "100.00", "2026-12-29", false),
-            ("cpf", "100.00", "2026-12-28", true),
-            ("closed_cash", "100.00", "2026-12-28", true),
+            ("cpf", "100.00", "2026-12-28", false),
+            ("closed_cash", "100.00", "2026-12-28", false),
             ("does_not_exist", "100.00", "2026-12-28", true),
         ] {
             let err = idb
@@ -3259,4 +3470,926 @@ async fn wealth_edge_cases_and_currency_isolation() {
     }
 
     lock.release().await;
+}
+
+// ============================================================================
+// 8. Review Round 1: deterministic CSV preview/commit pairing, optimistic
+//    version bumps on pairing changes, income duplicates, both resolution,
+//    preview drift, manual retry identity across account drift, period bounds
+// ============================================================================
+
+#[tokio::test]
+async fn review_round1_ledger_duplicates_versions_and_retries() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+
+    let db = TestDb::create("r1_led").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+
+    // 1. Competing CSV rows (26th BEFORE 24th) vs manual entry on 24th:
+    //    preview AND commit MUST select the identical closest match (24th),
+    //    AND pairing MUST bump the manual row's version (1 -> 2) so stale v1 conflicts!
+    let (created_m, m_resp) = idb
+        .create_transaction(
+            T_MS,
+            CreateTransactionRequest {
+                client_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                merchant: "Competing Cafe".to_owned(),
+                amount: "15.00".to_owned(),
+                day: "2026-12-24".to_owned(),
+                flow: TxFlow::Spend,
+                category: Some("Dining".to_owned()),
+                note: "manual note".to_owned(),
+                account: Some("dbs-savings".to_owned()),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert!(created_m);
+    assert_eq!(m_resp.tx.version, 1);
+    let m_id: i64 = m_resp.tx.id.parse().unwrap();
+
+    // Also add a manual INCOME entry on 24 Dec (Finding 2 / Fable 4: income duplicates must match!)
+    let (_, inc_resp) = idb
+        .create_transaction(
+            T_MS,
+            CreateTransactionRequest {
+                client_id: "22222222-2222-4222-8222-222222222222".to_owned(),
+                merchant: "Bonus Payout".to_owned(),
+                amount: "250.00".to_owned(),
+                day: "2026-12-24".to_owned(),
+                flow: TxFlow::Income,
+                category: None,
+                note: String::new(),
+                account: Some("dbs-savings".to_owned()),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    let inc_id: i64 = inc_resp.tx.id.parse().unwrap();
+    assert_eq!(inc_resp.tx.version, 1);
+
+    let competing_csv = concat!(
+        "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+        "26 Dec 2026,POS,15.00,,Competing Cafe,,\n",
+        "24 Dec 2026,POS,15.00,,Competing Cafe,,\n",
+        "24 Dec 2026,ICT,,250.00,Bonus Payout,,\n",
+    );
+    // Add an income rule for BONUS PAYOUT so bank credit gets flow='income'
+    db.exec_owner(
+        "INSERT INTO ledger.rule (priority, match_type, pattern, category, flow, enabled, created_at)
+         VALUES (200, 'contains', 'BONUS PAYOUT', NULL, 'income', true, TIMESTAMPTZ '2026-12-01T00:00:00Z');",
+    )
+    .await;
+
+    let prev = idb
+        .preview_import(
+            T_MS,
+            ImportPreviewParams {
+                account: "dbs-savings".to_owned(),
+                name: "competing.csv".to_owned(),
+                period: None,
+            },
+            competing_csv.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+    // Line 2 (26 Dec) MUST be plain `new`; Line 3 (24 Dec, dist=0) MUST be `new_manual_match` for m_id!
+    assert_eq!(
+        prev.items[0].result,
+        penatia_insights::types::ImportItemResult::New
+    );
+    assert_eq!(prev.items[0].manual_match, None);
+    assert_eq!(
+        prev.items[1].result,
+        penatia_insights::types::ImportItemResult::NewManualMatch
+    );
+    assert_eq!(
+        prev.items[1].manual_match.as_deref(),
+        Some(m_resp.tx.id.as_str())
+    );
+    // Line 4 (24 Dec Bonus Payout income) MUST match manual income row inc_id!
+    assert_eq!(
+        prev.items[2].result,
+        penatia_insights::types::ImportItemResult::NewManualMatch
+    );
+    assert_eq!(
+        prev.items[2].manual_match.as_deref(),
+        Some(inc_resp.tx.id.as_str())
+    );
+
+    // Commit the exact preview
+    idb.commit_import(
+        T_MS,
+        ImportCommitParams {
+            account: "dbs-savings".to_owned(),
+            name: "competing.csv".to_owned(),
+            period: None,
+            sha256: prev.sha256.clone(),
+            preview: prev.preview.clone(),
+        },
+        competing_csv.as_bytes().to_vec(),
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+
+    // Verify commit paired m_id with the 24 Dec bank row (matching preview!) AND bumped m_id's version to 2!
+    let pers = idb
+        .get_spending_personal(T_MS, Some(Month::parse("2026-12").unwrap()))
+        .await
+        .unwrap();
+    let m_after = pers
+        .transactions
+        .iter()
+        .find(|t| t.id == m_resp.tx.id)
+        .unwrap();
+    assert_eq!(
+        m_after.version, 2,
+        "pairing must increment manual row version"
+    );
+    let paired_bank_id = m_after.duplicate_of.as_ref().expect("manual row paired");
+    let paired_bank = pers
+        .transactions
+        .iter()
+        .find(|t| &t.id == paired_bank_id)
+        .unwrap();
+    assert_eq!(
+        paired_bank.day,
+        Day::parse("2026-12-24").unwrap(),
+        "commit must select identical 24 Dec closest match as preview"
+    );
+    // Income manual row also paired and bumped to version 2 (not double-counted!)
+    let inc_after = pers
+        .transactions
+        .iter()
+        .find(|t| t.id == inc_resp.tx.id)
+        .unwrap();
+    assert_eq!(inc_after.version, 2);
+    assert!(inc_after.duplicate_of.is_some());
+    assert!(
+        !inc_after.counted,
+        "pending duplicate income must not be counted twice"
+    );
+
+    // Stale version 1 on m_id MUST now fail with Conflict (Finding 3 / Fable 5)!
+    let stale_err = idb
+        .patch_transaction(
+            T_MS,
+            m_id,
+            PatchTransactionRequest {
+                expected_version: 1,
+                merchant: None,
+                amount: None,
+                day: None,
+                flow: None,
+                category: PatchField::Missing,
+                note: Some("stale edit".to_owned()),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(stale_err, InsightsError::Conflict(_)),
+        "expected Conflict for stale version 1 after pairing, got {stale_err:?}"
+    );
+
+    // Date edit on m_id (from 24 Dec -> 26 Dec) re-pairs it to the 26 Dec bank row!
+    let bank_26 = pers
+        .transactions
+        .iter()
+        .find(|t| t.merchant == "Competing Cafe" && t.day == Day::parse("2026-12-26").unwrap())
+        .unwrap();
+    let patched = idb
+        .patch_transaction(
+            T_MS,
+            m_id,
+            PatchTransactionRequest {
+                expected_version: 2,
+                merchant: None,
+                amount: None,
+                day: Some("2026-12-26".to_owned()),
+                flow: None,
+                category: PatchField::Missing,
+                note: None,
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.tx.version, 3);
+    assert_eq!(
+        patched.tx.duplicate_of.as_deref(),
+        Some(bank_26.id.as_str())
+    );
+
+    // Resolve duplicate as `both` (Fable 11): keeps both rows, clears duplicate_of, never re-pairs
+    let both_res = idb
+        .resolve_duplicate(
+            T_MS,
+            inc_id,
+            ResolveDuplicateRequest {
+                resolution: DuplicateResolution::Both,
+                expected_version: inc_after.version,
+                original_expected_version: 1,
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(both_res.kept.len(), 2);
+    assert!(both_res.kept.iter().all(|t| t.duplicate_of.is_none()));
+
+    // 2. Bank-first arrival: create manual row matching an already-imported bank row -> possible_duplicate == true
+    let (_, bf_resp) = idb
+        .create_transaction(
+            T_MS,
+            CreateTransactionRequest {
+                client_id: "33333333-3333-4333-8333-333333333333".to_owned(),
+                merchant: "Competing Cafe".to_owned(),
+                amount: "15.00".to_owned(),
+                day: "2026-12-24".to_owned(),
+                flow: TxFlow::Spend,
+                category: Some("Dining".to_owned()),
+                note: String::new(),
+                account: Some("dbs-savings".to_owned()),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert!(bf_resp.possible_duplicate);
+    assert_eq!(
+        bf_resp.tx.duplicate_of.as_deref(),
+        Some(paired_bank.id.as_str())
+    );
+
+    // 3. Rule preview drift (`preview_changed`) when another matching row arrives (Fable 11)
+    let rprev = idb.preview_rule(T_MS, 114, "Dining").await.unwrap();
+    // Add another uncategorised matching SQ *KIOSK row
+    idb.create_transaction(
+        T_MS,
+        CreateTransactionRequest {
+            client_id: "44444444-4444-4444-8444-444444444444".to_owned(),
+            merchant: "SQ *KIOSK 9999".to_owned(),
+            amount: "5.50".to_owned(),
+            day: "2026-12-27".to_owned(),
+            flow: TxFlow::Spend,
+            category: None,
+            note: String::new(),
+            account: Some("dbs-savings".to_owned()),
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    let drift_err = idb
+        .set_transaction_category(
+            T_MS,
+            114,
+            SetCategoryRequest {
+                category: "Dining".to_owned(),
+                rule: true,
+                expected_version: 1,
+                preview: Some(rprev.preview),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(drift_err, InsightsError::PreviewChanged(_)));
+
+    // 4. Import preview drift when a matching manual row arrives between preview and commit (Fable 11)
+    let csv_drift = concat!(
+        "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+        "27 Dec 2026,POS,42.00,,Drift Bakery,,\n",
+    );
+    let iprev = idb
+        .preview_import(
+            T_MS,
+            ImportPreviewParams {
+                account: "dbs-savings".to_owned(),
+                name: "drift.csv".to_owned(),
+                period: None,
+            },
+            csv_drift.as_bytes().to_vec(),
+        )
+        .await
+        .unwrap();
+    idb.create_transaction(
+        T_MS,
+        CreateTransactionRequest {
+            client_id: "55555555-5555-4555-8555-555555555555".to_owned(),
+            merchant: "Drift Bakery".to_owned(),
+            amount: "42.00".to_owned(),
+            day: "2026-12-27".to_owned(),
+            flow: TxFlow::Spend,
+            category: None,
+            note: String::new(),
+            account: Some("dbs-savings".to_owned()),
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    let idrift_err = idb
+        .commit_import(
+            T_MS,
+            ImportCommitParams {
+                account: "dbs-savings".to_owned(),
+                name: "drift.csv".to_owned(),
+                period: None,
+                sha256: iprev.sha256,
+                preview: iprev.preview,
+            },
+            csv_drift.as_bytes().to_vec(),
+            allow_commit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(idrift_err, InsightsError::PreviewChanged(_)));
+
+    // 5. Manual retry identity with omitted account AFTER a second account alias appears (Finding 11)
+    let omit_req = CreateTransactionRequest {
+        client_id: "66666666-6666-4666-8666-666666666666".to_owned(),
+        merchant: "Omitted Alias Shop".to_owned(),
+        amount: "11.00".to_owned(),
+        day: "2026-12-27".to_owned(),
+        flow: TxFlow::Spend,
+        category: Some("Shopping".to_owned()),
+        note: "retry test".to_owned(),
+        account: None,
+    };
+    let (created1, first_res) = idb
+        .create_transaction(T_MS, omit_req.clone(), allow_commit())
+        .await
+        .unwrap();
+    assert!(created1);
+    assert_eq!(first_res.tx.account, "dbs-savings");
+
+    // Introduce a second account alias ("ocbc-card") so the default would now become "personal"
+    idb.create_transaction(
+        T_MS,
+        CreateTransactionRequest {
+            client_id: "77777777-7777-4777-8777-777777777777".to_owned(),
+            merchant: "Second Account Tx".to_owned(),
+            amount: "9.00".to_owned(),
+            day: "2026-12-27".to_owned(),
+            flow: TxFlow::Spend,
+            category: Some("Shopping".to_owned()),
+            note: String::new(),
+            account: Some("ocbc-card".to_owned()),
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+
+    // Retry identical omitted-account request -> MUST return 200 (created = false) with original row!
+    let (created2, retry_res) = idb
+        .create_transaction(T_MS, omit_req.clone(), allow_commit())
+        .await
+        .unwrap();
+    assert!(!created2);
+    assert_eq!(retry_res.tx.id, first_res.tx.id);
+    assert_eq!(retry_res.tx.account, "dbs-savings");
+
+    // Retry with changed payload -> MUST return Conflict!
+    let mut changed_req = omit_req;
+    changed_req.amount = "12.00".to_owned();
+    let retry_conflict = idb
+        .create_transaction(T_MS, changed_req, allow_commit())
+        .await
+        .unwrap_err();
+    assert!(matches!(retry_conflict, InsightsError::Conflict(_)));
+
+    // 6. Header-only CSV (0 rows) and unbounded period bounds (Fable 21 & 27)
+    let hdr_only = b"Transaction Date,Reference,Debit Amount,Credit Amount\n";
+    let hdr_prev = idb
+        .preview_import(
+            T_MS,
+            ImportPreviewParams {
+                account: "dbs-savings".to_owned(),
+                name: "empty.csv".to_owned(),
+                period: None,
+            },
+            hdr_only.to_vec(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hdr_prev.rows, 0);
+
+    let future_period = idb
+        .preview_import(
+            T_MS,
+            ImportPreviewParams {
+                account: "dbs-savings".to_owned(),
+                name: "fut.csv".to_owned(),
+                period: Some((
+                    Day::parse("2026-12-01").unwrap(),
+                    Day::parse("2026-12-29").unwrap(),
+                )),
+            },
+            hdr_only.to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(future_period, InsightsError::Invalid { .. }));
+
+    let huge_period = idb
+        .preview_import(
+            T_MS,
+            ImportPreviewParams {
+                account: "dbs-savings".to_owned(),
+                name: "huge.csv".to_owned(),
+                period: Some((
+                    Day::parse("2020-01-01").unwrap(),
+                    Day::parse("2026-12-28").unwrap(),
+                )),
+            },
+            hdr_only.to_vec(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(huge_period, InsightsError::Invalid { .. }));
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 9. Review Round 1: §3.2–3.3 config repeat upsert as `insights_config` (Finding 14)
+// ============================================================================
+
+#[tokio::test]
+async fn review_round1_bill_config_upserts_and_trigger_guards() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r1_bill").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    lock.establish_all_logins().await;
+
+    let cfg = db.connect_role("insights_config", CONFIG_PASSWORD).await;
+    let col = db
+        .connect_role("insights_collector", COLLECTOR_PASSWORD)
+        .await;
+
+    let upsert_sql = "INSERT INTO activity.bill
+            (id, starts_on, name, amount, ccy, interval, day_of_month, month_of_year, ends_on)
+         VALUES ($1, ($2::text)::date, $3, ($4::text)::numeric, 'USD', 'monthly', $5, NULL, ($6::text)::date)
+         ON CONFLICT (id, starts_on) DO UPDATE
+             SET name = EXCLUDED.name,
+                 amount = EXCLUDED.amount,
+                 interval = EXCLUDED.interval,
+                 day_of_month = EXCLUDED.day_of_month,
+                 month_of_year = EXCLUDED.month_of_year,
+                 ends_on = EXCLUDED.ends_on";
+
+    // First insert + unchanged repeat upsert as `insights_config` (Finding 14)
+    cfg.execute(
+        upsert_sql,
+        &[
+            &"sub-a",
+            &"2026-01-01",
+            &"Sub A",
+            &"20.00",
+            &15_i16,
+            &Option::<&str>::None,
+        ],
+    )
+    .await
+    .expect("first config bill upsert");
+    cfg.execute(
+        upsert_sql,
+        &[
+            &"sub-a",
+            &"2026-01-01",
+            &"Sub A",
+            &"20.00",
+            &15_i16,
+            &Option::<&str>::None,
+        ],
+    )
+    .await
+    .expect("repeat identical config bill upsert must succeed");
+
+    // Legal future edit before any posting (change amount 20 -> 25)
+    cfg.execute(
+        upsert_sql,
+        &[
+            &"sub-a",
+            &"2026-01-01",
+            &"Sub A",
+            &"25.00",
+            &15_i16,
+            &Option::<&str>::None,
+        ],
+    )
+    .await
+    .expect("legal unposted config bill upsert");
+
+    // Collector posts Jan 15 charge
+    col.execute(
+        "INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
+         VALUES ('fixed', 'cost', 'sub-a', DATE '2026-01-15', 25.00, 'USD', false, TIMESTAMPTZ '2026-01-15T01:00:00Z')",
+        &[],
+    )
+    .await
+    .expect("collector posts charge");
+
+    // Unchanged repeat upsert STILL succeeds after posting!
+    cfg.execute(
+        upsert_sql,
+        &[
+            &"sub-a",
+            &"2026-01-01",
+            &"Sub A",
+            &"25.00",
+            &15_i16,
+            &Option::<&str>::None,
+        ],
+    )
+    .await
+    .expect("unchanged repeat upsert after posting must succeed");
+
+    // Forbidden historical amount change on posted version fails via BEFORE UPDATE trigger
+    let err_amt = cfg
+        .execute(
+            upsert_sql,
+            &[
+                &"sub-a",
+                &"2026-01-01",
+                &"Sub A",
+                &"30.00",
+                &15_i16,
+                &Option::<&str>::None,
+            ],
+        )
+        .await
+        .expect_err("amount change on posted version must fail");
+    let msg_amt = err_amt.as_db_error().map(|d| d.message()).unwrap_or("");
+    assert!(
+        msg_amt.contains("posted"),
+        "expected posted-version error, got {msg_amt}"
+    );
+
+    // Forbidden non-amount field (day_of_month) change on posted version fails (Fable 27)
+    let err_dom = cfg
+        .execute(
+            upsert_sql,
+            &[
+                &"sub-a",
+                &"2026-01-01",
+                &"Sub A",
+                &"25.00",
+                &16_i16,
+                &Option::<&str>::None,
+            ],
+        )
+        .await
+        .expect_err("day_of_month change on posted version must fail");
+    let msg_dom = err_dom.as_db_error().map(|d| d.message()).unwrap_or("");
+    assert!(
+        msg_dom.contains("posted"),
+        "expected posted-version error, got {msg_dom}"
+    );
+
+    // Overlapping distinct key (different starts_on) still rejected!
+    let err_ov = cfg
+        .execute(
+            upsert_sql,
+            &[
+                &"sub-a",
+                &"2026-06-01",
+                &"Sub A",
+                &"25.00",
+                &15_i16,
+                &Option::<&str>::None,
+            ],
+        )
+        .await
+        .expect_err("overlapping distinct starts_on must fail");
+    let msg_ov = err_ov.as_db_error().map(|d| d.message()).unwrap_or("");
+    assert!(
+        msg_ov.contains("overlap"),
+        "expected overlap error, got {msg_ov}"
+    );
+
+    drop(cfg);
+    drop(col);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 10. Review Round 1: temporal cutoffs, block failure & timeout isolation,
+//     wealth refresh_after_config purge, position kind guard, direct SQL setter checks
+// ============================================================================
+
+#[tokio::test]
+async fn review_round1_consistency_timeouts_and_wealth_guards() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+
+    let db = TestDb::create("r1_con").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    // 1. Temporal bounds (Finding 7): future fetched_at, occurred_at > fetched_at,
+    //    and future-dated bank rows MUST NOT affect reports at T!
+    let work_base = idb.get_spending_work(T_MS, "mtd", true).await.unwrap();
+    let pers_base = idb
+        .get_spending_personal(T_MS, Some(Month::parse("2026-12").unwrap()))
+        .await
+        .unwrap();
+    let act_base = idb.get_activity(T_MS, "7d", None).await.unwrap();
+
+    owner
+        .batch_execute(
+            "INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
+             VALUES ('openai', 'cost', 'future-model', DATE '2026-12-28', 999.00, 'USD', false, TIMESTAMPTZ '2026-12-28T05:00:00Z');
+             INSERT INTO activity.event (source, external_id, kind, entity, occurred_at, title, url, attrs, fetched_at)
+             VALUES ('github', 'run:9999999991', 'ci_run', 'fixture/penatia', TIMESTAMPTZ '2026-12-28T01:11:00Z',
+                     'future fetch', 'https://github.com/fixture/penatia/actions/runs/9999999991',
+                     '{\"conclusion\":\"failure\",\"workflow\":\"ci\",\"run_number\":99991,\"duration_s\":10}'::jsonb,
+                     TIMESTAMPTZ '2026-12-28T01:00:00Z');
+             INSERT INTO ledger.transaction
+                (account, booked_on, amount, ccy, description, reference, merchant,
+                 category, category_by, flow, origin, status, fingerprint, note, created_at, updated_at)
+             VALUES ('dbs-savings', DATE '2026-12-29', -500.00, 'SGD', 'Future Bank', 'POS', 'Future Bank',
+                     'Shopping', 'manual', 'spend', 'csv', 'posted', 'future-bank-fp', '',
+                     TIMESTAMPTZ '2026-12-28T01:00:00Z', TIMESTAMPTZ '2026-12-28T01:00:00Z');",
+        )
+        .await
+        .unwrap();
+
+    let work_after_fut = idb.get_spending_work(T_MS, "mtd", true).await.unwrap();
+    assert_eq!(work_after_fut.month.spent, work_base.month.spent);
+    let pers_after_fut = idb
+        .get_spending_personal(T_MS, Some(Month::parse("2026-12").unwrap()))
+        .await
+        .unwrap();
+    assert_eq!(pers_after_fut.summary.spent, pers_base.summary.spent);
+    let act_after_fut = idb.get_activity(T_MS, "7d", None).await.unwrap();
+    assert_eq!(
+        act_after_fut.ci.as_ref().unwrap().failed,
+        act_base.ci.as_ref().unwrap().failed
+    );
+
+    // 2. Wealth guards (Finding 15 & Fable 11):
+    //    - Moving opened_on forward + refresh_after_config purges prior snapshots!
+    owner
+        .batch_execute(
+            "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, sort, opened_on)
+             VALUES ('move_open', 'dbs-savings', 'Move Open', 'cash', 'SGD', true, 'manual', 30, DATE '2026-12-01');
+             SELECT wealth.set_manual_balance('move_open', DATE '2026-12-01', 500.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-01T00:00:00Z');",
+        )
+        .await
+        .unwrap();
+    let pre_cnt: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2026-12-20'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(pre_cnt > 0);
+
+    owner
+        .batch_execute(
+            "UPDATE wealth.holding SET opened_on = DATE '2026-12-20' WHERE id = 'move_open';
+             SELECT wealth.refresh_after_config(DATE '2026-12-28');",
+        )
+        .await
+        .unwrap();
+    let post_cnt: i64 = owner
+        .query_one(
+            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2026-12-20'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        post_cnt, 0,
+        "refresh_after_config must purge snapshots before new opened_on"
+    );
+
+    //    - Non-market position rejected by wealth.position_kind_guard trigger
+    let pos_err = owner
+        .execute(
+            "INSERT INTO wealth.position (holding_id, as_of, quantity) VALUES ('sgd', DATE '2026-12-28', 1)",
+            &[],
+        )
+        .await
+        .expect_err("wealth.position must reject manual holding");
+    let msg_pos = pos_err.as_db_error().map(|d| d.message()).unwrap_or("");
+    assert!(
+        msg_pos.contains("market"),
+        "expected market-only error, got {msg_pos}"
+    );
+
+    //    - Closed MARKET holding rejected cleanly by set_manual_price (varying ONLY closed_on!)
+    owner
+        .batch_execute(
+            "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, symbol, price_source, sort, opened_on, closed_on)
+             VALUES ('closed_mkt', 'brokerage', 'Closed Mkt', 'equities', 'USD', true, 'market', 'CLOSED', 'manual', 31, DATE '2025-12-23', DATE '2026-12-01');
+             INSERT INTO wealth.position (holding_id, as_of, quantity) VALUES ('closed_mkt', DATE '2025-12-23', 5);",
+        )
+        .await
+        .unwrap();
+    let closed_mkt_err = idb
+        .set_manual_price(
+            T_MS,
+            PostManualPriceRequest {
+                holding_id: "closed_mkt".to_owned(),
+                price: "50.00".to_owned(),
+                day: "2026-11-15".to_owned(),
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(closed_mkt_err, InsightsError::Invalid { .. }));
+
+    //    - Direct SQL setter boundary checks (over-limit, excess scale, NaN, Infinity, <= 0)
+    for bad_sql in [
+        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 100000000.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 'NaN'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 'Infinity'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 100000000, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 1.123456789, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 'NaN'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 'Infinity'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 0, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+    ] {
+        assert!(
+            owner.execute(bad_sql, &[]).await.is_err(),
+            "SQL setter should reject: {bad_sql}"
+        );
+    }
+
+    //    - Verify px:QQQ row after set_manual_price has exact fetched_at == T, source='manual', ccy='USD'
+    idb.set_manual_price(
+        T_MS,
+        PostManualPriceRequest {
+            holding_id: "qqq".to_owned(),
+            price: "680.12345678".to_owned(),
+            day: "2026-12-28".to_owned(),
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    let px_row = owner
+        .query_one(
+            "SELECT source, ccy, round(extract(epoch FROM fetched_at) * 1000)::bigint
+             FROM wealth.valuation
+             WHERE subject = 'px:QQQ' AND day = DATE '2026-12-28' AND source = 'manual'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(px_row.get::<_, &str>(0), "manual");
+    assert_eq!(px_row.get::<_, &str>(1).trim(), "USD");
+    assert_eq!(px_row.get::<_, i64>(2), T_MS);
+
+    // 3. Block error & timeout isolation (Finding 8 / Fable 6):
+    //    3a. Single-block timeout: lock activity.event ACCESS EXCLUSIVE from a second owner tx ->
+    //        shipped times out (BlockError::Timeout) while assets, work, personal, pace, attention, review succeed!
+    let mut lock_cli = db.connect_owner().await;
+    let lock_tx = lock_cli.transaction().await.unwrap();
+    lock_tx
+        .batch_execute("LOCK TABLE activity.event IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let today_to = idb.get_today(T_MS).await.unwrap();
+    lock_tx.rollback().await.unwrap();
+    assert_eq!(
+        today_to.envelope.errors.get("shipped"),
+        Some(&penatia_insights::types::BlockError::Timeout)
+    );
+    assert!(today_to.shipped.is_none());
+    assert!(today_to.work.is_some());
+    assert!(today_to.personal.is_some());
+    assert!(today_to.assets.is_some());
+    assert!(today_to.pace.is_some());
+    assert!(today_to.attention.is_some());
+
+    //    3b. Ledger failure: revoke SELECT on ledger.transaction from insights_web ->
+    //        Today nulls personal/review/pace/attention with errors, does NOT synthesize dbs_csv not_configured;
+    //        Sources sets review=None, errors["review"]=Unavailable, omits dbs_csv.
+    owner
+        .batch_execute("SET ROLE penatia_insights_owner; REVOKE SELECT ON ledger.transaction FROM insights_web; RESET ROLE;")
+        .await
+        .unwrap();
+    let today_led_fail = idb.get_today(T_MS).await.unwrap();
+    assert!(today_led_fail.personal.is_none());
+    assert!(today_led_fail.review.is_none());
+    assert!(today_led_fail.pace.is_none());
+    assert!(today_led_fail.attention.is_none());
+    assert_eq!(
+        today_led_fail.envelope.errors.get("personal"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert_eq!(
+        today_led_fail.envelope.errors.get("review"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert_eq!(
+        today_led_fail.envelope.errors.get("pace"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert_eq!(
+        today_led_fail.envelope.errors.get("attention"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert!(
+        !today_led_fail
+            .envelope
+            .sources
+            .iter()
+            .any(|s| s.id == "dbs_csv"),
+        "failed ledger must NOT synthesize dbs_csv as not_configured"
+    );
+    assert!(today_led_fail.work.is_some());
+    assert!(today_led_fail.assets.is_some());
+    assert!(today_led_fail.shipped.is_some());
+
+    let src_led_fail = idb.get_sources(T_MS).await.unwrap();
+    assert!(src_led_fail.review.is_none());
+    assert_eq!(
+        src_led_fail.envelope.errors.get("review"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert!(
+        !src_led_fail
+            .envelope
+            .sources
+            .iter()
+            .any(|s| s.id == "dbs_csv")
+    );
+
+    // Restore ledger.transaction SELECT, then revoke wealth.snapshot SELECT to test wealth failure
+    owner
+        .batch_execute(
+            "SET ROLE penatia_insights_owner;
+             GRANT SELECT ON ledger.transaction TO insights_web;
+             REVOKE SELECT ON wealth.snapshot FROM insights_web;
+             RESET ROLE;",
+        )
+        .await
+        .unwrap();
+    let today_w_fail = idb.get_today(T_MS).await.unwrap();
+    assert!(today_w_fail.assets.is_none());
+    assert!(today_w_fail.attention.is_none());
+    assert_eq!(
+        today_w_fail.envelope.errors.get("assets"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert_eq!(
+        today_w_fail.envelope.errors.get("attention"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    assert!(today_w_fail.work.is_some());
+    assert!(today_w_fail.personal.is_some());
+    assert!(today_w_fail.pace.is_some());
+    assert!(today_w_fail.shipped.is_some());
+    assert!(today_w_fail.review.is_some());
+
+    // /sources must return 503 (Unavailable) when wealth fails (Fable 6)
+    let src_w_fail = idb.get_sources(T_MS).await.unwrap_err();
+    assert!(matches!(src_w_fail, InsightsError::Unavailable(_)));
+
+    drop(owner);
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
 }

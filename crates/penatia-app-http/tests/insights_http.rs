@@ -12,14 +12,15 @@ mod manifest;
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use http_body_util::BodyExt;
-use penatia_app_http::insights::InsightsState;
+use penatia_app_http::insights::{InsightsState, parse_canonical_origin};
 use penatia_app_http::{App, Tokens};
 use penatia_core::Core;
 use penatia_core::grants::Scope;
@@ -27,6 +28,7 @@ use penatia_core::model::{Principal, Privilege};
 use penatia_insights::dates::{Day, Month};
 use penatia_insights::ports::{
     BoxFuture, CommitGate, ImportCommitParams, ImportPreviewParams, InsightsError, InsightsStore,
+    OwnerHoldResult, OwnerLivePort,
 };
 use penatia_insights::types::{
     ActivityDayResponse, ActivityRepoResponse, ActivityResponse, CreateTransactionRequest,
@@ -462,9 +464,9 @@ fn assert_eq_fallback(
     assert_eq!(actual.2, fallback.2, "{label}: body mismatch");
 }
 
-/// Recursively assert that money keys inside JSON responses are NEVER JSON numbers.
+/// Recursively assert that money and rate keys inside JSON responses are NEVER JSON numbers (Finding 17).
 fn assert_no_numeric_money(val: &Value, path: &str) {
-    const STRICT_MONEY_KEYS: &[&str] = &[
+    const STRICT_MONEY_AND_RATE_KEYS: &[&str] = &[
         "amount",
         "spent",
         "budget",
@@ -479,15 +481,18 @@ fn assert_no_numeric_money(val: &Value, path: &str) {
         "converted",
         "monthly_total",
         "excluded_illiquid",
+        "rate",
+        "unit_price",
+        "delta",
     ];
     match val {
         Value::Object(map) => {
             for (k, v) in map {
                 let next = format!("{path}.{k}");
-                if STRICT_MONEY_KEYS.contains(&k.as_str()) {
+                if STRICT_MONEY_AND_RATE_KEYS.contains(&k.as_str()) {
                     assert!(
                         !v.is_number(),
-                        "money field {next} must be string or null, got number {v}"
+                        "money/rate field {next} must be string or null, got number {v}"
                     );
                 }
                 if k == "total"
@@ -499,6 +504,38 @@ fn assert_no_numeric_money(val: &Value, path: &str) {
                         !v.is_number(),
                         "money field {next} must be string or null, got number {v}"
                     );
+                }
+                if k == "value"
+                    && (path.contains("accounts")
+                        || path.contains("holdings")
+                        || path.contains("allocation")
+                        || path.contains("history"))
+                {
+                    assert!(
+                        !v.is_number(),
+                        "wealth value field {next} must be string or null, got number {v}"
+                    );
+                }
+                if (k == "current" || k == "previous") && path.contains("compared") {
+                    assert!(
+                        !v.is_number(),
+                        "compared money field {next} must be string or null, got number {v}"
+                    );
+                }
+                if (k == "values" || k == "cumulative")
+                    && (path.contains("trend")
+                        || path.contains("daily")
+                        || path.contains("series")
+                        || path.contains("pace"))
+                    && !path.contains("/activity")
+                    && let Some(arr) = v.as_array()
+                {
+                    for (i, el) in arr.iter().enumerate() {
+                        assert!(
+                            !el.is_number(),
+                            "series money element {next}[{i}] must be string or null, got {el}"
+                        );
+                    }
                 }
                 assert_no_numeric_money(v, &next);
             }
@@ -672,7 +709,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             ),
         ];
         for (path, q) in &base_gets {
-            check_get(
+            let body = check_get(
                 &h,
                 "base",
                 path,
@@ -684,6 +721,35 @@ async fn golden_manifest_and_shared_write_scripts() {
                 &mut recorded_bodies,
             )
             .await;
+            // Independent literal assertions before freezing goldens (Finding 16):
+            if *path == "/api/v1/insights/sources" {
+                let srcs = body["sources"].as_array().unwrap();
+                for sid in ["fx", "yahoo"] {
+                    let s = srcs.iter().find(|x| x["id"] == sid).unwrap();
+                    assert_ne!(
+                        s["data_as_of"], s["last_success_at"],
+                        "{sid} data_as_of must reflect market date (24 Dec), not fetch clock"
+                    );
+                }
+            }
+            if *path == "/api/v1/insights/spending/personal" && q == &[("month", "2026-12")] {
+                let txs = body["transactions"].as_array().unwrap();
+                let sal = txs.iter().find(|t| t["id"] == "113").unwrap();
+                assert_eq!(
+                    sal["counted"], true,
+                    "Salary must have counted: true (§2.3)"
+                );
+                assert_eq!(sal["category_source"]["by"], "rule");
+                assert_eq!(sal["category_source"]["pattern"], "SALARY");
+                let card = txs.iter().find(|t| t["id"] == "112").unwrap();
+                assert_eq!(card["counted"], false);
+                assert_eq!(card["category_source"]["by"], "rule");
+                assert_eq!(card["category_source"]["pattern"], "CARD REPAYMENT");
+                let anth = txs.iter().find(|t| t["id"] == "102").unwrap();
+                assert_eq!(anth["counted"], false);
+                assert_eq!(anth["category_source"]["by"], "rule");
+                assert_eq!(anth["category_source"]["pattern"], "ANTHROPIC");
+            }
         }
         h.teardown().await;
     }
@@ -831,6 +897,10 @@ async fn golden_manifest_and_shared_write_scripts() {
             vec![
                 ("/api/v1/insights/today", vec![]),
                 ("/api/v1/insights/activity", vec![("range", "30d")]),
+                (
+                    "/api/v1/insights/spending/work",
+                    vec![("fixed", "1"), ("range", "mtd")],
+                ),
             ],
         ),
         (
@@ -839,6 +909,10 @@ async fn golden_manifest_and_shared_write_scripts() {
                 ("/api/v1/insights/sources", vec![]),
                 ("/api/v1/insights/today", vec![]),
                 ("/api/v1/insights/activity", vec![("range", "7d")]),
+                (
+                    "/api/v1/insights/spending/work",
+                    vec![("fixed", "1"), ("range", "mtd")],
+                ),
             ],
         ),
         (
@@ -869,7 +943,7 @@ async fn golden_manifest_and_shared_write_scripts() {
             .await
             .unwrap();
         for (path, q) in gets {
-            check_get(
+            let body = check_get(
                 &h,
                 ov_name,
                 path,
@@ -881,6 +955,55 @@ async fn golden_manifest_and_shared_write_scripts() {
                 &mut recorded_bodies,
             )
             .await;
+            // Independent literal assertions for Round 1 findings (Finding 16, Fable 9, Orchestrator 1)
+            if *ov_name == "stale-aws" && *path == "/api/v1/insights/today" {
+                let aws_att = body["attention"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["key"] == "source:aws")
+                    .expect("stale-aws must have source:aws attention");
+                assert_eq!(aws_att["reason"], "stale");
+                assert_eq!(aws_att["from"], "2026-12-27");
+                assert_eq!(aws_att["to"], "2026-12-28");
+            }
+            if matches!(*ov_name, "unset-openrouter" | "awaiting-fixed")
+                && *path == "/api/v1/insights/today"
+            {
+                assert!(
+                    body["pace"]["work"].is_object(),
+                    "{ov_name} must preserve pace.work when Work spend was measured"
+                );
+                assert!(body["pace"]["work"]["delta"].is_null());
+            }
+            if *ov_name == "new-repo" && *path == "/api/v1/insights/today" {
+                let gh_src = body["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|s| s["id"] == "github")
+                    .unwrap();
+                assert_eq!(gh_src["status"], "current");
+                let gh_att = body["attention"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a["key"] == "source:github")
+                    .expect("new-repo Today must include source:github attention pointer");
+                assert_eq!(gh_att["level"], "warn");
+                assert_eq!(gh_att["reason"], "incomplete");
+                assert_eq!(gh_att["from"], "2026-12-22");
+                assert_eq!(gh_att["to"], "2026-12-28");
+            }
+            if matches!(*ov_name, "new-repo" | "partial-search")
+                && *path == "/api/v1/insights/spending/work"
+            {
+                assert_eq!(
+                    body["month"]["cost_per_merged_pr"],
+                    json!({ "amount": null, "merged_prs": null, "reason": "incomplete" }),
+                    "{ov_name} Work cost_per_merged_pr must be incomplete"
+                );
+            }
         }
         h.teardown().await;
     }
@@ -1399,9 +1522,8 @@ async fn golden_manifest_and_shared_write_scripts() {
     } else {
         let existing = existing_manifest.unwrap();
         assert_eq!(
-            existing.entries.len(),
-            manifest_out.entries.len(),
-            "manifest entry count drift (run UPDATE_INSIGHTS_GOLDENS=1 if intentional)"
+            existing.entries, manifest_out.entries,
+            "manifest metadata drift (run UPDATE_INSIGHTS_GOLDENS=1 if intentional)"
         );
     }
 
@@ -1947,11 +2069,35 @@ async fn gate_matrix_recheck_lock_expiry_and_revocation() {
             resp.status()
         });
 
-        // Give the write task time to pass gate middleware and reach FOR SHARE wait on app.grants
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        // Observe the actual FOR SHARE lock wait in pg_stat_activity before advancing clock (Finding 17)
+        let obs_cli = h.db.connect_owner().await;
+        let mut saw_lock_wait = false;
+        for _ in 0..80 {
+            let cnt: i64 = obs_cli
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND query LIKE '%FROM app.grants%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if cnt > 0 {
+                saw_lock_wait = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            saw_lock_wait,
+            "expected to observe FOR SHARE lock wait on app.grants in pg_stat_activity"
+        );
         // Advance clock past expires_at (T + 2000ms) BEFORE releasing the blocker lock!
         h.clock.store(T_MS + 2_000, Ordering::SeqCst);
         btx.rollback().await.unwrap();
+        drop(obs_cli);
 
         let status = write_task.await.unwrap();
         assert_eq!(
@@ -2431,8 +2577,8 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
             ),
             (
                 json!({"holding_id": "cpf", "price": "100.00", "day": "2026-12-28"}),
-                StatusCode::NOT_FOUND,
-                "not_found",
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid",
             ),
             (
                 json!({"holding_id": "unknown-h", "price": "100.00", "day": "2026-12-28"}),
@@ -2450,27 +2596,33 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
             );
         }
 
-        // Canonical event links in /activity/day (positive canonical PR/run URLs)
+        // Canonical event links in /activity/day (non-vacuous positive assertions, Finding 17)
         let (st_day, _, raw_day) = h
             .send(h.owner_req(Method::GET, "/api/v1/insights/activity/day?day=2026-12-27"))
             .await;
         assert_eq!(st_day, StatusCode::OK);
         let day_v: Value = serde_json::from_slice(&raw_day).unwrap();
-        for pr in day_v["pull_requests"].as_array().unwrap() {
-            if let Some(u) = pr["url"].as_str() {
-                assert!(
-                    u.starts_with("https://github.com/fixture/"),
-                    "canonical PR url: {u}"
-                );
-            }
+        let day_prs = day_v["pull_requests"].as_array().unwrap();
+        assert!(!day_prs.is_empty(), "expected PRs on 2026-12-27");
+        for pr in day_prs {
+            let u = pr["url"]
+                .as_str()
+                .expect("every valid PR must have a non-null canonical URL");
+            assert!(
+                u.starts_with("https://github.com/fixture/") && u.contains("/pull/"),
+                "canonical PR url: {u}"
+            );
         }
-        for run in day_v["runs"].as_array().unwrap() {
-            if let Some(u) = run["url"].as_str() {
-                assert!(
-                    u.starts_with("https://github.com/fixture/"),
-                    "canonical run url: {u}"
-                );
-            }
+        let day_runs = day_v["runs"].as_array().unwrap();
+        assert!(!day_runs.is_empty(), "expected CI runs on 2026-12-27");
+        for run in day_runs {
+            let u = run["url"]
+                .as_str()
+                .expect("every valid CI run must have a non-null canonical URL");
+            assert!(
+                u.starts_with("https://github.com/fixture/") && u.contains("/actions/runs/"),
+                "canonical run url: {u}"
+            );
         }
 
         // Block-error isolation on /today: revoke SELECT on activity.event from insights_web in this DB
@@ -2504,6 +2656,1209 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
         );
 
         drop(owner_cli);
+        h.teardown().await;
+    }
+
+    lock.release().await;
+}
+
+// ============================================================================
+// 4. Review round 1: live re-check on error responses, locked-grant isolation,
+//    cumulative 4s deadline, strict origin/Host parsing, all wire error bodies,
+//    non-reading unauthorized oversize streaming body, and all 19 bearer routes
+// ============================================================================
+
+struct Round1HookStore {
+    inner: InsightsDb,
+    sources_delay: Option<Duration>,
+    on_activity_repo: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
+    on_set_category: Option<Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>>,
+    on_commit_hold: Option<(Arc<Notify>, Arc<Notify>)>,
+}
+
+impl InsightsStore for Round1HookStore {
+    fn get_sources(&self, now_ms: i64) -> BoxFuture<'_, Result<SourcesResponse, InsightsError>> {
+        Box::pin(async move {
+            if let Some(d) = self.sources_delay {
+                tokio::time::sleep(d).await;
+            }
+            self.inner.get_sources(now_ms).await
+        })
+    }
+    fn get_today(&self, now_ms: i64) -> BoxFuture<'_, Result<TodayResponse, InsightsError>> {
+        self.inner.get_today(now_ms)
+    }
+    fn get_activity(
+        &self,
+        now_ms: i64,
+        range: &str,
+        repo: Option<&str>,
+    ) -> BoxFuture<'_, Result<ActivityResponse, InsightsError>> {
+        self.inner.get_activity(now_ms, range, repo)
+    }
+    fn get_activity_day(
+        &self,
+        now_ms: i64,
+        day: Day,
+        repo: Option<&str>,
+    ) -> BoxFuture<'_, Result<ActivityDayResponse, InsightsError>> {
+        self.inner.get_activity_day(now_ms, day, repo)
+    }
+    fn get_activity_repo(
+        &self,
+        now_ms: i64,
+        repo: &str,
+        range: &str,
+    ) -> BoxFuture<'_, Result<ActivityRepoResponse, InsightsError>> {
+        let repo = repo.to_owned();
+        let range = range.to_owned();
+        Box::pin(async move {
+            let res = self.inner.get_activity_repo(now_ms, &repo, &range).await;
+            if let Some(ref hook) = self.on_activity_repo {
+                hook().await;
+            }
+            res
+        })
+    }
+    fn get_spending_work(
+        &self,
+        now_ms: i64,
+        range: &str,
+        include_fixed: bool,
+    ) -> BoxFuture<'_, Result<WorkResponse, InsightsError>> {
+        self.inner.get_spending_work(now_ms, range, include_fixed)
+    }
+    fn get_spending_personal(
+        &self,
+        now_ms: i64,
+        month: Option<Month>,
+    ) -> BoxFuture<'_, Result<PersonalResponse, InsightsError>> {
+        self.inner.get_spending_personal(now_ms, month)
+    }
+    fn preview_rule(
+        &self,
+        now_ms: i64,
+        transaction_id: i64,
+        category: &str,
+    ) -> BoxFuture<'_, Result<RulePreviewResponse, InsightsError>> {
+        self.inner.preview_rule(now_ms, transaction_id, category)
+    }
+    fn create_transaction(
+        &self,
+        now_ms: i64,
+        req: CreateTransactionRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<(bool, TransactionMutationResponse), InsightsError>> {
+        let wrapped_gate: CommitGate = if let Some((entered, release)) = self.on_commit_hold.clone()
+        {
+            Box::new(move || {
+                Box::pin(async move {
+                    let guard = commit_gate().await?;
+                    entered.notify_one();
+                    release.notified().await;
+                    Ok(guard)
+                })
+            })
+        } else {
+            commit_gate
+        };
+        self.inner.create_transaction(now_ms, req, wrapped_gate)
+    }
+    fn patch_transaction(
+        &self,
+        now_ms: i64,
+        id: i64,
+        req: PatchTransactionRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<TransactionMutationResponse, InsightsError>> {
+        self.inner.patch_transaction(now_ms, id, req, commit_gate)
+    }
+    fn set_transaction_category(
+        &self,
+        now_ms: i64,
+        id: i64,
+        req: SetCategoryRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<SetCategoryResponse, InsightsError>> {
+        Box::pin(async move {
+            let res = self
+                .inner
+                .set_transaction_category(now_ms, id, req, commit_gate)
+                .await;
+            if let Some(ref hook) = self.on_set_category {
+                hook().await;
+            }
+            res
+        })
+    }
+    fn resolve_duplicate(
+        &self,
+        now_ms: i64,
+        id: i64,
+        req: ResolveDuplicateRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<ResolveDuplicateResponse, InsightsError>> {
+        self.inner.resolve_duplicate(now_ms, id, req, commit_gate)
+    }
+    fn put_subscription(
+        &self,
+        now_ms: i64,
+        merchant_key: &str,
+        month: Month,
+        req: PutSubscriptionRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<PutSubscriptionResponse, InsightsError>> {
+        self.inner
+            .put_subscription(now_ms, merchant_key, month, req, commit_gate)
+    }
+    fn preview_import(
+        &self,
+        now_ms: i64,
+        params: ImportPreviewParams,
+        csv_bytes: Vec<u8>,
+    ) -> BoxFuture<'_, Result<ImportPreview, InsightsError>> {
+        self.inner.preview_import(now_ms, params, csv_bytes)
+    }
+    fn commit_import(
+        &self,
+        now_ms: i64,
+        params: ImportCommitParams,
+        csv_bytes: Vec<u8>,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<ImportCommitResponse, InsightsError>> {
+        self.inner
+            .commit_import(now_ms, params, csv_bytes, commit_gate)
+    }
+    fn get_wealth(
+        &self,
+        now_ms: i64,
+        range: &str,
+        ccy: WealthCcy,
+        scope: WealthScope,
+    ) -> BoxFuture<'_, Result<WealthResponse, InsightsError>> {
+        self.inner.get_wealth(now_ms, range, ccy, scope)
+    }
+    fn set_manual_balance(
+        &self,
+        now_ms: i64,
+        req: PostManualBalanceRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<WealthMutationResponse, InsightsError>> {
+        self.inner.set_manual_balance(now_ms, req, commit_gate)
+    }
+    fn set_manual_price(
+        &self,
+        now_ms: i64,
+        req: PostManualPriceRequest,
+        commit_gate: CommitGate,
+    ) -> BoxFuture<'_, Result<WealthMutationResponse, InsightsError>> {
+        self.inner.set_manual_price(now_ms, req, commit_gate)
+    }
+}
+
+struct DelayingOwnerPort {
+    inner: Arc<Store>,
+    delay: Duration,
+    only_first: bool,
+    calls: AtomicU64,
+}
+
+impl OwnerLivePort for DelayingOwnerPort {
+    fn owner_live(
+        &self,
+        owner_id: i64,
+        token_digest: Option<[u8; 32]>,
+        now_ms: i64,
+    ) -> BoxFuture<'_, Result<bool, InsightsError>> {
+        let inner = self.inner.clone();
+        let call_idx = self.calls.fetch_add(1, Ordering::SeqCst);
+        let delay = if !self.only_first || call_idx == 0 {
+            self.delay
+        } else {
+            Duration::ZERO
+        };
+        Box::pin(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            inner.owner_live(owner_id, token_digest, now_ms).await
+        })
+    }
+
+    fn owner_hold(
+        &self,
+        owner_id: i64,
+        token_digest: [u8; 32],
+        clock: Box<dyn Fn() -> i64 + Send + Sync>,
+    ) -> BoxFuture<'_, Result<OwnerHoldResult, InsightsError>> {
+        self.inner.owner_hold(owner_id, token_digest, clock)
+    }
+}
+
+#[tokio::test]
+async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
+    // 1. Canonical origin parser strictness (Astra Finding 5, Fable Minor 22)
+    for bad in [
+        "https://[abc]",
+        "https://[::0:1]",
+        "https://[2001:0db8::1]",
+        "https://127.1",
+        "https://0x7f000001",
+        "https://127.0.0.1:0443",
+        "https://127.0.0.1:65536",
+        "https://127.0.0.1:0",
+        "https://example.com:443",
+        "http://127.0.0.1:80",
+        "https://bad_host.example",
+        "https://-leading.example",
+        "https://trailing-.example",
+        "http://127.0.0.1:+18080",
+        "ftp://127.0.0.1:18080",
+        "https://example.com/",
+    ] {
+        assert!(
+            parse_canonical_origin(bad).is_err(),
+            "parse_canonical_origin must reject malformed/non-canonical origin: {bad}"
+        );
+    }
+    for good in [
+        "http://127.0.0.1:18080",
+        "https://[::1]:8443",
+        "https://[2001:db8::1]",
+        "https://example.com",
+        "http://localhost:3000",
+    ] {
+        assert!(
+            parse_canonical_origin(good).is_ok(),
+            "parse_canonical_origin must accept canonical origin: {good}"
+        );
+    }
+
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+
+    // 2. Live re-check on error responses (read 404 + write 409 rule_exists) AND
+    //    locked-grant isolation during concurrent new-grant insertion (Astra Blocking 1, Fable 10)
+    {
+        let db = TestDb::create("r1_recheck").await.unwrap();
+        let store = db.connect_store().await;
+        db.exec_owner(&read_store_fixture("base.sql")).await;
+        let idb = db.connect_insights().await;
+
+        let owner_digest = Tokens::digest(OWNER_TOKEN);
+        let owner_id = store
+            .ensure_principal("user", "owner", &owner_digest)
+            .await
+            .unwrap();
+        store
+            .ensure_grant_on_all(owner_id, Privilege::Admin)
+            .await
+            .unwrap();
+        let owner_p = Principal::User(owner_id);
+        let mut core = Core::in_memory();
+        core.grants_mut()
+            .grant(owner_p.clone(), Scope::All, Privilege::Admin, None);
+        let mut tokens = Tokens::new();
+        tokens.insert(OWNER_TOKEN, owner_p);
+        let app = App {
+            core: Arc::new(Mutex::new(core)),
+            tokens: Arc::new(tokens),
+            provision: None,
+            catalog: Arc::new(HashMap::new()),
+            dispatch: None,
+            history: None,
+            locations: None,
+            updates: None,
+            web: None,
+        };
+
+        let owner_url = db.owner_url.clone();
+        let revoke_hook = Arc::new(move || -> BoxFuture<'static, ()> {
+            let url = owner_url.clone();
+            Box::pin(async move {
+                let (c, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+                tokio::spawn(conn);
+                c.execute(
+                    "DELETE FROM app.grants WHERE principal_id = $1",
+                    &[&owner_id],
+                )
+                .await
+                .unwrap();
+            })
+        });
+
+        let hooked = Arc::new(Round1HookStore {
+            inner: idb.clone(),
+            sources_delay: None,
+            on_activity_repo: Some(revoke_hook.clone()),
+            on_set_category: Some(revoke_hook),
+            on_commit_hold: None,
+        });
+        let clock = Arc::new(AtomicI64::new(T_MS));
+        let clk_c = clock.clone();
+        let state = InsightsState::with_clock(
+            app.clone(),
+            Arc::new(store.clone()),
+            hooked,
+            owner_id,
+            ORIGIN.to_owned(),
+            None,
+            Arc::new(move || clk_c.load(Ordering::SeqCst)),
+        );
+        let router =
+            penatia_app_http::router(app.clone()).merge(penatia_app_http::insights::router(state));
+
+        let send_r = |r: Router, req: Request<Body>| async move {
+            let resp = r.oneshot(req).await.unwrap();
+            let st = resp.status();
+            let h = resp.headers().clone();
+            let b = resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            (st, h, b)
+        };
+
+        let fallback = send_r(
+            router.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/nope")
+                .header(header::HOST, HOST)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        // 2a. Read error (404 not_found on unknown repo) with owner revoked mid-handler -> fallback 404 (not JSON!)
+        let resp_read_err = send_r(
+            router.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/v1/insights/activity/repo?repo=fixture/nonexistent")
+                .header(header::HOST, HOST)
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq_fallback(
+            &resp_read_err,
+            &fallback,
+            "read error response must re-check owner and return fallback 404",
+        );
+
+        // Restore grant
+        store
+            .ensure_grant_on_all(owner_id, Privilege::Admin)
+            .await
+            .unwrap();
+
+        // 2b. Write error (409 rule_exists) with owner revoked mid-handler -> fallback 404 (not 409!)
+        let cli = db.connect_owner().await;
+        let row_rule = cli
+            .query_one(
+                "SELECT t.id, t.version, r.category FROM ledger.transaction t
+                 JOIN ledger.rule r ON r.match_type = 'contains' AND r.pattern_key = upper(t.merchant)
+                 WHERE t.flow = 'spend' AND t.superseded_by IS NULL AND r.category IS NOT NULL
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        let tx_with_rule: i64 = row_rule.get(0);
+        let tx_with_rule_ver: i32 = row_rule.get(1);
+        let rule_cur_cat: String = row_rule.get(2);
+        let diff_cat = if rule_cur_cat == "Dining" {
+            "Groceries"
+        } else {
+            "Dining"
+        };
+        let (st_rp, _, raw_rp) = send_r(
+            router.clone(),
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!(
+                    "/api/v1/insights/ledger/rules/preview?transaction_id={tx_with_rule}&category={diff_cat}"
+                ))
+                .header(header::HOST, HOST)
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st_rp, StatusCode::OK);
+        let rp_digest = serde_json::from_slice::<Value>(&raw_rp).unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let resp_write_err = send_r(
+            router.clone(),
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "/api/v1/insights/ledger/transactions/{tx_with_rule}/category"
+                ))
+                .header(header::HOST, HOST)
+                .header(header::ORIGIN, ORIGIN)
+                .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "category": diff_cat,
+                        "rule": true,
+                        "preview": rp_digest,
+                        "expected_version": tx_with_rule_ver
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq_fallback(
+            &resp_write_err,
+            &fallback,
+            "write 409 error response must re-check owner and return fallback 404",
+        );
+
+        // 2c. Locked-grant isolation (Astra Blocking 1):
+        //     Hold FOR UPDATE on expiring grant g1 so owner_hold's FOR SHARE blocks.
+        //     While blocked, insert a DIFFERENT unlocked non-expiring admin grant g2,
+        //     advance clock past g1.expires_at, and release FOR UPDATE.
+        //     owner_hold MUST evaluate strictly against its locked row g1 -> reject & rollback!
+        store
+            .ensure_grant_on_all(owner_id, Privilege::Admin)
+            .await
+            .unwrap();
+        cli.execute(
+            "UPDATE app.grants SET expires_at = TIMESTAMPTZ '2026-12-28T01:12:05Z' WHERE principal_id = $1",
+            &[&owner_id],
+        )
+        .await
+        .unwrap();
+
+        let mut blocker = db.connect_owner().await;
+        let btx = blocker.transaction().await.unwrap();
+        let locked_rows = btx
+            .query(
+                "SELECT id FROM app.grants WHERE principal_id = $1 FOR UPDATE",
+                &[&owner_id],
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_rows.len(), 1, "expected 1 locked grant row");
+
+        let r_clone = router.clone();
+        let req_tx = Request::builder()
+            .method(Method::POST)
+            .uri("/api/v1/insights/ledger/transactions")
+            .header(header::HOST, HOST)
+            .header(header::ORIGIN, ORIGIN)
+            .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::to_vec(&json!({
+                    "client_id": "00000000-0000-4000-8000-000000009917",
+                    "day": "2026-12-28",
+                    "merchant": "Locked Grant Test",
+                    "amount": "9.99",
+                    "flow": "spend",
+                    "category": "Dining",
+                    "note": "",
+                    "account": "dbs-savings"
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        let tx_task = tokio::spawn(async move {
+            let resp = r_clone.oneshot(req_tx).await.unwrap();
+            let st = resp.status();
+            let h = resp.headers().clone();
+            let b = resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec();
+            (st, h, b)
+        });
+
+        // Wait until owner_hold is genuinely blocked on FOR SHARE on app.grants
+        let mut saw_lock = false;
+        for _ in 0..80 {
+            let cnt: i64 = cli
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE datname = current_database()
+                       AND wait_event_type = 'Lock'
+                       AND query LIKE '%FROM app.grants%'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if cnt > 0 {
+                saw_lock = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if !saw_lock {
+            btx.rollback().await.unwrap();
+            let (st, _, b) = tx_task.await.unwrap();
+            panic!(
+                "expected owner_hold to block on FOR SHARE on app.grants; tx_task returned {st}: {}",
+                String::from_utf8_lossy(&b)
+            );
+        }
+
+        // Insert a second, unlocked non-expiring admin grant for the same owner
+        cli.execute(
+            "INSERT INTO app.grants (principal_id, scope, privilege, expires_at)
+             VALUES ($1, 'all', 'admin', NULL)",
+            &[&owner_id],
+        )
+        .await
+        .unwrap();
+        // Advance clock past the locked grant's expiry (01:12:05Z -> 01:12:10Z) BEFORE releasing lock!
+        clock.store(T_MS + 10_000, Ordering::SeqCst);
+        btx.rollback().await.unwrap();
+        drop(blocker);
+
+        let resp_iso = tx_task.await.unwrap();
+        assert_eq_fallback(
+            &resp_iso,
+            &fallback,
+            "write must fail closed when its locked grant expired even if another unlocked grant was inserted",
+        );
+        let committed_rows: i64 = cli
+            .query_one(
+                "SELECT COUNT(*) FROM ledger.transaction WHERE merchant = 'Locked Grant Test'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            committed_rows, 0,
+            "rolled-back write must leave 0 rows in ledger.transaction"
+        );
+
+        drop(cli);
+        drop(router);
+        drop(idb);
+        drop(store);
+        drop(app);
+        db.drop_db().await;
+    }
+
+    // 3. Cumulative 4-second deadline across stages (Astra Finding 4)
+    {
+        let db = TestDb::create("r1_deadline").await.unwrap();
+        let store = Arc::new(db.connect_store().await);
+        db.exec_owner(&read_store_fixture("base.sql")).await;
+        let idb = db.connect_insights().await;
+
+        let owner_digest = Tokens::digest(OWNER_TOKEN);
+        let owner_id = store
+            .ensure_principal("user", "owner", &owner_digest)
+            .await
+            .unwrap();
+        store
+            .ensure_grant_on_all(owner_id, Privilege::Admin)
+            .await
+            .unwrap();
+        let owner_p = Principal::User(owner_id);
+        let mut core = Core::in_memory();
+        core.grants_mut()
+            .grant(owner_p.clone(), Scope::All, Privilege::Admin, None);
+        let mut tokens = Tokens::new();
+        tokens.insert(OWNER_TOKEN, owner_p);
+        let app = App {
+            core: Arc::new(Mutex::new(core)),
+            tokens: Arc::new(tokens),
+            provision: None,
+            catalog: Arc::new(HashMap::new()),
+            dispatch: None,
+            history: None,
+            locations: None,
+            updates: None,
+            web: None,
+        };
+
+        // Stage 1 (entry owner_live): 1.8s (< 4s). Stage 2 (get_sources): 2.3s (< 4s).
+        // Combined = 4.1s > 3.75s work deadline -> MUST fail with 503 unavailable in <= 4.5s,
+        // while the fast final re-check succeeds inside the reserved 250ms!
+        let slow_owner = Arc::new(DelayingOwnerPort {
+            inner: store.clone(),
+            delay: Duration::from_millis(1_800),
+            only_first: true,
+            calls: AtomicU64::new(0),
+        });
+        let slow_store = Arc::new(Round1HookStore {
+            inner: idb.clone(),
+            sources_delay: Some(Duration::from_millis(2_300)),
+            on_activity_repo: None,
+            on_set_category: None,
+            on_commit_hold: None,
+        });
+        let state = InsightsState::with_clock(
+            app.clone(),
+            slow_owner,
+            slow_store,
+            owner_id,
+            ORIGIN.to_owned(),
+            None,
+            Arc::new(|| T_MS),
+        );
+        let router =
+            penatia_app_http::router(app.clone()).merge(penatia_app_http::insights::router(state));
+
+        let t0 = Instant::now();
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/insights/sources")
+                    .header(header::HOST, HOST)
+                    .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = t0.elapsed();
+        let st = resp.status();
+        let cc = resp
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(
+            st,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "cumulative timeout -> 503: {v}"
+        );
+        assert_eq!(v["code"], "unavailable");
+        assert_eq!(cc, "no-store");
+        assert!(
+            elapsed < Duration::from_millis(4_800),
+            "cumulative 4s deadline should bound total duration, took {elapsed:?}"
+        );
+
+        drop(router);
+        drop(idb);
+        drop(store);
+        drop(app);
+        db.drop_db().await;
+    }
+
+    // 4. Wire error bodies, Host `+` port rejection, non-reading unauthorized streaming body,
+    //    and revoked/expired/rotated-digest DB checks across ALL 19 bearer routes
+    {
+        let pdir = TempDir::new("r1_wire");
+        std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+        let h = Harness::build("r1_wire", true, None, Some(pdir.path().to_path_buf()), None)
+            .await
+            .unwrap();
+        let fallback = h
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/nope")
+                    .header(header::HOST, HOST)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+
+        // 4a. Host with `+` in port -> fallback 404 (Astra Finding 5)
+        let resp_plus = h
+            .send(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/v1/insights/sources")
+                    .header(header::HOST, "127.0.0.1:+18080")
+                    .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+        assert_eq_fallback(&resp_plus, &fallback, "Host with +port must be rejected");
+
+        // 4b. Unauthorized 2 MiB streaming body MUST NOT be polled before gate rejection (Astra Finding 17)
+        let polled_unauth = Arc::new(AtomicBool::new(false));
+        let p_u = polled_unauth.clone();
+        let tracked_unauth =
+            http_body_util::Full::new(axum::body::Bytes::from(vec![b'a'; 2 * 1024 * 1024]))
+                .map_frame(move |f| {
+                    p_u.store(true, Ordering::SeqCst);
+                    f
+                });
+        let resp_unauth_stream = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/insights/ledger/transactions")
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::AUTHORIZATION, format!("Bearer {ADMIN2_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::new(tracked_unauth))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq_fallback(
+            &resp_unauth_stream,
+            &fallback,
+            "unauth streaming 2 MiB body",
+        );
+        assert!(
+            !polled_unauth.load(Ordering::SeqCst),
+            "unauthorized request body must NOT be read before gate rejects"
+        );
+
+        // Non-vacuous control: same 2 MiB stream as OWNER IS read and returns 413 too_large
+        let polled_owner = Arc::new(AtomicBool::new(false));
+        let p_o = polled_owner.clone();
+        let tracked_owner =
+            http_body_util::Full::new(axum::body::Bytes::from(vec![b'a'; 2 * 1024 * 1024]))
+                .map_frame(move |f| {
+                    p_o.store(true, Ordering::SeqCst);
+                    f
+                });
+        let (st_413_json, hdr_413_json, raw_413_json) = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/insights/ledger/transactions")
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::new(tracked_owner))
+                    .unwrap(),
+            )
+            .await;
+        assert!(
+            polled_owner.load(Ordering::SeqCst),
+            "owner body probe must fire"
+        );
+        assert_eq!(st_413_json, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(hdr_413_json.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_413_json).unwrap()["code"],
+            "too_large"
+        );
+
+        // 4c. CSV > 1 MiB -> 413 too_large
+        let (st_413_csv, _, raw_413_csv) = h
+            .send(h.owner_csv(
+                "/api/v1/insights/ledger/imports/preview?account=dbs-savings&name=big.csv",
+                vec![b'x'; 1_048_577],
+            ))
+            .await;
+        assert_eq!(st_413_csv, StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_413_csv).unwrap()["code"],
+            "too_large"
+        );
+
+        // 4d. 415 unsupported_media_type on JSON and CSV endpoints
+        let (st_415_j, _, raw_415_j) = h
+            .send(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/insights/ledger/transactions")
+                    .header(header::HOST, HOST)
+                    .header(header::ORIGIN, ORIGIN)
+                    .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                    .header(header::CONTENT_TYPE, "text/plain")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await;
+        assert_eq!(st_415_j, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_415_j).unwrap()["code"],
+            "unsupported_media_type"
+        );
+
+        let (st_415_c, _, raw_415_c) = h
+            .send(h.owner_json(
+                Method::POST,
+                "/api/v1/insights/ledger/imports/preview?account=dbs-savings&name=delta.csv",
+                &json!({}),
+            ))
+            .await;
+        assert_eq!(st_415_c, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_415_c).unwrap()["code"],
+            "unsupported_media_type"
+        );
+
+        // 4e. 400 bad_request with "field" on missing required category, explicit null on
+        //     non-nullable fields, invalid enum values, unknown field, duplicate key, and
+        //     invalid percent-encoded UTF-8 path (Astra Finding 13, Fable Minor 15, 19)
+        let cli = h.db.connect_owner().await;
+        let manual_tx: i64 = cli
+            .query_one(
+                "SELECT id FROM ledger.transaction WHERE origin = 'manual' AND superseded_by IS NULL LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let bank_row = cli
+            .query_one(
+                "SELECT id, version FROM ledger.transaction WHERE origin = 'csv' AND amount < 0 AND superseded_by IS NULL AND duplicate_of IS NULL LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        let bank_tx: i64 = bank_row.get(0);
+        let bank_tx_ver: i32 = bank_row.get(1);
+        let rule_row = cli
+            .query_one(
+                "SELECT t.id, t.version, r.category FROM ledger.transaction t
+                 JOIN ledger.rule r ON r.match_type = 'contains' AND r.pattern_key = upper(t.merchant)
+                 WHERE t.flow = 'spend' AND t.superseded_by IS NULL AND r.category IS NOT NULL
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .unwrap();
+        let rule_tx: i64 = rule_row.get(0);
+        let rule_tx_ver: i32 = rule_row.get(1);
+        let rule_tx_cat: String = rule_row.get(2);
+        let diff_cat_wire = if rule_tx_cat == "Dining" {
+            "Groceries"
+        } else {
+            "Dining"
+        };
+
+        for (label, method, uri, body_str, expect_field) in [
+            (
+                "missing category",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"spend","note":""}"#,
+                "category",
+            ),
+            (
+                "explicit null flow on patch",
+                Method::PATCH,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}"),
+                r#"{"expected_version":1,"flow":null}"#,
+                "flow",
+            ),
+            (
+                "invalid enum flow",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"bogus","category":"Dining","note":""}"#,
+                "flow",
+            ),
+            (
+                "invalid enum resolution",
+                Method::POST,
+                format!("/api/v1/insights/ledger/transactions/{manual_tx}/duplicate"),
+                r#"{"resolution":"bogus","expected_version":1,"original_expected_version":1}"#,
+                "resolution",
+            ),
+            (
+                "invalid enum decision",
+                Method::PUT,
+                "/api/v1/insights/ledger/subscriptions/SPOTIFY?month=2026-12".to_owned(),
+                r#"{"decision":"bogus"}"#,
+                "decision",
+            ),
+            (
+                "unknown field",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"spend","category":null,"note":"","extra_key":1}"#,
+                "extra_key",
+            ),
+            (
+                "duplicate key",
+                Method::POST,
+                "/api/v1/insights/ledger/transactions".to_owned(),
+                r#"{"client_id":"00000000-0000-4000-8000-000000009918","day":"2026-12-28","merchant":"Test","amount":"5.00","flow":"spend","category":null,"category":"Dining","note":""}"#,
+                "category",
+            ),
+        ] {
+            let (st, hdr, raw) = h
+                .send(
+                    Request::builder()
+                        .method(method)
+                        .uri(uri)
+                        .header(header::HOST, HOST)
+                        .header(header::ORIGIN, ORIGIN)
+                        .header(header::AUTHORIZATION, format!("Bearer {OWNER_TOKEN}"))
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body_str.to_owned()))
+                        .unwrap(),
+                )
+                .await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: expected 400");
+            assert_eq!(hdr.get(header::CACHE_CONTROL).unwrap(), "no-store");
+            let v: Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(v["code"], "bad_request", "{label}: {v}");
+            assert_eq!(v["field"], expect_field, "{label}: {v}");
+        }
+
+        // Invalid UTF-8 percent-encoded path -> JSON 400 bad_request with no-store (never plain text!)
+        let (st_utf8, hdr_utf8, raw_utf8) = h
+            .send(h.owner_json(
+                Method::PUT,
+                "/api/v1/insights/ledger/subscriptions/%FF?month=2026-12",
+                &json!({"decision": "confirmed"}),
+            ))
+            .await;
+        assert_eq!(st_utf8, StatusCode::BAD_REQUEST);
+        assert_eq!(hdr_utf8.get(header::CACHE_CONTROL).unwrap(), "no-store");
+        let v_utf8: Value = serde_json::from_slice(&raw_utf8).unwrap();
+        assert_eq!(v_utf8["code"], "bad_request");
+
+        // 4f. 409 conflict (stale version), 409 rule_exists, 422 invalid_transition,
+        //     422 unknown_layout (0 rows written), 409 preview_changed, 409 already_imported
+        let (st_conf, _, raw_conf) = h
+            .send(h.owner_json(
+                Method::PATCH,
+                &format!("/api/v1/insights/ledger/transactions/{manual_tx}"),
+                &json!({"expected_version": 999, "note": "stale"}),
+            ))
+            .await;
+        assert_eq!(st_conf, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_conf).unwrap()["code"],
+            "conflict"
+        );
+
+        let (st_prev_r, _, raw_prev_r) = h
+            .send(h.owner_req(
+                Method::GET,
+                &format!(
+                    "/api/v1/insights/ledger/rules/preview?transaction_id={rule_tx}&category={diff_cat_wire}"
+                ),
+            ))
+            .await;
+        assert_eq!(st_prev_r, StatusCode::OK);
+        let rp_wire = serde_json::from_slice::<Value>(&raw_prev_r).unwrap()["preview"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (st_re, _, raw_re) = h
+            .send(h.owner_json(
+                Method::POST,
+                &format!("/api/v1/insights/ledger/transactions/{rule_tx}/category"),
+                &json!({
+                    "category": diff_cat_wire,
+                    "rule": true,
+                    "preview": rp_wire,
+                    "expected_version": rule_tx_ver
+                }),
+            ))
+            .await;
+        assert_eq!(st_re, StatusCode::CONFLICT);
+        let v_re: Value = serde_json::from_slice(&raw_re).unwrap();
+        assert_eq!(v_re["code"], "rule_exists");
+        assert!(v_re["category"].is_string() || v_re["category"].is_null());
+        assert!(v_re["flow"].is_string() || v_re["flow"].is_null());
+
+        // Debit bank row -> flow: income returns 422 invalid_transition
+        let (st_tr, _, raw_tr) = h
+            .send(h.owner_json(
+                Method::PATCH,
+                &format!("/api/v1/insights/ledger/transactions/{bank_tx}"),
+                &json!({
+                    "expected_version": bank_tx_ver,
+                    "flow": "income"
+                }),
+            ))
+            .await;
+        assert_eq!(st_tr, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_tr).unwrap()["code"],
+            "invalid_transition"
+        );
+
+        let imports_before: i64 = cli
+            .query_one("SELECT COUNT(*) FROM ledger.import_batch", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let (st_ul, _, raw_ul) = h
+            .send(h.owner_csv(
+                "/api/v1/insights/ledger/imports/preview?account=dbs-savings&name=bad.csv",
+                b"Wrong Col 1,Wrong Col 2\n1,2\n".to_vec(),
+            ))
+            .await;
+        assert_eq!(st_ul, StatusCode::UNPROCESSABLE_ENTITY);
+        let v_ul: Value = serde_json::from_slice(&raw_ul).unwrap();
+        assert_eq!(v_ul["code"], "unknown_layout");
+        assert!(v_ul["columns_found"].is_array());
+        assert!(v_ul["columns_required"].is_array());
+        let imports_after: i64 = cli
+            .query_one("SELECT COUNT(*) FROM ledger.import_batch", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            imports_after, imports_before,
+            "unknown_layout must write 0 rows"
+        );
+
+        let csv_bytes = read_store_fixture_bytes("dbs-savings-dec-clean.csv");
+        // Preview once to get real sha256 + preview digest
+        let (st_prev, _, raw_prev) = h
+            .send(h.owner_csv(
+                "/api/v1/insights/ledger/imports/preview?account=dbs-savings&name=dbs-savings-dec-clean.csv",
+                csv_bytes.clone(),
+            ))
+            .await;
+        assert_eq!(st_prev, StatusCode::OK);
+        let prev_v: Value = serde_json::from_slice(&raw_prev).unwrap();
+        let sha256 = prev_v["sha256"].as_str().unwrap().to_owned();
+        let digest = prev_v["preview"].as_str().unwrap().to_owned();
+
+        // Commit with wrong preview digest -> 409 preview_changed
+        let (st_pc, _, raw_pc) = h
+            .send(h.owner_csv(
+                &format!(
+                    "/api/v1/insights/ledger/imports?account=dbs-savings&name=dbs-savings-dec-clean.csv&sha256={sha256}&preview=0000000000000000000000000000000000000000000000000000000000000000"
+                ),
+                csv_bytes.clone(),
+            ))
+            .await;
+        assert_eq!(st_pc, StatusCode::CONFLICT);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw_pc).unwrap()["code"],
+            "preview_changed"
+        );
+
+        // Commit with real digest -> 200 OK, then re-commit -> 409 already_imported with imported_at
+        let (st_ok, _, _) = h
+            .send(h.owner_csv(
+                &format!(
+                    "/api/v1/insights/ledger/imports?account=dbs-savings&name=dbs-savings-dec-clean.csv&sha256={sha256}&preview={digest}"
+                ),
+                csv_bytes.clone(),
+            ))
+            .await;
+        assert_eq!(st_ok, StatusCode::CREATED);
+        let (st_ai, _, raw_ai) = h
+            .send(h.owner_csv(
+                &format!(
+                    "/api/v1/insights/ledger/imports?account=dbs-savings&name=dbs-savings-dec-clean.csv&sha256={sha256}&preview={digest}"
+                ),
+                csv_bytes,
+            ))
+            .await;
+        assert_eq!(st_ai, StatusCode::CONFLICT);
+        let v_ai: Value = serde_json::from_slice(&raw_ai).unwrap();
+        assert_eq!(v_ai["code"], "already_imported");
+        assert_eq!(v_ai["imported_at"].as_i64(), Some(T_MS));
+
+        // 4g. Revoked / expired / rotated-digest DB checks across ALL 19 bearer routes (Fable Minor 23)
+        let all_bearer_routes: Vec<(Method, &str)> = vec![
+            (Method::GET, "/api/v1/modules"),
+            (Method::GET, "/api/v1/insights/sources"),
+            (Method::GET, "/api/v1/insights/today"),
+            (Method::GET, "/api/v1/insights/activity"),
+            (Method::GET, "/api/v1/insights/activity/day?day=2026-12-28"),
+            (
+                Method::GET,
+                "/api/v1/insights/activity/repo?repo=fixture/penatia",
+            ),
+            (Method::GET, "/api/v1/insights/spending/work"),
+            (Method::GET, "/api/v1/insights/spending/personal"),
+            (
+                Method::GET,
+                "/api/v1/insights/ledger/rules/preview?transaction_id=1&category=Dining",
+            ),
+            (Method::POST, "/api/v1/insights/ledger/transactions"),
+            (Method::PATCH, "/api/v1/insights/ledger/transactions/1"),
+            (
+                Method::POST,
+                "/api/v1/insights/ledger/transactions/1/category",
+            ),
+            (
+                Method::POST,
+                "/api/v1/insights/ledger/transactions/1/duplicate",
+            ),
+            (Method::PUT, "/api/v1/insights/ledger/subscriptions/X"),
+            (Method::POST, "/api/v1/insights/ledger/imports/preview"),
+            (Method::POST, "/api/v1/insights/ledger/imports"),
+            (Method::GET, "/api/v1/insights/wealth"),
+            (Method::POST, "/api/v1/insights/wealth/balances"),
+            (Method::POST, "/api/v1/insights/wealth/prices"),
+        ];
+        assert_eq!(all_bearer_routes.len(), 19);
+
+        // (i) Expired grant across all 19 routes
+        cli.execute(
+            "UPDATE app.grants SET expires_at = TIMESTAMPTZ '2026-12-28T01:12:00Z' WHERE principal_id = $1",
+            &[&h.owner_id],
+        )
+        .await
+        .unwrap();
+        for (m, p) in &all_bearer_routes {
+            let r = h.send(h.owner_req(m.clone(), p)).await;
+            assert_eq_fallback(&r, &fallback, &format!("expired grant {m} {p}"));
+        }
+        cli.execute(
+            "UPDATE app.grants SET expires_at = NULL WHERE principal_id = $1",
+            &[&h.owner_id],
+        )
+        .await
+        .unwrap();
+
+        // (ii) Revoked grant across all 19 routes
+        cli.execute(
+            "DELETE FROM app.grants WHERE principal_id = $1",
+            &[&h.owner_id],
+        )
+        .await
+        .unwrap();
+        for (m, p) in &all_bearer_routes {
+            let r = h.send(h.owner_req(m.clone(), p)).await;
+            assert_eq_fallback(&r, &fallback, &format!("revoked grant {m} {p}"));
+        }
+        h.store
+            .ensure_grant_on_all(h.owner_id, Privilege::Admin)
+            .await
+            .unwrap();
+
+        // (iii) Rotated token digest in DB across all 19 routes
+        let rotated = Tokens::digest("rotated-other-secret");
+        cli.execute(
+            "UPDATE app.principals SET token_sha256 = $1 WHERE id = $2",
+            &[&rotated.as_slice(), &h.owner_id],
+        )
+        .await
+        .unwrap();
+        for (m, p) in &all_bearer_routes {
+            let r = h.send(h.owner_req(m.clone(), p)).await;
+            assert_eq_fallback(&r, &fallback, &format!("rotated digest {m} {p}"));
+        }
+
+        drop(cli);
         h.teardown().await;
     }
 

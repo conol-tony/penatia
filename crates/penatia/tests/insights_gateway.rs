@@ -445,19 +445,49 @@ fn run_expect_startup_failure(
     (out.status.code().unwrap_or(-1), combined)
 }
 
-async fn snapshot_insights_roles(client: &tokio_postgres::Client) -> Vec<(String, bool, bool)> {
+type RoleSnapshotRow = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    i32,
+    Option<String>,
+    String,
+);
+
+async fn snapshot_insights_roles(client: &tokio_postgres::Client) -> Vec<RoleSnapshotRow> {
     let rows = client
         .query(
-            "SELECT rolname, rolcanlogin, rolbypassrls
+            "SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb,
+                    rolcanlogin, rolreplication, rolbypassrls, rolconnlimit,
+                    rolvaliduntil::text, coalesce(rolconfig::text, '')
              FROM pg_roles
-             WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector')
+             WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector', 'penatia_insights_owner')
              ORDER BY rolname",
             &[],
         )
         .await
         .unwrap();
     rows.into_iter()
-        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+                r.get(7),
+                r.get(8),
+                r.get(9),
+                r.get(10),
+            )
+        })
         .collect()
 }
 
@@ -512,44 +542,61 @@ token_env = "OWNER_TOK"
 grant = "admin"
 "#;
 
-    // First disabled boot migrates the fresh DB; verify roles exist and are NOLOGIN,
-    // then set a mixed state (`insights_web LOGIN`, others `NOLOGIN`) and boot disabled AGAIN
-    // to prove a disabled start changes NO attribute of pg_roles!
+    // First disabled boot migrates the fresh DB; verify all 20 routes across 7 methods
+    // (including HEAD and OPTIONS) with unauth + owner + malformed + 2MiB bodies, and
+    // verify real web assets + public APIs contain zero "insights" mentions.
     {
+        let repo_web_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let real_index = std::fs::read_to_string(repo_web_dir.join("index.html"))
+            .unwrap_or_else(|_| "<!doctype html><title>Penatia</title>".to_owned());
         let gw1 = SpawnedGateway::start(
             &db.owner_url,
             disabled_toml,
-            Some((
-                &[("index.html", "<!doctype html><title>Penatia</title>")],
-                &[],
-            )),
+            Some((&[("index.html", real_index.as_str())], &[])),
             &[],
             &[],
         );
         let port = gw1.port;
-        let fallback = http_request(port, "GET", "/api/v1/nope", &[], &[]);
-        assert_eq!(fallback.status, 404);
+        let fallback_get = http_request(port, "GET", "/api/v1/nope", &[], &[]);
+        assert_eq!(fallback_get.status, 404);
+        let fallback_head = http_request(port, "HEAD", "/api/v1/nope", &[], &[]);
+        assert_eq!(fallback_head.status, 404);
 
         let auth = format!("Bearer {OWNER_TOKEN}");
         let origin = format!("http://127.0.0.1:{port}");
-        let paths = [
+        let all_20_paths = [
             "/api/v1/modules",
-            "/api/v1/modules/a/00000000000000000000000000000000/module.js",
+            "/api/v1/modules/a/0000000000000000000000000000000000000000000000000000000000000000/module.js",
             "/api/v1/insights/sources",
             "/api/v1/insights/today",
             "/api/v1/insights/activity",
+            "/api/v1/insights/activity/day",
+            "/api/v1/insights/activity/repo",
             "/api/v1/insights/spending/work",
             "/api/v1/insights/spending/personal",
+            "/api/v1/insights/ledger/rules/preview",
             "/api/v1/insights/ledger/transactions",
+            "/api/v1/insights/ledger/transactions/1",
+            "/api/v1/insights/ledger/transactions/1/category",
+            "/api/v1/insights/ledger/transactions/1/duplicate",
+            "/api/v1/insights/ledger/subscriptions/SINGTEL",
+            "/api/v1/insights/ledger/imports/preview",
+            "/api/v1/insights/ledger/imports",
             "/api/v1/insights/wealth",
+            "/api/v1/insights/wealth/balances",
             "/api/v1/insights/wealth/prices",
         ];
-        for path in paths {
-            for method in ["GET", "POST", "PUT", "PATCH", "DELETE"] {
+        for path in all_20_paths {
+            for method in ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"] {
+                let expected = if method == "HEAD" {
+                    &fallback_head
+                } else {
+                    &fallback_get
+                };
                 let r_no_auth = http_request(port, method, path, &[], &[]);
                 assert_eq_fallback(
                     &r_no_auth,
-                    &fallback,
+                    expected,
                     &format!("disabled noauth {method} {path}"),
                 );
                 let r_auth = http_request(
@@ -559,11 +606,7 @@ grant = "admin"
                     &[("Authorization", &auth), ("Origin", &origin)],
                     &[],
                 );
-                assert_eq_fallback(
-                    &r_auth,
-                    &fallback,
-                    &format!("disabled auth {method} {path}"),
-                );
+                assert_eq_fallback(&r_auth, expected, &format!("disabled auth {method} {path}"));
             }
         }
         // Malformed body & 2 MiB body -> fallback
@@ -578,7 +621,7 @@ grant = "admin"
             ],
             b"{broken",
         );
-        assert_eq_fallback(&r_mal, &fallback, "disabled malformed");
+        assert_eq_fallback(&r_mal, &fallback_get, "disabled malformed");
         let big = vec![b'x'; 2 * 1024 * 1024];
         let r_big = http_request(
             port,
@@ -591,7 +634,7 @@ grant = "admin"
             ],
             &big,
         );
-        assert_eq_fallback(&r_big, &fallback, "disabled 2MiB");
+        assert_eq_fallback(&r_big, &fallback_get, "disabled 2MiB");
 
         // No API route or public web root mentions "insights"
         for probe in [
@@ -997,6 +1040,25 @@ origin = "http://127.0.0.1:{PORT}"
 "#;
     let (_, out_fresh_nopw) = run_expect_startup_failure(&db.owner_url, valid_enabled_toml, &[]);
     assert!(!out_fresh_nopw.contains(OWNER_TOKEN));
+    // Also reject malformed/noncanonical origins on a FRESH DB before seeding (Finding 5)
+    for bad_origin in [
+        "https://[abc]",
+        "https://[::0:1]",
+        "https://127.1",
+        "https://127.0.0.1:0443",
+        "https://example.com:443",
+        "http://127.0.0.1:80",
+    ] {
+        let bad_toml = format!(
+            "[[principal]]\nname = \"owner\"\nkind = \"user\"\ntoken_env = \"OWNER_TOK\"\ngrant = \"admin\"\n[insights]\nenabled = true\nowner = \"owner\"\norigin = \"{bad_origin}\"\n"
+        );
+        let (_, out) = run_expect_startup_failure(
+            &db.owner_url,
+            &bad_toml,
+            &[("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        );
+        assert!(!out.contains(WEB_PASSWORD));
+    }
     let owner_cli = db.connect_owner().await;
     let (p0, g0) = snapshot_principals_and_grants(&owner_cli).await;
     assert!(
@@ -1135,6 +1197,86 @@ grant = "admin"
 enabled = true
 owner = "owner"
 origin = "http://example.com:8080"
+"#,
+            vec![("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        ),
+        (
+            "malformed_origin_bad_ipv6_literal",
+            r#"
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "OWNER_TOK"
+grant = "admin"
+[[principal]]
+name = "admin2"
+kind = "user"
+token_env = "ADMIN2_TOK"
+grant = "admin"
+[insights]
+enabled = true
+owner = "owner"
+origin = "https://[abc]"
+"#,
+            vec![("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        ),
+        (
+            "malformed_origin_noncanonical_ipv6",
+            r#"
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "OWNER_TOK"
+grant = "admin"
+[[principal]]
+name = "admin2"
+kind = "user"
+token_env = "ADMIN2_TOK"
+grant = "admin"
+[insights]
+enabled = true
+owner = "owner"
+origin = "https://[::0:1]"
+"#,
+            vec![("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        ),
+        (
+            "malformed_origin_abbreviated_ipv4",
+            r#"
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "OWNER_TOK"
+grant = "admin"
+[[principal]]
+name = "admin2"
+kind = "user"
+token_env = "ADMIN2_TOK"
+grant = "admin"
+[insights]
+enabled = true
+owner = "owner"
+origin = "https://127.1"
+"#,
+            vec![("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
+        ),
+        (
+            "malformed_origin_leading_zero_port",
+            r#"
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "OWNER_TOK"
+grant = "admin"
+[[principal]]
+name = "admin2"
+kind = "user"
+token_env = "ADMIN2_TOK"
+grant = "admin"
+[insights]
+enabled = true
+owner = "owner"
+origin = "https://127.0.0.1:0443"
 "#,
             vec![("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
         ),
@@ -1295,6 +1437,3 @@ enabled = false
     lock.release().await;
     db.drop_db().await;
 }
-
-#[allow(dead_code)]
-fn _path_check(_: &Path) {}
