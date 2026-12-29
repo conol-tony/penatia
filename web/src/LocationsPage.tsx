@@ -603,7 +603,8 @@ export function LocationBanners() {
   useEffect(() => {
     if (notice && noticeSeq > lastSeqRef.current) {
       lastSeqRef.current = noticeSeq;
-      noticeRef.current?.focus({ preventScroll: true });
+      noticeRef.current?.scrollIntoView({ block: "nearest" });
+      noticeRef.current?.focus();
     }
   }, [notice, noticeSeq]);
 

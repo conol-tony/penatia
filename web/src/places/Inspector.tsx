@@ -36,7 +36,7 @@ import {
   formatDayClockWithTz,
 } from "./ui";
 
-const POINT_CAPABILITIES = [...ALL_HOST_CAPABILITIES, ...ALL_HOST_CAPABILITIES.slice(0, 0), ...ALL_CLIMATE_CAPABILITIES];
+const POINT_CAPABILITIES = [...ALL_HOST_CAPABILITIES, ...ALL_CLIMATE_CAPABILITIES];
 const POINT_RATIOS = [...ALL_HOST_RATIOS];
 
 type FocusMetric = HostMetricKey | "Temperature" | "Humidity";
