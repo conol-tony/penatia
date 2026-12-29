@@ -733,17 +733,25 @@ CREATE TABLE IF NOT EXISTS ledger.duplicate_pair (
 );
 
 CREATE TABLE IF NOT EXISTS ledger.subscription_decision (
-    merchant_key text PRIMARY KEY,
+    merchant_key text COLLATE "C" PRIMARY KEY,
     decision     text NOT NULL CHECK (decision IN ('confirmed', 'dismissed')),
     decided_at   timestamptz NOT NULL
 );
+
+-- A report names the confirmed merchants and the last decision, not every one.
+CREATE INDEX IF NOT EXISTS ledger_subscription_decision_newest
+    ON ledger.subscription_decision (decided_at DESC, merchant_key DESC);
+
+CREATE INDEX IF NOT EXISTS ledger_subscription_decision_confirmed
+    ON ledger.subscription_decision (merchant_key)
+    WHERE decision = 'confirmed';
 
 -- Prepared evidence, so that a report does not read the whole ledger again. It
 -- holds nothing that the rows above do not say. Two parts:
 --
 -- * `month_review` counts what waits for review; the triggers below keep it.
--- * `merchant`, `merchant_run` and `month_coverage` are judged by the gateway,
---   which alone knows the merchant key and the coverage rules. The triggers only
+-- * `merchant`, `merchant_run`, `regular_merchant` and `month_coverage` are judged
+--   by the gateway, which alone knows the merchant key and the coverage rules. The triggers only
 --   queue what a change touches. A ledger write judges the queue under the
 --   ledger lock; a read judges what is still queued itself and never waits.
 CREATE TABLE IF NOT EXISTS ledger.month_review (
@@ -786,6 +794,29 @@ CREATE TABLE IF NOT EXISTS ledger.merchant_run (
 CREATE INDEX IF NOT EXISTS ledger_merchant_run_complete
     ON ledger.merchant_run (merchant_key, month)
     WHERE amount IS NOT NULL;
+
+-- One row per merchant key that has a row in `merchant_run`, with what decides
+-- whether it can be listed as a subscription or offered as one. The two indexes
+-- hold only the merchants that can, so a report never steps over the others.
+CREATE TABLE IF NOT EXISTS ledger.regular_merchant (
+    merchant_key text COLLATE "C" PRIMARY KEY,
+    -- The first month in `merchant_run`, and the first one with a complete run.
+    since        date NOT NULL,
+    run_since    date CHECK (run_since >= since),
+    -- Whether any live charge is in the category Subscriptions.
+    subscription boolean NOT NULL,
+    -- Whether the owner has decided; a trigger keeps it.
+    decided      boolean NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS ledger_regular_merchant_listed
+    ON ledger.regular_merchant (merchant_key)
+    WHERE subscription AND NOT decided;
+
+CREATE INDEX IF NOT EXISTS ledger_regular_merchant_candidate
+    ON ledger.regular_merchant (merchant_key)
+    INCLUDE (run_since)
+    WHERE run_since IS NOT NULL AND NOT subscription AND NOT decided;
 
 -- The last verified day of every month that has one.
 CREATE TABLE IF NOT EXISTS ledger.month_coverage (
@@ -867,7 +898,7 @@ BEGIN
         WHERE origin = 'csv'
         ON CONFLICT DO NOTHING;
     ELSE
-        -- A note or a category changes no evidence.
+        -- A note changes no evidence, and a category only if it is Subscriptions.
         INSERT INTO ledger.merchant_queue (merchant, month)
         SELECT DISTINCT side.merchant, date_trunc('month', side.booked_on::timestamp)::date
         FROM old_rows o
@@ -876,6 +907,8 @@ BEGIN
             AS side (merchant, booked_on)
         WHERE (o.merchant, o.booked_on, o.amount, o.flow, o.status, o.duplicate_of)
               IS DISTINCT FROM (n.merchant, n.booked_on, n.amount, n.flow, n.status, n.duplicate_of)
+           OR (o.category IS NOT DISTINCT FROM 'Subscriptions')
+              <> (n.category IS NOT DISTINCT FROM 'Subscriptions')
         ON CONFLICT DO NOTHING;
 
         INSERT INTO ledger.month_queue (month)
@@ -943,6 +976,25 @@ CREATE OR REPLACE TRIGGER ledger_import_batch_changed
     AFTER INSERT OR UPDATE OR DELETE ON ledger.import_batch
     FOR EACH ROW EXECUTE FUNCTION ledger.import_batch_changed();
 
+CREATE OR REPLACE FUNCTION ledger.subscription_decision_changed()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ledger, pg_temp
+AS $$
+BEGIN
+    UPDATE ledger.regular_merchant r
+    SET decided = EXISTS (
+        SELECT 1 FROM ledger.subscription_decision d WHERE d.merchant_key = r.merchant_key)
+    WHERE r.merchant_key IN (OLD.merchant_key, NEW.merchant_key);
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER ledger_subscription_decision_changed
+    AFTER INSERT OR UPDATE OR DELETE ON ledger.subscription_decision
+    FOR EACH ROW EXECUTE FUNCTION ledger.subscription_decision_changed();
+
 -- TRUNCATE runs none of the triggers above, so the evidence would be wrong.
 CREATE OR REPLACE FUNCTION ledger.refuse_truncate()
 RETURNS trigger
@@ -960,6 +1012,10 @@ CREATE OR REPLACE TRIGGER ledger_transaction_truncated
 
 CREATE OR REPLACE TRIGGER ledger_import_batch_truncated
     BEFORE TRUNCATE ON ledger.import_batch
+    FOR EACH STATEMENT EXECUTE FUNCTION ledger.refuse_truncate();
+
+CREATE OR REPLACE TRIGGER ledger_subscription_decision_truncated
+    BEFORE TRUNCATE ON ledger.subscription_decision
     FOR EACH STATEMENT EXECUTE FUNCTION ledger.refuse_truncate();
 
 -- ============================================================================
@@ -1516,7 +1572,7 @@ GRANT SELECT, INSERT ON ledger.duplicate_pair TO insights_web;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ledger.subscription_decision TO insights_web;
 GRANT SELECT ON ledger.month_review TO insights_web;
 GRANT SELECT, INSERT, UPDATE ON ledger.merchant TO insights_web;
-GRANT SELECT, INSERT, DELETE ON ledger.merchant_run, ledger.month_coverage TO insights_web;
+GRANT SELECT, INSERT, DELETE ON ledger.merchant_run, ledger.regular_merchant, ledger.month_coverage TO insights_web;
 GRANT SELECT, DELETE ON ledger.merchant_queue, ledger.month_queue TO insights_web;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA ledger TO insights_web;
 

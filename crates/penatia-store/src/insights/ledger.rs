@@ -20,7 +20,7 @@ use penatia_insights::personal::{
 use penatia_insights::ports::InsightsError;
 use penatia_insights::status::derive_dbs_csv_source;
 use penatia_insights::subscriptions::SubscriptionFacts;
-use penatia_insights::types::{ReviewSummary, Source, SubscriptionDecisionKind};
+use penatia_insights::types::{ReviewSummary, Source};
 
 use super::evidence::{load_last_verified_day, load_recent_merchants, load_subscription_evidence};
 use super::map_pg_err;
@@ -467,37 +467,6 @@ pub(crate) async fn load_accounts<C: GenericClient>(
     Ok(accounts)
 }
 
-async fn load_decisions<C: GenericClient>(
-    client: &C,
-    as_of: &AsOf,
-) -> Result<Vec<SubscriptionDecisionRow>, InsightsError> {
-    let rows = client
-        .query(
-            "SELECT merchant_key, decision,
-                    round(extract(epoch FROM decided_at) * 1000)::bigint
-             FROM ledger.subscription_decision
-             WHERE decided_at <= ($1::text)::timestamptz
-             ORDER BY merchant_key",
-            &[&as_of.at],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    rows.into_iter()
-        .map(|r| {
-            let decision = match r.get::<_, &str>(1) {
-                "confirmed" => SubscriptionDecisionKind::Confirmed,
-                "dismissed" => SubscriptionDecisionKind::Dismissed,
-                _ => return Err(corrupt("subscription decision")),
-            };
-            Ok(SubscriptionDecisionRow {
-                merchant_key: r.get(0),
-                decision,
-                decided_at: r.get(2),
-            })
-        })
-        .collect()
-}
-
 /// Whether rows up to the end of `month` fall in at least two months.
 async fn has_two_history_months<C: GenericClient>(
     client: &C,
@@ -540,8 +509,7 @@ pub(crate) async fn load_subscription_facts<C: GenericClient>(
     as_of: &AsOf,
 ) -> Result<(SubscriptionFacts, Vec<SubscriptionDecisionRow>, bool), InsightsError> {
     let hidden = load_hidden(client, as_of).await?;
-    let decisions = load_decisions(client, as_of).await?;
-    let evidence = load_subscription_evidence(client, &decisions, month, as_of, &hidden).await?;
+    let (evidence, decisions) = load_subscription_evidence(client, month, as_of, &hidden).await?;
     let enough = has_two_history_months(client, month, as_of, &hidden).await?;
     Ok((evidence, decisions, enough))
 }
@@ -677,18 +645,12 @@ pub(crate) async fn load_personal_facts<C: GenericClient>(
             .map_err(map_pg_err)?;
         Ok(rows.into_iter().map(|r| r.get(0)).collect::<Vec<String>>())
     };
-    let subscriptions = async {
-        let decisions = load_decisions(client, as_of).await?;
-        let evidence =
-            load_subscription_evidence(client, &decisions, req_month, as_of, &hidden).await?;
-        Ok((decisions, evidence))
-    };
-    let (mut months, accounts, recent, two_months, (decisions, evidence), categories) = tokio::try_join!(
+    let (mut months, accounts, recent, two_months, (evidence, decisions), categories) = tokio::try_join!(
         load_months(client, as_of),
         load_accounts(client, as_of),
         load_recent_merchants(client, as_of, &hidden),
         has_two_history_months(client, req_month, as_of, &hidden),
-        subscriptions,
+        load_subscription_evidence(client, req_month, as_of, &hidden),
         categories,
     )?;
     months.extend(hidden.restored.iter().map(|t| t.booked_on.month()));

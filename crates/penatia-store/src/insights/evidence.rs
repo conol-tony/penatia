@@ -2,8 +2,8 @@
 //!
 //! Whether a merchant is a subscription, and which day was verified last, are
 //! questions about the whole ledger. The answers per merchant and month are kept
-//! in `ledger.merchant_run` and `ledger.month_coverage`, so that a report looks
-//! up what it shows. Triggers queue what a change of the ledger touches.
+//! in `ledger.merchant_run` and `ledger.month_coverage`, and summed up per merchant
+//! in `ledger.regular_merchant`, so that a report looks up what it shows. Triggers queue what a change of the ledger touches.
 //! [`settle`] judges the queue at the end of every write; a read judges what is
 //! queued, or not yet known at its instant, by the same functions.
 
@@ -24,8 +24,6 @@ use penatia_insights::types::{SubscriptionCandidate, SubscriptionDecisionKind};
 use super::ledger::{AsOf, Hidden, corrupt, load_coverage_inputs, month_ranges, parse_day};
 use super::map_pg_err;
 
-/// Merchant keys looked at together while searching for the candidate.
-const CANDIDATE_CHUNK: i32 = 16;
 const RECENT_MERCHANTS: usize = 14;
 
 /// One merchant key whose evidence must be judged anew in some months.
@@ -265,6 +263,7 @@ pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsE
         complete_spellings(client, &mut keys).await?;
         let judged = judge_runs(client, &keys, &latest, &[]).await?;
         store_runs(client, &keys, &judged).await?;
+        store_regular_merchants(client, &keys).await?;
     }
 
     let queued = client
@@ -392,6 +391,50 @@ async fn store_runs<C: GenericClient>(
                 second,
                 third,
             ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
+
+/// Sum up the stored runs of these keys, after [`store_runs`].
+async fn store_regular_merchants<C: GenericClient>(
+    client: &C,
+    keys: &UnjudgedKeys,
+) -> Result<(), InsightsError> {
+    let keys: Vec<&String> = keys.keys().collect();
+    client
+        .execute(
+            "DELETE FROM ledger.regular_merchant WHERE merchant_key = ANY($1)",
+            &[&keys],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    client
+        .execute(
+            "INSERT INTO ledger.regular_merchant (merchant_key, since, run_since, subscription, decided)
+             SELECT q.merchant_key, first.month,
+                    (SELECT r.month FROM ledger.merchant_run r
+                     WHERE r.merchant_key = q.merchant_key AND r.amount IS NOT NULL
+                     ORDER BY r.month LIMIT 1),
+                    EXISTS (
+                        SELECT 1
+                        FROM ledger.merchant m
+                        JOIN ledger.transaction t ON t.merchant = m.merchant
+                        WHERE m.merchant_key = q.merchant_key
+                          AND t.status <> 'superseded' AND t.flow = 'spend'
+                          AND t.duplicate_of IS NULL AND t.amount < 0
+                          AND t.category = 'Subscriptions'),
+                    EXISTS (
+                        SELECT 1 FROM ledger.subscription_decision d
+                        WHERE d.merchant_key = q.merchant_key)
+             FROM unnest($1::text[]) AS q(merchant_key)
+             CROSS JOIN LATERAL (
+                 SELECT r.month FROM ledger.merchant_run r
+                 WHERE r.merchant_key = q.merchant_key
+                 ORDER BY r.month LIMIT 1
+             ) first",
+            &[&keys],
         )
         .await
         .map_err(map_pg_err)?;
@@ -530,60 +573,100 @@ fn decode_run(r: &tokio_postgres::Row, at: usize) -> Result<RunMonth, InsightsEr
     }))
 }
 
-/// What the `subscriptions` block of `month` shows: the merchants that are listed
-/// and the first candidate in key order.
-pub(crate) async fn load_subscription_evidence<C: GenericClient>(
+/// The decisions a report at `as_of` needs: every confirmed merchant, the last
+/// decision, and those about `keys`.
+async fn load_decisions<C: GenericClient>(
     client: &C,
-    decisions: &[SubscriptionDecisionRow],
-    month: Month,
+    keys: &UnjudgedKeys,
     as_of: &AsOf,
-    hidden: &Hidden,
-) -> Result<SubscriptionFacts, InsightsError> {
-    let unjudged = load_unjudged(client, as_of, hidden).await?;
-    let month_first = month.first_day().to_string();
-
-    // Listed are the confirmed merchants and those in the category
-    // "Subscriptions". The last decision is shown by name.
+) -> Result<Vec<SubscriptionDecisionRow>, InsightsError> {
+    let keys: Vec<&String> = keys.keys().collect();
     let rows = client
         .query(
-            "WITH RECURSIVE merchants(merchant) AS (
-                 (SELECT merchant FROM ledger.transaction
-                  WHERE status <> 'superseded' AND flow = 'spend' AND duplicate_of IS NULL
-                    AND amount < 0 AND category = 'Subscriptions'
-                  ORDER BY merchant LIMIT 1)
-                 UNION ALL
-                 SELECT (SELECT t.merchant FROM ledger.transaction t
-                         WHERE t.status <> 'superseded' AND t.flow = 'spend'
-                           AND t.duplicate_of IS NULL AND t.amount < 0
-                           AND t.category = 'Subscriptions' AND t.merchant > m.merchant
-                         ORDER BY t.merchant LIMIT 1)
-                 FROM merchants m
-                 WHERE m.merchant IS NOT NULL
-             )
-             SELECT merchant FROM merchants WHERE merchant IS NOT NULL",
-            &[],
+            "SELECT d.merchant_key, d.decision,
+                    round(extract(epoch FROM d.decided_at) * 1000)::bigint
+             FROM (
+                 SELECT merchant_key FROM ledger.subscription_decision
+                 WHERE decision = 'confirmed'
+                 UNION
+                 (SELECT merchant_key FROM ledger.subscription_decision
+                  WHERE decided_at <= ($1::text)::timestamptz
+                  ORDER BY decided_at DESC, merchant_key DESC LIMIT 1)
+                 UNION
+                 SELECT merchant_key FROM ledger.subscription_decision
+                 WHERE merchant_key = ANY($2)
+             ) wanted
+             JOIN ledger.subscription_decision d USING (merchant_key)
+             WHERE d.decided_at <= ($1::text)::timestamptz
+             ORDER BY d.merchant_key",
+            &[&as_of.at, &keys],
         )
         .await
         .map_err(map_pg_err)?;
-    let in_category = rows.iter().map(|r| r.get::<_, String>(0));
-    let restored = hidden
-        .restored
-        .iter()
-        .filter(|t| t.category.as_deref() == Some(SUBSCRIPTIONS_CATEGORY))
-        .map(|t| t.merchant.clone());
-    let last_decided = decisions
-        .iter()
-        .max_by_key(|d| (d.decided_at, &d.merchant_key));
+    rows.into_iter()
+        .map(|r| {
+            let decision = match r.get::<_, &str>(1) {
+                "confirmed" => SubscriptionDecisionKind::Confirmed,
+                "dismissed" => SubscriptionDecisionKind::Dismissed,
+                _ => return Err(corrupt("subscription decision")),
+            };
+            Ok(SubscriptionDecisionRow {
+                merchant_key: r.get(0),
+                decision,
+                decided_at: r.get(2),
+            })
+        })
+        .collect()
+}
+
+/// What the `subscriptions` block of `month` shows: the merchants that are listed,
+/// the first candidate in key order, and the decisions about them.
+pub(crate) async fn load_subscription_evidence<C: GenericClient>(
+    client: &C,
+    month: Month,
+    as_of: &AsOf,
+    hidden: &Hidden,
+) -> Result<(SubscriptionFacts, Vec<SubscriptionDecisionRow>), InsightsError> {
+    let unjudged = load_unjudged(client, as_of, hidden).await?;
+    let decisions = load_decisions(client, &unjudged, as_of).await?;
+    let month_first = month.first_day().to_string();
+    // Merchants that were not decided yet at that instant.
+    let rows = client
+        .query(
+            "SELECT merchant_key FROM ledger.subscription_decision
+             WHERE decided_at > ($1::text)::timestamptz",
+            &[&as_of.at],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let decided_later: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+
+    // Listed are the confirmed merchants and the regular ones in the category
+    // "Subscriptions". The last decision is shown by name.
+    let rows = client
+        .query(
+            "SELECT merchant_key, coalesce(run_since <= ($1::text)::date, false)
+             FROM ledger.regular_merchant
+             WHERE subscription AND NOT decided AND since <= ($1::text)::date
+             UNION ALL
+             SELECT merchant_key, coalesce(run_since <= ($1::text)::date, false)
+             FROM ledger.regular_merchant
+             WHERE merchant_key = ANY($2) AND decided
+               AND subscription AND since <= ($1::text)::date",
+            &[&month_first, &decided_later],
+        )
+        .await
+        .map_err(map_pg_err)?;
     let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for spelling in in_category.chain(restored) {
-        let key = merchant_key(&spelling);
-        wanted.entry(key).or_default().insert(spelling);
+    let mut with_run: Vec<String> = Vec::new();
+    for r in &rows {
+        let key: String = r.get(0);
+        if r.get(1) && !unjudged.contains_key(&key) {
+            with_run.push(key.clone());
+        }
+        wanted.entry(key).or_default();
     }
-    for d in decisions
-        .iter()
-        .filter(|d| d.decision == SubscriptionDecisionKind::Confirmed)
-        .chain(last_decided)
-    {
+    for d in &decisions {
         wanted.entry(d.merchant_key.clone()).or_default();
     }
     for (key, u) in &unjudged {
@@ -660,13 +743,18 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
             }
         }
     }
-    let stored = find_stored_candidate(client, month, as_of, &decided, &unjudged).await?;
-    if let Some(stored) = stored
-        && candidate
-            .as_ref()
-            .is_none_or(|c| stored.merchant_key < c.merchant_key)
+    // A merchant that has left the category "Subscriptions" may be offered again.
+    let left = with_run.into_iter().filter(|key| {
+        let latest = newest.get(key).and_then(|c| c.first());
+        latest.is_some_and(|c| c.category.as_deref() != Some(SUBSCRIPTIONS_CATEGORY))
+    });
+    let never = find_uncategorised_run(client, &month_first, &decided_later, &unjudged).await?;
+    let stored = left.chain(never).min();
+    if let Some(key) = stored
+        && candidate.as_ref().is_none_or(|c| key < c.merchant_key)
+        && let Some(run) = load_newest_run(client, &key, &month_first).await?
     {
-        candidate = Some(stored);
+        candidate = Some(run.into_candidate(&key));
     }
 
     let histories = wanted
@@ -681,88 +769,59 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
             })
         })
         .collect();
-    Ok(SubscriptionFacts {
+    let facts = SubscriptionFacts {
         histories,
         candidate,
-    })
+    };
+    Ok((facts, decisions))
 }
 
-/// The first undecided merchant key with a stored run up to `month` whose newest
-/// charge is not in the category "Subscriptions". Steps over the merchants that
-/// are decided or listed, which the report shows anyway, and over those that
-/// became regular after `month`.
-async fn find_stored_candidate<C: GenericClient>(
+/// The first undecided merchant key that has a stored run up to the month and was
+/// never charged in the category "Subscriptions". For an old month this steps over
+/// the merchants that became regular later.
+async fn find_uncategorised_run<C: GenericClient>(
     client: &C,
-    month: Month,
-    as_of: &AsOf,
-    decided: &HashSet<&str>,
+    month_first: &str,
+    decided_later: &[String],
     unjudged: &UnjudgedKeys,
-) -> Result<Option<SubscriptionCandidate>, InsightsError> {
-    let mut after = String::new();
-    loop {
-        // The first run of each of the next merchant keys.
-        let rows = client
-            .query(
-                "WITH RECURSIVE keys(n, merchant_key, month) AS (
-                     (SELECT 1, merchant_key, month
-                      FROM ledger.merchant_run
-                      WHERE amount IS NOT NULL AND merchant_key > $1
-                      ORDER BY merchant_key, month LIMIT 1)
-                     UNION ALL
-                     SELECT k.n + 1, next.merchant_key, next.month
-                     FROM keys k
-                     CROSS JOIN LATERAL (
-                         SELECT r.merchant_key, r.month
-                         FROM ledger.merchant_run r
-                         WHERE r.amount IS NOT NULL AND r.merchant_key > k.merchant_key
-                         ORDER BY r.merchant_key, r.month LIMIT 1
-                     ) next
-                     WHERE k.n < $2
-                 )
-                 SELECT merchant_key, month::text FROM keys ORDER BY n",
-                &[&after, &CANDIDATE_CHUNK],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        let Some(last) = rows.last() else {
-            return Ok(None);
-        };
-        after = last.get(0);
-        let mut eligible: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for r in &rows {
-            let key: String = r.get(0);
-            let first_run = parse_day(&r.get::<_, String>(1), "run month")?.month();
-            if first_run <= month && !decided.contains(key.as_str()) && !unjudged.contains_key(&key)
-            {
-                eligible.insert(key, BTreeSet::new());
-            }
-        }
-        if eligible.is_empty() {
-            continue;
-        }
-        add_spellings(client, &mut eligible).await?;
-        let newest = load_newest_charges(client, &eligible, month, as_of, &[]).await?;
-        let found = newest.into_iter().find(|(_, charges)| {
-            charges
-                .first()
-                .is_some_and(|c| c.category.as_deref() != Some(SUBSCRIPTIONS_CATEGORY))
-        });
-        if let Some((key, _)) = found {
-            let row = client
-                .query_opt(
-                    "SELECT merchant, amount::text, first_on::text, second_on::text, third_on::text
-                     FROM ledger.merchant_run
-                     WHERE merchant_key = $1 AND amount IS NOT NULL AND month <= ($2::text)::date
-                     ORDER BY month DESC
-                     LIMIT 1",
-                    &[&key, &month.first_day().to_string()],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            let run = row.map(|r| decode_run(&r, 0)).transpose()?.flatten();
-            return Ok(run.map(|run| run.into_candidate(&key)));
-        }
-    }
+) -> Result<Option<String>, InsightsError> {
+    let skipped: Vec<&String> = unjudged.keys().collect();
+    let rows = client
+        .query(
+            "(SELECT merchant_key FROM ledger.regular_merchant
+              WHERE run_since IS NOT NULL AND NOT subscription AND NOT decided
+                AND run_since <= ($1::text)::date AND merchant_key <> ALL($3)
+              ORDER BY merchant_key LIMIT 1)
+             UNION ALL
+             (SELECT merchant_key FROM ledger.regular_merchant
+              WHERE merchant_key = ANY($2) AND decided AND NOT subscription
+                AND run_since <= ($1::text)::date AND merchant_key <> ALL($3)
+              ORDER BY merchant_key LIMIT 1)",
+            &[&month_first, &decided_later, &skipped],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(rows.iter().map(|r| r.get(0)).min())
+}
+
+/// The newest stored run of this key up to the month.
+async fn load_newest_run<C: GenericClient>(
+    client: &C,
+    key: &str,
+    month_first: &str,
+) -> Result<RunMonth, InsightsError> {
+    let row = client
+        .query_opt(
+            "SELECT merchant, amount::text, first_on::text, second_on::text, third_on::text
+             FROM ledger.merchant_run
+             WHERE merchant_key = $1 AND amount IS NOT NULL AND month <= ($2::text)::date
+             ORDER BY month DESC
+             LIMIT 1",
+            &[&key, &month_first],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(row.map(|r| decode_run(&r, 0)).transpose()?.flatten())
 }
 
 /// The merchants with the newest spend rows, newest first.

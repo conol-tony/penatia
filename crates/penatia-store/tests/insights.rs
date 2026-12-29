@@ -1464,6 +1464,7 @@ const TABLE_GRANTS: &[(&str, &str, &str, &str)] = &[
     ("ledger.month_coverage", "SID", "", ""),
     ("ledger.month_queue", "SD", "", ""),
     ("ledger.month_review", "S", "", ""),
+    ("ledger.regular_merchant", "SID", "", ""),
     ("ledger.rule", "SIU", "", ""),
     ("ledger.state", "SU", "", ""),
     ("ledger.subscription_decision", "SIUD", "", ""),
@@ -6673,6 +6674,7 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             let prepared = views().await;
             // A spelling that no row uses any more stays known, without a last row.
             let dump = "SELECT (SELECT coalesce(string_agg(r::text, ';' ORDER BY r::text), '') FROM ledger.merchant_run r)
+                     || (SELECT coalesce(string_agg(g::text, ';' ORDER BY g::text), '') FROM ledger.regular_merchant g)
                      || (SELECT coalesce(string_agg(c::text, ';' ORDER BY c::text), '') FROM ledger.month_coverage c)
                      || (SELECT coalesce(string_agg(m::text, ';' ORDER BY m::text), '') FROM ledger.merchant m
                          WHERE EXISTS (SELECT 1 FROM ledger.transaction t WHERE t.merchant = m.merchant))";
@@ -6696,7 +6698,7 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             // Forget the evidence and queue every row, as after a direct load.
             owner
                 .batch_execute(
-                    "DELETE FROM ledger.merchant_run; DELETE FROM ledger.month_coverage; DELETE FROM ledger.merchant;
+                    "DELETE FROM ledger.merchant_run; DELETE FROM ledger.regular_merchant; DELETE FROM ledger.month_coverage; DELETE FROM ledger.merchant;
                      INSERT INTO ledger.merchant_queue SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
                          FROM ledger.transaction;
                      INSERT INTO ledger.month_queue SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
