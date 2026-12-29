@@ -158,6 +158,7 @@ fn make_ctx<'a>(
         github_repo_filter: None,
         commit_stats_cache: Arc::new(Mutex::new(HashMap::new())),
         pr_reviews_cache: Arc::new(Mutex::new(HashMap::new())),
+        run_pages_cache: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -802,6 +803,8 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
     // - Overnight CI run: started 26 Dec 23:55Z, finished (`updated_at`) 27 Dec 00:05Z -> counted on 27 Dec!
     // - A run created on 1 Dec finished on 28 Dec: found, because the list starts 35 days earlier.
     // - 26 Dec has NO CI runs -> certified complete with 0 CI events.
+    let run_ranges = Arc::new(Mutex::new(Vec::<String>::new()));
+    let r = run_ranges.clone();
     let router = Router::new()
         .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
         .route(
@@ -853,13 +856,8 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         )
         .route(
             "/repos/fixture/penatia/actions/runs",
-            get(|Query(q): Query<HashMap<String, String>>| async move {
-                // GitHub's longest run takes 35 days: 2026-12-26 -> 2026-11-21.
-                assert_eq!(
-                    q.get("created").map(String::as_str),
-                    Some("2026-11-21..2026-12-28"),
-                    "actions/runs must look back one maximal run duration"
-                );
+            get(move |Query(q): Query<HashMap<String, String>>| { let ranges = r.clone(); async move {
+                ranges.lock().unwrap().push(q["created"].clone());
                 serde_json::to_string(&json!({
                     "total_count": 2,
                     "workflow_runs": [{
@@ -881,7 +879,7 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
                     }]
                 }))
                 .unwrap()
-            }),
+            }}),
         );
 
     let base = spawn_stub(router).await;
@@ -905,6 +903,14 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         )
         .await
         .unwrap();
+    // GitHub's longest run takes 35 days: 2026-12-26 -> 2026-11-21. (An earlier version of this
+    // test expected one request for the whole time; the runs created before the window are a
+    // request of their own now, so that an unchanged answer need not be sent again.)
+    assert_eq!(
+        *run_ranges.lock().unwrap(),
+        ["2026-11-21..2026-12-25", "2026-12-26..2026-12-28"],
+        "actions/runs must look back one maximal run duration, without a hole"
+    );
     assert!(!batch.incomplete);
 
     // 26 Dec: 1 review (by submitted_at, unaffected by 28 Dec PR edit!), 0 CI runs.
@@ -2384,7 +2390,8 @@ fn usage_results_without_totals_are_never_certified() {
             ..day_window(day, day)
         };
         let build = |results: &str| {
-            build_anthropic_batch(&[cost.clone()], &[usage(results)], window, &[]).unwrap()
+            build_anthropic_batch(std::slice::from_ref(&cost), &[usage(results)], window, &[])
+                .unwrap()
         };
         assert!(!build("[]").incomplete);
         assert!(!build(&format!("[{whole}]")).incomplete);
@@ -2418,7 +2425,7 @@ fn usage_results_without_totals_are_never_certified() {
     let cost = page(r#"[{"amount":{"value":1.5,"currency":"usd"}}]"#);
     let build = |completions: &str, embeddings: &str| {
         build_openai_batch(
-            &[cost.clone()],
+            std::slice::from_ref(&cost),
             &[page(completions)],
             &[page(embeddings)],
             day_window(day, day),

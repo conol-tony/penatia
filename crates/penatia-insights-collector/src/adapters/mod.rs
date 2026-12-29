@@ -402,6 +402,12 @@ pub struct PrReviews {
 /// request the same pull request again.
 pub type PrReviewsCache = Arc<Mutex<HashMap<(String, u64), Arc<PrReviews>>>>;
 
+/// Pages of workflow-run lists by request URL, kept for the life of the process and always
+/// revalidated with their `ETag`: a finished run can be started again for 30 days, so an old list
+/// is never assumed to be unchanged. GitHub does not count an answer "304 Not Modified" against
+/// the hourly limit.
+pub type RunPagesCache = Arc<Mutex<HashMap<String, Arc<github::CachedRunPage>>>>;
+
 /// Shared execution context passed into every adapter fetch.
 pub struct AdapterContext<'a> {
     pub http: &'a Client,
@@ -417,6 +423,7 @@ pub struct AdapterContext<'a> {
     pub github_repo_filter: Option<BTreeSet<String>>,
     pub commit_stats_cache: CommitStatsCache,
     pub pr_reviews_cache: PrReviewsCache,
+    pub run_pages_cache: RunPagesCache,
 }
 
 impl<'a> AdapterContext<'a> {

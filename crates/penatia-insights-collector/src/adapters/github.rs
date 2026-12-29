@@ -295,10 +295,51 @@ pub fn build_ci_run_event(
     }))
 }
 
+/// Split at `separator` outside of `<...>` and quoted strings.
+fn split_unquoted(text: &str, separator: char) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let (mut start, mut closing, mut escaped) = (0, None, false);
+    for (at, c) in text.char_indices() {
+        match closing {
+            _ if escaped => escaped = false,
+            Some('"') if c == '\\' => escaped = true,
+            Some(end) if c == end => closing = None,
+            Some(_) => {}
+            None if c == '<' => closing = Some('>'),
+            // A single quote is a delimiter only where a value starts.
+            None if c == '"' || (c == '\'' && text[..at].trim_end().ends_with('=')) => {
+                closing = Some(c);
+            }
+            None if c == separator => {
+                parts.push(&text[start..at]);
+                start = at + c.len_utf8();
+            }
+            None => {}
+        }
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Whether a `Link` header (RFC 8288) names a next page. The link's URL is never used.
 fn has_next_link(link_header: Option<&str>) -> bool {
-    link_header
-        .map(|h| h.contains("rel=\"next\""))
-        .unwrap_or(false)
+    split_unquoted(link_header.unwrap_or_default(), ',')
+        .into_iter()
+        .any(|link| {
+            // Only the first `rel` of a link counts.
+            split_unquoted(link, ';')
+                .into_iter()
+                .skip(1)
+                .filter_map(|param| param.split_once('='))
+                .find(|(name, _)| name.trim().eq_ignore_ascii_case("rel"))
+                .is_some_and(|(_, value)| {
+                    value
+                        .trim()
+                        .trim_matches(['"', '\''])
+                        .split_whitespace()
+                        .any(|relation| relation.eq_ignore_ascii_case("next"))
+                })
+        })
 }
 
 async fn github_get(
@@ -306,6 +347,17 @@ async fn github_get(
     url: &str,
     endpoint_label: &str,
     token: &str,
+) -> Result<crate::http::HttpTextResponse, FetchError> {
+    github_get_if_changed(ctx, url, endpoint_label, token, None).await
+}
+
+/// Like [`github_get`]; with `etag` GitHub may answer 304 without a body.
+async fn github_get_if_changed(
+    ctx: &AdapterContext<'_>,
+    url: &str,
+    endpoint_label: &str,
+    token: &str,
+    etag: Option<&str>,
 ) -> Result<crate::http::HttpTextResponse, FetchError> {
     let secrets = ctx.secret_refs(&[token]);
     send_with_retry(
@@ -321,6 +373,10 @@ async fn github_get(
         ctx.endpoints.loopback_only,
         &ctx.cancel,
         |_attempt, req| {
+            let req = match etag {
+                Some(etag) => req.header("If-None-Match", etag),
+                None => req,
+            };
             Ok(req
                 .header("Authorization", format!("Bearer {token}"))
                 .header("Accept", "application/vnd.github+json")
@@ -478,9 +534,55 @@ async fn resolve_commit_stats(
     Ok(stats)
 }
 
+/// One page of a workflow-run list with what is needed to ask whether it changed.
+#[derive(Debug)]
+pub struct CachedRunPage {
+    etag: String,
+    has_next: bool,
+    answer: WorkflowRunsResponse,
+}
+
+/// Bounds [`crate::adapters::RunPagesCache`]; a page holds at most 100 small entries.
+const MAX_CACHED_RUN_PAGES: usize = 500;
+
+/// Get one page of a workflow-run list, or the cached copy when GitHub says it is unchanged.
+async fn fetch_run_page(
+    ctx: &AdapterContext<'_>,
+    url: String,
+    token: &str,
+) -> Result<Arc<CachedRunPage>, FetchError> {
+    let cached = ctx.run_pages_cache.lock().unwrap().get(&url).cloned();
+    let etag = cached.as_ref().map(|page| page.etag.as_str());
+    let resp = github_get_if_changed(ctx, &url, "github/actions_runs", token, etag).await?;
+    if resp.status == 304
+        && let Some(page) = cached
+    {
+        return Ok(page);
+    }
+    let page = Arc::new(CachedRunPage {
+        etag: resp.etag.unwrap_or_default(),
+        has_next: has_next_link(resp.link_header.as_deref()),
+        answer: serde_json::from_str(&resp.body)
+            .map_err(|_| FetchError::parse("invalid github workflow runs JSON"))?,
+    });
+    let mut cache = ctx.run_pages_cache.lock().unwrap();
+    if page.etag.is_empty() {
+        cache.remove(&url);
+    } else {
+        // The dates in the URL change every day, so old entries are never used again.
+        if cache.len() >= MAX_CACHED_RUN_PAGES {
+            cache.clear();
+        }
+        cache.insert(url, page.clone());
+    }
+    Ok(page)
+}
+
 /// Fetch completed workflow runs created in `[created_from, created_to]` (whole seconds).
 ///
-/// Returns `(events, truncated)`.
+/// Returns `(events, truncated)`. The list is whole only when it names as many different runs as
+/// GitHub advertises: pages can overlap when runs finish in between, and a repeated run then
+/// stands where another one is missing.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_ci_runs_range(
     ctx: &AdapterContext<'_>,
@@ -503,7 +605,6 @@ async fn fetch_ci_runs_range(
         (format_rfc3339(created_from), format_rfc3339(created_to))
     };
     let mut truncated = false;
-    let mut fetched_total = 0u64;
     let mut advertised_total: Option<u64> = None;
     let mut seen_run_ids: BTreeSet<u64> = BTreeSet::new();
     let mut events = Vec::new();
@@ -514,17 +615,14 @@ async fn fetch_ci_runs_range(
             "{base}/repos/{}/{}/actions/runs?created={from_str}..{to_str}&status=completed&per_page={PER_PAGE}&page={page}",
             repo.owner, repo.name
         );
-        let resp = github_get(ctx, &url, "github/actions_runs", token).await?;
-        let wr: WorkflowRunsResponse = serde_json::from_str(&resp.body)
-            .map_err(|_| FetchError::parse("invalid github workflow runs JSON"))?;
+        let run_page = fetch_run_page(ctx, url, token).await?;
+        let wr = &run_page.answer;
         if wr.incomplete_results || wr.total_count > MAX_WORKFLOW_ITEMS {
             truncated = true;
             // Stop at once when >1,000 so that the caller can ask for smaller ranges.
             break;
         }
         advertised_total = Some(advertised_total.map_or(wr.total_count, |p| p.max(wr.total_count)));
-        let count = wr.workflow_runs.len();
-        fetched_total += count as u64;
 
         for run in &wr.workflow_runs {
             if !seen_run_ids.insert(run.id) {
@@ -535,8 +633,7 @@ async fn fetch_ci_runs_range(
             }
         }
 
-        let has_next = has_next_link(resp.link_header.as_deref());
-        if !has_next {
+        if !run_page.has_next {
             break;
         }
         if page >= MAX_PAGES {
@@ -547,7 +644,7 @@ async fn fetch_ci_runs_range(
     }
 
     if let Some(tot) = advertised_total
-        && fetched_total < tot
+        && (seen_run_ids.len() as u64) < tot
     {
         truncated = true;
     }
@@ -860,11 +957,19 @@ async fn fetch_repo_window(
     }
 
     // 3. Completed workflow runs, assigned by the day they finished. The list can only be sliced
-    //    by creation time, so it starts one maximal run duration before the window.
-    let mut ranges = vec![(
-        start_of_utc_day(sub_days(window_from, MAX_RUN_DAYS)),
-        start_of_utc_day(window_to) + Duration::DAY - Duration::seconds(1),
-    )];
+    //    by creation time, so it starts one maximal run duration before the window. The runs
+    //    created before the window are a list of their own, which rarely changes.
+    let window_start = start_of_utc_day(window_from);
+    let mut ranges = vec![
+        (
+            window_start,
+            start_of_utc_day(window_to) + Duration::DAY - Duration::seconds(1),
+        ),
+        (
+            start_of_utc_day(sub_days(window_from, MAX_RUN_DAYS)),
+            window_start - Duration::seconds(1),
+        ),
+    ];
     let mut seen_runs: BTreeSet<String> = BTreeSet::new();
     while let Some((from, to)) = ranges.pop() {
         let (events, truncated) =
@@ -1111,11 +1216,6 @@ impl Adapter for GitHubAdapter {
                 }
             }
 
-            let cursor_day = batch
-                .first_uncertified_day
-                .map(|d| sub_days(d, 1))
-                .unwrap_or(eff_to);
-            batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
             batch.data_as_of = Some(window.now_utc);
             Ok(batch)
         })

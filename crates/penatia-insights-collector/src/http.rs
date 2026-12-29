@@ -88,8 +88,11 @@ impl RetryPolicy {
 #[derive(Debug, Clone)]
 pub struct HttpTextResponse {
     pub status: u16,
+    /// Empty when the provider answered 304 to a request with `If-None-Match`.
     pub body: String,
+    /// All `Link` header fields, joined with commas (RFC 9110 §5.3).
     pub link_header: Option<String>,
+    pub etag: Option<String>,
 }
 
 /// Build a production outbound HTTPS-only client using system root certificates.
@@ -225,11 +228,28 @@ where
                     .get("x-ratelimit-reset")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|s| parse_ratelimit_reset(s, resp_time));
-                let link_header = resp
+                let links: Vec<String> = resp
                     .headers()
-                    .get(reqwest::header::LINK)
+                    .get_all(reqwest::header::LINK)
+                    .iter()
+                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                    .collect();
+                let link_header = (!links.is_empty()).then(|| links.join(", "));
+                let etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
+
+                // Only sent for a conditional request; it has no body and is not a redirect.
+                if status == StatusCode::NOT_MODIFIED {
+                    return Ok(HttpTextResponse {
+                        status: status.as_u16(),
+                        body: String::new(),
+                        link_header,
+                        etag,
+                    });
+                }
 
                 if status.is_redirection() {
                     let code = i32::from(status.as_u16());
@@ -255,6 +275,7 @@ where
                                 status: status.as_u16(),
                                 body,
                                 link_header,
+                                etag,
                             });
                         }
                         Err(e) => {
