@@ -252,10 +252,17 @@ test("shell/loader: CSS failure or late JS import disposes module without mounti
   assert.equal(mod3.disposedCount, 1);
 });
 
-test("shell/loader: isValidShellModule rejects missing dispose or slots.page", () => {
+test("shell/loader: isValidShellModule rejects missing dispose, missing slots.page, or non-function optional slots", () => {
   assert.equal(isValidShellModule(makeValidModule()), true);
+  assert.equal(
+    isValidShellModule(makeValidModule({ slots: { page: () => null, topBar: () => null, rail: () => null, tabs: () => null } })),
+    true,
+  );
   assert.equal(isValidShellModule({ id: "x", home: "#/x", claims: () => false, slots: { page: () => null } }), false);
   assert.equal(isValidShellModule({ id: "x", home: "#/x", claims: () => false, dispose: () => {}, slots: {} }), false);
+  assert.equal(isValidShellModule(makeValidModule({ slots: { page: () => null, topBar: "bad" } })), false);
+  assert.equal(isValidShellModule(makeValidModule({ slots: { page: () => null, rail: 42 } })), false);
+  assert.equal(isValidShellModule(makeValidModule({ slots: { page: () => null, tabs: {} } })), false);
 });
 
 test("shell source files contain no forbidden Insights words or private imports", () => {

@@ -372,6 +372,61 @@
       "view": "work"
     },
     {
+      "key": "source:github",
+      "kind": "source",
+      "level": "warn",
+      "source": "github",
+      "name": "GitHub",
+      "reason": "not_configured",
+      "from": null,
+      "to": null,
+      "view": "activity"
+    },
+    {
+      "key": "source:fx",
+      "kind": "source",
+      "level": "warn",
+      "source": "fx",
+      "name": "USD / SGD",
+      "reason": "not_configured",
+      "from": null,
+      "to": null,
+      "view": "wealth"
+    },
+    {
+      "key": "source:yahoo",
+      "kind": "source",
+      "level": "warn",
+      "source": "yahoo",
+      "name": "Yahoo Finance",
+      "reason": "not_configured",
+      "from": null,
+      "to": null,
+      "view": "wealth"
+    },
+    {
+      "key": "source:coingecko",
+      "kind": "source",
+      "level": "warn",
+      "source": "coingecko",
+      "name": "CoinGecko",
+      "reason": "not_configured",
+      "from": null,
+      "to": null,
+      "view": "wealth"
+    },
+    {
+      "key": "import:dbs_csv",
+      "kind": "source",
+      "level": "warn",
+      "source": "dbs_csv",
+      "name": "DBS CSV",
+      "reason": "not_configured",
+      "from": null,
+      "to": null,
+      "view": "personal"
+    },
+    {
       "key": "activity",
       "kind": "activity_unavailable",
       "level": "info"

@@ -14,6 +14,7 @@ const DIST_DIR = path.join(__dirname, "../dist");
 const PRIVATE_DIR = path.join(__dirname, "../dist-private");
 const FIXTURE_DIR = path.join(__dirname, "fixtures/insights");
 const SHOTS_DIR = process.argv[2] ? path.resolve(process.argv[2]) : null;
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const manifestLoader = loadManifest(FIXTURE_DIR);
 
@@ -167,6 +168,56 @@ function makeHealthyTelemetry(deviceId, searchParams, staleClimate = false) {
 
 const VALID_TICKET = "a".repeat(64);
 
+function validateStepRequest(stepSpec, hit, rec, rawBuf) {
+  const reqSpec = hit.entry.request;
+  if (!reqSpec) return;
+
+  if (reqSpec.content_type) {
+    if (reqSpec.content_type === "text/csv") {
+      assert.equal(
+        rec.contentType,
+        "text/csv",
+        `step ${stepSpec.step}: expected exact Content-Type "text/csv", got "${rec.contentType}"`,
+      );
+    } else {
+      const actualCt = rec.contentType.split(";")[0].trim().toLowerCase();
+      assert.equal(
+        actualCt,
+        reqSpec.content_type,
+        `step ${stepSpec.step}: expected Content-Type "${reqSpec.content_type}", got "${rec.contentType}"`,
+      );
+    }
+  }
+
+  if (reqSpec.body !== null) {
+    const actual = JSON.parse(rec.postText || "null");
+    const expected = { ...reqSpec.body };
+    const comparableActual = { ...actual };
+    for (const f of stepSpec.ignoreFields ?? []) {
+      if (f === "client_id") {
+        assert.match(String(actual.client_id ?? ""), UUID_V4_RE, `step ${stepSpec.step}: client_id must be UUID v4`);
+      }
+      delete expected[f];
+      delete comparableActual[f];
+    }
+    assert.deepEqual(
+      comparableActual,
+      expected,
+      `step ${stepSpec.step}: JSON request body mismatch`,
+    );
+  }
+
+  if (reqSpec.body_file !== null) {
+    const expectedBuf = manifestLoader.readRequestFile(reqSpec.body_file);
+    assert.ok(Buffer.isBuffer(rawBuf), `step ${stepSpec.step}: expected raw binary request body`);
+    assert.equal(
+      Buffer.compare(rawBuf, expectedBuf),
+      0,
+      `step ${stepSpec.step}: raw CSV bytes did not match ${reqSpec.body_file} (got ${rawBuf.length}B vs ${expectedBuf.length}B)`,
+    );
+  }
+}
+
 function makeFixture(opts = {}) {
   const state = {
     overlay: opts.overlay ?? "base",
@@ -177,6 +228,7 @@ function makeFixture(opts = {}) {
     cssDelayMs: opts.cssDelayMs ?? 0,
     jsStatus: opts.jsStatus ?? 200,
     jsDelayMs: opts.jsDelayMs ?? 0,
+    holdJsTickets: new Set(opts.holdJsTickets ?? []),
     devices: opts.devices !== undefined ? opts.devices : makeBaseDevices({ staleClimate: opts.staleClimate, noDataOnFirst: opts.noDataOnFirst }),
     devicesStatus: opts.devicesStatus ?? 200,
     catalog: opts.catalog !== undefined ? opts.catalog : makeBaseCatalog(),
@@ -186,30 +238,44 @@ function makeFixture(opts = {}) {
     updatesEnabled: opts.updatesEnabled ?? true,
     gone: opts.gone ?? false,
     todayDelayMs: opts.todayDelayMs ?? 0,
-    heldToday: null,
     holdToday: opts.holdToday ?? false,
-    // Ordered script steps: array of { method, path, query?, step, overlay?, statusOverride?, bodyOverride?, delayMs?, hold? }
+    // Strictly ordered script queue for writes (and explicitly queued GETs).
     stepQueue: [...(opts.stepQueue ?? [])],
-    // Sticky response overrides after write completes (map "METHOD path?canonQ" -> { status, body })
+    // Sticky response overrides keyed by "METHOD path?canonQ"
     stickyGets: new Map(),
+    // Optional custom handler for non-standard payloads (interop, edge errors): (info) => { status, body, delayMs?, hold? } | null
+    customInsightsHandler: opts.customInsightsHandler ?? null,
     expectedFailPaths: new Set(opts.expectedFailPaths ?? []),
     requests: [],
     externalRequests: [],
+    protocolErrors: [],
     orderLog: [],
+    heldByTag: new Map(),
     heldCallbacks: [],
   };
 
-  function releaseHeld() {
+  function releaseHeld(tag) {
+    if (tag !== undefined) {
+      const list = state.heldByTag.get(tag) ?? [];
+      state.heldByTag.delete(tag);
+      for (const fn of list) fn();
+      return;
+    }
     const cbs = state.heldCallbacks.splice(0);
+    state.heldByTag.clear();
     for (const fn of cbs) fn();
   }
 
   async function waitIfHeld(tag) {
     await new Promise((resolve) => {
-      state.heldCallbacks.push(() => {
+      const done = () => {
         state.orderLog.push(`released:${tag}`);
         resolve();
-      });
+      };
+      state.heldCallbacks.push(done);
+      const bucket = state.heldByTag.get(tag) ?? [];
+      bucket.push(done);
+      state.heldByTag.set(tag, bucket);
     });
   }
 
@@ -234,10 +300,13 @@ function makeFixture(opts = {}) {
     const rawQuery = parsed.search.startsWith("?") ? parsed.search.slice(1) : "";
     const headers = req.headers();
     let postText = null;
+    let postBuf = null;
     try {
       postText = req.postData();
+      postBuf = req.postDataBuffer();
     } catch {
       postText = null;
+      postBuf = null;
     }
 
     const rec = {
@@ -316,7 +385,6 @@ function makeFixture(opts = {}) {
           },
         });
       }
-      // Valid owner descriptor
       return routeObj.fulfill({
         status: 200,
         json: {
@@ -334,8 +402,14 @@ function makeFixture(opts = {}) {
 
     // M2 private assets
     if (pathname.startsWith("/api/v1/modules/a/")) {
+      const m = /^\/api\/v1\/modules\/a\/([0-9a-f]{64})\/(module\.(?:js|css))$/.exec(pathname);
+      const reqTicket = m ? m[1] : "";
       if (pathname.endsWith("/module.js")) {
-        state.orderLog.push("m2:js:start");
+        state.orderLog.push(`m2:js:start:${reqTicket.slice(0, 4)}`);
+        if (state.holdJsTickets.has(reqTicket)) {
+          state.holdJsTickets.delete(reqTicket);
+          await waitIfHeld(`js:${reqTicket}`);
+        }
         if (state.jsDelayMs > 0) await new Promise((r) => setTimeout(r, state.jsDelayMs));
         if (state.jsStatus !== 200) {
           state.orderLog.push(`m2:js:${state.jsStatus}`);
@@ -400,7 +474,7 @@ function makeFixture(opts = {}) {
       return routeObj.fulfill({ status: 200, json: makeHealthyTelemetry(devId, parsed.searchParams, state.staleClimate) });
     }
 
-    // Insights API endpoints (strictly via manifest.cjs!)
+    // Insights API endpoints (strictly via manifest.cjs or customInsightsHandler)
     if (pathname.startsWith("/api/v1/insights/")) {
       state.orderLog.push(`insights:${method}:${pathname}`);
       if (state.gone) {
@@ -413,45 +487,86 @@ function makeFixture(opts = {}) {
         await new Promise((r) => setTimeout(r, state.todayDelayMs));
       }
 
-      const canonQ = canonicalQuery(pathname, rawQuery);
+      const canonQ = canonicalQuery(pathname, rawQuery, { materialiseDefaults: method === "GET" });
 
-      // Check step queue first (ordered write scripts & controlled errors)
-      if (state.stepQueue.length > 0) {
-        const idx = state.stepQueue.findIndex(
-          (s) => s.method === method && s.path === pathname && (s.query === undefined || s.query === canonQ),
-        );
-        if (idx >= 0) {
-          const stepSpec = state.stepQueue.splice(idx, 1)[0];
-          if (stepSpec.hold) await waitIfHeld(stepSpec.step || pathname);
-          if (stepSpec.delayMs) await new Promise((r) => setTimeout(r, stepSpec.delayMs));
-          if (stepSpec.statusOverride !== undefined) {
-            return routeObj.fulfill({
-              status: stepSpec.statusOverride,
-              json: stepSpec.bodyOverride ?? { error: "simulated error" },
-            });
-          }
-          const hit = manifestLoader.lookup({
-            overlay: stepSpec.overlay ?? state.overlay,
-            role: state.role,
-            method,
-            path: pathname,
-            query: canonQ,
-            step: stepSpec.step,
-          });
-          if (stepSpec.stickyAfter) {
-            const afterHit = manifestLoader.lookup({
-              overlay: stepSpec.stickyAfter.overlay ?? state.overlay,
-              role: state.role,
-              method: "GET",
-              path: stepSpec.stickyAfter.path,
-              query: stepSpec.stickyAfter.query,
-              step: stepSpec.stickyAfter.step,
-            });
-            const k = `GET ${stepSpec.stickyAfter.path}?${canonicalQuery(stepSpec.stickyAfter.path, stepSpec.stickyAfter.query)}`;
-            state.stickyGets.set(k, { status: afterHit.entry.status, body: afterHit.body });
-          }
-          return routeObj.fulfill({ status: hit.entry.status, json: hit.body });
+      if (state.customInsightsHandler) {
+        const custom = await state.customInsightsHandler({
+          method,
+          pathname,
+          rawQuery,
+          canonQ,
+          rec,
+          postBuf,
+          waitIfHeld,
+          state,
+        });
+        if (custom) {
+          if (custom.hold) await waitIfHeld(custom.hold);
+          if (custom.delayMs) await new Promise((r) => setTimeout(r, custom.delayMs));
+          return routeObj.fulfill({ status: custom.status ?? 200, json: custom.body });
         }
+      }
+
+      const isWrite = method !== "GET" && method !== "HEAD";
+      const head = state.stepQueue[0];
+      const matchesHead =
+        head &&
+        head.method === method &&
+        head.path === pathname &&
+        (head.query === undefined || head.query === canonQ);
+
+      if (isWrite || matchesHead) {
+        if (!matchesHead) {
+          const msg = `Unexpected or out-of-order request ${method} ${pathname}?${canonQ}; expected head=${head ? `${head.method} ${head.path}?${head.query ?? "*"} (${head.step ?? "custom"})` : "<empty queue>"}`;
+          state.protocolErrors.push(msg);
+          return routeObj.fulfill({ status: 500, json: { error: msg } });
+        }
+        const stepSpec = state.stepQueue.shift();
+        if (stepSpec.hold) await waitIfHeld(stepSpec.hold === true ? stepSpec.step || pathname : stepSpec.hold);
+        if (stepSpec.delayMs) await new Promise((r) => setTimeout(r, stepSpec.delayMs));
+
+        if (stepSpec.validateRequest) {
+          try {
+            stepSpec.validateRequest(rec, postBuf);
+          } catch (err) {
+            state.protocolErrors.push(String(err));
+          }
+        }
+
+        if (stepSpec.statusOverride !== undefined) {
+          return routeObj.fulfill({
+            status: stepSpec.statusOverride,
+            json: stepSpec.bodyOverride ?? { error: "simulated error" },
+          });
+        }
+
+        const hit = manifestLoader.lookup({
+          overlay: stepSpec.overlay ?? state.overlay,
+          role: state.role,
+          method,
+          path: pathname,
+          query: canonQ,
+          step: stepSpec.step,
+        });
+        try {
+          validateStepRequest(stepSpec, hit, rec, postBuf);
+        } catch (err) {
+          state.protocolErrors.push(String(err));
+        }
+
+        if (stepSpec.stickyAfter) {
+          const afterHit = manifestLoader.lookup({
+            overlay: stepSpec.stickyAfter.overlay ?? state.overlay,
+            role: state.role,
+            method: "GET",
+            path: stepSpec.stickyAfter.path,
+            query: stepSpec.stickyAfter.query,
+            step: stepSpec.stickyAfter.step,
+          });
+          const k = `GET ${stepSpec.stickyAfter.path}?${canonicalQuery(stepSpec.stickyAfter.path, stepSpec.stickyAfter.query)}`;
+          state.stickyGets.set(k, { status: afterHit.entry.status, body: afterHit.body });
+        }
+        return routeObj.fulfill({ status: hit.entry.status, json: hit.body });
       }
 
       const stickyKey = `${method} ${pathname}?${canonQ}`;
@@ -523,7 +638,6 @@ async function openApp(browser, fixture, opts = {}) {
   page.on("pageerror", (err) => pageErrors.push(String(err)));
   page.on("requestfailed", (req) => {
     const errText = req.failure()?.errorText || "";
-    // Client-side AbortController cancellation (route change / StrictMode cleanup / unmount)
     if (errText === "net::ERR_ABORTED") return;
     const pathname = (() => {
       try {
@@ -555,9 +669,14 @@ async function openApp(browser, fixture, opts = {}) {
   await page.goto(`${ORIGIN}/${hash}`, { waitUntil: "domcontentloaded" });
 
   async function assertClean(label = "") {
+    assert.equal(fixture.state.protocolErrors.length, 0, `${label}: protocol errors: ${fixture.state.protocolErrors.join(" | ")}`);
+    assert.equal(
+      fixture.state.stepQueue.length,
+      0,
+      `${label}: unconsumed stepQueue entries: ${fixture.state.stepQueue.map((s) => `${s.method} ${s.path} (${s.step ?? "custom"})`).join(", ")}`,
+    );
     assert.equal(fixture.state.externalRequests.length, 0, `${label}: external requests: ${fixture.state.externalRequests.join(", ")}`);
     assert.equal(pageErrors.length, 0, `${label}: page errors: ${pageErrors.join(" | ")}`);
-    // Filter expected browser resource load console messages only when failure was explicitly provoked
     const unexpectedConsole = consoleErrors.filter((m) => {
       if (fixture.state.expectedFailPaths.size > 0 && /Failed to load resource|status of 4\d\d|status of 5\d\d|ERR_FAILED/.test(m)) {
         return false;
@@ -589,9 +708,15 @@ async function assertStorageBoundary(page, label) {
       const k = localStorage.key(i);
       if (k) lsKeys.push({ k, v: localStorage.getItem(k) });
     }
+    const ssKeys = [];
+    for (let i = 0; i < sessionStorage.length; i++) {
+      const k = sessionStorage.key(i);
+      if (k) ssKeys.push({ k, v: sessionStorage.getItem(k) });
+    }
     const idb = typeof indexedDB.databases === "function" ? await indexedDB.databases() : [];
     return {
       lsKeys,
+      ssKeys,
       historyState: window.history.state,
       idbNames: idb.map((d) => d.name),
     };
@@ -600,6 +725,11 @@ async function assertStorageBoundary(page, label) {
   for (const { k, v } of audit.lsKeys) {
     assert.ok(!/insight|wealth|spending|ledger|hide|money/i.test(k), `${label}: forbidden localStorage key ${k}`);
     assert.ok(!/burnt ends|toast box|298179|468\.90/i.test(v || ""), `${label}: forbidden localStorage value in ${k}`);
+  }
+  const allowedSessionKeys = new Set(["penatia.insights.hide", "penatia.insights.spending.segment", "penatia.overview.at"]);
+  for (const { k, v } of audit.ssKeys) {
+    assert.ok(allowedSessionKeys.has(k), `${label}: unexpected sessionStorage key ${k}`);
+    assert.ok(!/burnt ends|toast box|298179|2066/i.test(v || ""), `${label}: forbidden sessionStorage value in ${k}`);
   }
   if (audit.historyState && typeof audit.historyState === "object") {
     const keys = Object.keys(audit.historyState);
@@ -625,7 +755,7 @@ async function shot(page, name) {
 
 // ---- SUITE 1: Discovery negative states & CSS/JS failures (§5.1, §6.3) ----
 async function runDiscoverySuite(browser) {
-  console.log("Suite 1: Discovery negative states, CSS/JS failures & public shell preservation");
+  console.log("Suite 1: Discovery negative states, 401, CSS/JS failures & public shell preservation");
 
   for (const mode of ["abort", "404", "empty-obj", "html-200", "empty-modules", "malformed"]) {
     const expectedFails = mode === "abort" || mode === "404" ? ["/api/v1/modules"] : [];
@@ -636,7 +766,6 @@ async function runDiscoverySuite(browser) {
       hash: "#/insights",
     });
 
-    // Wait for Overview to render
     await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     await page.waitForTimeout(200);
 
@@ -650,7 +779,6 @@ async function runDiscoverySuite(browser) {
     const text = await page.locator("body").innerText();
     assert.ok(!/Money & work|Hide amounts|Spending pace/i.test(text), `mode=${mode}: Insights UI leaked into public shell`);
 
-    // Phone switcher must remain visible when no module page is rendered
     const switcherVisible = await page.locator(".switcher-row").isVisible();
     assert.equal(switcherVisible, true, `mode=${mode}: .switcher-row must stay visible without module`);
 
@@ -658,7 +786,18 @@ async function runDiscoverySuite(browser) {
     await context.close();
   }
 
-  // Failed CSS (404 on module.css) must dispose cleanly and show Overview with no private stylesheet
+  // 401 on /api/v1/modules returns cleanly to Sign-in screen with zero Insights loaded
+  {
+    const fix = makeFixture({ moduleMode: "401", expectedFailPaths: ["/api/v1/modules"] });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
+    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 5000 });
+    assert.equal(await page.locator(".ins-page").count(), 0, "401 discovery must not mount Insights");
+    assert.equal(fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/")).length, 0);
+    await assertClean("discovery:401");
+    await context.close();
+  }
+
+  // Failed CSS (404 on module.css) disposes cleanly and shows Overview with no private stylesheet
   {
     const fix = makeFixture({
       cssStatus: 404,
@@ -667,11 +806,24 @@ async function runDiscoverySuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
     await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     await page.waitForTimeout(150);
-    const hasLink = await page.locator('link[href*="/api/v1/modules/a/"]').count();
-    assert.equal(hasLink, 0, "failed CSS link must be removed");
-    const hasInsPage = await page.locator(".ins-page").count();
-    assert.equal(hasInsPage, 0, "failed CSS must not mount Insights page");
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "failed CSS link must be removed");
+    assert.equal(await page.locator(".ins-page").count(), 0, "failed CSS must not mount Insights page");
     await assertClean("discovery:css-404");
+    await context.close();
+  }
+
+  // Failed JS (404 on module.js) disposes cleanly and removes stylesheet link
+  {
+    const fix = makeFixture({
+      jsStatus: 404,
+      expectedFailPaths: [`/api/v1/modules/a/${VALID_TICKET}/module.js`],
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "failed JS must remove private CSS link");
+    assert.equal(await page.locator(".ins-page").count(), 0, "failed JS must not mount Insights");
+    await assertClean("discovery:js-404");
     await context.close();
   }
 
@@ -680,8 +832,7 @@ async function runDiscoverySuite(browser) {
     const fix = makeFixture({ cssDelayMs: 250 });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800 });
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
-    const h1 = await page.locator(".ins-page h1").textContent();
-    assert.equal(h1?.trim(), "Today");
+    assert.equal((await page.locator(".ins-page h1").textContent())?.trim(), "Today");
     const cssIdx = fix.state.orderLog.indexOf("m2:css:200");
     const firstInsIdx = fix.state.orderLog.findIndex((x) => x.startsWith("insights:"));
     assert.ok(cssIdx >= 0 && firstInsIdx > cssIdx, `CSS must finish before Insights API calls: ${fix.state.orderLog.join(",")}`);
@@ -690,56 +841,73 @@ async function runDiscoverySuite(browser) {
   }
 }
 
-// ---- SUITE 2: Base headlines, calculations, responsive matrix & screenshots (§§8.3–8.6) ----
+// ---- SUITE 2: Base headlines, interactions, charts, accessibility, touch targets & screenshots ----
 async function runBaseAndResponsiveSuite(browser) {
-  console.log("Suite 2: Base headlines, calculations, navigation, responsive matrix & screenshots");
+  console.log("Suite 2: Base headlines, charts, dialogs, touch targets, responsive matrix & screenshots");
 
-  // Desktop 1440 dark full tour + screenshots
+  // Desktop 1440 dark full tour + screenshots + chart/dialog verification
   {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, colorScheme: "dark" });
 
-    // Empty hash redirects to #/insights (Today)
     await page.waitForSelector(".ins-page h1", { timeout: 6000 });
     assert.equal(await page.locator(".ins-page h1").textContent(), "Today");
     assert.equal(await page.evaluate(() => location.hash), "#/insights");
     assert.equal(await page.title(), "Today · Penatia");
 
-    // Verify Today headlines (§8.3–8.6)
     await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
     const todayText = await page.locator("main").innerText();
-    for (const expected of ["US$488.29", "S$2,066.25", "S$298,179.55", "Spending pace", "Needs attention", "Shipped", "Machines"]) {
+    for (const expected of ["US$488.29", "S$2,066.25", "vs 1–26 Nov", "S$298,179.55", "Spending pace", "Needs attention", "Shipped", "Machines"]) {
       assert.ok(todayText.includes(expected), `Today missing "${expected}"`);
     }
-    // Check rail review badge = 6
-    const railBadge = await page.locator(".rail .ins-count").textContent();
-    assert.equal(railBadge?.trim(), "6", "Rail review badge must show 6");
-    // Top-bar Sources button shows "1 to check" (CPF overdue)
-    const topBtnText = await page.locator(".ins-sources-btn").innerText();
-    assert.ok(topBtnText.includes("1 to check"), `Expected 1 to check in top bar, got: ${topBtnText}`);
+    // Today tiles must not override screen-reader caveats with truncated aria-label
+    const tileInfo = await page.evaluate(() => {
+      const tiles = [...document.querySelectorAll(".ins-trio a.ins-tile")];
+      return { total: tiles.length, overrides: tiles.filter((a) => a.hasAttribute("aria-label")).length };
+    });
+    assert.equal(tileInfo.total, 3, "Today must render 3 linked metric tiles");
+    assert.equal(tileInfo.overrides, 0, "Today tiles must not hide caveats behind overriding aria-label");
 
-    // Pace switch Personal -> Work & View as table
-    await page.getByRole("button", { name: "Work" }).click();
+    // Today Shipped has "View as table" disclosure
+    const shippedTableSummary = page.locator('section[aria-label="Shipped"] .ins-disclosure summary');
+    await shippedTableSummary.click();
+    assert.equal(await page.locator('section[aria-label="Shipped"] .ins-table-region').isVisible(), true, "Shipped table must open");
+    await shippedTableSummary.click();
+
+    // Rail review badge = 6; top-bar Sources = 1 to check
+    assert.equal((await page.locator(".rail .ins-count").textContent())?.trim(), "6", "Rail review badge must show 6");
+    assert.ok((await page.locator(".ins-sources-btn").innerText()).includes("1 to check"));
+
+    // Pace switch Personal -> Work & View as table + zero layout jump on hover/focus
+    const paceSection = page.locator("section", { has: page.locator("h2", { hasText: "Spending pace" }) });
+    const heightBeforeFocus = await page.evaluate(() => document.documentElement.scrollHeight);
+    await paceSection.locator("svg[tabindex='0']").first().focus();
+    await page.keyboard.press("ArrowRight");
+    const heightAfterFocus = await page.evaluate(() => document.documentElement.scrollHeight);
+    assert.equal(heightAfterFocus, heightBeforeFocus, "Chart readout must float without shifting page height");
+    await page.keyboard.press("Escape");
+
+    await paceSection.getByRole("button", { name: "Work" }).click();
     await page.waitForTimeout(50);
-    await page.locator(".ins-disclosure summary").first().click();
-    assert.ok((await page.locator(".ins-table-region").first().isVisible()), "Pace table should open");
-    await page.locator(".ins-disclosure summary").first().click();
-    await page.getByRole("button", { name: "Personal" }).click();
+    await paceSection.locator(".ins-disclosure summary").first().click();
+    assert.ok(await paceSection.locator(".ins-table-region").first().isVisible(), "Pace table should open");
+    await paceSection.locator(".ins-disclosure summary").first().click();
+    await paceSection.getByRole("button", { name: "Personal" }).click();
 
     await assertNoOverflow(page, "today-1440-dark");
     await assertStorageBoundary(page, "today-1440-dark");
     await shot(page, "today-1440-dark");
 
-    // Open Source status dialog & screenshot
+    // Source status dialog & screenshot
     await page.locator(".ins-sources-btn").click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     const dlgText = await page.locator(".ins-dialog").innerText();
     assert.ok(dlgText.includes("Source status") && dlgText.includes("Gateway") && dlgText.includes("CPF"));
     await shot(page, "sources-dialog-1440-dark");
     await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 2000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
 
-    // Activity view
+    // Activity view: repo expansion, column sort, PR/Run dialogs, UTC date in run rows, zero heatmap jump
     await page.locator('.rail a[href^="#/insights/activity"]').click();
     await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
     await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
@@ -747,27 +915,55 @@ async function runBaseAndResponsiveSuite(browser) {
     for (const expected of ["94", "92%", "penatia", "Pull requests", "Latest runs"]) {
       assert.ok(actText.includes(expected), `Activity missing "${expected}"`);
     }
+    // Latest run rows must include explicit UTC date (e.g. "28 Dec" or "27 Dec")
+    const runRowText = await page.locator('table[aria-label="Latest runs"] tbody tr').first().innerText();
+    assert.match(runRowText, /\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/, `Run row must show date: ${runRowText}`);
+
+    // Heatmap focus/hover causes zero layout shift
+    const hmHeightBefore = await page.evaluate(() => document.documentElement.scrollHeight);
+    await page.locator(".ins-heat[tabindex='0']").first().focus();
+    await page.keyboard.press("End");
+    const hmHeightAfter = await page.evaluate(() => document.documentElement.scrollHeight);
+    assert.equal(hmHeightAfter, hmHeightBefore, "Heatmap readout must not shift page height");
+
+    // Expand penatia repo -> triggers GET /api/v1/insights/activity/repo
+    await page.locator('table[aria-label="Repositories"] tr', { hasText: "penatia" }).locator("button.ins-expand").click();
+    await page.waitForFunction(() => document.body.innerText.includes("Fixture PR"), null, { timeout: 4000 });
+    assert.ok(fix.state.requests.some((r) => r.pathname === "/api/v1/insights/activity/repo"), "Repo expand must fetch /activity/repo");
+
+    // Open PR detail dialog & close with Escape
+    await page.locator("button", { hasText: /Fixture PR/ }).first().click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    assert.ok((await page.locator(".ins-dialog").innerText()).includes("Open on GitHub"));
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+
+    // Sort Repositories table by CI column
+    await page.locator('table[aria-label="Repositories"] th button', { hasText: "CI" }).click();
+    await page.waitForTimeout(50);
+
+    // Open a Run detail dialog
+    await page.getByRole("button", { name: /Show all 8|Show 8/i }).click();
+    await page.locator('table[aria-label="Latest runs"] tbody tr button.ins-link').first().click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    assert.ok((await page.locator(".ins-dialog").innerText()).includes("Open on GitHub"));
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+
     await assertNoOverflow(page, "activity-1440-dark");
     await shot(page, "activity-1440-dark");
 
-    // Expand repo row, click "Show 8 runs", select a day on heatmap
-    await page.getByRole("button", { name: /Show all 8|Show 8/i }).click();
-    await page.locator('button[aria-label*="2026-12-27"], rect[data-day="2026-12-27"]').first().click({ force: true }).catch(() => {});
-    // Navigate directly to day=2026-12-27 to verify Day events + PR/Run dialog
-    await page.evaluate(() => { location.hash = "#/insights/activity?range=30d&day=2026-12-27"; });
-    await page.waitForFunction(() => document.body.innerText.includes("27 Dec") && document.body.innerText.includes("Clear"), null, { timeout: 5000 });
-
-    // Spending · Work
+    // Spending · Work: budget pill visible ("On track") & provisional sources named
     await page.evaluate(() => { location.hash = "#/insights/spending/work"; });
     await page.waitForFunction(() => document.body.innerText.includes("US$535.15"), null, { timeout: 5000 });
     const workText = await page.locator("main").innerText();
-    for (const expected of ["US$488.29", "US$535.15", "US$69.76", "Anthropic", "OpenAI", "OpenRouter", "AWS", "Fixed bills", "S$634.90", "24 Dec FX"]) {
+    for (const expected of ["US$488.29", "US$535.15", "US$69.76", "On track", "Anthropic", "OpenAI", "OpenRouter", "AWS", "Fixed bills", "S$634.90", "24 Dec FX"]) {
       assert.ok(workText.includes(expected), `Spending Work missing "${expected}"`);
     }
+    assert.ok(/Anthropic.*settling|OpenRouter.*pending/i.test(workText), "Work must name provisional/pending sources");
     await assertNoOverflow(page, "work-1440-dark");
     await shot(page, "work-1440-dark");
 
-    // Expand Anthropic & open forecast explainer
     await page.getByRole("button", { name: /Anthropic/i }).first().click();
     await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 3000 });
     await page.getByRole("button", { name: /How estimates work/i }).click();
@@ -778,23 +974,37 @@ async function runBaseAndResponsiveSuite(browser) {
     await page.evaluate(() => { location.hash = "#/insights/spending/personal"; });
     await page.waitForFunction(() => document.body.innerText.includes("Bank data covered through 26 Dec"), null, { timeout: 5000 });
     const persText = await page.locator("main").innerText();
-    for (const expected of ["S$2,066.25", "S$7,200.00", "Income recorded", "To review", "Simply Fitness", "S$92.88"]) {
+    for (const expected of ["S$2,066.25", "S$7,200.00", "Income recorded", "To review", "Simply Fitness", "S$92.88", "estimated next charges"]) {
       assert.ok(persText.includes(expected), `Spending Personal missing "${expected}"`);
     }
     await assertNoOverflow(page, "personal-1440-dark");
     await shot(page, "personal-1440-dark");
 
-    // Wealth
+    // Wealth: Allocation Ring keyboard navigation + View as table + Scope/Currency switch
     await page.locator('.rail a[href^="#/insights/wealth"]').click();
     await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
     const wealthText = await page.locator("main").innerText();
     for (const expected of ["S$298,179.55", "Allocation", "Holdings", "CPF", "Yahoo", "CoinGecko"]) {
       assert.ok(wealthText.includes(expected), `Wealth missing "${expected}"`);
     }
+    // Ring single tab stop + arrow keys + Enter opens slice dialog
+    const ringSvg = page.locator("#ins-allocation svg.ins-ring[tabindex='0']");
+    await ringSvg.focus();
+    await page.keyboard.press("ArrowRight");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Home");
+    await page.keyboard.press("Enter");
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+    // Allocation table disclosure
+    await page.locator("#ins-allocation .ins-disclosure summary").click();
+    assert.equal(await page.locator("#ins-allocation .ins-table-region").isVisible(), true, "Allocation table must open");
+    await page.locator("#ins-allocation .ins-disclosure summary").click();
+
     await assertNoOverflow(page, "wealth-1440-dark");
     await shot(page, "wealth-1440-dark");
 
-    // Switch scope -> Liquid, back to All, and currency -> USD
     await page.getByRole("button", { name: "Liquid", exact: true }).click();
     await page.waitForFunction(() => location.hash.includes("scope=liquid"), null, { timeout: 3000 });
     await assertNoOverflow(page, "wealth-liquid");
@@ -802,9 +1012,57 @@ async function runBaseAndResponsiveSuite(browser) {
     await page.waitForFunction(() => !location.hash.includes("scope=liquid"), null, { timeout: 3000 });
     await page.getByRole("button", { name: "USD", exact: true }).click();
     await page.waitForFunction(() => location.hash.includes("ccy=USD"), null, { timeout: 3000 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$"), null, { timeout: 4000 });
     await assertNoOverflow(page, "wealth-usd");
 
     await assertClean("base-1440-dark");
+    await context.close();
+  }
+
+  // DayBars positive + negative credit stacking geometry check (Astra #12)
+  {
+    const baseWork = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/spending/work",
+      query: "fixed=1&range=mtd",
+      step: "",
+    }).body;
+    const creditWork = structuredClone(baseWork);
+    creditWork.daily.series[0].values[0] = "100.00";
+    creditWork.daily.series[1].values[0] = "-99.00";
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname, canonQ }) => {
+        if (pathname === "/api/v1/insights/spending/work" && canonQ === "fixed=1&range=mtd") {
+          return { status: 200, body: creditWork };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/spending/work",
+    });
+    await page.waitForSelector("main svg[tabindex='0'] rect", { timeout: 5000 });
+    const clipped = await page.evaluate(() => {
+      const svg = document.querySelector("main svg[tabindex='0']");
+      if (!svg) return ["missing svg"];
+      const vb = svg.getAttribute("viewBox").split(/\s+/).map(Number);
+      const maxH = vb[3];
+      const bad = [];
+      for (const r of svg.querySelectorAll("rect")) {
+        const y = Number(r.getAttribute("y"));
+        const h = Number(r.getAttribute("height"));
+        if (Number.isFinite(y) && Number.isFinite(h) && (y < 0 || y + h > maxH + 0.5)) {
+          bad.push(`y=${y},h=${h},maxH=${maxH}`);
+        }
+      }
+      return bad;
+    });
+    assert.deepEqual(clipped, [], `DayBars credit stacking clipped bars outside SVG viewBox: ${clipped.join("; ")}`);
+    await assertClean("daybars-credit-stacking");
     await context.close();
   }
 
@@ -828,7 +1086,7 @@ async function runBaseAndResponsiveSuite(browser) {
     await context.close();
   }
 
-  // Responsive width matrix: 360, 390, 768, 1024, 1920 in both dark & light
+  // Responsive width matrix: 360, 390, 768, 1024 (dark + light!), 1920
   for (const [w, h, scheme] of [
     [360, 780, "dark"],
     [360, 780, "light"],
@@ -837,6 +1095,7 @@ async function runBaseAndResponsiveSuite(browser) {
     [768, 1024, "dark"],
     [768, 1024, "light"],
     [1024, 900, "dark"],
+    [1024, 900, "light"],
     [1920, 1080, "dark"],
     [1920, 1080, "light"],
   ]) {
@@ -852,12 +1111,25 @@ async function runBaseAndResponsiveSuite(browser) {
       await page.evaluate((h2) => { location.hash = h2; }, hash);
       await page.waitForFunction((m) => document.body.innerText.includes(m), marker, { timeout: 5000 });
       await assertNoOverflow(page, `${slug}-${w}-${scheme}`);
+      if (w === 390 && scheme === "dark" && (slug === "today" || slug === "personal")) {
+        // Verify phone touch targets in main content meet >= 44px height (Fable #16 / Astra #13)
+        const tooSmall = await page.evaluate(() => {
+          const selectors = "main .ins-btn, main .ins-link, main .ins-place-link, main .ins-dev-link, main .ins-disclosure summary, main .ins-seg button";
+          const out = [];
+          for (const el of document.querySelectorAll(selectors)) {
+            const rect = el.getBoundingClientRect();
+            if (rect.width === 0 || rect.height === 0) continue;
+            if (rect.height < 43.5) out.push(`${el.tagName}.${el.className}:${Math.round(rect.height)}px("${el.textContent?.trim().slice(0, 24)}")`);
+          }
+          return out;
+        });
+        assert.deepEqual(tooSmall, [], `${slug}-390px: touch targets under 44px: ${tooSmall.join(", ")}`);
+      }
       if ((w === 360 && slug === "today") || (w === 390 && (slug === "today" || slug === "personal")) || (w === 768 && slug === "today")) {
         await shot(page, `${slug}-${w}-${scheme}`);
       }
     }
 
-    // On phone widths (360 & 390): verify .switcher-row hidden on Insights, Monitoring drawer works, .switcher-row visible on Overview
     if (w <= 390) {
       assert.equal(await page.locator(".switcher-row").isVisible(), false, `${w}px: .switcher-row must be hidden on Insights`);
       assert.equal(await page.locator(".ins-tabs").isVisible(), true, `${w}px: phone tab bar must be visible`);
@@ -868,7 +1140,7 @@ async function runBaseAndResponsiveSuite(browser) {
         assert.ok(drawerText.includes(item), `${w}px drawer missing "${item}"`);
       }
       if (w === 390 && scheme === "dark") await shot(page, "monitoring-drawer-390-dark");
-      await page.locator('.ins-drawer-nav a', { hasText: "Overview" }).click();
+      await page.locator(".ins-drawer-nav a", { hasText: "Overview" }).click();
       await page.waitForSelector("header.page-title h1", { timeout: 5000 });
       assert.equal(await page.locator(".switcher-row").isVisible(), true, `${w}px: .switcher-row must reappear on Overview`);
     }
@@ -878,14 +1150,17 @@ async function runBaseAndResponsiveSuite(browser) {
   }
 }
 
-// ---- SUITE 3: Hide amounts (§5.2) & Storage/History boundary ----
+// ---- SUITE 3: Hide amounts everywhere (including inside open dialogs & search digits) ----
 async function runPrivacySuite(browser) {
-  console.log("Suite 3: Hide amounts across all views & storage boundary");
+  console.log("Suite 3: Hide amounts across all views, dialogs, rule patterns & search digits");
   const fix = makeFixture({ overlay: "base" });
-  const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash: "#/insights/spending/personal" });
-  await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), { timeout: 5000 });
+  const { context, page, assertClean } = await openApp(browser, fix, {
+    width: 1440,
+    height: 900,
+    hash: "#/insights/spending/personal?all=1",
+  });
+  await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
 
-  // Type a search query before hiding
   const searchInput = page.locator('input[type="search"]');
   await searchInput.fill("Burnt Ends");
   assert.equal(await searchInput.inputValue(), "Burnt Ends");
@@ -895,6 +1170,50 @@ async function runPrivacySuite(browser) {
   await page.waitForTimeout(100);
   assert.equal(await page.locator(".ins-privacy-btn").getAttribute("aria-pressed"), "true");
   assert.equal(await searchInput.inputValue(), "", "Hide amounts must clear in-memory search");
+
+  // Typing digits into search under Hide amounts must NOT corrupt to •••• (Fable #11)
+  await searchInput.fill("7-Eleven");
+  assert.equal(await searchInput.inputValue(), "7-Eleven", "Digits typed into search under Hide amounts must not be corrupted");
+  await searchInput.fill("");
+
+  // Open Edit dialog on manual Burnt Ends row (has stored merchant "Burnt Ends" & note "Birthday dinner") — Astra #3 / Fable #12
+  await page.locator("tr button.ins-expand").first().click();
+  await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+  const editDump = await page.evaluate(() => {
+    const dlg = document.querySelector(".ins-dialog");
+    const inputs = [...dlg.querySelectorAll("input, textarea")].map((el) => el.value).join(" ");
+    const datalists = dlg.querySelectorAll("datalist option").length;
+    return { text: dlg.innerText, inputs, datalists };
+  });
+  assert.ok(!editDump.text.includes("NTUC FairPrice") && !editDump.inputs.includes("Burnt Ends"), "Edit dialog must conceal stored merchant under Hide amounts");
+  assert.ok(!editDump.text.includes("Birthday dinner") && !editDump.inputs.includes("Birthday dinner"), "Edit dialog must conceal stored note under Hide amounts");
+  assert.equal(editDump.datalists, 0, "Edit dialog must omit recent-merchant datalist under Hide amounts");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+
+  // Open Edit dialog specifically on Burnt Ends (id 116) via Uniqlo/note row to verify concealed note button
+  // Open Categorise dialog on review item & verify rule pattern is masked (Fable #12)
+  const prevHit = manifestLoader.lookup({
+    overlay: "base",
+    method: "GET",
+    path: "/api/v1/insights/ledger/rules/preview",
+    query: "category=Dining&transaction_id=93",
+    step: "a11-success/002",
+  });
+  fix.state.stickyGets.set(
+    "GET /api/v1/insights/ledger/rules/preview?category=Dining&transaction_id=93",
+    { status: prevHit.entry.status, body: prevHit.body },
+  );
+  await page.locator("#ins-review button", { hasText: /Choose category/i }).last().click();
+  await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+  await page.locator(".ins-dialog select").first().selectOption("Dining");
+  await page.locator('.ins-dialog input[type="checkbox"]').check();
+  await page.waitForTimeout(150);
+  const catDlgText = await page.locator(".ins-dialog").innerText();
+  assert.ok(!catDlgText.includes("SQ *KIOSK"), `Categorise dialog leaked rule pattern under Hide amounts: ${catDlgText}`);
+  assert.ok(catDlgText.includes("••••"), "Categorise dialog must mask rule pattern as ••••");
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
 
   // Check Personal, Today, Work, Wealth — no sensitive figures or aria-labels leak
   const forbiddenAmounts = ["2,066.25", "7,200.00", "488.29", "535.15", "634.90", "298,179.55", "1.30025", "69.76"];
@@ -919,17 +1238,80 @@ async function runPrivacySuite(browser) {
 
   // Toggle Hide amounts OFF -> amounts return
   await page.locator(".ins-privacy-btn").click();
-  await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), { timeout: 3000 });
+  await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 3000 });
   await assertStorageBoundary(page, "privacy");
   await assertClean("privacy");
   await context.close();
 }
 
-// ---- SUITE 4: URL restore, Rail resume, Place links & Keyboard paths ----
+// ---- SUITE 4: URL restore, Preferences, Filter validation, Place links & Keyboard ----
 async function runNavigationPlaceAndKeyboardSuite(browser) {
-  console.log("Suite 4: URL restore, rail resume, place links & keyboard paths");
+  console.log("Suite 4: URL restore, saved spending segment, filter validation, place links & keyboard");
 
-  // URL restore + rail resume + place links with Overview resume key
+  // 1. Direct #/insights/spending with saved "personal" segment MUST open Personal without fetching Work (Astra #8)
+  {
+    const fix = makeFixture({ overlay: "base" });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/spending",
+      preSession: { "penatia.insights.spending.segment": "personal" },
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("Bank data covered through 26 Dec"), null, { timeout: 5000 });
+    assert.ok((await page.evaluate(() => location.hash)).startsWith("#/insights/spending/personal"));
+    assert.equal(
+      fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/spending/work").length,
+      0,
+      "Saved personal segment must NOT fire an initial /spending/work fetch",
+    );
+    await assertClean("nav:saved-personal-segment");
+    await context.close();
+  }
+
+  // 2. Unknown Activity repo & out-of-range day + invalid Personal category stripped cleanly (Astra #8 / Fable #6)
+  {
+    const fix = makeFixture({ overlay: "base" });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/activity?range=30d&repo=evil/unknown&day=2020-01-01",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
+    await page.waitForFunction(() => !location.hash.includes("repo=") && !location.hash.includes("day="), null, { timeout: 3000 });
+    assert.equal(
+      fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/activity" && r.rawQuery.includes("evil")).length,
+      0,
+      "Unknown repo must NOT be sent to /activity",
+    );
+    assert.equal(
+      fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/activity/day" && r.rawQuery.includes("2020-01-01")).length,
+      0,
+      "Out-of-range day must NOT be sent to /activity/day",
+    );
+
+    // Invalid Personal category stripped; category click clears search; Back restores search (Astra #8 / Fable M9)
+    await page.evaluate(() => { location.hash = "#/insights/spending/personal?category=NotARealCategory"; });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
+    await page.waitForFunction(() => !location.hash.includes("category="), null, { timeout: 3000 });
+
+    const searchInput = page.locator('input[type="search"]');
+    await searchInput.fill("Grab");
+    await page.waitForTimeout(50);
+    // Click Dining category row -> must clear search & push category=Dining
+    await page.locator("button.ins-category", { hasText: "Dining" }).first().click();
+    await page.waitForFunction(() => location.hash.includes("category=Dining"), null, { timeout: 3000 });
+    assert.equal(await searchInput.inputValue(), "", "Clicking a category must clear active search text");
+
+    // Browser Back restores previous state on Personal including search text "Grab"
+    await page.goBack();
+    await page.waitForFunction(() => !location.hash.includes("category=Dining"), null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector('input[type="search"]')?.value === "Grab", null, { timeout: 3000 });
+
+    await assertClean("nav:filter-validation-and-back");
+    await context.close();
+  }
+
+  // 3. URL restore + rail resume + place links (including site links!) + keyboard paths
   {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, {
@@ -941,25 +1323,24 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 5000 });
     assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0");
 
-    // Reload preserves exact route
     await page.reload({ waitUntil: "domcontentloaded" });
     await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 5000 });
     assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0");
 
-    // Navigate to Today via rail, then check Spending rail href resumes last query
     await page.locator('.rail a[href="#/insights"]').click();
     await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", null, { timeout: 5000 });
-    const spendingHref = await page.locator('.rail a', { hasText: "Spending" }).getAttribute("href");
+    const spendingHref = await page.locator(".rail a", { hasText: "Spending" }).getAttribute("href");
     assert.equal(spendingHref, "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0", "Rail link must resume last query");
 
-    // Browser Back returns to Work
     await page.goBack();
-    await page.waitForFunction(() => location.hash.includes("provider=anthropic"), { timeout: 5000 });
+    await page.waitForFunction(() => location.hash.includes("provider=anthropic"), null, { timeout: 5000 });
     await page.goForward();
-    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", null, { timeout: 5000 });
 
-    // Place links on Today Machines (§5.2)
+    // Place links on Today Machines (§5.2 + Astra #14: BOTH site links AND room/direct links!)
     await page.waitForSelector('a[href="#/locations/10/20"]', { timeout: 5000 });
+    assert.ok((await page.locator('a[href="#/locations/10"]').count()) >= 1, "Site link #/locations/10 missing");
+    assert.ok((await page.locator('a[href="#/locations/11"]').count()) >= 1, "Site link #/locations/11 missing");
     assert.equal(await page.locator('a[href="#/locations/11/direct"]').count(), 1, "Site-only link missing");
     assert.equal(await page.locator('a[href="#/locations/unassigned"]').count(), 1, "Unassigned link missing");
     assert.ok((await page.locator('a[href="#/locations"]').count()) >= 1, "Browse locations link missing");
@@ -971,20 +1352,10 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     await page.keyboard.press("Enter");
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     for (let i = 0; i < 6; i++) await page.keyboard.press("Tab");
-    const focusInDialog = await page.evaluate(() => !!document.activeElement?.closest(".ins-dialog"));
-    assert.equal(focusInDialog, true, "Tab must stay trapped inside dialog");
+    assert.equal(await page.evaluate(() => !!document.activeElement?.closest(".ins-dialog")), true, "Tab must stay trapped inside dialog");
     await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 2000 });
-    const focusedBack = await page.evaluate(() => document.activeElement?.classList.contains("ins-sources-btn"));
-    assert.equal(focusedBack, true, "Escape must return focus to dialog opener");
-
-    // Keyboard: Chart arrow/Home/End/Escape on Today pace chart
-    const chartSvg = page.locator(".ins-charts svg[tabindex='0']").first();
-    await chartSvg.focus();
-    await page.keyboard.press("ArrowRight");
-    await page.keyboard.press("End");
-    await page.keyboard.press("Home");
-    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+    assert.equal(await page.evaluate(() => document.activeElement?.classList.contains("ins-sources-btn")), true, "Escape must return focus");
 
     // Keyboard: Activity heatmap arrows, Home, End, Enter
     await page.evaluate(() => { location.hash = "#/insights/activity"; });
@@ -1003,60 +1374,59 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     await context.close();
   }
 
-  // catalog-fail: no place links rendered on Today Machines
+  // 4. catalog-fail: zero place links rendered on Today Machines
   {
     const fix = makeFixture({ overlay: "base", catalogStatus: 500, expectedFailPaths: ["/api/v1/locations"] });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
     await page.waitForTimeout(250);
     assert.equal(await page.locator('main a.ins-place-link, main a[href^="#/locations/"]').count(), 0, "catalog-fail must render zero place links");
-    const topText = await page.locator(".ins-sources-btn").innerText();
-    assert.ok(topText.includes("2 to check"), `catalog-fail + CPF should be 2 to check, got: ${topText}`);
+    assert.ok((await page.locator(".ins-sources-btn").innerText()).includes("2 to check"));
     await assertClean("catalog-fail");
     await context.close();
   }
 }
 
-// ---- SUITE 5: Unified issue count agreement & Block errors (§5.2, §8.7, §8.9) ----
+// ---- SUITE 5: Unified issue key-set agreement, refresh reconciliation & initial failures ----
 async function runUnifiedCountAndBlockErrorSuite(browser) {
-  console.log("Suite 5: Unified issue count agreement & block errors");
+  console.log("Suite 5: Unified issue key-set agreement, refresh reconciliation & block errors");
 
   const scenarios = [
-    { name: "base (CPF overdue)", opts: { overlay: "base" }, expectedCount: 1, expectClear: false },
-    { name: "stale-aws", opts: { overlay: "stale-aws" }, expectedCount: 2, expectClear: false },
-    { name: "partial-qqq", opts: { overlay: "partial-qqq" }, expectedCount: 2, expectClear: false },
-    { name: "rows-only-alias", opts: { overlay: "rows-only-alias" }, expectedCount: 2, expectClear: false },
+    { name: "base (CPF overdue)", opts: { overlay: "base" }, expectedKeys: ["balance:cpf"], expectClear: false },
+    { name: "stale-aws", opts: { overlay: "stale-aws" }, expectedKeys: ["balance:cpf", "source:aws"], expectClear: false },
+    { name: "partial-qqq", opts: { overlay: "partial-qqq" }, expectedKeys: ["balance:cpf", "price:qqq"], expectClear: false },
+    { name: "rows-only-alias", opts: { overlay: "rows-only-alias" }, expectedKeys: ["balance:cpf", "import:dbs_csv"], expectClear: false },
     {
       name: "offline device",
       opts: {
         overlay: "clear",
         devices: makeBaseDevices().map((d) => (d.id === 1 ? { ...d, availability: "unavailable" } : d)),
       },
-      expectedCount: 1,
+      expectedKeys: ["device:1"],
       expectClear: false,
     },
     {
       name: "stale climate device",
       opts: { overlay: "clear", staleClimate: true },
-      expectedCount: 1,
+      expectedKeys: ["device:3"],
       expectClear: false,
     },
     {
       name: "unavailable catalogue",
       opts: { overlay: "clear", catalogStatus: 500, expectedFailPaths: ["/api/v1/locations"] },
-      expectedCount: 1,
+      expectedKeys: ["locations"],
       expectClear: false,
     },
     {
       name: "empty device list",
       opts: { overlay: "clear", devices: [], catalog: { can_manage: true, revision: 1, sites: [], rooms: [], placements: [] } },
-      expectedCount: 0,
+      expectedKeys: [],
       expectClear: true,
     },
     {
       name: "connected without data",
       opts: { overlay: "clear", noDataOnFirst: true, emptyTelemetry: true },
-      expectedCount: 1,
+      expectedKeys: ["device:1"],
       expectClear: false,
     },
     {
@@ -1067,10 +1437,10 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
         catalogStatus: 500,
         expectedFailPaths: ["/api/v1/locations"],
       },
-      expectedCount: 5, // aws + qqq + cpf + offline workstation + catalog unavailable
+      expectedKeys: ["balance:cpf", "device:1", "locations", "price:qqq", "source:aws"],
       expectClear: false,
     },
-    { name: "clear", opts: { overlay: "clear" }, expectedCount: 0, expectClear: true },
+    { name: "clear", opts: { overlay: "clear" }, expectedKeys: [], expectClear: true },
   ];
 
   for (const sc of scenarios) {
@@ -1079,22 +1449,32 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
     await page.waitForTimeout(300);
 
+    const expectedCount = sc.expectedKeys.length;
     const topText = await page.locator(".ins-sources-btn").innerText();
-    if (sc.expectedCount === 0) {
+    if (expectedCount === 0) {
       assert.ok(topText.includes("Sources current"), `${sc.name}: expected Sources current, got "${topText}"`);
     } else {
-      assert.ok(topText.includes(`${sc.expectedCount} to check`), `${sc.name}: expected ${sc.expectedCount} to check, got "${topText}"`);
+      assert.ok(topText.includes(`${expectedCount} to check`), `${sc.name}: expected ${expectedCount} to check, got "${topText}"`);
     }
 
-    // Check Source status dialog agrees
+    // Compare exact issue key-set in Source status dialog
     await page.locator(".ins-sources-btn").click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
-    const flaggedRows = await page.locator('.ins-dialog [data-to-check="1"]').count();
-    assert.equal(flaggedRows, sc.expectedCount, `${sc.name}: dialog flagged rows=${flaggedRows} != expected ${sc.expectedCount}`);
+    const dialogKeys = await page.evaluate(() =>
+      [...document.querySelectorAll('.ins-dialog [data-issue-key]')].map((el) => el.getAttribute("data-issue-key")).sort(),
+    );
+    assert.deepEqual(dialogKeys, [...sc.expectedKeys].sort(), `${sc.name}: dialog keys mismatch`);
     await page.keyboard.press("Escape");
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 2000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
 
-    // Check "Nothing needs you" appears ONLY when expectClear is true
+    // Every issue key must also appear in Today's Needs attention
+    const attKeys = await page.evaluate(() =>
+      [...document.querySelectorAll("[data-attention-key]")].map((el) => el.getAttribute("data-attention-key")),
+    );
+    for (const k of sc.expectedKeys) {
+      assert.ok(attKeys.includes(k), `${sc.name}: Today Needs attention missing issue key "${k}" (has: ${attKeys.join(",")})`);
+    }
+
     const mainText = await page.locator("main").innerText();
     if (sc.expectClear) {
       assert.ok(mainText.includes("Nothing needs you"), `${sc.name}: expected "Nothing needs you"`);
@@ -1106,22 +1486,104 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     await context.close();
   }
 
-  // Block error: shipped unavailable shows local Retry ONLY in Shipped
+  // Refreshing /sources to combined-insights immediately reconciles Today Needs attention (Astra #7)
   {
-    const fix = makeFixture({ overlay: "block-error-shipped" });
+    const fix = makeFixture({ overlay: "base" });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 5000 });
+    const combinedSources = manifestLoader.lookup({
+      overlay: "combined-insights",
+      method: "GET",
+      path: "/api/v1/insights/sources",
+      query: "",
+      step: "",
+    }).body;
+    fix.state.stickyGets.set("GET /api/v1/insights/sources?", { status: 200, body: combinedSources });
+    await page.locator(".ins-sources-btn").click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.locator(".ins-dialog").getByRole("button", { name: "Refresh" }).click();
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("3 to check"), null, { timeout: 4000 });
+    await page.keyboard.press("Escape");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
+    const attKeys = await page.evaluate(() =>
+      [...document.querySelectorAll("[data-attention-key]")].map((el) => el.getAttribute("data-attention-key")),
+    );
+    for (const k of ["balance:cpf", "source:aws", "price:qqq"]) {
+      assert.ok(attKeys.includes(k), `After /sources refresh, Needs attention must include ${k} (got ${attKeys.join(",")})`);
+    }
+    await assertClean("count:sources-refresh-reconciles-attention");
+    await context.close();
+  }
+
+  // Initial /sources 503 shows "Sources unavailable" (NOT "Checking…") with Retry (Fable #14)
+  {
+    let failSources = true;
+    const fix = makeFixture({
+      overlay: "base",
+      expectedFailPaths: ["/api/v1/insights/sources"],
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/sources" && failSources) {
+          return { status: 503, body: { error: "sources down" } };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("Sources unavailable"), null, { timeout: 5000 });
+    const pill = await page.locator(".ins-sources-btn").innerText();
+    assert.ok(!pill.includes("Checking"), `Failed /sources must not stay on Checking…: ${pill}`);
+    failSources = false;
+    await page.locator(".ins-sources-btn").click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.locator(".ins-dialog").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 4000 });
+    await assertClean("count:initial-sources-503");
+    await context.close();
+  }
+
+  // Initial /devices 503 (gateway offline) immediately flags gateway issue + Machines shows Unknown (Astra #7 / Fable M10)
+  {
+    const fix = makeFixture({
+      overlay: "clear",
+      devicesStatus: 503,
+      expectedFailPaths: ["/api/v1/devices"],
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 5000 });
+    const mainText = await page.locator("main").innerText();
+    assert.ok(mainText.includes("Gateway unreachable"), "Offline gateway must appear in Needs attention");
+    assert.ok(!mainText.includes("Nothing needs you"), "Offline gateway must never show Nothing needs you");
+    await assertClean("count:initial-devices-503");
+    await context.close();
+  }
+
+  // Block errors: shipped unavailable + review unavailable (Astra #4)
+  {
+    const baseToday = manifestLoader.lookup({ overlay: "base", method: "GET", path: "/api/v1/insights/today", query: "", step: "" }).body;
+    const errToday = structuredClone(baseToday);
+    errToday.errors = { shipped: "unavailable", review: "unavailable" };
+    errToday.shipped = null;
+    errToday.review = null;
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/today") return { status: 200, body: errToday };
+        return null;
+      },
+    });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
     const mainText = await page.locator("main").innerText();
-    assert.ok(mainText.includes("Shipped") && mainText.includes("Retry"), "Shipped block error must show Retry");
-    assert.ok(mainText.includes("S$298,179.55") && mainText.includes("Spending pace"), "Other Today blocks must still render");
-    await assertClean("block-error-shipped");
+    assert.ok(mainText.includes("Shipped") && mainText.includes("Review queue unavailable") && mainText.includes("Retry"));
+    assert.equal(await page.locator(".rail .ins-count-warn").textContent(), "!", "Review error must show ! warning badge on Spending rail");
+    await assertClean("block-errors:shipped-and-review");
     await context.close();
   }
 }
 
-// ---- SUITE 6: All §8.7 overlays & §8.9 UI cases ----
+// ---- SUITE 6: All §8.7 overlays, §8.9 UI cases & malformed/error recovery ----
 async function runOverlaysSuite(browser) {
-  console.log("Suite 6: All §8.7 overlays & §8.9 UI cases");
+  console.log("Suite 6: All §8.7 overlays, §8.9 UI cases & recoverable errors");
 
   const cases = [
     { overlay: "stale-aws", hash: "#/insights/spending/work", mustInclude: ["Partial", "AWS", "Stale"] },
@@ -1130,15 +1592,11 @@ async function runOverlaysSuite(browser) {
     { overlay: "partial-qqq", hash: "#/insights/wealth?holding=qqq", mustInclude: ["Partial", "QQQ", "No price", "Set price"] },
     { overlay: "no-github", hash: "#/insights/activity", mustInclude: ["GitHub", "not configured"] },
     { overlay: "no-prs", hash: "#/insights/spending/work", mustInclude: ["No merged PRs"] },
-    { overlay: "pr-earlier", hash: "#/insights/activity", mustInclude: ["opened earlier"] },
     { overlay: "ci-mixed", hash: "#/insights/activity", mustInclude: ["91%", "Timed out"], openTableAndCheck: ["No runs"] },
-    { overlay: "no-csv", hash: "#/insights/spending/personal", mustInclude: ["Import CSV"] },
-    { overlay: "empty-db", hash: "#/insights", mustInclude: ["Today"] },
     { overlay: "awaiting-github", hash: "#/insights/activity", mustInclude: ["Waiting for the first run"] },
     { overlay: "first-failure", hash: "#/insights/activity", mustInclude: ["connection refused"] },
     { overlay: "new-repo", hash: "#/insights/activity", mustInclude: ["No coverage"] },
     { overlay: "partial-search", hash: "#/insights/activity?range=30d&day=2026-12-27", mustInclude: ["Event lists may be incomplete", "At least 1 commit", "27 Dec"] },
-    { overlay: "missing-usage", hash: "#/insights/spending/work?provider=openai", mustInclude: ["gpt-5", "—"] },
     { overlay: "gap-day", hash: "#/insights/spending/work", mustInclude: ["Partial", "Anthropic"] },
     { overlay: "missing-fx", hash: "#/insights/wealth", mustInclude: ["No rate"] },
     { overlay: "zero-wealth", hash: "#/insights/wealth", mustInclude: ["S$0.00"] },
@@ -1152,10 +1610,7 @@ async function runOverlaysSuite(browser) {
     await page.waitForTimeout(250);
     const txt = await page.locator("main").innerText();
     for (const needle of c.mustInclude) {
-      assert.ok(
-        txt.toLowerCase().includes(needle.toLowerCase()),
-        `overlay=${c.overlay} (${c.hash}): expected "${needle}" in rendered page`,
-      );
+      assert.ok(txt.toLowerCase().includes(needle.toLowerCase()), `overlay=${c.overlay}: expected "${needle}"`);
     }
     if (c.openTableAndCheck) {
       const summaries = page.locator(".ins-disclosure summary");
@@ -1163,24 +1618,63 @@ async function runOverlaysSuite(browser) {
       for (let i = 0; i < cnt; i++) await summaries.nth(i).click();
       const expandedTxt = await page.locator("main").innerText();
       for (const needle of c.openTableAndCheck) {
-        assert.ok(
-          expandedTxt.toLowerCase().includes(needle.toLowerCase()),
-          `overlay=${c.overlay}: expected "${needle}" in expanded chart tables`,
-        );
+        assert.ok(expandedTxt.toLowerCase().includes(needle.toLowerCase()), `overlay=${c.overlay}: expected "${needle}" in tables`);
       }
     }
     if (c.overlay === "missing-fx") {
-      // Also verify Work omits indicative FX footer when fx is null
       await page.evaluate(() => { location.hash = "#/insights/spending/work"; });
       await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
-      const wt = await page.locator("main").innerText();
-      assert.ok(!wt.includes("24 Dec FX"), "missing-fx: Work must omit FX footer when fx is null");
+      assert.ok(!(await page.locator("main").innerText()).includes("24 Dec FX"), "missing-fx: Work must omit FX footer");
     }
     await assertClean(`overlay:${c.overlay}`);
     await context.close();
   }
 
-  // awaiting-fixed: expand Fixed bills row to verify "Waiting for the first run" and "—"
+  // stale-aws on Today must NOT duplicate "AWS, AWS" (Fable #9)
+  {
+    const fix = makeFixture({ overlay: "stale-aws" });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights" });
+    await page.waitForFunction(() => document.body.innerText.includes("US$486.25"), null, { timeout: 5000 });
+    const txt = await page.locator(".ins-trio").innerText();
+    assert.ok(txt.includes("Excludes AWS for 26–28 Dec") || txt.includes("excludes AWS for 26–28 Dec"), `Today Work tile must merge AWS range: ${txt}`);
+    assert.ok(!/AWS,\s*AWS/i.test(txt), `Today Work tile must not repeat AWS: ${txt}`);
+    await assertClean("overlay:stale-aws-today");
+    await context.close();
+  }
+
+  // pr-earlier on 7d: exact 3 merged in range, 1 opened earlier (Astra #16 / Fable #19)
+  {
+    const fix = makeFixture({ overlay: "pr-earlier" });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/activity?range=7d",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("opened earlier"), null, { timeout: 5000 });
+    const txt = await page.locator("main").innerText();
+    assert.ok(txt.includes("1 opened earlier") || /opened earlier.*1|1.*opened earlier/i.test(txt), `pr-earlier 7d must show 1 opened earlier: ${txt}`);
+    await assertClean("overlay:pr-earlier-7d");
+    await context.close();
+  }
+
+  // missing-usage: specifically assert gpt-5 row usage cell is "—" while gpt-5-mini has tokens
+  {
+    const fix = makeFixture({ overlay: "missing-usage" });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/spending/work?provider=openai",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("gpt-5-mini"), null, { timeout: 5000 });
+    const gpt5Cells = await page.locator("tr", { has: page.locator("td").first().getByText("gpt-5", { exact: true }) }).first().locator("td").allInnerTexts();
+    const miniCells = await page.locator("tr", { hasText: "gpt-5-mini" }).first().locator("td").allInnerTexts();
+    assert.ok(gpt5Cells.some((c) => c.trim() === "—"), `gpt-5 row must have — usage cell: ${gpt5Cells.join(" | ")}`);
+    assert.ok(miniCells.some((c) => /\d/.test(c) && c.includes("M")), `gpt-5-mini must still show token count: ${miniCells.join(" | ")}`);
+    await assertClean("overlay:missing-usage-row");
+    await context.close();
+  }
+
+  // awaiting-fixed: assert ALL 3 fixed bill rows render with —
   {
     const fix = makeFixture({ overlay: "awaiting-fixed" });
     const { context, page, assertClean } = await openApp(browser, fix, {
@@ -1188,10 +1682,55 @@ async function runOverlaysSuite(browser) {
       height: 850,
       hash: "#/insights/spending/work?provider=fixed",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("Waiting for the first run"), { timeout: 5000 });
-    const txt = await page.locator("main").innerText();
-    assert.ok(txt.includes("Claude Max") && txt.includes("—"), "awaiting-fixed must show bills with —");
+    await page.waitForFunction(() => document.body.innerText.includes("Waiting for the first run"), null, { timeout: 5000 });
+    for (const bill of ["Claude Max", "ChatGPT Plus", "GitHub"]) {
+      const cells = await page.locator("tr", { hasText: bill }).first().locator("td").allInnerTexts();
+      assert.ok(cells.filter((c) => c.trim() === "—").length >= 2, `awaiting-fixed ${bill} row must show — values: ${cells.join(" | ")}`);
+    }
     await assertClean("overlay:awaiting-fixed");
+    await context.close();
+  }
+
+  // empty-db & no-csv: non-vacuous checks across Today, Activity, Work, Personal, Wealth
+  {
+    const fix = makeFixture({ overlay: "empty-db" });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights" });
+    await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("10 to check"), null, { timeout: 5000 });
+    const todayTxt = await page.locator("main").innerText();
+    assert.ok(!todayTxt.includes("S$298,179.55") && !todayTxt.includes("US$488.29") && !todayTxt.includes("Nothing needs you"));
+    await page.evaluate(() => { location.hash = "#/insights/wealth"; });
+    await page.waitForFunction(() => document.body.innerText.includes("No holdings configured"), null, { timeout: 5000 });
+    await page.evaluate(() => { location.hash = "#/insights/activity"; });
+    await page.waitForFunction(() => document.body.innerText.includes("GitHub is not configured"), null, { timeout: 5000 });
+    await page.evaluate(() => { location.hash = "#/insights/spending/personal"; });
+    await page.waitForFunction(() => document.body.innerText.includes("Import CSV"), null, { timeout: 5000 });
+    assert.ok(!(await page.locator("main").innerText()).includes("S$0.00"), "empty-db Personal must not show S$0.00");
+    await assertClean("overlay:empty-db");
+    await context.close();
+  }
+
+  {
+    const fix = makeFixture({ overlay: "no-csv" });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights/spending/personal" });
+    await page.waitForFunction(() => document.body.innerText.includes("Import CSV"), null, { timeout: 5000 });
+    const txt = await page.locator("main").innerText();
+    assert.ok(txt.includes("no spending total") && !txt.includes("S$0.00"), "no-csv must show empty state, not S$0.00");
+    await assertClean("overlay:no-csv");
+    await context.close();
+  }
+
+  // rows-only-alias: has ocbc-card rows and NO month comparison
+  {
+    const fix = makeFixture({ overlay: "rows-only-alias" });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/spending/personal?all=1",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("ocbc-card"), null, { timeout: 5000 });
+    const txt = await page.locator("main").innerText();
+    assert.ok(!txt.includes("vs 1–26 Nov"), "rows-only-alias must omit month comparison");
+    await assertClean("overlay:rows-only-alias");
     await context.close();
   }
 
@@ -1203,12 +1742,139 @@ async function runOverlaysSuite(browser) {
       height: 850,
       hash: "#/insights/spending/personal?month=2026-11",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("S$0.00"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$0.00"), null, { timeout: 5000 });
     await page.evaluate(() => { location.hash = "#/insights/spending/personal?month=2026-10"; });
     await page.waitForFunction(() => document.body.innerText.includes("No transactions in October"), null, { timeout: 5000 });
     const octText = await page.locator("main").innerText();
-    assert.ok(octText.includes("no spending total") && !octText.includes("S$0.00"), "Oct uncertified empty must show empty state, not S$0.00");
+    assert.ok(octText.includes("no spending total") && !octText.includes("S$0.00"));
     await assertClean("overlay:empty-month");
+    await context.close();
+  }
+
+  // Wealth series: null (both with accounts and with empty accounts) renders cleanly with zero crash (Astra #4)
+  {
+    const baseWealth = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/wealth",
+      query: "ccy=SGD&range=12m&scope=all",
+      step: "",
+    }).body;
+    let emptyMode = false;
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/wealth") {
+          return {
+            status: 200,
+            body: emptyMode
+              ? { ...structuredClone(baseWealth), series: null, accounts: [], allocation: [], total: null }
+              : { ...structuredClone(baseWealth), series: null },
+          };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights/wealth" });
+    await page.waitForFunction(() => document.body.innerText.includes("No asset history yet"), null, { timeout: 5000 });
+    emptyMode = true;
+    await page.evaluate(() => { location.hash = "#/insights/wealth?range=30d&ccy=SGD"; });
+    await page.waitForFunction(() => document.body.innerText.includes("No holdings configured"), null, { timeout: 5000 });
+    await assertClean("edge:wealth-null-series");
+    await context.close();
+  }
+
+  // Personal subscriptions: null renders recoverable error with Retry (Astra #4)
+  {
+    let badPersonal = true;
+    const basePersonal = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/spending/personal",
+      query: "month=2026-12",
+      step: "",
+    }).body;
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/spending/personal" && badPersonal) {
+          return { status: 200, body: { ...structuredClone(basePersonal), subscriptions: null } };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/spending/personal",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("Personal spending unavailable"), null, { timeout: 5000 });
+    badPersonal = false;
+    await page.locator("main").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
+    await assertClean("edge:personal-null-subscriptions");
+    await context.close();
+  }
+
+  // Activity day failure shows Retry & switching days never shows old day's events under new date (Astra #4 / Fable #5)
+  {
+    let failDay28 = true;
+    const fix = makeFixture({
+      overlay: "base",
+      expectedFailPaths: ["/api/v1/insights/activity/day"],
+      customInsightsHandler: ({ pathname, rawQuery }) => {
+        if (pathname === "/api/v1/insights/activity/day" && rawQuery.includes("day=2026-12-28") && failDay28) {
+          return { status: 503, body: { error: "day unavailable" } };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/activity?range=30d&day=2026-12-27",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("27 Dec"), null, { timeout: 5000 });
+    // Switch to 2026-12-28 while it fails -> must NOT keep 27 Dec events under 28 Dec header; shows Retry!
+    await page.evaluate(() => { location.hash = "#/insights/activity?range=30d&day=2026-12-28"; });
+    await page.waitForFunction(() => document.body.innerText.includes("Could not load events for"), null, { timeout: 5000 });
+    const dayPanelTxt = await page.locator("#ins-events").innerText();
+    assert.ok(!dayPanelTxt.includes("27 Dec"), `Failed new day must not show previous day's data: ${dayPanelTxt}`);
+    failDay28 = false;
+    await page.locator("#ins-events").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.querySelector("#ins-events")?.innerText.includes("5 commits"), null, { timeout: 5000 });
+    await assertClean("edge:activity-day-switch-and-retry");
+    await context.close();
+  }
+
+  // Activity incomplete repo expansion (lists_complete: false) shows incomplete warning (Fable #7)
+  {
+    const baseRepo = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/activity/repo",
+      query: "range=30d&repo=fixture%2Fpenatia",
+      step: "",
+    }).body;
+    const incompleteRepo = { ...structuredClone(baseRepo), lists_complete: false };
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/activity/repo") return { status: 200, body: incompleteRepo };
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/activity",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("penatia"), null, { timeout: 5000 });
+    await page.locator('table[aria-label="Repositories"] tr', { hasText: "penatia" }).locator("button.ins-expand").click();
+    await page.waitForFunction(() => document.body.innerText.includes("incomplete"), null, { timeout: 4000 });
+    const txt = await page.locator(".ins-detail").innerText();
+    assert.ok(txt.toLowerCase().includes("incomplete") && txt.includes("at least"), `Incomplete repo must warn: ${txt}`);
+    await assertClean("edge:activity-repo-incomplete");
     await context.close();
   }
 
@@ -1217,20 +1883,19 @@ async function runOverlaysSuite(browser) {
     const fix = makeFixture({ overlay: "clear", holdToday: true });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850 });
     await page.waitForSelector('.ins-page[aria-busy="true"]', { timeout: 5000 });
-    const loadingText = await page.locator("main").innerText();
-    assert.ok(!loadingText.includes("Nothing needs you"), "Loading state must never flash 'Nothing needs you'");
-    fix.releaseHeld();
-    await page.waitForFunction(() => document.body.innerText.includes("Nothing needs you"), { timeout: 5000 });
+    assert.ok(!(await page.locator("main").innerText()).includes("Nothing needs you"));
+    fix.releaseHeld("today");
+    await page.waitForFunction(() => document.body.innerText.includes("Nothing needs you"), null, { timeout: 5000 });
     await assertClean("overlay:loading");
     await context.close();
   }
 }
 
-// ---- SUITE 7: All Write Flows, Conflicts & Errors (§2.3, §8.5) ----
+// ---- SUITE 7: Strict Write Flows, Conflicts, Background-Refresh Draft Safety & CSV Imports ----
 async function runWriteFlowsSuite(browser) {
-  console.log("Suite 7: All write flows, conflicts, errors & CSV imports");
+  console.log("Suite 7: Strict ordered write flows, conflicts, draft preservation & CSV imports");
 
-  // 1. Add transaction (a09-success) + Retry reusing client_id
+  // 1. Add transaction (a09-success) + Retry reusing identical client_id
   {
     const fix = makeFixture({
       overlay: "base",
@@ -1241,6 +1906,7 @@ async function runWriteFlowsSuite(browser) {
           method: "POST",
           path: "/api/v1/insights/ledger/transactions",
           step: "a09-success/002",
+          ignoreFields: ["client_id"],
           stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a09-success/003" },
         },
       ],
@@ -1250,45 +1916,71 @@ async function runWriteFlowsSuite(browser) {
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
     await page.getByRole("button", { name: "Add transaction" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
-    await page.locator('.ins-dialog input[name="merchant"], .ins-dialog input[placeholder*="Toast" i], .ins-dialog input').first().fill("Toast Box");
-    const amtInput = page.locator('.ins-dialog input[inputmode="decimal"]').first();
-    await amtInput.fill("6.40");
+    await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
+    await page.locator('.ins-dialog input[name="amount"]').fill("6.40");
     await page.locator('.ins-dialog button[type="submit"]').click();
-    // First attempt fails (503) — dialog stays open & figures unchanged
-    await page.waitForFunction(() => !!document.querySelector(".ins-dialog .ins-crit, .ins-dialog [role='alert']"), { timeout: 3000 });
+    await page.waitForFunction(() => !!document.querySelector(".ins-dialog [role='alert']"), null, { timeout: 3000 });
     assert.ok((await page.locator("main").innerText()).includes("S$2,066.25"), "Failed write must leave figures unchanged");
-    // Retry click
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$2,072.65"), { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,072.65"), null, { timeout: 5000 });
 
     const posts = fix.state.requests.filter((r) => r.method === "POST" && r.pathname === "/api/v1/insights/ledger/transactions");
-    assert.equal(posts.length, 2, "Expected 2 POSTs for retry-add");
-    const b1 = JSON.parse(posts[0].postText);
-    const b2 = JSON.parse(posts[1].postText);
-    assert.equal(b1.client_id, b2.client_id, "Retried add MUST reuse identical client_id");
-    assert.equal(b2.merchant, "Toast Box");
-    assert.equal(b2.amount, "6.40");
+    assert.equal(posts.length, 2);
+    assert.equal(JSON.parse(posts[0].postText).client_id, JSON.parse(posts[1].postText).client_id, "Retried add MUST reuse identical client_id");
     await assertClean("write:a09-retry");
     await context.close();
   }
 
-  // 2. Edit tx 108: conflict (keeps draft), invalid_transition, then a10-success
+  // 2. Edit tx 108: background refresh v1->v2 MUST NOT silently overwrite category (Astra #2 / Fable #3) + real invalid_transition!
   {
+    const baseP = manifestLoader.lookup({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "" }).body;
+    const refreshedV2 = structuredClone(baseP);
+    const tx108V2 = refreshedV2.transactions.find((t) => t.id === "108");
+    tx108V2.version = 2;
+    tx108V2.category = "Dining";
+    tx108V2.category_source = { by: "manual" };
+
+    const tx108V3 = { ...tx108V2, version: 3, note: "Gift" };
+    const afterV3 = structuredClone(refreshedV2);
+    Object.assign(afterV3.transactions.find((t) => t.id === "108"), tx108V3);
+
     const fix = makeFixture({
       overlay: "base",
       expectedFailPaths: ["/api/v1/insights/ledger/transactions/108"],
       stepQueue: [
-        { method: "PATCH", path: "/api/v1/insights/ledger/transactions/108", step: "browser-conflict/001" },
-        { method: "PATCH", path: "/api/v1/insights/ledger/transactions/108", step: "browser-invalid-transition/001" },
+        // 1st PATCH sends expected_version: 1 with ONLY note: "Gift" (NO category: null!) -> 409 conflict
         {
           method: "PATCH",
           path: "/api/v1/insights/ledger/transactions/108",
-          step: "a10-success/002",
-          stickyAfter: { path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a10-success/003" },
+          statusOverride: 409,
+          bodyOverride: { error: "Transaction was modified elsewhere", code: "conflict" },
+          validateRequest: (rec) => {
+            assert.deepEqual(JSON.parse(rec.postText), { expected_version: 1, note: "Gift" });
+          },
+        },
+        // 2nd PATCH after explicit reconciliation with flow genuinely changed to "income" -> 422 invalid_transition
+        {
+          method: "PATCH",
+          path: "/api/v1/insights/ledger/transactions/108",
+          statusOverride: 422,
+          bodyOverride: { error: "A debit bank row cannot be changed to income.", code: "invalid_transition" },
+          validateRequest: (rec) => {
+            assert.deepEqual(JSON.parse(rec.postText), { expected_version: 2, flow: "income", category: null, note: "Gift" });
+          },
+        },
+        // 3rd PATCH with flow back to "spend" -> 200 success on version 2!
+        {
+          method: "PATCH",
+          path: "/api/v1/insights/ledger/transactions/108",
+          statusOverride: 200,
+          bodyOverride: { tx: tx108V3, possible_duplicate: false, review_total: 5 },
+          validateRequest: (rec) => {
+            assert.deepEqual(JSON.parse(rec.postText), { expected_version: 2, note: "Gift" });
+          },
         },
       ],
     });
@@ -1297,38 +1989,76 @@ async function runWriteFlowsSuite(browser) {
       height: 900,
       hash: "#/insights/spending/personal?all=1",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("AMZN MKTP SG"), { timeout: 5000 });
-    const row108 = page.locator("tr", { hasText: "AMZN MKTP SG" }).first();
-    await row108.locator("button.ins-expand").click();
+    await page.waitForFunction(() => document.body.innerText.includes("AMZN MKTP SG"), null, { timeout: 5000 });
+    await page.locator("tr", { hasText: "AMZN MKTP SG" }).first().locator("button.ins-expand").click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
-    const noteInput = page.locator('.ins-dialog input[name="note"], .ins-dialog textarea').last();
+
+    // Background refresh updates tx 108 to v2 (category = Dining) WHILE dialog is open!
+    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-12", { status: 200, body: refreshedV2 });
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForTimeout(200);
+
+    // Edit note to "Gift" & submit -> must STILL send expected_version: 1 (validated above!), hit 409, show diff & keep draft
+    const noteInput = page.locator('.ins-dialog input[name="note"]');
     await noteInput.fill("Gift");
-    // 1st submit -> 409 conflict: draft "Gift" must remain in input!
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("changed elsewhere"), null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Dining"), null, { timeout: 3000 });
     assert.equal(await noteInput.inputValue(), "Gift", "409 conflict must preserve user draft");
-    // 2nd submit -> 422 invalid_transition
+
+    // Click explicit reconciliation button -> adopts v2 & Dining, keeps draft "Gift"
+    await page.locator(".ins-dialog").getByRole("button", { name: /Apply my draft to latest \(v2\)/i }).click();
+    assert.equal(await noteInput.inputValue(), "Gift");
+
+    // Genuinely select flow = "income" -> triggers 422 invalid_transition beside flow select!
+    await page.locator('.ins-dialog select[name="flow"]').selectOption("income");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("debit bank row"), null, { timeout: 3000 });
-    // 3rd submit -> 200 success
+
+    // Switch flow back to "spend" -> succeeds on v2 without wiping Dining!
+    fix.state.stickyGets.set("GET /api/v1/insights/spending/personal?month=2026-12", { status: 200, body: afterV3 });
+    await page.locator('.ins-dialog select[name="flow"]').selectOption("spend");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
-    const patches = fix.state.requests.filter((r) => r.method === "PATCH" && r.pathname === "/api/v1/insights/ledger/transactions/108");
-    const lastBody = JSON.parse(patches[patches.length - 1].postText);
-    assert.equal(lastBody.expected_version, 1);
-    assert.equal(lastBody.note, "Gift");
-    await assertClean("write:a10-conflict-transition");
+    await assertClean("write:a10-bg-refresh-conflict-transition");
     await context.close();
   }
 
-  // 3. Categorise tx 93: preview_changed, rule_exists (category & flow), then a11-success
+  // 3. Categorise tx 93: preview_changed (new digest + notice stays visible!), rule_exists (cat & flow), a11-success
   {
+    const basePrev = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/ledger/rules/preview",
+      query: "category=Dining&transaction_id=93",
+      step: "a11-success/002",
+    }).body;
+    const oldDigest = "1".repeat(64);
+    const oldPreview = { ...structuredClone(basePrev), preview: oldDigest, matches: [] };
+    let previewCalls = 0;
+
     const fix = makeFixture({
       overlay: "base",
       expectedFailPaths: ["/api/v1/insights/ledger/transactions/93/category"],
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/ledger/rules/preview") {
+          previewCalls++;
+          return { status: 200, body: previewCalls === 1 ? oldPreview : basePrev };
+        }
+        return null;
+      },
       stepQueue: [
-        { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-preview-changed/001" },
-        { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-rule-exists-cat/001" },
+        {
+          method: "POST",
+          path: "/api/v1/insights/ledger/transactions/93/category",
+          statusOverride: 409,
+          bodyOverride: { error: "Matching transactions changed since preview.", code: "preview_changed" },
+          validateRequest: (rec) => {
+            assert.equal(JSON.parse(rec.postText).preview, oldDigest, "First submit must send initial preview digest");
+          },
+        },
         { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-rule-exists-flow/001" },
         {
           method: "POST",
@@ -1338,52 +2068,33 @@ async function runWriteFlowsSuite(browser) {
         },
       ],
     });
-    const prevHit = manifestLoader.lookup({
-      overlay: "base",
-      method: "GET",
-      path: "/api/v1/insights/ledger/rules/preview",
-      query: "category=Dining&transaction_id=93",
-      step: "a11-success/002",
-    });
-    fix.state.stickyGets.set(
-      "GET /api/v1/insights/ledger/rules/preview?category=Dining&transaction_id=93",
-      { status: prevHit.entry.status, body: prevHit.body },
-    );
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 1440,
       height: 900,
       hash: "#/insights/spending/personal",
     });
     await page.waitForFunction(() => document.body.innerText.includes("SQ *KIOSK 0174"), null, { timeout: 5000 });
-    const revRow = page.locator(".ins-row", { hasText: "SQ *KIOSK 0174" }).first();
-    await revRow.getByRole("button", { name: /Choose category/i }).click();
+    await page.locator(".ins-row", { hasText: "SQ *KIOSK 0174" }).first().getByRole("button", { name: /Choose category/i }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog select").first().selectOption("Dining");
     await page.locator('.ins-dialog input[type="checkbox"]').check();
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("SQ *KIOSK"), null, { timeout: 3000 });
-    const previewsBefore = fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/ledger/rules/preview").length;
 
-    // Submit 1 -> preview_changed (automatically refreshes preview)
+    // Submit 1 -> 409 preview_changed: refreshes preview AND keeps notice visible (Fable #13)!
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForTimeout(200);
-    const previewsAfter = fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/ledger/rules/preview").length;
-    assert.ok(previewsAfter > previewsBefore, "409 preview_changed must refresh the rule preview");
-    // Submit 2 -> rule_exists (category: Transport)
-    await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Transport"), null, { timeout: 3000 });
-    // Submit 3 -> rule_exists (flow: transfer)
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("changed since preview"), null, { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("SQ *KIOSK 0291"), null, { timeout: 3000 });
+    assert.ok((await page.locator(".ins-dialog").innerText()).includes("changed since preview"), "preview_changed notice must stay visible after reload");
+
+    // Submit 2 -> rule_exists (flow: transfer) with NEW digest
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("transfer"), null, { timeout: 3000 });
-    // Submit 4 -> a11-success
+
+    // Submit 3 -> a11-success with NEW digest (verified strictly against manifest!)
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
     await page.waitForFunction(() => document.body.innerText.includes("S$389.50"), null, { timeout: 5000 });
-
-    const catPosts = fix.state.requests.filter((r) => r.method === "POST" && r.pathname === "/api/v1/insights/ledger/transactions/93/category");
-    const lastBody = JSON.parse(catPosts[catPosts.length - 1].postText);
-    assert.equal(lastBody.category, "Dining");
-    assert.equal(lastBody.rule, true);
-    assert.equal(lastBody.preview, "b6007eb82d0cacd878b74ecd76f3ff6ddeadbe40467c2ec7d1e78f2e63b04d24");
+    assert.ok(previewCalls >= 2, "preview_changed must trigger a fresh /rules/preview");
     await assertClean("write:a11-categorise");
     await context.close();
   }
@@ -1412,30 +2123,19 @@ async function runWriteFlowsSuite(browser) {
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("Burnt Ends"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("Burnt Ends"), null, { timeout: 5000 });
     await page.locator(".ins-row", { hasText: "Burnt Ends" }).first().getByRole("button", { name: "Compare" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog").getByRole("button", { name: /Same purchase/i }).click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
 
-    const dupPost = fix.state.requests.find((r) => r.pathname === "/api/v1/insights/ledger/transactions/116/duplicate");
-    assert.deepEqual(JSON.parse(dupPost.postText), {
-      resolution: "same",
-      expected_version: 1,
-      original_expected_version: 1,
-    });
-
-    // Subscription confirm
     await page.getByRole("button", { name: "Confirm" }).click();
-    await page.waitForFunction(() => document.body.innerText.includes("S$122.78"), { timeout: 5000 });
-    const subPut = fix.state.requests.find((r) => r.method === "PUT" && r.pathname.includes("/subscriptions/"));
-    assert.ok(subPut && subPut.rawQuery.includes("month=2026-12"), "Subscription PUT must carry month=2026-12");
-    assert.deepEqual(JSON.parse(subPut.postText), { decision: "confirmed" });
+    await page.waitForFunction(() => document.body.innerText.includes("S$122.78"), null, { timeout: 5000 });
     await assertClean("write:a12-a13");
     await context.close();
   }
 
-  // 5. CSV Import: clean (a15-success), dirty (rejected_rows), unsupported (unknown_layout)
+  // 5. CSV Import: strict byte & Content-Type checks, default account from accounts[0], draft survives refresh, dirty + clean + unsupported
   {
     const fix = makeFixture({
       overlay: "base",
@@ -1458,32 +2158,43 @@ async function runWriteFlowsSuite(browser) {
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("Income recorded"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("Income recorded"), null, { timeout: 5000 });
     await page.getByRole("button", { name: "Import CSV" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
 
-    const fileInput = page.locator('.ins-dialog input[type="file"]');
+    // Background refresh MUST NOT reset Import CSV draft! (Astra #11 / Fable #4)
+    await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
+    await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForTimeout(150);
+    assert.equal(await page.locator('.ins-dialog input[name="period_from"]').inputValue(), "2026-12-24", "Refresh must not wipe Import CSV draft");
 
-    // Unsupported layout (rows-only mode) -> shows columns found
-    await fileInput.setInputFiles(path.join(FIXTURE_DIR, "requests/unsupported-format.csv"));
+    // Unsupported layout -> shows columns found; zero confirm POSTs
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/unsupported-format.csv"));
     await page.locator('.ins-dialog input[type="checkbox"]').uncheck();
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Posting Dt"), null, { timeout: 3000 });
-    await page.locator(".ins-dialog").getByRole("button", { name: /Choose another file|Back|Try another/i }).click();
+    assert.equal(fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/ledger/imports").length, 0, "Zero confirm POSTs before Confirm");
+    await page.locator(".ins-dialog").getByRole("button", { name: /Choose another file/i }).click();
 
-    // Dirty CSV with period -> rejected_rows notice
+    // Dirty CSV -> preview shows destination account, flow, deciding rule, coverage_after & rejected_rows notice
     await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec.csv"));
     const periodCheck = page.locator('.ins-dialog input[type="checkbox"]');
     if (!(await periodCheck.isChecked())) await periodCheck.check();
     await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
     await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("not recorded") || document.querySelector(".ins-dialog")?.innerText.includes("rejected"), null, { timeout: 3000 });
-    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new|Confirm import/i }).click();
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Resulting coverage"), null, { timeout: 3000 });
+    const prevDlg = await page.locator(".ins-dialog").innerText();
+    assert.ok(prevDlg.includes("dbs-savings") && prevDlg.includes("GRAB") && prevDlg.includes("not be recorded"));
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/i }).click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
     await page.waitForFunction(() => document.body.innerText.includes("not recorded"), null, { timeout: 3000 });
 
-    // Clean CSV -> verified income S$7,200.00!
+    // Clean CSV -> verified income S$7,200.00
     await page.getByRole("button", { name: "Import CSV" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec-clean.csv"));
@@ -1493,22 +2204,54 @@ async function runWriteFlowsSuite(browser) {
     await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
     await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("dbs-savings-dec-clean.csv"), null, { timeout: 3000 });
-    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new|Confirm import/i }).click();
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new/i }).click();
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$7,200.00"), null, { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,122.15"), null, { timeout: 5000 });
     const afterText = await page.locator("main").innerText();
-    assert.ok(afterText.includes("S$2,122.15"), "Clean import must update spent to S$2,122.15");
-    assert.ok(!afterText.includes("Income recorded"), "Verified income must no longer say 'Income recorded'");
-
+    assert.ok(afterText.includes("S$7,200.00") && !afterText.includes("Income recorded"));
     await assertClean("write:a15-imports");
     await context.close();
   }
 
-  // 6. Wealth manual balance (a17-success)
+  // 6. ImportCsv default account comes from response accounts[0] (not hardcoded "dbs-savings") (Fable #4)
+  {
+    const baseP = manifestLoader.lookup({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "" }).body;
+    const altAccountsP = { ...structuredClone(baseP), accounts: ["uob-one", "ocbc-360"] };
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/spending/personal") return { status: 200, body: altAccountsP };
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1280,
+      height: 850,
+      hash: "#/insights/spending/personal",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
+    await page.getByRole("button", { name: "Import CSV" }).click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    assert.equal(await page.locator('.ins-dialog input[name="account"]').inputValue(), "uob-one");
+    await page.keyboard.press("Escape");
+    await assertClean("write:import-default-account");
+    await context.close();
+  }
+
+  // 7. Wealth manual balance: Home equity draft survives background refresh (Fable Blocking #2!) + a17-success (CPF)
   {
     const fix = makeFixture({
       overlay: "base",
       stepQueue: [
+        {
+          method: "POST",
+          path: "/api/v1/insights/wealth/balances",
+          statusOverride: 200,
+          bodyOverride: { holding: null },
+          validateRequest: (rec) => {
+            assert.deepEqual(JSON.parse(rec.postText), { holding_id: "prop", amount: "121000.00", day: "2026-12-28" });
+          },
+        },
         {
           method: "POST",
           path: "/api/v1/insights/wealth/balances",
@@ -1522,20 +2265,34 @@ async function runWriteFlowsSuite(browser) {
       height: 900,
       hash: "#/insights/wealth",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), { timeout: 5000 });
-    await page.getByRole("button", { name: /Update CPF|Update.*balance/i }).first().click();
+    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
+
+    // Open Update balance, select Home equity (prop), trigger background visibilitychange refresh -> MUST stay on prop!
+    await page.getByRole("button", { name: "Update a balance" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
-    await page.locator('.ins-dialog input[inputmode="decimal"]').fill("52000.00");
+    await page.locator('.ins-dialog select[name="holding_id"]').selectOption("prop");
+    await page.locator('.ins-dialog input[name="amount"]').fill("121000.00");
+    await page.evaluate(() => {
+      Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    await page.waitForTimeout(200);
+    assert.equal(await page.locator('.ins-dialog select[name="holding_id"]').inputValue(), "prop", "Background refresh MUST NOT reset UpdateBalance account from prop to cpf");
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$299,179.55"), { timeout: 5000 });
-    const post = fix.state.requests.find((r) => r.method === "POST" && r.pathname === "/api/v1/insights/wealth/balances");
-    assert.deepEqual(JSON.parse(post.postText), { holding_id: "cpf", amount: "52000.00", day: "2026-12-28" });
-    await assertClean("write:a17-balance");
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+
+    // Now update CPF (a17-success strictly validated against manifest)
+    await page.getByRole("button", { name: /Update CPF/i }).first().click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.locator('.ins-dialog input[name="amount"]').fill("52000.00");
+    await page.locator('.ins-dialog button[type="submit"]').click();
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$299,179.55"), null, { timeout: 5000 });
+    await assertClean("write:a17-balance-and-draft-safety");
     await context.close();
   }
 
-  // 7. Wealth Set price (a18-success on partial-qqq)
+  // 8. Wealth Set price (a18-success on partial-qqq)
   {
     const fix = makeFixture({
       overlay: "partial-qqq",
@@ -1559,42 +2316,187 @@ async function runWriteFlowsSuite(browser) {
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[inputmode="decimal"]').fill("677.26");
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), { timeout: 5000 });
-    const post = fix.state.requests.find((r) => r.method === "POST" && r.pathname === "/api/v1/insights/wealth/prices");
-    assert.deepEqual(JSON.parse(post.postText), { holding_id: "qqq", price: "677.26", day: "2026-12-28" });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
     await assertClean("write:a18-price");
     await context.close();
   }
 }
 
-// ---- SUITE 8: Access loss, gone, token replacement & late responses (§5.1, §6.3) ----
+// ---- SUITE 8: Blocking Currency Race, Late Module Load, Late Save, Access Loss & Transient Errors ----
 async function runAccessLossAndRacesSuite(browser) {
-  console.log("Suite 8: Access loss, gone, token replacement & late responses");
+  console.log("Suite 8: Wealth currency-switch race, late module/save, transient 503 vs gone & access loss");
 
-  // 1. gone (404 without code) removes all Insights UI & CSS immediately
+  // 1. BLOCKING (Astra #1 / Fable #1): Wealth SGD->USD held & failing NEVER relabels SGD figures as US$298,179.55!
   {
+    let usdAttempts = 0;
     const fix = makeFixture({
       overlay: "base",
-      expectedFailPaths: ["/api/v1/insights/activity", "/api/v1/insights/sources"],
+      expectedFailPaths: ["/api/v1/insights/wealth"],
+      customInsightsHandler: async ({ pathname, canonQ, waitIfHeld }) => {
+        if (pathname === "/api/v1/insights/wealth" && canonQ.includes("ccy=USD")) {
+          usdAttempts++;
+          if (usdAttempts === 1) {
+            await waitIfHeld("wealth-usd");
+            return { status: 503, body: { error: "wealth usd unavailable" } };
+          }
+        }
+        return null;
+      },
     });
-    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
-    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
-    fix.state.gone = true;
-    await page.evaluate(() => { location.hash = "#/insights/activity"; });
-    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
-    assert.equal(await page.locator(".ins-page").count(), 0, "gone must unmount Insights page");
-    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "gone must remove private stylesheet");
-    await assertClean("race:gone");
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/wealth",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
+
+    // Switch to USD while USD fetch is held in flight
+    await page.getByRole("button", { name: "USD", exact: true }).click();
+    await page.waitForTimeout(150);
+    const loadingText = await page.locator("main").innerText();
+    assert.ok(loadingText.includes("S$298,179.55"), "While USD loads, cached SGD figure must keep S$ label");
+    assert.ok(!loadingText.includes("US$298,179.55"), "CRITICAL: SGD amount was relabelled as US$ while loading!");
+
+    // Release held USD fetch -> returns 503
+    fix.releaseHeld("wealth-usd");
+    await page.waitForFunction(() => document.body.innerText.includes("Could not load All · USD"), null, { timeout: 4000 });
+    const failedText = await page.locator("main").innerText();
+    assert.ok(failedText.includes("S$298,179.55"), "On USD failure, cached SGD figure must stay S$298,179.55");
+    assert.ok(!failedText.includes("US$298,179.55"), "CRITICAL: SGD amount was relabelled as US$ after 503 failure!");
+    assert.ok(failedText.includes("Keep All · SGD"), "Failed filter switch must offer 'Keep All · SGD'");
+
+    // Retry succeeds with genuine USD total (NOT 298,179.55!)
+    await page.locator("main").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.body.innerText.includes("US$229,324"), null, { timeout: 5000 });
+    await assertClean("race:wealth-currency-switch-503");
     await context.close();
   }
 
-  // 2. Sign-out while on Personal with search text + held write -> Back restores nothing & late write does nothing
+  // 2. Late save after navigating away MUST NOT pull user back to Wealth or show stale toast (Astra #6 / Fable #17)
   {
     const fix = makeFixture({
       overlay: "base",
       stepQueue: [
-        { method: "POST", path: "/api/v1/insights/ledger/transactions", step: "a09-success/002", hold: true },
+        {
+          method: "POST",
+          path: "/api/v1/insights/wealth/balances",
+          step: "a17-success/002",
+          hold: "late-cpf",
+        },
+      ],
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/wealth",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
+    await page.getByRole("button", { name: /Update CPF/i }).first().click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.locator('.ins-dialog input[name="amount"]').fill("52000.00");
+    await page.locator('.ins-dialog button[type="submit"]').click();
+    await page.waitForTimeout(100);
+
+    // Close dialog & navigate to Activity BEFORE save finishes
+    await page.keyboard.press("Escape");
+    await page.locator('.rail a[href^="#/insights/activity"]').click();
+    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
+
+    // Release held CPF save
+    fix.releaseHeld("late-cpf");
+    await page.waitForTimeout(250);
+    assert.equal(await page.locator(".ins-page h1").textContent(), "Activity", "Late save must NOT navigate back to Wealth");
+    assert.ok((await page.evaluate(() => location.hash)).startsWith("#/insights/activity"));
+    assert.equal(await page.locator(".ins-toast").count(), 0, "Late save must NOT show stale Wealth toast on Activity");
+    await assertClean("race:late-save-after-nav");
+    await context.close();
+  }
+
+  // 3. Late session-1 module.js disposal MUST NOT wipe active session-2 history.state, title, CSS or search (Astra #5)
+  {
+    const ticket1 = "1".repeat(64);
+    const ticket2 = "2".repeat(64);
+    const fix = makeFixture({
+      overlay: "base",
+      ticket: ticket1,
+      holdJsTickets: [ticket1],
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/spending/personal",
+      token: "owner-session-1",
+    });
+    // Wait for session 1's module.js to be in flight
+    await page.waitForFunction(() => document.querySelector("details.menu summary") !== null, null, { timeout: 5000 });
+    await page.waitForTimeout(150);
+
+    // Sign out session 1 while its module.js is still held, then sign in as session 2 (fast ticket2)
+    fix.state.ticket = ticket2;
+    await page.locator("details.menu summary").click();
+    await page.getByRole("button", { name: /Sign out/i }).click();
+    await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 5000 });
+    await page.locator('input[type="password"], input[type="text"]').first().fill("owner-session-2");
+    await page.locator('button[type="submit"]').click();
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 6000 });
+
+    // Type search in session 2 so session 2 owns history.state.ins and document.title
+    const searchInput = page.locator('input[type="search"]');
+    await searchInput.fill("Netflix");
+    const titleBefore = await page.title();
+    const stateBefore = await page.evaluate(() => window.history.state);
+    assert.ok(stateBefore && typeof stateBefore.ins === "string", "Session 2 must own history.state.ins");
+
+    // Release session 1's late module.js -> its dispose() must be a complete no-op on session 2!
+    fix.releaseHeld(`js:${ticket1}`);
+    await page.waitForTimeout(250);
+    assert.equal(await searchInput.inputValue(), "Netflix", "Late session-1 module must NOT wipe session-2 search");
+    assert.equal(await page.title(), titleBefore, "Late session-1 module must NOT reset session-2 title");
+    assert.deepEqual(await page.evaluate(() => window.history.state), stateBefore, "Late session-1 module must NOT scrub session-2 history.state");
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 1, "Session-2 CSS link must remain intact");
+    await assertClean("race:late-module-load-isolation");
+    await context.close();
+  }
+
+  // 4. Transient 503 vs 404 gone: 503 shows recoverable error (does NOT drop module); 404 without code triggers gone
+  {
+    let act503 = true;
+    const fix = makeFixture({
+      overlay: "base",
+      expectedFailPaths: ["/api/v1/insights/activity", "/api/v1/insights/sources"],
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/activity" && act503) {
+          return { status: 503, body: { error: "temporary outage" } };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
+    await page.evaluate(() => { location.hash = "#/insights/activity"; });
+    await page.waitForFunction(() => document.body.innerText.includes("Retry"), null, { timeout: 5000 });
+    assert.equal(await page.locator(".ins-page").count(), 1, "Transient 503 must NOT trigger gone");
+    act503 = false;
+    await page.locator("main").getByRole("button", { name: "Retry" }).click();
+    await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
+
+    // Now trigger real gone (404 without code)
+    fix.state.gone = true;
+    await page.evaluate(() => { location.hash = "#/insights/activity?range=7d"; });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
+    assert.equal(await page.locator(".ins-page").count(), 0, "gone must unmount Insights page");
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "gone must remove private stylesheet");
+    await assertClean("race:503-vs-gone");
+    await context.close();
+  }
+
+  // 5. Sign-out while on Personal with search text + held write -> Back restores nothing & late write does nothing
+  {
+    const fix = makeFixture({
+      overlay: "base",
+      stepQueue: [
+        { method: "POST", path: "/api/v1/insights/ledger/transactions", step: "a09-success/002", ignoreFields: ["client_id"], hold: "signout-write" },
       ],
     });
     const { context, page, assertClean } = await openApp(browser, fix, {
@@ -1602,62 +2504,75 @@ async function runAccessLossAndRacesSuite(browser) {
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
     await page.locator('input[type="search"]').fill("Secret Merchant");
 
-    // Start a write that stays in flight
     await page.getByRole("button", { name: "Add transaction" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
-    await page.locator(".ins-dialog input").first().fill("Toast Box");
-    await page.locator('.ins-dialog input[inputmode="decimal"]').first().fill("6.40");
+    await page.locator('.ins-dialog input[name="merchant"]').fill("Toast Box");
+    await page.locator('.ins-dialog input[name="amount"]').fill("6.40");
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForTimeout(100);
 
-    // Close dialog via Sign out button in Gateway menu
     await page.keyboard.press("Escape");
     await page.locator("details.menu summary").click();
     await page.getByRole("button", { name: /Sign out/i }).click();
     await page.waitForSelector('input[type="password"], form', { timeout: 5000 });
 
-    // Release the held write after sign-out — nothing should mount or change
-    fix.releaseHeld();
+    fix.releaseHeld("signout-write");
     await page.waitForTimeout(200);
     assert.equal(await page.locator(".ins-page").count(), 0, "Late write after sign-out must not mount Insights");
+    // Session preferences cleared on sign-out
+    const remainingPrefs = await page.evaluate(() => [
+      sessionStorage.getItem("penatia.insights.hide"),
+      sessionStorage.getItem("penatia.insights.spending.segment"),
+    ]);
+    assert.deepEqual(remainingPrefs, [null, null], "Sign-out must clear Insights sessionStorage preferences");
 
-    // Browser Back must restore no Insights content and no search text
     await page.goBack();
     await page.waitForTimeout(200);
     const bodyText = await page.locator("body").innerText();
-    assert.ok(!bodyText.includes("Secret Merchant") && !bodyText.includes("S$2,066.25"), "Back after sign-out must restore nothing");
+    assert.ok(!bodyText.includes("Secret Merchant") && !bodyText.includes("S$2,066.25"));
     await assertClean("race:signout-back");
     await context.close();
   }
 
-  // 3. Token replacement (owner -> non-owner admin) tears down Insights cleanly
+  // 6. Token replacement mid-CSV-import (owner -> non-owner admin) tears down dialog & Insights cleanly
   {
-    const fix = makeFixture({ overlay: "base" });
+    const fix = makeFixture({
+      overlay: "base",
+      stepQueue: [{ method: "POST", path: "/api/v1/insights/ledger/imports/preview", step: "a15-success/002" }],
+    });
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 1440,
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$2,066.25"), null, { timeout: 5000 });
+    await page.getByRole("button", { name: "Import CSV" }).click();
+    await page.waitForSelector(".ins-dialog", { timeout: 3000 });
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec-clean.csv"));
+    await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
+    await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
+    await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("dbs-savings-dec-clean.csv"), null, { timeout: 3000 });
 
-    // Sign out and sign in with non-owner token (M1 returns empty-modules)
     fix.state.moduleMode = "empty-modules";
+    await page.keyboard.press("Escape");
     await page.locator("details.menu summary").click();
     await page.getByRole("button", { name: /Sign out/i }).click();
     await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 5000 });
     await page.locator('input[type="password"], input[type="text"]').first().fill("admin-non-owner-token");
     await page.locator('button[type="submit"]').click();
     await page.waitForSelector("header.page-title h1", { timeout: 5000 });
-    assert.equal(await page.locator(".ins-page").count(), 0, "Non-owner must not see Insights");
-    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "Non-owner must have zero private CSS");
-    await assertClean("race:token-replacement");
+    assert.equal(await page.locator(".ins-page").count(), 0);
+    assert.equal(await page.locator(".ins-dialog").count(), 0);
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0);
+    await assertClean("race:token-replacement-mid-import");
     await context.close();
   }
 
-  // 4. Response delayed past a route change is discarded
+  // 7. Response delayed past a route change is discarded
   {
     const fix = makeFixture({ overlay: "base", holdToday: true });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
@@ -1665,11 +2580,168 @@ async function runAccessLossAndRacesSuite(browser) {
     await page.evaluate(() => { location.hash = "#/insights/activity"; });
     await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
     await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
-    // Release late /today response — Activity must stay intact
-    fix.releaseHeld();
+    fix.releaseHeld("today");
     await page.waitForTimeout(200);
     assert.equal(await page.locator(".ins-page h1").textContent(), "Activity");
     await assertClean("race:late-response");
+    await context.close();
+  }
+}
+
+// ---- SUITE 9: Six Backend Interoperability Unusual Forms ----
+async function runBackendInteropSuite(browser) {
+  console.log("Suite 9: Backend interoperability (all 6 unusual response forms)");
+
+  // Interop 1 & 2: Balance holding with price_source: "manual" + price_day = balance date,
+  // AND series.manual_updates[].holdings containing display names rather than IDs.
+  {
+    const baseWealth = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/wealth",
+      query: "ccy=SGD&range=12m&scope=all",
+      step: "",
+    }).body;
+    const interopWealth = structuredClone(baseWealth);
+    const propHolding = interopWealth.accounts.flatMap((a) => a.holdings).find((h) => h.id === "prop");
+    propHolding.price_source = "manual";
+    propHolding.price_day = "2026-12-01";
+    interopWealth.series.manual_updates = [{ day: "2026-12-01", holdings: ["Home equity", "Custom Cash Vault"] }];
+
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/wealth") return { status: 200, body: interopWealth };
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/wealth?holding=prop",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("Home equity"), null, { timeout: 5000 });
+    const propRowText = await page.locator('#ins-holdings tr', { hasText: "Home equity" }).first().innerText();
+    assert.ok(propRowText.toLowerCase().includes("manual") && propRowText.includes("1 Dec"), `Interop #1 must display price_source and price_day: ${propRowText}`);
+
+    // Open Wealth trend "View as table" to check manual_updates display names without ID lookup
+    const trendSection = page.locator("section", { has: page.locator("h2", { hasText: "Total assets over time" }) });
+    await trendSection.locator(".ins-disclosure summary").click();
+    const tableText = await trendSection.locator(".ins-table-region").innerText();
+    assert.ok(tableText.includes("Home equity") && tableText.includes("Custom Cash Vault"), `Interop #2 must display holding names as given: ${tableText}`);
+    await assertClean("interop:1-and-2-wealth");
+    await context.close();
+  }
+
+  // Interop 3 & 4: Salary row with counted: false (and summary.income: null) + joined "bank · user" and single-part notes
+  {
+    const basePersonal = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/spending/personal",
+      query: "month=2026-12",
+      step: "",
+    }).body;
+    const interopPersonal = structuredClone(basePersonal);
+    const salaryRow = interopPersonal.transactions.find((t) => t.flow === "income");
+    salaryRow.counted = false;
+    interopPersonal.summary.income = null;
+    const noteRow1 = interopPersonal.transactions.find((t) => t.id === "108");
+    noteRow1.note = "BANK REF 8821 · Dinner with team";
+    const noteRow2 = interopPersonal.transactions.find((t) => t.id === "114");
+    noteRow2.note = "Solo user note";
+
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/spending/personal") return { status: 200, body: interopPersonal };
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/spending/personal?all=1",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("BANK REF 8821 · Dinner with team"), null, { timeout: 5000 });
+    const txt = await page.locator("main").innerText();
+    assert.ok(txt.includes("Salary") && txt.includes("Income recorded"), "Interop #3 must honour counted: false & never assume verified income");
+    assert.ok(txt.includes("BANK REF 8821 · Dinner with team"), "Interop #4 must display joined note verbatim");
+    assert.ok(txt.includes("Solo user note"), "Interop #4 must display single-part note verbatim");
+    await assertClean("interop:3-and-4-personal");
+    await context.close();
+  }
+
+  // Interop 5: Today pace.work === null while work.spent is measured (US$488.29) -> shows "—" with honest reason, never 0
+  {
+    const baseToday = manifestLoader.lookup({ overlay: "base", method: "GET", path: "/api/v1/insights/today", query: "", step: "" }).body;
+    const interopToday = structuredClone(baseToday);
+    interopToday.pace.work = null;
+
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/today") return { status: 200, body: interopToday };
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash: "#/insights" });
+    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
+    const paceSection = page.locator("section", { has: page.locator("h2", { hasText: "Spending pace" }) });
+    await paceSection.getByRole("button", { name: "Work" }).click();
+    await page.waitForTimeout(100);
+    const paceText = await paceSection.innerText();
+    assert.ok(paceText.includes("—") && /No comparison yet|not yet available/i.test(paceText), `Interop #5 must show — with honest reason: ${paceText}`);
+    assert.ok(!paceText.includes("US$0.00"), "Interop #5 must never show US$0.00 when pace.work is null");
+    await assertClean("interop:5-null-work-pace");
+    await context.close();
+  }
+
+  // Interop 6: Activity latest_runs: null with ci.state: "no_runs" ("No runs") vs latest_runs: [] with ci.state: "no_coverage" ("No coverage")
+  {
+    const baseAct = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/activity",
+      query: "range=30d",
+      step: "",
+    }).body;
+    const noRunsAct = structuredClone(baseAct);
+    noRunsAct.ci.state = "no_runs";
+    noRunsAct.ci.passed = 0;
+    noRunsAct.ci.failed = 0;
+    noRunsAct.ci.pass_rate = null;
+    noRunsAct.latest_runs = null;
+
+    const noCovAct = structuredClone(baseAct);
+    noCovAct.ci.state = "no_coverage";
+    noCovAct.ci.passed = null;
+    noCovAct.ci.failed = null;
+    noCovAct.ci.pass_rate = null;
+    noCovAct.latest_runs = [];
+
+    let mode = "no_runs";
+    const fix = makeFixture({
+      overlay: "base",
+      customInsightsHandler: ({ pathname }) => {
+        if (pathname === "/api/v1/insights/activity") {
+          return { status: 200, body: mode === "no_runs" ? noRunsAct : noCovAct };
+        }
+        return null;
+      },
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, {
+      width: 1440,
+      height: 900,
+      hash: "#/insights/activity",
+    });
+    await page.waitForFunction(() => document.body.innerText.includes("No runs in this period"), null, { timeout: 5000 });
+
+    mode = "no_coverage";
+    await page.evaluate(() => { location.hash = "#/insights/activity?range=7d"; });
+    await page.waitForFunction(() => document.body.innerText.includes("No CI coverage in this period"), null, { timeout: 5000 });
+    assert.ok(!(await page.locator("main").innerText()).includes("No runs in this period"), "Interop #6: no_coverage must NOT say No runs in this period");
+    await assertClean("interop:6-latest-runs-null-vs-empty");
     await context.close();
   }
 }
@@ -1696,7 +2768,8 @@ async function main() {
     await run(6, runOverlaysSuite);
     await run(7, runWriteFlowsSuite);
     await run(8, runAccessLossAndRacesSuite);
-    console.log("All Penatia Insights browser suites passed.");
+    await run(9, runBackendInteropSuite);
+    console.log("All 9 Penatia Insights browser suites passed.");
   } finally {
     await browser.close();
   }

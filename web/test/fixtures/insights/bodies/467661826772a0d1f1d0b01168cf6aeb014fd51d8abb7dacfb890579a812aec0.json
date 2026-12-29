@@ -276,12 +276,17 @@
   "errors": {},
   "issues": [
     {
+      "key": "source:anthropic",
+      "level": "warn",
+      "reason": "Anthropic missing 10 Dec"
+    },
+    {
       "key": "balance:cpf",
       "level": "warn",
       "reason": "CPF balance overdue"
     }
   ],
-  "to_check": 1,
+  "to_check": 2,
   "worst": "warn",
   "review": {
     "total": 6,

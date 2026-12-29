@@ -220,13 +220,12 @@
       "id": "manual:cpf",
       "name": "CPF",
       "kind": "manual",
-      "status": "stale",
+      "status": "current",
       "flags": [
-        "manual",
-        "overdue"
+        "manual"
       ],
       "day_basis": "local",
-      "covered_through": "2026-09-12",
+      "covered_through": "2026-12-28",
       "data_as_of": null,
       "last_attempt_at": null,
       "last_success_at": null,

@@ -34,7 +34,12 @@
   "ccy": "SGD",
   "state": "partial",
   "coverage": {
-    "ranges": [],
+    "ranges": [
+      {
+        "from": "2026-12-01",
+        "to": "2026-12-26"
+      }
+    ],
     "through": null,
     "last_row": "2026-12-26",
     "accounts": [
@@ -51,9 +56,9 @@
     ]
   },
   "summary": {
-    "spent": "2066.25",
+    "spent": "2124.95",
     "budget": "3400.00",
-    "percent": 61,
+    "percent": 62,
     "compared": null,
     "later": "0.00",
     "income": null,
@@ -225,15 +230,15 @@
       "refund": false
     },
     {
-      "name": "Dining",
-      "spent": "357.10",
+      "name": "Groceries",
+      "spent": "358.10",
       "previous": null,
       "matched": null,
       "refund": false
     },
     {
-      "name": "Groceries",
-      "spent": "315.60",
+      "name": "Dining",
+      "spent": "357.10",
       "previous": null,
       "matched": null,
       "refund": false
@@ -260,15 +265,15 @@
       "refund": false
     },
     {
-      "name": "Health",
-      "spent": "114.90",
+      "name": "Transport",
+      "spent": "128.55",
       "previous": null,
       "matched": null,
       "refund": false
     },
     {
-      "name": "Transport",
-      "spent": "112.35",
+      "name": "Health",
+      "spent": "114.90",
       "previous": null,
       "matched": null,
       "refund": false
@@ -536,6 +541,27 @@
       "note": ""
     },
     {
+      "id": "901",
+      "version": 1,
+      "account": "ocbc-card",
+      "day": "2026-12-23",
+      "merchant": "Cold Storage",
+      "description": "Cold Storage",
+      "amount": "-42.50",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "COLD STORAGE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
       "id": "112",
       "version": 1,
       "account": "dbs-savings",
@@ -628,6 +654,27 @@
       "flow": "spend",
       "category": null,
       "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "902",
+      "version": 1,
+      "account": "ocbc-card",
+      "day": "2026-12-20",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-16.20",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
       "origin": "csv",
       "provisional": false,
       "duplicate_of": null,

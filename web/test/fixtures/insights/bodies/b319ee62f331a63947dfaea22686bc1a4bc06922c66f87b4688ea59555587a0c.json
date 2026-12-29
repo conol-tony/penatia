@@ -288,8 +288,9 @@
       "amount": "4574.59"
     },
     "trend": {
-      "from": "2026-11-29",
+      "from": "2026-11-28",
       "values": [
+        "293686.36",
         "293643.07",
         "293604.96",
         "297566.87",
@@ -404,9 +405,9 @@
     "ccy": "SGD",
     "month": "2026-12",
     "state": "partial",
-    "spent": "2066.25",
+    "spent": "2124.95",
     "budget": "3400.00",
-    "percent": 61,
+    "percent": 62,
     "through": null,
     "compared": null,
     "later": "0.00",
@@ -432,10 +433,10 @@
         "47.80",
         "85.00",
         "168.78",
-        "428.00",
+        "444.20",
         "63.50",
         "149.98",
-        null,
+        "42.50",
         "-20.00",
         "204.60",
         "192.85",
@@ -576,6 +577,17 @@
       "ccy": "USD",
       "through": "2026-12-28",
       "estimated": true
+    },
+    {
+      "key": "import:dbs_csv",
+      "kind": "source",
+      "level": "warn",
+      "source": "dbs_csv",
+      "name": "Bank coverage",
+      "reason": "incomplete",
+      "from": null,
+      "to": null,
+      "view": "personal"
     },
     {
       "key": "balance:cpf",

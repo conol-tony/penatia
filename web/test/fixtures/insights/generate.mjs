@@ -2384,7 +2384,18 @@ function buildTodayResponse(opts = {}) {
   const wealth = buildWealthResponse({ range: "30d", ccy: "SGD", scope: "all", ...(opts.wealthOpts ?? {}) });
   const act7 = buildActivityResponse({ range: "7d", ...(opts.activityOpts ?? {}) });
 
-  // Today assets block equals Wealth headline (All, SGD)
+  // Today assets block equals Wealth headline (All, SGD), with a 31-day trend (2026-11-28 .. 2026-12-28 per §2.3)
+  const todayTrendDays = daysRange("2026-11-28", TODAY_LOCAL);
+  assert.equal(todayTrendDays.length, 31, "Today assets trend must span 31 days (§2.3)");
+  const wsToday = wealth.state === "not_configured" ? null : computeWealthState(opts.wealthOpts ?? {});
+  const todayTrendValues = wsToday
+    ? todayTrendDays.map((day) => {
+        const ev = wsToday.evaluateDay(day, "SGD", "all");
+        if (ev.missing || ev.partial) return null;
+        return ev.totalCents !== null ? centsToStr(ev.totalCents) : null;
+      })
+    : [];
+
   const assets = opts.errors?.assets || wealth.state === "not_configured"
     ? null
     : {
@@ -2394,7 +2405,7 @@ function buildTodayResponse(opts = {}) {
         excludes: wealth.excludes,
         change_day: wealth.changes?.day.since ? { since: wealth.changes.day.since, amount: wealth.changes.day.amount } : null,
         change_month: wealth.changes?.month.since ? { since: wealth.changes.month.since, amount: wealth.changes.month.amount } : null,
-        trend: { from: wealth.series.days[0] ?? TODAY_LOCAL, values: wealth.series.values },
+        trend: { from: todayTrendDays[0], values: todayTrendValues },
       };
 
   // Cumulative work trend for December
@@ -2512,12 +2523,31 @@ function buildTodayResponse(opts = {}) {
           })),
         };
 
-  // Attention items
+  // Attention items — derived with deduplicated server issue keys matching /sources
   const attention = opts.attention ?? (() => {
     const list = [];
+    const seenKeys = new Set();
+    const pushItem = (item) => {
+      if (seenKeys.has(item.key)) return;
+      seenKeys.add(item.key);
+      list.push(item);
+    };
+
+    // Merge multiple coverage excludes for the same work source into one source:<id> item
+    const workExBySource = new Map();
     for (const ex of work.month.coverage.excludes) {
+      const prev = workExBySource.get(ex.source);
+      if (!prev) {
+        workExBySource.set(ex.source, { ...ex });
+      } else {
+        prev.from = prev.from && ex.from ? (ex.from < prev.from ? ex.from : prev.from) : prev.from ?? ex.from;
+        prev.to = prev.to && ex.to ? (ex.to > prev.to ? ex.to : prev.to) : prev.to ?? ex.to;
+        if (ex.reason === "error" || ex.reason === "stale") prev.reason = ex.reason;
+      }
+    }
+    for (const ex of workExBySource.values()) {
       const s = sources.find((x) => x.id === ex.source);
-      list.push({
+      pushItem({
         key: `source:${ex.source}`,
         kind: "source",
         level: s?.status === "error" ? "crit" : "warn",
@@ -2529,9 +2559,67 @@ function buildTodayResponse(opts = {}) {
         view: "work",
       });
     }
+
+    // Any other problem sources from /sources (activity, work not already covered, wealth, ledger)
+    for (const s of sources) {
+      if (s.kind === "manual") continue; // manual holdings emit balance:<id> below
+      const isBad =
+        s.status === "error" ||
+        s.status === "stale" ||
+        s.status === "not_configured" ||
+        (s.status === "partial" && (s.flags.includes("awaiting") || s.flags.includes("incomplete")));
+      if (!isBad) continue;
+      const key = s.kind === "ledger" ? `import:${s.id}` : `source:${s.id}`;
+      if (seenKeys.has(key)) continue;
+      const reason =
+        s.status === "error"
+          ? "error"
+          : s.status === "stale"
+            ? "stale"
+            : s.status === "not_configured"
+              ? "not_configured"
+              : s.flags.includes("awaiting")
+                ? "awaiting"
+                : "incomplete";
+      const view =
+        s.kind === "activity"
+          ? "activity"
+          : s.kind === "work"
+            ? "work"
+            : s.kind === "ledger"
+              ? "personal"
+              : "wealth";
+      pushItem({
+        key,
+        kind: "source",
+        level: s.status === "error" ? "crit" : "warn",
+        source: s.id,
+        name: s.name,
+        reason,
+        from: null,
+        to: null,
+        view,
+      });
+    }
+
+    // Partial bank coverage without a bad source status (e.g. rows-only-alias)
+    if (personal.state === "partial" && !seenKeys.has("import:dbs_csv")) {
+      pushItem({
+        key: "import:dbs_csv",
+        kind: "source",
+        level: "warn",
+        source: "dbs_csv",
+        name: "Bank coverage",
+        reason: "incomplete",
+        from: null,
+        to: null,
+        view: "personal",
+      });
+    }
+
     for (const p of work.providers) {
       if (p.budget_state === "over" || p.budget_state === "at") {
-        list.push({
+        pushItem({
           key: `budget:${p.id}`,
           kind: "budget",
           level: "crit",
@@ -2548,22 +2636,22 @@ function buildTodayResponse(opts = {}) {
     }
     for (const ex of wealth.excludes) {
       if (ex.reason === "price_missing") {
-        list.push({ key: `price:${ex.holding_id}`, kind: "price_missing", level: "warn", holding_id: ex.holding_id, name: ex.name });
+        pushItem({ key: `price:${ex.holding_id}`, kind: "price_missing", level: "warn", holding_id: ex.holding_id, name: ex.name });
       }
     }
     for (const a of wealth.accounts) {
       for (const h of a.holdings) {
         if (h.state === "no_balance") {
-          list.push({ key: `balance:${h.id}`, kind: "balance_overdue", level: "warn", holding_id: h.id, name: h.name, reason: "no_balance", last_entry: null });
+          pushItem({ key: `balance:${h.id}`, kind: "balance_overdue", level: "warn", holding_id: h.id, name: h.name, reason: "no_balance", last_entry: null });
         } else if (h.overdue) {
-          list.push({ key: `balance:${h.id}`, kind: "balance_overdue", level: "warn", holding_id: h.id, name: h.name, reason: "overdue", last_entry: h.history[0]?.day ?? null });
+          pushItem({ key: `balance:${h.id}`, kind: "balance_overdue", level: "warn", holding_id: h.id, name: h.name, reason: "overdue", last_entry: h.history[0]?.day ?? null });
         }
       }
     }
     if (personal.review.total_all_months > 0) {
       const u = personal.review.items.filter((i) => i.kind === "uncategorised").length;
       const dup = personal.review.items.filter((i) => i.kind === "duplicate").length;
-      list.push({
+      pushItem({
         key: "review",
         kind: "review",
         level: "info",
@@ -2577,7 +2665,7 @@ function buildTodayResponse(opts = {}) {
     if (anth && anth.budget_state !== "over" && anth.budget_state !== "at" && anth.projection && anth.budget) {
       const projPct = percentDisplay(BigInt(Math.round(Number(anth.projection) * 100)), BigInt(Math.round(Number(anth.budget) * 100)));
       if (projPct >= 80) {
-        list.push({
+        pushItem({
           key: "budget:anthropic",
           kind: "budget_watch",
           level: "info",
@@ -2590,7 +2678,7 @@ function buildTodayResponse(opts = {}) {
       }
     }
     if (act7.state === "not_configured") {
-      list.push({ key: "activity", kind: "activity_unavailable", level: "info" });
+      pushItem({ key: "activity", kind: "activity_unavailable", level: "info" });
     }
     const rank = { crit: 0, warn: 1, info: 2 };
     list.sort((a, b) => rank[a.level] - rank[b.level]);
@@ -2713,8 +2801,35 @@ const BASE_REVIEW = { total: 6, uncategorised: 5, duplicates: 1, first_month: "2
 const BASE_ISSUES = [{ key: "balance:cpf", level: "warn", reason: "CPF balance overdue" }];
 
 // ---- BASE standalone GETs ----
-record({ overlay: "base", path: "/api/v1/insights/sources", body: buildSourcesResponse(makeBaseSources(), BASE_ISSUES, BASE_REVIEW) });
-record({ overlay: "base", path: "/api/v1/insights/today", body: buildTodayResponse() });
+function assertSnapshotConsistency(name, sourcesResp, todayResp) {
+  const isServerKey = (k) =>
+    k.startsWith("source:") || k.startsWith("import:") || k.startsWith("price:") || k.startsWith("balance:");
+  const srcKeys = sourcesResp.issues.map((i) => i.key);
+  assert.equal(new Set(srcKeys).size, srcKeys.length, `${name}: duplicate keys in Sources.issues: ${srcKeys.join(",")}`);
+  assert.equal(sourcesResp.to_check, sourcesResp.issues.length, `${name}: Sources.to_check mismatch`);
+
+  if (todayResp.attention) {
+    const attKeys = todayResp.attention.map((a) => a.key);
+    assert.equal(new Set(attKeys).size, attKeys.length, `${name}: duplicate keys in Today.attention: ${attKeys.join(",")}`);
+    const attServerKeys = attKeys.filter(isServerKey).sort();
+    const srcServerKeys = srcKeys.filter(isServerKey).sort();
+    assert.deepEqual(
+      attServerKeys,
+      srcServerKeys,
+      `${name}: Today.attention server keys (${attServerKeys.join(",")}) must match Sources.issues (${srcServerKeys.join(",")})`,
+    );
+  }
+  if (todayResp.assets) {
+    assert.equal(todayResp.assets.trend.values.length, 31, `${name}: Today assets.trend must have 31 points (§2.3)`);
+    assert.equal(todayResp.assets.trend.from, "2026-11-28", `${name}: Today assets.trend must start on 2026-11-28`);
+  }
+}
+
+const baseSourcesResp = buildSourcesResponse(makeBaseSources(), BASE_ISSUES, BASE_REVIEW);
+const baseTodayResp = buildTodayResponse();
+assertSnapshotConsistency("base", baseSourcesResp, baseTodayResp);
+record({ overlay: "base", path: "/api/v1/insights/sources", body: baseSourcesResp });
+record({ overlay: "base", path: "/api/v1/insights/today", body: baseTodayResp });
 
 for (const range of ["30d", "7d", "mtd", "90d"]) {
   record({ overlay: "base", path: "/api/v1/insights/activity", query: `range=${range}`, body: buildActivityResponse({ range }) });
@@ -2746,12 +2861,11 @@ record({ overlay: "base", path: "/api/v1/insights/wealth", query: "range=12m&ccy
 
 function recordOverlay(name, { sourcePatch, issues, review, workOpts, activityOpts, personalOpts, wealthOpts, todayErrors, extra }) {
   const srcs = makeBaseSources(sourcePatch ? { patch: sourcePatch } : {});
-  record({ overlay: name, path: "/api/v1/insights/sources", body: buildSourcesResponse(srcs, issues, review ?? BASE_REVIEW) });
-  record({
-    overlay: name,
-    path: "/api/v1/insights/today",
-    body: buildTodayResponse({ sourcePatch, workOpts: { sourcePatch, ...workOpts }, activityOpts: { sourcePatch, ...activityOpts }, personalOpts: { sourcePatch, ...personalOpts }, wealthOpts: { sourcePatch, ...wealthOpts }, errors: todayErrors }),
-  });
+  const sourcesResp = buildSourcesResponse(srcs, issues, review ?? BASE_REVIEW);
+  const todayResp = buildTodayResponse({ sourcePatch, workOpts: { sourcePatch, ...workOpts }, activityOpts: { sourcePatch, ...activityOpts }, personalOpts: { sourcePatch, ...personalOpts }, wealthOpts: { sourcePatch, ...wealthOpts }, errors: todayErrors });
+  assertSnapshotConsistency(name, sourcesResp, todayResp);
+  record({ overlay: name, path: "/api/v1/insights/sources", body: sourcesResp });
+  record({ overlay: name, path: "/api/v1/insights/today", body: todayResp });
   if (workOpts || extra?.includes("work")) {
     record({ overlay: name, path: "/api/v1/insights/spending/work", query: "range=mtd&fixed=1", body: buildWorkResponse({ sourcePatch, ...workOpts }) });
   }
@@ -2979,7 +3093,7 @@ recordOverlay("missing-usage", {
 
 // gap-day
 recordOverlay("gap-day", {
-  issues: BASE_ISSUES,
+  issues: [{ key: "source:anthropic", level: "warn", reason: "Anthropic missing 10 Dec" }, ...BASE_ISSUES],
   workOpts: { gapAnthropic10Dec: true },
 });
 
@@ -3086,14 +3200,30 @@ record({
   }),
 });
 
-// rows-only-alias (§8.9)
+// rows-only-alias (§8.9: second account alias has CSV rows without period coverage, so comparison is null)
+const ROWS_ONLY_LEDGER = [
+  ...LEDGER_BASE,
+  {
+    id: "901", version: 1, account: "ocbc-card", day: "2026-12-23",
+    merchant: "Cold Storage", description: "Cold Storage", amountCents: -4250n,
+    ccy: "SGD", flow: "spend", category: "Groceries", category_source: { by: "rule", pattern: "COLD STORAGE" },
+    origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "",
+  },
+  {
+    id: "902", version: 1, account: "ocbc-card", day: "2026-12-20",
+    merchant: "Grab ride", description: "Grab ride", amountCents: -1620n,
+    ccy: "SGD", flow: "spend", category: "Transport", category_source: { by: "rule", pattern: "GRAB" },
+    origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "",
+  },
+];
 recordOverlay("rows-only-alias", {
   issues: [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Partial bank coverage" }],
   personalOpts: {
+    rows: ROWS_ONLY_LEDGER,
     canCompare: false,
     state: "partial",
     coverage: {
-      ranges: [],
+      ranges: [{ from: "2026-12-01", to: "2026-12-26" }],
       through: null,
       last_row: "2026-12-26",
       accounts: [
@@ -3110,6 +3240,14 @@ const ZERO_HOLDINGS = HOLDINGS_BASE.filter((h) => h.kind === "manual").map((h) =
   balances: [["2026-12-28", 0n]],
 }));
 recordOverlay("zero-wealth", {
+  sourcePatch: (list) => {
+    const cpf = list.find((s) => s.id === "manual:cpf");
+    if (cpf) {
+      cpf.status = "current";
+      cpf.flags = ["manual"];
+      cpf.covered_through = "2026-12-28";
+    }
+  },
   issues: [],
   wealthOpts: { holdings: ZERO_HOLDINGS },
 });
@@ -3397,6 +3535,29 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
       columns_required: ["Transaction Date", "Reference", "Debit Amount", "Credit Amount"],
     },
   });
+}
+
+// Assert extra contract-specific overlay properties
+{
+  const pr7 = buildActivityResponse({ range: "7d", prEarlier: true });
+  assert.ok(pr7.pull_requests.merged_opened_earlier >= 1, "pr-earlier 7d must have merged_opened_earlier >= 1");
+  const roa = buildPersonalResponse({
+    month: "2026-12",
+    rows: ROWS_ONLY_LEDGER,
+    canCompare: false,
+    state: "partial",
+    coverage: {
+      ranges: [{ from: "2026-12-01", to: "2026-12-26" }],
+      through: null,
+      last_row: "2026-12-26",
+      accounts: [
+        { account: "dbs-savings", through: "2026-12-26", rows_only: false },
+        { account: "ocbc-card", through: null, rows_only: true },
+      ],
+    },
+  });
+  assert.ok(roa.transactions.some((t) => t.account === "ocbc-card"), "rows-only-alias must include ocbc-card rows");
+  assert.equal(roa.summary.compared, null, "rows-only-alias must disable month comparison");
 }
 
 // Sort manifest entries strictly by overlay, role, path, query, method, step (§8.1)

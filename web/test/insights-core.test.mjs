@@ -46,10 +46,16 @@ import {
   canClaimNothingNeedsYou,
   combineUnifiedIssues,
   dayStateMark,
+  deviceClimateStale,
+  evaluateDeviceIssue,
   formatAttentionItem,
+  formatCoverageQualifications,
   formatSourceStatus,
   mergeAttentionItems,
 } from "../src/insights/issues.ts";
+import { createRequire } from "node:module";
+const require = createRequire(import.meta.url);
+const { canonicalQuery } = require("./fixtures/insights/manifest.cjs");
 import {
   deviceHref,
   isValidOverviewScope,
@@ -269,21 +275,57 @@ test("placeLinks: room, site, direct, unassigned, failed catalogue, overview res
 
   assert.deepEqual(placeLinkForDevice(1, catalog, undefined), {
     href: "#/locations/1/2",
+    leafLabel: "Studio",
+    siteHref: "#/locations/1",
+    siteLabel: "Home",
     label: "Home › Studio",
     groupKey: "1/2",
     isUnassigned: false,
   });
   assert.deepEqual(placeLinkForDevice(2, catalog, undefined), {
     href: "#/locations/1/direct",
+    leafLabel: "Site only",
+    siteHref: "#/locations/1",
+    siteLabel: "Home",
     label: "Home › Site only",
     groupKey: "1/direct",
     isUnassigned: false,
   });
   assert.deepEqual(placeLinkForDevice(3, catalog, undefined), {
     href: "#/locations/unassigned",
+    leafLabel: "Unassigned",
+    siteHref: null,
+    siteLabel: null,
     label: "Unassigned",
     groupKey: "unassigned",
     isUnassigned: true,
+  });
+
+  // Unresolved site / room IDs in catalogue are treated as unknown, never broken links
+  const badRefCatalog = {
+    ...catalog,
+    placements: [
+      { device_id: 4, site_id: 999, room_id: null },
+      { device_id: 5, site_id: 1, room_id: 888 },
+    ],
+  };
+  assert.deepEqual(placeLinkForDevice(4, badRefCatalog, undefined), {
+    href: null,
+    leafLabel: "Unknown location",
+    siteHref: null,
+    siteLabel: null,
+    label: "Unknown location",
+    groupKey: "__unknown_site_999",
+    isUnassigned: false,
+  });
+  assert.deepEqual(placeLinkForDevice(5, badRefCatalog, undefined), {
+    href: null,
+    leafLabel: "Unknown room",
+    siteHref: "#/locations/1",
+    siteLabel: "Home",
+    label: "Home › Unknown room",
+    groupKey: "1/__unknown_room_888",
+    isUnassigned: false,
   });
 
   // Catalogue error renders no place link
@@ -370,8 +412,12 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
     { tone: "warn", text: "Update due · 12 Sep" },
   );
   assert.deepEqual(
-    formatSourceStatus({ ...baseSrc, id: "manual:new", status: "partial", flags: ["awaiting", "manual"], covered_through: null }, 480),
+    formatSourceStatus({ ...baseSrc, id: "manual:new", kind: "manual", status: "partial", flags: ["awaiting", "manual"], covered_through: null }, 480),
     { tone: "warn", text: "No balance entered yet" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "fixed", kind: "work", status: "partial", flags: ["awaiting", "manual"], covered_through: null }, 480),
+    { tone: "warn", text: "Waiting for the first run" },
   );
   assert.deepEqual(
     formatSourceStatus({ ...baseSrc, id: "github", status: "partial", flags: ["awaiting"], covered_through: null }, 480),
@@ -515,6 +561,126 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
       issueCount: 0,
     }),
     true,
+  );
+
+  // Individual climate staleness: fresh humidity MUST NOT mask stale temperature
+  const mixedClimateDevice = {
+    id: 9,
+    name: "Study sensor",
+    model: null,
+    vendor: null,
+    plugin: "climate",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [
+      {
+        number: 1,
+        device_type: 0x0302,
+        label: "Climate",
+        capabilities: [
+          {
+            id: "0x0402/0x0000",
+            type: "float",
+            unit: "°C",
+            min: null,
+            max: null,
+            writable: false,
+            can_set: false,
+            nullable: false,
+            label: "Temperature",
+            choices: [],
+            fidelity: "reported",
+            value: 23.0,
+            reported_at: T - 90 * 60_000, // stale (> 60m)
+            pending: false,
+          },
+          {
+            id: "0x0405/0x0000",
+            type: "float",
+            unit: "%",
+            min: null,
+            max: null,
+            writable: false,
+            can_set: false,
+            nullable: false,
+            label: "Humidity",
+            choices: [],
+            fidelity: "reported",
+            value: 52,
+            reported_at: T - 60_000, // fresh (1m ago)
+            pending: false,
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(deviceClimateStale(mixedClimateDevice, T).stale, true);
+  const mixedIssue = evaluateDeviceIssue(mixedClimateDevice, {
+    healthOf: () => undefined,
+    catalog: undefined,
+    catalogError: undefined,
+    now: T,
+    offsetMinutes: 480,
+  });
+  assert.ok(mixedIssue && mixedIssue.key === "device:9" && mixedIssue.detail.includes("Climate stale"));
+
+  // Initial /sources failure and gateway disconnect never get stuck in "checking"
+  const failedSources = combineUnifiedIssues(
+    undefined,
+    { connected: true, devices: [], healthOf: () => undefined, catalog: { can_manage: true, revision: 1, sites: [], rooms: [], placements: [] }, catalogError: undefined, now: T },
+    new Error("503"),
+  );
+  assert.equal(failedSources.failed, true);
+  assert.equal(failedSources.checking, false);
+
+  const offlineSummary = combineUnifiedIssues(
+    undefined,
+    { connected: false, devices: undefined, healthOf: () => undefined, catalog: undefined, catalogError: undefined, now: T },
+  );
+  assert.equal(offlineSummary.checking, false);
+  assert.equal(offlineSummary.count, 1);
+  assert.equal(offlineSummary.worst, "crit");
+  assert.equal(offlineSummary.items[0].key, "gateway");
+
+  // Reconciling Today attention with newer /sources drops resolved keys and adds new keys
+  const reconciled = mergeAttentionItems(
+    [
+      { key: "balance:cpf", kind: "balance_overdue", level: "warn", holding_id: "cpf", name: "CPF", reason: "overdue", last_entry: "2026-09-12" },
+      { key: "review", kind: "review", level: "info", total: 6, uncategorised: 5, duplicates: 1, month: "2026-12" },
+    ],
+    [],
+    false,
+    {
+      ...server,
+      issues: [
+        { key: "source:aws", level: "warn", reason: "AWS data is stale" },
+        { key: "price:qqq", level: "warn", reason: "QQQ price missing" },
+      ],
+      to_check: 2,
+      worst: "warn",
+    },
+  );
+  assert.deepEqual(reconciled.map((r) => r.key), ["source:aws", "price:qqq", "review"]);
+
+  // Coverage qualification formatter deduplicates repeated source excludes and merges dates
+  const qual = formatCoverageQualifications({
+    excludes: [
+      { source: "aws", name: "AWS", reason: "incomplete", from: "2026-12-26", to: "2026-12-26" },
+      { source: "aws", name: "AWS", reason: "stale", from: "2026-12-27", to: "2026-12-28" },
+    ],
+    pending: [{ source: "openrouter", name: "OpenRouter", day: "2026-12-28" }],
+    provisional: [{ source: "anthropic", name: "Anthropic", day: "2026-12-28", reason: "settling" }],
+    estimated: [{ source: "aws", name: "AWS" }],
+  });
+  assert.equal(qual.excludesText, "Partial · excludes AWS for 26–28 Dec");
+  assert.equal(qual.pendingText, "OpenRouter 28 Dec pending");
+  assert.equal(qual.provisionalText, "Anthropic 28 Dec settling");
+  assert.equal(qual.provisionalOnly, false);
+
+  // Manifest query canonicaliser must NOT silently collapse duplicate keys
+  assert.equal(
+    canonicalQuery("/api/v1/insights/activity", "range=7d&range=30d"),
+    "range=30d&range=7d",
   );
 });
 

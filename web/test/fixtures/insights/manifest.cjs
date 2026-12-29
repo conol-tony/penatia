@@ -29,26 +29,26 @@ function pctEncode(str) {
   return out;
 }
 
-/** Materialise concrete defaults for Insights GET endpoints at pinned clock T (§8.1). */
+/** Materialise concrete defaults for Insights GET endpoints at pinned clock T (§8.1). Preserves duplicate keys. */
 function applyInsightsDefaults(reqPath, pairs) {
-  const map = new Map();
-  for (const [k, v] of pairs) map.set(k, v);
+  const out = [...pairs];
+  const has = (key) => out.some(([k]) => k === key);
 
   if (reqPath === "/api/v1/insights/activity") {
-    if (!map.has("range")) map.set("range", "30d");
+    if (!has("range")) out.push(["range", "30d"]);
   } else if (reqPath === "/api/v1/insights/activity/repo") {
-    if (!map.has("range")) map.set("range", "30d");
+    if (!has("range")) out.push(["range", "30d"]);
   } else if (reqPath === "/api/v1/insights/spending/work") {
-    if (!map.has("range")) map.set("range", "mtd");
-    if (!map.has("fixed")) map.set("fixed", "1");
+    if (!has("range")) out.push(["range", "mtd"]);
+    if (!has("fixed")) out.push(["fixed", "1"]);
   } else if (reqPath === "/api/v1/insights/spending/personal") {
-    if (!map.has("month")) map.set("month", DEFAULT_MONTH);
+    if (!has("month")) out.push(["month", DEFAULT_MONTH]);
   } else if (reqPath === "/api/v1/insights/wealth") {
-    if (!map.has("range")) map.set("range", "12m");
-    if (!map.has("ccy")) map.set("ccy", "SGD");
-    if (!map.has("scope")) map.set("scope", "all");
+    if (!has("range")) out.push(["range", "12m"]);
+    if (!has("ccy")) out.push(["ccy", "SGD"]);
+    if (!has("scope")) out.push(["scope", "all"]);
   }
-  return [...map.entries()];
+  return out;
 }
 
 /** Canonicalise a query string or URLSearchParams per CONTRACT.md §8.1. */
