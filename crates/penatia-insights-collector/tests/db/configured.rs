@@ -115,7 +115,7 @@ async fn assert_open_for_old(rig: &Rig, position: &str) {
     assert_eq!(rig.time(Github, "data_as_of").await, None);
     assert_eq!(
         rig.status(Github, "cursor->>'last_day'").await.as_deref(),
-        Some("2025-12-28")
+        Some(position)
     );
     let message = rig.status(Github, "last_error").await.unwrap();
     assert!(
