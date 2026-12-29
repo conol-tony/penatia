@@ -59,14 +59,15 @@ function txFlowLabel(tx: Tx): string {
 }
 
 /**
- * A suggestion has one amount and three dates, and its amounts may differ within 10 % of their median (§2.3). The amount
- * the gateway sends is the newest charge's; the other two are not in the response, so the text does not give them one.
+ * A suggestion has one amount and three dates, and each of its three charges is within 10 % of their median (§2.3). The
+ * amount the gateway sends is the newest charge's; the other two are not in the response, so the text does not give them
+ * one.
  */
 function candidateNote(charges: readonly Day[], latestAmount: string): string {
   const days = [...charges].sort().map((d) => formatDayShort(d));
   const latest = days.pop();
   if (!latest) return `Latest charge ${latestAmount}`;
-  const earlier = days.length > 0 ? `. Similar charges on ${days.join(" and ")}; their amounts can differ by about 10%.` : "";
+  const earlier = days.length > 0 ? `. Similar charges on ${days.join(" and ")}. Each of the three is within 10% of their median amount.` : "";
   return `Latest charge ${latestAmount} on ${latest}${earlier}`;
 }
 
