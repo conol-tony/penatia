@@ -1,0 +1,150 @@
+{
+  "file_name": "dbs-savings-dec.csv",
+  "account": "dbs-savings",
+  "sha256": "1129c192f59e82d8719a5fba0e18886fb53436213c4ae6c1f480a921f5ca7db6",
+  "parser": "dbs-v1",
+  "preview": "01f76989708e79ed1f2771d414294e25176fe5c2ccd7c4f9d5d962c166869d9b",
+  "rows": 9,
+  "new": 8,
+  "duplicate": 0,
+  "rejected": 1,
+  "period": {
+    "from": "2026-12-24",
+    "to": "2026-12-28"
+  },
+  "period_certified": false,
+  "warning": "rejected_rows",
+  "coverage_after": [
+    {
+      "month": "2026-12",
+      "through": null
+    }
+  ],
+  "rows_from": "2026-12-24",
+  "rows_to": "2026-12-28",
+  "items": [
+    {
+      "line": 2,
+      "result": "new",
+      "day": "2026-12-26",
+      "merchant": "NTUC FairPrice",
+      "amount": "-64.85",
+      "flow": "spend",
+      "category": "Groceries",
+      "rule": {
+        "id": "1",
+        "pattern": "NTUC"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 3,
+      "result": "new",
+      "day": "2026-12-26",
+      "merchant": "PAYNOW 8841 LIM",
+      "amount": "-128.00",
+      "flow": "spend",
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 4,
+      "result": "new",
+      "day": "2026-12-25",
+      "merchant": "Grab ride",
+      "amount": "-18.40",
+      "flow": "spend",
+      "category": "Transport",
+      "rule": {
+        "id": "9",
+        "pattern": "GRAB"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 5,
+      "result": "new",
+      "day": "2026-12-25",
+      "merchant": "Burnt Ends",
+      "amount": "-186.20",
+      "flow": "spend",
+      "category": "Dining",
+      "rule": {
+        "id": "8",
+        "pattern": "BURNT ENDS"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 6,
+      "result": "new",
+      "day": "2026-12-24",
+      "merchant": "SQ *KIOSK 0291",
+      "amount": "-19.90",
+      "flow": "spend",
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 7,
+      "result": "new",
+      "day": "2026-12-28",
+      "merchant": "SHOPEE SG",
+      "amount": "-32.90",
+      "flow": "spend",
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 8,
+      "result": "new",
+      "day": "2026-12-27",
+      "merchant": "Grab ride",
+      "amount": "-14.60",
+      "flow": "spend",
+      "category": "Transport",
+      "rule": {
+        "id": "9",
+        "pattern": "GRAB"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 9,
+      "result": "new",
+      "day": "2026-12-27",
+      "merchant": "Ya Kun Kaya Toast",
+      "amount": "-8.40",
+      "flow": "spend",
+      "category": "Dining",
+      "rule": {
+        "id": "4",
+        "pattern": "YA KUN"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 10,
+      "result": "rejected",
+      "day": null,
+      "merchant": null,
+      "amount": null,
+      "flow": null,
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": "missing date"
+    }
+  ]
+}

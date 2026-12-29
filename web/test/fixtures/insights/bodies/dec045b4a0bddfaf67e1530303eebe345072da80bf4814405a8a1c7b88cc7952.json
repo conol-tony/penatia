@@ -56,9 +56,9 @@
     ]
   },
   "summary": {
-    "spent": "2124.95",
+    "spent": "2137.55",
     "budget": "3400.00",
-    "percent": 62,
+    "percent": 63,
     "compared": null,
     "later": "0.00",
     "income": null,
@@ -230,15 +230,15 @@
       "refund": false
     },
     {
-      "name": "Groceries",
-      "spent": "358.10",
+      "name": "Dining",
+      "spent": "369.70",
       "previous": null,
       "matched": null,
       "refund": false
     },
     {
-      "name": "Dining",
-      "spent": "357.10",
+      "name": "Groceries",
+      "spent": "358.10",
       "previous": null,
       "matched": null,
       "refund": false
@@ -737,6 +737,27 @@
       "category_source": {
         "by": "rule",
         "pattern": "YOUTUBE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "903",
+      "version": 1,
+      "account": "ocbc-card",
+      "day": "2026-12-18",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-12.60",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
       },
       "origin": "csv",
       "provisional": false,

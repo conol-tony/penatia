@@ -2472,7 +2472,13 @@ function buildTodayResponse(opts = {}) {
 
   const buildWorkPace = () => {
     if (work.month.spent === null) return null;
-    const curCum = Array.from({ length: 31 }, (_, k) => (k < workTrendVals.length ? workTrendVals[k] : null));
+    // §2.3: null from the first unknown day on. A day is unknown when the month's coverage excludes it for any provider.
+    const firstUnknown = work.month.coverage.excludes
+      .filter((ex) => ex.from !== null)
+      .map((ex) => Number(ex.from.slice(8)))
+      .reduce((a, b) => Math.min(a, b), 32);
+    const curCum = Array.from({ length: 31 }, (_, k) =>
+      k + 1 < firstUnknown && k < workTrendVals.length ? workTrendVals[k] : null);
     const prevCum = Array.from({ length: 31 }, () => null);
     return {
       ccy: "USD",
@@ -2536,6 +2542,8 @@ function buildTodayResponse(opts = {}) {
     // Merge multiple coverage excludes for the same work source into one source:<id> item
     const workExBySource = new Map();
     for (const ex of work.month.coverage.excludes) {
+      // An isolated missing day is named in the coverage; by itself it is not a source issue (§2.3).
+      if (ex.reason === "missing") continue;
       const prev = workExBySource.get(ex.source);
       if (!prev) {
         workExBySource.set(ex.source, { ...ex });
@@ -2553,7 +2561,7 @@ function buildTodayResponse(opts = {}) {
         level: s?.status === "error" ? "crit" : "warn",
         source: ex.source,
         name: ex.name,
-        reason: ex.reason === "missing" ? "incomplete" : ex.reason,
+        reason: ex.reason,
         from: ex.from,
         to: ex.to,
         view: "work",
@@ -3093,7 +3101,8 @@ recordOverlay("missing-usage", {
 
 // gap-day
 recordOverlay("gap-day", {
-  issues: [{ key: "source:anthropic", level: "warn", reason: "Anthropic missing 10 Dec" }, ...BASE_ISSUES],
+  // The source itself is only settling, which §2.3 does not count as an issue; the gap is named in the coverage.
+  issues: BASE_ISSUES,
   workOpts: { gapAnthropic10Dec: true },
 });
 
@@ -3213,6 +3222,12 @@ const ROWS_ONLY_LEDGER = [
     id: "902", version: 1, account: "ocbc-card", day: "2026-12-20",
     merchant: "Grab ride", description: "Grab ride", amountCents: -1620n,
     ccy: "SGD", flow: "spend", category: "Transport", category_source: { by: "rule", pattern: "GRAB" },
+    origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "",
+  },
+  {
+    id: "903", version: 1, account: "ocbc-card", day: "2026-12-18",
+    merchant: "Ya Kun Kaya Toast", description: "Ya Kun Kaya Toast", amountCents: -1260n,
+    ccy: "SGD", flow: "spend", category: "Dining", category_source: { by: "rule", pattern: "YA KUN" },
     origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "",
   },
 ];
@@ -3383,16 +3398,18 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
   record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "a13-success/003", body: pAfter });
 }
 
+// Rows 27–28 Dec that both DBS files add to the base ledger.
+const NEW_CSV_ROWS = [
+  { id: "1001", version: 1, account: "dbs-savings", day: "2026-12-28", merchant: "SHOPEE SG", description: "SHOPEE SG", amountCents: -3290n, ccy: "SGD", flow: "spend", category: null, category_source: null, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
+  { id: "1002", version: 1, account: "dbs-savings", day: "2026-12-27", merchant: "Grab ride", description: "Grab ride", amountCents: -1460n, ccy: "SGD", flow: "spend", category: "Transport", category_source: { by: "rule", pattern: "GRAB" }, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
+  { id: "1003", version: 1, account: "dbs-savings", day: "2026-12-27", merchant: "Ya Kun Kaya Toast", description: "Ya Kun Kaya Toast", amountCents: -840n, ccy: "SGD", flow: "spend", category: "Dining", category_source: { by: "rule", pattern: "YA KUN" }, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
+];
+
 // Script 7: a15-success (clean CSV import)
 {
   const cleanSha = sha256Hex(CLEAN_CSV);
   const cleanPreviewDigest = "7d8017c6c92a667aba1109f984efddffd547416c842851ee57d09d8a31f2ec7a";
-  const newCsvRows = [
-    { id: "1001", version: 1, account: "dbs-savings", day: "2026-12-28", merchant: "SHOPEE SG", description: "SHOPEE SG", amountCents: -3290n, ccy: "SGD", flow: "spend", category: null, category_source: null, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
-    { id: "1002", version: 1, account: "dbs-savings", day: "2026-12-27", merchant: "Grab ride", description: "Grab ride", amountCents: -1460n, ccy: "SGD", flow: "spend", category: "Transport", category_source: { by: "rule", pattern: "GRAB" }, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
-    { id: "1003", version: 1, account: "dbs-savings", day: "2026-12-27", merchant: "Ya Kun Kaya Toast", description: "Ya Kun Kaya Toast", amountCents: -840n, ccy: "SGD", flow: "spend", category: "Dining", category_source: { by: "rule", pattern: "YA KUN" }, origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "" },
-  ];
-  const pAfter = buildPersonalResponse({ month: "2026-12", rows: [...LEDGER_BASE, ...newCsvRows], decThrough: "2026-12-28" });
+  const pAfter = buildPersonalResponse({ month: "2026-12", rows: [...LEDGER_BASE, ...NEW_CSV_ROWS], decThrough: "2026-12-28" });
   assert.equal(pAfter.summary.spent, "2122.15");
   assert.equal(pAfter.summary.income, "7200.00");
   assert.equal(pAfter.summary.after_spending, "5077.85");
@@ -3522,6 +3539,81 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
       period_certified: false, warning: "rejected_rows", coverage: P_BASE.coverage, review_total: 7,
     },
   });
+  // §8.5: the rejected row certifies nothing. Rows are stored, coverage stays 1–26 Dec, income stays unverified.
+  const dirtyAfter = buildPersonalResponse({ month: "2026-12", rows: [...LEDGER_BASE, ...NEW_CSV_ROWS] });
+  assert.equal(dirtyAfter.summary.spent, "2122.15");
+  assert.equal(dirtyAfter.summary.later, "55.90");
+  assert.equal(dirtyAfter.summary.income, null);
+  assert.equal(dirtyAfter.summary.after_spending, null);
+  assert.equal(dirtyAfter.summary.income_recorded, "7200.00");
+  assert.equal(dirtyAfter.coverage.through, "2026-12-26");
+  assert.deepEqual([dirtyAfter.summary.compared.current, dirtyAfter.summary.compared.previous], ["2066.25", "1328.40"]);
+  record({ overlay: "base", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: "browser-dirty-import/003", body: dirtyAfter });
+
+  // §8.9: the same two files into an empty ledger (overlay no-csv).
+  const FILE_ROWS = [
+    ["2026-12-26", "NTUC FairPrice", 6485n], ["2026-12-26", "PAYNOW 8841 LIM", 12800n], ["2026-12-25", "Grab ride", 1840n],
+    ["2026-12-25", "Burnt Ends", 18620n], ["2026-12-24", "SQ *KIOSK 0291", 1990n], ["2026-12-28", "SHOPEE SG", 3290n],
+    ["2026-12-27", "Grab ride", 1460n], ["2026-12-27", "Ya Kun Kaya Toast", 840n],
+  ].map(([day, merchant, cents], k) => {
+    const rule = matchRule(merchant);
+    return {
+      id: String(k + 1), version: 1, account: "dbs-savings", day, merchant, description: merchant, amountCents: -cents,
+      ccy: "SGD", flow: "spend", category: rule?.category ?? null,
+      category_source: rule ? { by: "rule", pattern: rule.pattern } : null, rule_id: rule?.id ?? null,
+      origin: "csv", provisional: false, duplicate_of: null, superseded: false, note: "",
+    };
+  });
+  for (const [slug, name, csv, file, rejected] of [
+    ["browser-empty-clean", "dbs-savings-dec-clean.csv", CLEAN_CSV, "requests/dbs-savings-dec-clean.csv", 0],
+    ["browser-empty-dirty", "dbs-savings-dec.csv", DIRTY_CSV, "requests/dbs-savings-dec.csv", 1],
+  ]) {
+    const certified = rejected === 0;
+    const sha256 = sha256Hex(csv);
+    const preview = sha256Hex(`${slug}:${sha256}`);
+    const query = `account=dbs-savings&name=${name}&period_from=2026-12-24&period_to=2026-12-28`;
+    const coverage = {
+      ranges: certified ? [{ from: "2026-12-24", to: "2026-12-28" }] : [],
+      through: null,
+      last_row: "2026-12-28",
+      accounts: [{ account: "dbs-savings", through: null, rows_only: !certified }],
+    };
+    const after = buildPersonalResponse({
+      month: "2026-12", rows: FILE_ROWS, months: ["2026-12"], state: "partial", canCompare: false, emptyLedger: true, coverage,
+    });
+    assert.equal(after.transactions.length, 8);
+    assert.equal(after.summary.spent, "473.25");
+    assert.equal(after.summary.compared, null);
+    assert.equal(after.summary.income, null);
+    record({
+      overlay: "no-csv", method: "POST", path: "/api/v1/insights/ledger/imports/preview", query, step: `${slug}/001`, status: 200,
+      request: { content_type: "text/csv", body: null, body_file: file },
+      body: {
+        file_name: name, account: "dbs-savings", sha256, parser: "dbs-v1", preview,
+        rows: 8 + rejected, new: 8, duplicate: 0, rejected, period: { from: "2026-12-24", to: "2026-12-28" },
+        period_certified: certified, warning: certified ? null : "rejected_rows",
+        coverage_after: [{ month: "2026-12", through: null }], rows_from: "2026-12-24", rows_to: "2026-12-28",
+        items: [
+          ...FILE_ROWS.map((r, k) => ({
+            line: k + 2, result: "new", day: r.day, merchant: r.merchant, amount: centsToStr(r.amountCents), flow: "spend",
+            category: r.category, rule: r.rule_id ? { id: r.rule_id, pattern: r.category_source.pattern } : null,
+            manual_match: null, reason: null,
+          })),
+          ...(certified ? [] : [{ line: 10, result: "rejected", day: null, merchant: null, amount: null, flow: null, category: null, rule: null, manual_match: null, reason: "missing date" }]),
+        ],
+      },
+    });
+    record({
+      overlay: "no-csv", method: "POST", path: "/api/v1/insights/ledger/imports", query: `${query}&preview=${preview}&sha256=${sha256}`, step: `${slug}/002`, status: 201,
+      request: { content_type: "text/csv", body: null, body_file: file },
+      body: {
+        batch_id: 1, rows_new: 8, rows_duplicate: 0, rows_rejected: rejected, period_certified: certified,
+        warning: certified ? null : "rejected_rows", coverage, review_total: 3,
+      },
+    });
+    record({ overlay: "no-csv", method: "GET", path: "/api/v1/insights/spending/personal", query: "month=2026-12", step: `${slug}/003`, body: after });
+  }
+
   // Unsupported CSV layout
   record({
     overlay: "base", method: "POST", path: "/api/v1/insights/ledger/imports/preview",
@@ -3535,6 +3627,23 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
       columns_required: ["Transaction Date", "Reference", "Debit Amount", "Credit Amount"],
     },
   });
+}
+
+// Pace, checked against pinned daily figures rather than against the trend it was built from (§2.3).
+{
+  const paceOf = (workOpts) => buildTodayResponse({ workOpts }).pace.work.current.cumulative;
+  for (const [name, workOpts, lastKnownDay, lastKnown] of [
+    ["base", {}, 28, "488.29"],
+    ["gap-day", { gapAnthropic10Dec: true }, 9, "229.09"],
+    ["stale-aws", { staleAws: true }, 25, "467.19"],
+    ["error-openai", { errorOpenai: true }, 27, "482.10"],
+  ]) {
+    const cumulative = paceOf(workOpts);
+    assert.equal(cumulative.length, 31, `${name}: pace has 31 entries`);
+    assert.equal(cumulative[lastKnownDay - 1], lastKnown, `${name}: pace through ${lastKnownDay} Dec`);
+    assert.ok(cumulative.slice(0, lastKnownDay).every((v) => v !== null), `${name}: known days have values`);
+    assert.ok(cumulative.slice(lastKnownDay).every((v) => v === null), `${name}: pace must be null from the first unknown day`);
+  }
 }
 
 // Assert extra contract-specific overlay properties
@@ -3556,7 +3665,13 @@ const W_PARTIAL = buildWealthResponse({ range: "12m", ccy: "SGD", scope: "all", 
       ],
     },
   });
-  assert.ok(roa.transactions.some((t) => t.account === "ocbc-card"), "rows-only-alias must include ocbc-card rows");
+  // §8.9: base plus exactly three bank rows. 2,066.25 + 42.50 + 16.20 + 12.60.
+  assert.equal(P_BASE.transactions.length, 42, "base December has 42 rows (§8.5)");
+  assert.equal(roa.transactions.length, 45, "rows-only-alias must be base plus three rows");
+  assert.equal(roa.transactions.filter((t) => t.account === "ocbc-card").length, 3);
+  assert.equal(roa.summary.spent, "2137.55");
+  assert.equal(roa.summary.percent, 63);
+  assert.equal(roa.summary.income, null, "an unverified account keeps income unverified");
   assert.equal(roa.summary.compared, null, "rows-only-alias must disable month comparison");
 }
 

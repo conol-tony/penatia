@@ -882,6 +882,21 @@
       "method": "GET",
       "path": "/api/v1/insights/spending/personal",
       "query": "month=2026-12",
+      "step": "browser-dirty-import/003",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "28f8bf0821e721be1107406c6213cd321fa28723edae12d751ae1485466757fe.json"
+    },
+    {
+      "overlay": "base",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
       "step": "retry-add/004",
       "request": {
         "content_type": null,
@@ -1903,6 +1918,66 @@
     {
       "overlay": "no-csv",
       "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports",
+      "query": "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28&preview=66720ca45350f5cad7f135d2ba048546d0e6f5a9adb18e94667f4873a40ea27a&sha256=6a24d7ea15ccb32ecda34552dc320edb3e31259e84a280530f982b8f90363d02",
+      "step": "browser-empty-clean/002",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec-clean.csv"
+      },
+      "status": 201,
+      "file": "1e58292a8bd81c908e308996ad35c1b0c9b1087a409b40ad87c580c35d1a42f7.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports",
+      "query": "account=dbs-savings&name=dbs-savings-dec.csv&period_from=2026-12-24&period_to=2026-12-28&preview=01f76989708e79ed1f2771d414294e25176fe5c2ccd7c4f9d5d962c166869d9b&sha256=1129c192f59e82d8719a5fba0e18886fb53436213c4ae6c1f480a921f5ca7db6",
+      "step": "browser-empty-dirty/002",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec.csv"
+      },
+      "status": 201,
+      "file": "997c0ffd2ae791afdf75a58e27326bcd9791862663538fb08c85637c3ed53126.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports/preview",
+      "query": "account=dbs-savings&name=dbs-savings-dec-clean.csv&period_from=2026-12-24&period_to=2026-12-28",
+      "step": "browser-empty-clean/001",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec-clean.csv"
+      },
+      "status": 200,
+      "file": "8e7b0512455f2e7f8372d5dc26b87a076b1f986ba246f3fd7f88cc3a49c49208.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "POST",
+      "path": "/api/v1/insights/ledger/imports/preview",
+      "query": "account=dbs-savings&name=dbs-savings-dec.csv&period_from=2026-12-24&period_to=2026-12-28",
+      "step": "browser-empty-dirty/001",
+      "request": {
+        "content_type": "text/csv",
+        "body": null,
+        "body_file": "requests/dbs-savings-dec.csv"
+      },
+      "status": 200,
+      "file": "cd5d6fb64826cb16a6caa18af4a413234a46ade52dbe8371cb901c42d53cb7a3.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
       "method": "GET",
       "path": "/api/v1/insights/sources",
       "query": "",
@@ -1929,6 +2004,36 @@
       },
       "status": 200,
       "file": "f34a46692119de0ea0e6aaa21be8d246e7b9e3d74ab2fbfaf0f740c980b0599c.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-empty-clean/003",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2ad8935afce85f17deeb81675138be6af85bb2d6d8d041d3c66dcaf02a19638a.json"
+    },
+    {
+      "overlay": "no-csv",
+      "role": "owner",
+      "method": "GET",
+      "path": "/api/v1/insights/spending/personal",
+      "query": "month=2026-12",
+      "step": "browser-empty-dirty/003",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "215ed35f8a89c9736eabd46576c1c03d18a903b4e049d808356a3a6acf8e18a7.json"
     },
     {
       "overlay": "no-csv",

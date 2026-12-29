@@ -1,0 +1,26 @@
+{
+  "batch_id": 1,
+  "rows_new": 8,
+  "rows_duplicate": 0,
+  "rows_rejected": 0,
+  "period_certified": true,
+  "warning": null,
+  "coverage": {
+    "ranges": [
+      {
+        "from": "2026-12-24",
+        "to": "2026-12-28"
+      }
+    ],
+    "through": null,
+    "last_row": "2026-12-28",
+    "accounts": [
+      {
+        "account": "dbs-savings",
+        "through": null,
+        "rows_only": false
+      }
+    ]
+  },
+  "review_total": 3
+}
