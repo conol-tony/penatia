@@ -3403,7 +3403,8 @@ fn exhaustive_duplicate_plan(
         let current = |mi: usize, bi: usize| {
             weight(&manuals[mi], &banks[bi]).unwrap_or((u64::MAX, banks[bi].key, manuals[mi].id))
         };
-        let mut best: Option<((u64, DupBankKey, i64), usize, usize, Option<usize>)> = None;
+        type Order = (u64, DupBankKey, i64);
+        let mut best: Option<(Order, usize, usize, Option<usize>)> = None;
         for (mi, m) in manuals.iter().enumerate() {
             for (bi, b) in banks.iter().enumerate() {
                 let Some(w) = weight(m, b) else { continue };
