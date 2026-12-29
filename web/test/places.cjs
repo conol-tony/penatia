@@ -259,9 +259,15 @@ async function sumBucketTableReadings(page, sectionSelector) {
   });
 }
 
-/** Answer a place's own reads late, so a test that does not wait for them fails every time instead of now and then. */
-async function slowPlaceReads(rec) {
+/**
+ * Answer a place's own reads late, and the catalogue that reports a change later still. A test that changes the place
+ * before its first reads are answered then gets their truthful 404 every time instead of now and then.
+ */
+async function slowPlaceReads(rec, world) {
   if (/^\/api\/v1\/locations\/(placements|telemetry|audit)$/.test(rec.pathname)) await new Promise((r) => setTimeout(r, 400));
+  else if (rec.method === "GET" && rec.pathname === "/api/v1/locations" && world.getLocations("admin").json.revision > 12) {
+    await new Promise((r) => setTimeout(r, 1200));
+  }
   return null;
 }
 
@@ -1483,7 +1489,7 @@ async function runSuite() {
     await runCase("r2-blocking-reader-vanished-room", async () => {
       const h = makeDynamicHarness("base", "admin", {
         onRequest: async (rec, world) => {
-          await slowPlaceReads(rec);
+          await slowPlaceReads(rec, world);
           if (rec.method === "GET" && rec.pathname === "/api/v1/locations") return world.getLocations("reader");
           if (rec.pathname === "/api/v1/locations/placements") return world.handlePlacements(rec.query, "reader");
           if (rec.pathname === "/api/v1/locations/telemetry") return world.handleTelemetry(rec.query, "reader");
