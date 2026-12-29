@@ -59,7 +59,7 @@ Store each token as a single line in its own read-only mounted file under `/run/
 | **Anthropic** | Single-line key in `token_file` | Console organization Admin key with read access to cost and usage reports (high-value credential; keep read-only file permissions). Sent with `x-api-key` and `anthropic-version: 2023-06-01`. |
 | **OpenAI** | Single-line key in `token_file` | Organization Admin key with read access to `/v1/organization/costs`, `/v1/organization/usage/completions`, and `/v1/organization/usage/embeddings`. |
 | **OpenRouter** | Single-line key in `token_file` | Read-only Management key (for `/api/v1/activity`). |
-| **AWS** | `credentials_file` with `access_key_id`, `secret_access_key`, optional `session_token` | IAM policy allowing `ce:GetCostAndUsage` only (`region = "us-east-1"`). Prefer short-lived role credentials with `session_token`. Note: AWS Cost Explorer bills **$0.01 per request** (~$0.30/month for one daily run); scheduled live runs issue at most one request. |
+| **AWS** | `credentials_file` with `access_key_id`, `secret_access_key`, optional `session_token` | IAM policy allowing `ce:GetCostAndUsage` only (`region = "us-east-1"`). Prefer short-lived role credentials with `session_token`. Note: AWS Cost Explorer bills **$0.01 per request** (~$0.30/month for one daily run); every run sends at most one request (see *AWS requests* below for the first day). |
 | **FX (Frankfurter)** | None | Unauthenticated public API. |
 | **Yahoo Finance** | None | Unauthenticated unofficial chart endpoint (off by default). |
 | **CoinGecko** | Optional `token_file` | Optional demo/pro key sent as `x-cg-demo-api-key`. |
@@ -68,21 +68,29 @@ Store each token as a single line in its own read-only mounted file under `/run/
 
 ## Schedule table and initial history
 
-On a source's first successful run after activation (fresh installation with no prior success, cursor, or coverage), the runner automatically collects initial history oldest-window-first from the source's initial depth through today before switching to the normal re-fetch window.
+Every scheduled run works in this order:
+
+1. **Current data first.** The re-fetch window that ends today is fetched and stored in its own transaction. Nothing older can prevent this.
+2. **Older open days.** Every day of the source's history without `complete` coverage follows, oldest first: the whole history on a new installation, days missed during a downtime, and days a provider left out. A range that cannot be verified stays open and the run continues behind it. Such a range is requested again once per day, not on every hourly run.
+3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run.
+
+`last_success_at` moves only when no day of the history is open. Until then the run ends incomplete or failed, and `last_error` names the first open day or the date range that failed. `activity.coverage` shows the state of each single day.
 
 | Source | Day basis | Default slot | Re-fetch window | Initial history / max backfill | Notes |
 |---|---|---|---|---|---|
-| `github` | UTC | Hourly at `:05` | 7 days | 365 days | Core REST commits/stats, PRs, paginated `/pulls/{n}/reviews`, completed CI runs; bounded 7-day stale-repo catch-up per run |
-| `anthropic` | UTC | Hourly at `:02` | 3 days | 365 days (floor `2026-01-01`, ≤ 31d/req) | Today and unpublished closed days inside 24 h lag marked `partial`/`settling`; cost report cents converted once to USD; `data_as_of` derived from newest returned bucket |
+| `github` | UTC | Hourly at `:05` | 7 days | 365 days | Core REST commits/stats, PRs, paginated `/pulls/{n}/reviews`, completed CI runs assigned by the day they finished (the list is requested from 35 days earlier, GitHub's longest run) |
+| `anthropic` | UTC | Hourly at `:02` | 3 days | 365 days (floor `2026-01-01`, ≤ 31d/req) | Today, a closed day during its first 4 hours, and a missing day inside the 24 h lag are `partial`/`settling`; cents converted once to USD; `data_as_of` is set only when a bucket declares a cut-off inside its day |
 | `openai` | UTC | Hourly at `:02` | 3 days | 365 days | Daily costs, completions usage, and embeddings usage buckets |
 | `openrouter` | UTC | Daily `01:00Z` | 7 days | **30 published days** + pending today | Enable early; today is `partial`/`pending` with no observation |
-| `aws` | UTC | Daily `01:00Z` | 7 days | 90 days (1 request) | Uses each period's `Estimated` flag; hand-rolled SigV4; at most one billable request on scheduled runs; mixed-unit / `N/A` usage omitted |
+| `aws` | UTC | Daily `01:00Z` | 7 days | 90 days | Uses each period's `Estimated` flag; hand-rolled SigV4; at most one billable request per run; mixed-unit / `N/A` usage omitted |
 | `fixed` | UTC | Daily `00:00Z` | Earliest bill start (≤ 400d) | 400 days | Insert-only posting on charge dates; never rewrites posted history |
 | `fx` | Local | Daily `06:30` local (`22:30Z` at `+08:00`) | 7 days | 365 days | Stores only real published rates; never carries forward on closed market days |
 | `yahoo` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 7 days | 365 days | Off unless `yahoo.enabled = true`; writes via `wealth.put_price` |
-| `coingecko` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 1 day + open prior rollover | From first run | Spot price via `simple/price`, closes prior open days via `market_chart/range` |
+| `coingecko` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 1 day + open earlier days | From first run | Spot price via `simple/price`; earlier days close via `market_chart/range`; `backfill` reaches back to the first collected day |
 
 Production runs add up to 60 s of random jitter to scheduled slots and enforce HTTPS-only transport with HTTP redirects disabled.
+
+**AWS requests:** a new installation asks for 90 days in one request. When AWS pages that answer, nothing of it is stored and the collector changes to 7-day requests: the newest 7 days five minutes later, then one older week per run, five minutes apart. These extra runs are billed ($0.01 each, about 13 in total) and happen once. A failed AWS run is never repeated before the next daily slot unless AWS sends `Retry-After`.
 
 **AWS caveats:** Cost Explorer returns `UsageQuantity` with unit `N/A` for many services grouped by `SERVICE`, so usage rows are omitted whenever units are `N/A` or mixed within a service-day. `Estimated` follows each returned `ResultsByTime` period (`true` until AWS marks the period invoiced/final).
 
@@ -101,7 +109,7 @@ docker compose --profile insights run --rm \
 Re-run `sync-config` after **every** edit to `insights.toml` (and before restarting the collector if repositories, bills, budgets, or holdings changed). The running `run` daemon reloads and validates `insights.toml` on every source run and refuses stale repository plans until `sync-config` has run.
 
 - Sources that are disabled or missing a readable required secret file are marked `configured = false` without making any outbound request.
-- Removed repositories are marked `hidden = true` (history is kept); re-adding a previously hidden repository refreshes its `added_at` so days missed while hidden are caught up.
+- Removed repositories are marked `hidden = true` (history is kept); showing a hidden repository again keeps its original `added_at`, so repair the days it was hidden with `backfill --source github --from <date>`.
 - Removed bill versions are end-dated to today (UTC) if already started, or deleted if not yet started. Attempting to alter or delete a version with posted charges is rejected by the database trigger and rolls back the sync.
 - `sync-config` never reads `PENATIA_INSIGHTS_DATABASE_URL`, and `run`/`once`/`backfill`/`rebuild-snapshots` never read `PENATIA_INSIGHTS_CONFIG_DATABASE_URL`. Both validate the exact expected PostgreSQL role before making any TCP connection.
 
@@ -117,7 +125,7 @@ Re-run `sync-config` after **every** edit to `insights.toml` (and before restart
 
 ## Failure states and operator actions
 
-A failed run discards all staged rows in memory and leaves prior observations, coverage, events, cursors, `data_as_of`, and `covered_through` untouched.
+A failed request stores nothing: no observation, no coverage, no zero. When the request for current data fails, the stored state does not change except for the failure columns. When a request for older days fails, the current data of the same run is already stored; `last_error` then starts with the date range that failed, for example `days 2025-12-29 to 2026-01-28: ...`, and `last_success_at` does not move.
 
 | `last_error_kind` | Cause | Behaviour | Owner action |
 |---|---|---|---|
@@ -126,7 +134,12 @@ A failed run discards all staged rows in memory and leaves prior observations, c
 | `network` | Connection timeout, DNS, TLS, body-read timeout, or transport failure | Retries with exponential backoff + jitter | Check outbound network/DNS and system CA certificates (`ca-certificates`). |
 | `upstream` | HTTP 5xx, rejected 3xx redirect, unexpected 4xx, or database write failure | Retries on 5xx with backoff + jitter; records failure so broken writes never loop every 60 s | Wait for provider recovery or inspect collector logs. |
 | `parse` | Unexpected response shape, invalid pagination cursor, future date, credential echo, or non-USD currency | Fails honestly without writing guessed values | Check whether the provider changed its payload; update the adapter. |
-| Incomplete run (`last_incomplete_at`) | Truncated results, missing bucket outside lag, missing commit stats, or missing requested crypto symbol | Existing `complete` days stay untouched; certified sibling slices are kept; uncertified days are marked `partial`/`incomplete` | Re-run or `backfill` the affected range once the provider recovers. |
+| Incomplete run (`last_incomplete_at`) | Truncated results, missing bucket outside lag, missing commit stats, undated review, missing requested crypto symbol, or older days still open | Existing `complete` days stay untouched; verified sibling slices are kept; the other days are marked `partial`/`incomplete` and requested again once per day | None; use `backfill` to repair a range at once when the provider has recovered. |
+| `upstream`, "changed" configuration | Repositories, market holdings or the local UTC offset changed during a run | Nothing of that request is stored | Run `sync-config` if `insights.toml` changed; the next run uses the new plan. |
+
+A pull-request or workflow title that looks like a credential but is not one of the mounted secrets is left out (the event is stored without a title, with a warning in the log). A mounted secret anywhere in an answer fails the run.
+
+A `backfill` holds the lock of its source for one chunk at a time. Between chunks it waits up to 90 seconds for a scheduled run that is due, so a long repair does not stop current data. Its first chunk refuses to start while another run of the same source is active.
 
 ---
 
