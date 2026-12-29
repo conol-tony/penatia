@@ -117,13 +117,14 @@ export function InspectorDialog({
     data: PlacePointMoment[];
   } | null>(null);
   const [gridLoading, setGridLoading] = useState(true);
+  const [gridFailedKey, setGridFailedKey] = useState<string | null>(null);
   const [extraState, setExtraState] = useState<{
     key: string | null;
     moment: PlacePointMoment | null;
     loading: boolean;
     missing: boolean;
-  }>({ key: null, moment: null, loading: false, missing: false });
-  const [error, setError] = useState("");
+    failed: boolean;
+  }>({ key: null, moment: null, loading: false, missing: false, failed: false });
   const sliderRef = useRef<HTMLInputElement>(null);
   const lastPlaceHoursRef = useRef(`${place.path}|${hours}`);
 
@@ -145,7 +146,7 @@ export function InspectorDialog({
   // Fetch all 25 (or 13) slider moments in ONE strictly ascending C2 point-mode request.
   useEffect(() => {
     const controller = new AbortController();
-    setError("");
+    setGridFailedKey(null);
     setGridLoading(true);
     api
       .placeTelemetryPoints(
@@ -169,7 +170,7 @@ export function InspectorDialog({
         if (controller.signal.aborted) return;
         setGridLoading(false);
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
-        else setError("Readings could not be loaded.");
+        else setGridFailedKey(gridKey);
       });
     return () => controller.abort();
   }, [token, place.path, moments, refreshNonce, gridKey, onUnauthorized]);
@@ -177,12 +178,12 @@ export function InspectorDialog({
   // Exact single-instant query for peaks and off-grid bucket selections. Never falls back to moments[0].
   useEffect(() => {
     if (exactOverrideAt === null) {
-      setExtraState({ key: null, moment: null, loading: false, missing: false });
+      setExtraState({ key: null, moment: null, loading: false, missing: false, failed: false });
       return;
     }
     const controller = new AbortController();
     const targetAt = exactOverrideAt;
-    setExtraState({ key: exactKey, moment: null, loading: true, missing: false });
+    setExtraState({ key: exactKey, moment: null, loading: true, missing: false, failed: false });
     api
       .placeTelemetryPoints(
         token,
@@ -203,13 +204,14 @@ export function InspectorDialog({
           moment: found,
           loading: false,
           missing: found === null,
+          failed: false,
         });
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
-        setExtraState({ key: exactKey, moment: null, loading: false, missing: false });
-        if (e instanceof ApiError && e.status === 401) onUnauthorized();
-        else setError("Readings could not be loaded.");
+        const unauthorized = e instanceof ApiError && e.status === 401;
+        setExtraState({ key: exactKey, moment: null, loading: false, missing: false, failed: !unauthorized });
+        if (unauthorized) onUnauthorized();
       });
     return () => controller.abort();
   }, [token, place.path, exactOverrideAt, refreshNonce, exactKey, onUnauthorized]);
@@ -232,6 +234,9 @@ export function InspectorDialog({
   const activeMissing = isExactMode
     ? extraState.key === exactKey && !extraState.loading && extraState.missing
     : Boolean(loadedGrid) && !gridLoading && !matchedGrid[clampedIdx];
+  // The slider grid and a peak are separate requests: a failure is stated only for the view it belongs to.
+  const activeFailed = isExactMode ? extraState.key === exactKey && extraState.failed : gridFailedKey === gridKey;
+  const error = activeFailed ? "Readings could not be loaded." : "";
   const isUpdating = activeLoading && Boolean(activeMoment);
 
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
@@ -246,14 +251,10 @@ export function InspectorDialog({
   const canStepLater = moments.length > 0 && activeAt < moments[moments.length - 1]!;
 
   // Retry reissues the EXACT same grid and exact instant without advancing the clock (A1).
-  const handleRetry = () => {
-    setError("");
-    setRefreshNonce((n) => n + 1);
-  };
+  const handleRetry = () => setRefreshNonce((n) => n + 1);
 
   // Explicit Refresh advances the window base to the current clock.
   const handleRefresh = () => {
-    setError("");
     setBaseNow(now);
     setRefreshNonce((n) => n + 1);
   };
