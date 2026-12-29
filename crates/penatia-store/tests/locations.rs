@@ -12,16 +12,20 @@ use penatia_core::locations::verify_support::{
     MODEL_SEED, ModelAction, ModelError, ModelOutcome, ReferenceModel, generate_action, name_corpus,
 };
 use penatia_core::locations::{
-    LocationChange, MAX_ROOMS_PER_SITE, MAX_SITES, Placement, RoomId, SiteId, ascii_fold_key,
+    LocationChange, MAX_ROOMS_PER_SITE, MAX_SITES, PlaceEntry, Placement, RoomId, SiteId,
+    ascii_fold_key,
 };
 use penatia_core::model::{
     Access, CapabilityId, CapabilitySchema, DeviceId, Fidelity, Lifecycle, Principal, SeriesId,
-    ValueType,
+    UnixMillis, ValueType,
 };
 use penatia_core::registry::{Capability, Device, Endpoint};
 use penatia_store::{
-    DbConfig, LocationAuditEvent, LocationAuditRef, LocationAuditSnapshot, LocationAuditTarget,
-    LocationDenialOp, LocationStoreError, MIGRATIONS, Pairing, Store,
+    DbConfig, LocationAuditEvent, LocationAuditQuery, LocationAuditRef, LocationAuditSnapshot,
+    LocationAuditTarget, LocationDenialOp, LocationStoreError, MIGRATIONS, Pairing,
+    PlaceBucketsQuery, PlaceFilter, PlacePointsQuery, PlacementCaller, PlacementClock,
+    PlacementSpanKind, PlacementsQuery, PlacementsTarget, PointReadingReason, RatioSpec, Store,
+    TelemetrySeriesKind,
 };
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
@@ -2428,6 +2432,2074 @@ async fn locations_races() {
     assert_eq!(final_snap.revision, success_events);
 
     drop(owner_client);
+    drop(store);
+    db.drop_db().await;
+}
+
+// ============================================================================
+// Penatia #21: Placement history, migration 0008, place_many, C1/C2/C3/C5
+// ============================================================================
+
+/// Fixed fixture clock T = 2026-12-28T01:12:00Z (Mon 28 Dec 2026, 09:12 SGT).
+const FIXTURE_T: UnixMillis = 1_798_420_320_000;
+const FIXTURE_KNOWN_SINCE: UnixMillis = 1_798_254_000_000; // 2026-12-26T03:00:00Z (11:00 SGT)
+const HOUR_MS: i64 = 3_600_000;
+const MIN_MS: i64 = 60_000;
+
+const BASE_SQL: &str = include_str!("fixtures/places/base.sql");
+const OVERLAY_OFFLINE_NAS_SQL: &str = include_str!("fixtures/places/overlay_offline_nas.sql");
+const OVERLAY_READER_HIDDEN_SQL: &str = include_str!("fixtures/places/overlay_reader_hidden.sql");
+const OVERLAY_SAME_NAME_SQL: &str = include_str!("fixtures/places/overlay_same_name.sql");
+const PRE0008_NO_AUDIT_SQL: &str = include_str!("fixtures/places/pre0008_no_audit.sql");
+const PRE0008_MISMATCH_OPEN_STUDIO_SQL: &str =
+    include_str!("fixtures/places/pre0008_mismatch_open_vs_studio.sql");
+const PRE0008_MISMATCH_OPEN_UNASSIGNED_SQL: &str =
+    include_str!("fixtures/places/pre0008_mismatch_open_vs_unassigned.sql");
+const PRE0008_MISMATCH_CLOSED_UNEXPLAINED_SQL: &str =
+    include_str!("fixtures/places/pre0008_mismatch_closed_then_unexplained.sql");
+const PRE0008_MISMATCH_DECREASING_SQL: &str =
+    include_str!("fixtures/places/pre0008_mismatch_decreasing_times.sql");
+
+fn admin_all() -> PlacementCaller {
+    PlacementCaller::Admin {
+        visible_active_devices: None,
+    }
+}
+
+async fn apply_migrations_through_0006(
+    db: &TestDb,
+    with_migration_table: bool,
+    m0005_ts: Option<&str>,
+) {
+    let owner = db.connect_owner().await;
+    let _guard = CONNECT_LOCK.lock().await;
+    if with_migration_table {
+        owner
+            .batch_execute(
+                "CREATE TABLE IF NOT EXISTS public.penatia_migrations (
+                     name text PRIMARY KEY,
+                     applied_at timestamptz NOT NULL DEFAULT now())",
+            )
+            .await
+            .unwrap();
+    }
+    for (name, sql) in &MIGRATIONS[..6] {
+        owner.batch_execute(sql).await.unwrap();
+        if with_migration_table {
+            if *name == "0005_locations.sql"
+                && let Some(ts) = m0005_ts
+            {
+                owner
+                    .execute(
+                        "INSERT INTO public.penatia_migrations (name, applied_at)
+                         VALUES ($1, ($2::text)::timestamptz)",
+                        &[name, &ts],
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                owner
+                    .execute(
+                        "INSERT INTO public.penatia_migrations (name) VALUES ($1)",
+                        &[name],
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+    }
+    owner
+        .batch_execute(&format!(
+            "ALTER ROLE penatia_app PASSWORD '{}';
+             ALTER ROLE penatia_telemetry PASSWORD '{}';",
+            APP_PASSWORD.replace('\'', "''"),
+            TELEMETRY_PASSWORD.replace('\'', "''")
+        ))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn placement_backfill_and_same_timestamp_drops_zero_length() {
+    let Some(db) = TestDb::create("m0008_backfill").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    apply_migrations_through_0006(&db, true, Some("2026-12-26T03:00:00Z")).await;
+    let owner = db.connect_owner().await;
+
+    // Seed pre-0008 devices and audit history including:
+    // - device 1: move Study -> Studio -> move back Study -> unassign -> move Studio (open)
+    // - device 2: two audit rows with the EXACT same timestamp (zero-length Study dropped, Studio kept, both audit rows kept)
+    // - device 3: placed in Study then retired (reason = 'retired')
+    owner
+        .batch_execute(
+            "BEGIN;
+             SET LOCAL ROLE penatia_app;
+             INSERT INTO app.plugins (id, version, sha256, manifest)
+             VALUES ('p1', '0.1.0', repeat('a', 64), '{}');
+             INSERT INTO app.sites (id, name) OVERRIDING SYSTEM VALUE VALUES (1, 'Home');
+             INSERT INTO app.rooms (id, site_id, name) OVERRIDING SYSTEM VALUE
+             VALUES (1, 1, 'Study'), (2, 1, 'Studio');
+             INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (1, 'p1', 'd1', 'Dev 1', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 2),
+                 (2, 'p1', 'd2', 'Dev 2', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 2),
+                 (3, 'p1', 'd3', 'Dev 3', 'removed', timestamptz '2026-12-20T00:00:00Z', NULL, NULL);
+             INSERT INTO app.location_audit
+                 (at, principal, outcome, op, revision, target_kind, target_id, before_snapshot, after_snapshot, reason)
+             VALUES
+                 (timestamptz '2026-12-26T04:00:00Z', 'user:1', 'changed', 'place', 1, 'device', 1,
+                  '{\"site\":null,\"room\":null}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T05:00:00Z', 'user:1', 'changed', 'place', 2, 'device', 1,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":2,\"name\":\"Studio\"}}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T06:00:00Z', 'user:1', 'changed', 'place', 3, 'device', 1,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":2,\"name\":\"Studio\"}}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T07:00:00Z', 'user:1', 'changed', 'place', 4, 'device', 1,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb,
+                  '{\"site\":null,\"room\":null}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T08:00:00Z', 'user:1', 'changed', 'place', 5, 'device', 1,
+                  '{\"site\":null,\"room\":null}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":2,\"name\":\"Studio\"}}'::jsonb, NULL),
+                 -- Device 2: same timestamp for Study then Studio
+                 (timestamptz '2026-12-26T04:30:00Z', 'user:1', 'changed', 'place', 6, 'device', 2,
+                  '{\"site\":null,\"room\":null}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T04:30:00Z', 'user:1', 'changed', 'place', 7, 'device', 2,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":2,\"name\":\"Studio\"}}'::jsonb, NULL),
+                 -- Device 3: placed then retired
+                 (timestamptz '2026-12-26T04:00:00Z', 'user:1', 'changed', 'place', 8, 'device', 3,
+                  '{\"site\":null,\"room\":null}'::jsonb,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb, NULL),
+                 (timestamptz '2026-12-26T06:00:00Z', 'user:1', 'changed', 'place', 9, 'device', 3,
+                  '{\"site\":{\"id\":1,\"name\":\"Home\"},\"room\":{\"id\":1,\"name\":\"Study\"}}'::jsonb,
+                  '{\"site\":null,\"room\":null}'::jsonb, 'retired');
+             UPDATE app.location_revision SET revision = 9 WHERE singleton = 1;
+             RESET ROLE;
+             COMMIT;",
+        )
+        .await
+        .unwrap();
+
+    // Apply 0008 via Store::connect (migrate())
+    let (store, applied) = db.connect_store().await;
+    assert_eq!(applied, vec!["0008_placement_history.sql"]);
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let app = db.connect_app().await;
+    // Device 1: 4 intervals (Study, Studio, Study, Studio open)
+    let d1: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, String)> = app
+        .query(
+            "SELECT site_id, room_id, from_revision, to_revision, provenance
+             FROM app.device_placements WHERE device_id = 1 ORDER BY from_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3), r.get(4)))
+        .collect();
+    assert_eq!(
+        d1,
+        vec![
+            (1, Some(1), Some(1), Some(2), "audit".into()),
+            (1, Some(2), Some(2), Some(3), "audit".into()),
+            (1, Some(1), Some(3), Some(4), "audit".into()),
+            (1, Some(2), Some(5), None, "audit".into()),
+        ]
+    );
+
+    // Device 2: zero-length Study dropped, only Studio open kept; BOTH audit rows remain.
+    let d2: Vec<(Option<i64>, Option<i64>, String)> = app
+        .query(
+            "SELECT room_id, from_revision, provenance
+             FROM app.device_placements WHERE device_id = 2 ORDER BY from_at",
+            &[],
+        )
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    assert_eq!(d2, vec![(Some(2), Some(7), "audit".into())]);
+    let d2_audit_count: i64 = app
+        .query_one(
+            "SELECT count(*) FROM app.location_audit WHERE target_id = 2",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(d2_audit_count, 2);
+
+    // Device 3: 1 closed Study interval, removal row with provenance = 'audit'.
+    let d3_rem: (Option<i64>, String) = {
+        let r = app
+            .query_one(
+                "SELECT (extract(epoch FROM removed_at) * 1000)::bigint, provenance
+                 FROM app.device_removals WHERE device_id = 3",
+                &[],
+            )
+            .await
+            .unwrap();
+        (r.get(0), r.get(1))
+    };
+    assert_eq!(d3_rem.1, "audit");
+    assert!(d3_rem.0.is_some());
+
+    drop(app);
+    drop(owner);
+    drop(store);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn upgrade_from_0006_migration_record_vs_direct_psql_and_idempotency() {
+    // Path 1: migrate() from 0006 -> migration_record
+    let Some(db1) = TestDb::create("m0008_migrec").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    apply_migrations_through_0006(&db1, true, Some("2026-12-26T03:00:00Z")).await;
+    let (store1, applied1) = db1.connect_store().await;
+    assert_eq!(applied1, vec!["0008_placement_history.sql"]);
+    let app1 = db1.connect_app().await;
+    let row1 = app1
+        .query_one(
+            "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
+                    (extract(epoch FROM cutover_at) * 1000)::bigint,
+                    known_since_source
+             FROM app.placement_history_start WHERE id = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    let ks1: i64 = row1.get(0);
+    let cut1: i64 = row1.get(1);
+    let src1: String = row1.get(2);
+    assert_eq!(ks1, FIXTURE_KNOWN_SINCE);
+    assert_eq!(src1, "migration_record");
+    assert!(cut1 >= ks1);
+
+    // Re-run via migrate() and direct SQL -> changes nothing.
+    let (_, applied_again) = db1.connect_store().await;
+    assert!(applied_again.is_empty());
+    let owner1 = db1.connect_owner().await;
+    owner1.batch_execute(MIGRATIONS[6].1).await.unwrap();
+    let row1_after = app1
+        .query_one(
+            "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
+                    (extract(epoch FROM cutover_at) * 1000)::bigint,
+                    known_since_source
+             FROM app.placement_history_start WHERE id = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row1_after.get::<_, i64>(0), ks1);
+    assert_eq!(row1_after.get::<_, i64>(1), cut1);
+    assert_eq!(row1_after.get::<_, String>(2), src1);
+    drop(app1);
+    drop(owner1);
+    drop(store1);
+    db1.drop_db().await;
+
+    // Path 2: direct psql apply without public.penatia_migrations -> cutover fallback
+    let Some(db2) = TestDb::create("m0008_psql").await else {
+        return;
+    };
+    apply_migrations_through_0006(&db2, false, None).await;
+    let owner2 = db2.connect_owner().await;
+    owner2.batch_execute(MIGRATIONS[6].1).await.unwrap();
+    let app2 = db2.connect_app().await;
+    let row2 = app2
+        .query_one(
+            "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
+                    (extract(epoch FROM cutover_at) * 1000)::bigint,
+                    known_since_source
+             FROM app.placement_history_start WHERE id = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    let ks2: i64 = row2.get(0);
+    let cut2: i64 = row2.get(1);
+    let src2: String = row2.get(2);
+    assert_eq!(ks2, cut2);
+    assert_eq!(src2, "cutover");
+
+    // Second direct apply changes nothing.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    owner2.batch_execute(MIGRATIONS[6].1).await.unwrap();
+    let row2_after = app2
+        .query_one(
+            "SELECT (extract(epoch FROM known_since) * 1000)::bigint,
+                    (extract(epoch FROM cutover_at) * 1000)::bigint,
+                    known_since_source
+             FROM app.placement_history_start WHERE id = true",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row2_after.get::<_, i64>(0), ks2);
+    assert_eq!(row2_after.get::<_, i64>(1), cut2);
+    assert_eq!(row2_after.get::<_, String>(2), "cutover");
+    drop(app2);
+    drop(owner2);
+    db2.drop_db().await;
+}
+
+#[tokio::test]
+async fn no_audit_and_retirement_lifecycle_boundaries() {
+    let Some(db) = TestDb::create("m0008_noaudit").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    apply_migrations_through_0006(&db, true, Some("2026-12-26T03:00:00Z")).await;
+    let owner = db.connect_owner().await;
+    owner.batch_execute(PRE0008_NO_AUDIT_SQL).await.unwrap();
+
+    // Apply 0008 via migrate()
+    let (store, applied) = db.connect_store().await;
+    assert_eq!(applied, vec!["0008_placement_history.sql"]);
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let app = db.connect_app().await;
+    let cutover_ms: i64 = app
+        .query_one(
+            "SELECT (extract(epoch FROM date_trunc('milliseconds', cutover_at)) * 1000)::bigint
+             FROM app.placement_history_start WHERE id = true",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    // 1. Device 5: placed in Studio without audit -> observed_at_cutover, null from_revision,
+    //    since_at_least: true, and time before cutover is unknown.
+    let res5 = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(5)),
+            from: Some(FIXTURE_KNOWN_SINCE - 24 * HOUR_MS),
+            to: Some(cutover_ms + HOUR_MS),
+            now: cutover_ms + HOUR_MS,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res5.spans.len(), 2);
+    assert_eq!(res5.spans[0].kind, PlacementSpanKind::Unknown);
+    assert_eq!(res5.spans[0].to, Some(cutover_ms));
+    assert_eq!(res5.spans[1].kind, PlacementSpanKind::Placed);
+    assert_eq!(res5.spans[1].site_id, Some(SiteId(1)));
+    assert_eq!(res5.spans[1].room_id, Some(RoomId(2)));
+    assert_eq!(res5.spans[1].from, cutover_ms);
+    assert_eq!(res5.spans[1].to, None);
+    assert!(res5.spans[1].since_at_least);
+    assert_eq!(res5.spans[1].from_revision, Some(None));
+
+    // 2. Device 2: legacy removal -> bounded unknown tail ending at cutover, never unassigned.
+    let res2 = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(2)),
+            from: Some(FIXTURE_KNOWN_SINCE - 24 * HOUR_MS),
+            to: Some(cutover_ms + HOUR_MS),
+            now: cutover_ms + HOUR_MS,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res2.spans.len(), 1);
+    assert!(res2.spans[0].retired);
+    assert_eq!(res2.spans[0].kind, PlacementSpanKind::Unknown);
+    assert_eq!(res2.spans[0].to, Some(cutover_ms));
+
+    // 3. Device 6: registered AFTER cutover -> no earlier unknown time.
+    let reg6_ms = cutover_ms + 5 * MIN_MS;
+    app.execute(
+        "INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at)
+         OVERRIDING SYSTEM VALUE
+         VALUES (6, 'host', 'dev-6', 'Post Cutover', 'ready',
+                 timestamptz 'epoch' + ($1::bigint * interval '1 millisecond'))",
+        &[&reg6_ms],
+    )
+    .await
+    .unwrap();
+    let res6 = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(6)),
+            from: Some(FIXTURE_KNOWN_SINCE - 24 * HOUR_MS),
+            to: Some(cutover_ms + HOUR_MS),
+            now: cutover_ms + HOUR_MS,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res6.spans.len(), 1);
+    assert_eq!(res6.spans[0].kind, PlacementSpanKind::Unassigned);
+    assert_eq!(res6.spans[0].from, reg6_ms);
+    assert_eq!(res6.spans[0].to, None);
+
+    // 4. Device 3: unassigned device retired after 0008 -> recorded removal, timeline ends there.
+    let retire3_ms = cutover_ms + 10 * MIN_MS;
+    let p3 = Pairing {
+        enrollment: "3".repeat(32),
+        instance: "host-3".into(),
+        name: "Active Unassigned".into(),
+        credential: Some("a".repeat(64)),
+        delivery: None,
+        release: None,
+    };
+    store.approve(&p3).await.unwrap();
+    store
+        .retire_at(
+            &p3,
+            &"f".repeat(64),
+            &Principal::User(1),
+            PlacementClock::Fixed(retire3_ms),
+        )
+        .await
+        .unwrap();
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let res3 = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(3)),
+            from: Some(FIXTURE_KNOWN_SINCE),
+            to: Some(cutover_ms + HOUR_MS),
+            now: cutover_ms + HOUR_MS,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(res3.spans.len(), 1);
+    assert!(res3.spans[0].retired);
+    assert_eq!(res3.spans[0].kind, PlacementSpanKind::Unassigned);
+    assert_eq!(res3.spans[0].from, FIXTURE_KNOWN_SINCE);
+    assert_eq!(res3.spans[0].to, Some(retire3_ms));
+
+    drop(app);
+    drop(owner);
+    drop(store);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn audit_mismatch_reconciliation_all_four_cases() {
+    let cases = [
+        (
+            "open_vs_studio",
+            PRE0008_MISMATCH_OPEN_STUDIO_SQL,
+            0usize,
+            true,
+        ),
+        (
+            "open_vs_unassigned",
+            PRE0008_MISMATCH_OPEN_UNASSIGNED_SQL,
+            0usize,
+            false,
+        ),
+        (
+            "closed_unexplained",
+            PRE0008_MISMATCH_CLOSED_UNEXPLAINED_SQL,
+            1usize,
+            true,
+        ),
+        (
+            "decreasing_times",
+            PRE0008_MISMATCH_DECREASING_SQL,
+            1usize,
+            true,
+        ),
+    ];
+
+    for (tag, sql, expected_closed_visits, expect_open_studio) in cases {
+        let Some(db) = TestDb::create(&format!("mism_{tag}")).await else {
+            eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+            return;
+        };
+        apply_migrations_through_0006(&db, true, Some("2026-12-26T03:00:00Z")).await;
+        let owner = db.connect_owner().await;
+        owner.batch_execute(sql).await.unwrap();
+
+        // Seed a sample during the gap (2026-12-26T05:45:00Z) and one at 2026-12-26T04:30:00Z.
+        owner
+            .batch_execute(
+                "SET ROLE penatia_telemetry;
+                 SELECT telemetry.ensure_partition(DATE '2026-12-26');
+                 INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value) VALUES
+                     (timestamptz '2026-12-26T04:30:00Z', 5, 51, 11.0),
+                     (timestamptz '2026-12-26T05:45:00Z', 5, 51, 99.0);
+                 RESET ROLE;",
+            )
+            .await
+            .unwrap();
+
+        let (store, applied) = db.connect_store().await;
+        assert_eq!(applied, vec!["0008_placement_history.sql"], "case {tag}");
+        assert!(
+            store
+                .check_placement_consistency()
+                .await
+                .unwrap()
+                .is_empty(),
+            "case {tag} consistency failed"
+        );
+
+        // Re-apply 0008 directly: must be a no-op.
+        let app = db.connect_app().await;
+        let before_pl: i64 = app
+            .query_one("SELECT count(*) FROM app.device_placements", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let before_unk: i64 = app
+            .query_one("SELECT count(*) FROM app.placement_unknown", &[])
+            .await
+            .unwrap()
+            .get(0);
+        owner.batch_execute(MIGRATIONS[6].1).await.unwrap();
+        let after_pl: i64 = app
+            .query_one("SELECT count(*) FROM app.device_placements", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let after_unk: i64 = app
+            .query_one("SELECT count(*) FROM app.placement_unknown", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            before_pl, after_pl,
+            "case {tag} re-apply changed placements"
+        );
+        assert_eq!(
+            before_unk, after_unk,
+            "case {tag} re-apply changed unknowns"
+        );
+
+        let closed_count: i64 = app
+            .query_one(
+                "SELECT count(*) FROM app.device_placements WHERE device_id = 5 AND to_at IS NOT NULL",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(closed_count as usize, expected_closed_visits, "case {tag}");
+
+        let open_rows = app
+            .query(
+                "SELECT site_id, room_id, provenance, from_revision
+                 FROM app.device_placements WHERE device_id = 5 AND to_at IS NULL",
+                &[],
+            )
+            .await
+            .unwrap();
+        if expect_open_studio {
+            assert_eq!(open_rows.len(), 1, "case {tag}");
+            assert_eq!(open_rows[0].get::<_, i64>(0), 1);
+            assert_eq!(open_rows[0].get::<_, Option<i64>>(1), Some(2));
+            assert_eq!(open_rows[0].get::<_, String>(2), "observed_at_cutover");
+            assert_eq!(open_rows[0].get::<_, Option<i64>>(3), None);
+        } else {
+            assert!(open_rows.is_empty(), "case {tag}");
+        }
+
+        // The sample at 2026-12-26T05:45:00Z (1798263900000) is inside the unknown gap in all 4 cases!
+        // It must NEVER be admitted to Study, Studio, or Unassigned in C2 buckets or point mode!
+        let gap_ts: UnixMillis = 1_798_263_900_000;
+        let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+        for pf in [
+            PlaceFilter::Room(SiteId(1), RoomId(1)),
+            PlaceFilter::Room(SiteId(1), RoomId(2)),
+            PlaceFilter::Unassigned,
+        ] {
+            let b = store
+                .place_buckets(&PlaceBucketsQuery {
+                    place: pf,
+                    capabilities: vec![cpu.clone()],
+                    ratios: vec![],
+                    from: gap_ts - 5 * MIN_MS,
+                    to: gap_ts + 5 * MIN_MS,
+                    buckets: 1,
+                    after_device: None,
+                    caller: admin_all(),
+                    allowed_active_caps: None,
+                })
+                .await
+                .unwrap();
+            for dev in &b.devices {
+                for s in &dev.series {
+                    assert_eq!(
+                        s.samples, 0,
+                        "case {tag} place {pf:?} admitted sample from unknown gap!"
+                    );
+                }
+            }
+            let pts = store
+                .place_points(&PlacePointsQuery {
+                    place: pf,
+                    capabilities: vec![cpu.clone()],
+                    ratios: vec![],
+                    at: vec![gap_ts],
+                    max_age_ms: 900_000,
+                    after_device: None,
+                    caller: admin_all(),
+                    allowed_active_caps: None,
+                })
+                .await
+                .unwrap();
+            for dev in &pts.moments[0].devices {
+                if dev.device == DeviceId(5) {
+                    assert_eq!(
+                        dev.inside, None,
+                        "case {tag} place {pf:?} should be unknown"
+                    );
+                    assert_eq!(dev.readings[0].reason, PointReadingReason::Unknown);
+                    assert_eq!(dev.readings[0].value, None);
+                }
+            }
+        }
+
+        drop(app);
+        drop(owner);
+        drop(store);
+        db.drop_db().await;
+    }
+}
+
+#[tokio::test]
+async fn effective_instant_monotonicity_lock_wait_and_bulk_validation() {
+    let Some(db) = TestDb::create("m0008_instants").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (store, _) = db.connect_store().await;
+    seed_plugin(&store, "p1").await;
+    for id in 1..=3 {
+        store
+            .save_device(&sample_device(
+                id,
+                "p1",
+                &format!("Dev {id}"),
+                Lifecycle::Ready,
+            ))
+            .await
+            .unwrap();
+    }
+    let owner = Principal::User(1);
+    let s1 = store
+        .apply_location_change(
+            &owner,
+            0,
+            &LocationChange::CreateSite {
+                name: "Home".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let r1 = store
+        .apply_location_change(
+            &owner,
+            s1.revision,
+            &LocationChange::CreateRoom {
+                site_id: SiteId(s1.id),
+                name: "Study".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let r2 = store
+        .apply_location_change(
+            &owner,
+            r1.revision,
+            &LocationChange::CreateRoom {
+                site_id: SiteId(s1.id),
+                name: "Studio".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+    // 1. Two moves of device 1 in the same millisecond get strictly increasing instants: T, T+1.
+    let m1 = store
+        .place_many_at(
+            &owner,
+            r2.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(1),
+                site_id: Some(SiteId(s1.id)),
+                room_id: Some(RoomId(r1.id)),
+            }],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m1.effective_at, Some(FIXTURE_T));
+
+    let m2 = store
+        .place_many_at(
+            &owner,
+            m1.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(1),
+                site_id: Some(SiteId(s1.id)),
+                room_id: Some(RoomId(r2.id)),
+            }],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert_eq!(m2.effective_at, Some(FIXTURE_T + 1));
+
+    // 2. Contended bulk move of devices with different latest boundaries (dev 1 at T+1,
+    //    dev 2 at T+50, dev 3 at T+20) gets ONE instant = T+51 (> all of them).
+    let m_d2 = store
+        .place_many_at(
+            &owner,
+            m2.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(2),
+                site_id: Some(SiteId(s1.id)),
+                room_id: Some(RoomId(r1.id)),
+            }],
+            PlacementClock::Fixed(FIXTURE_T + 50),
+        )
+        .await
+        .unwrap();
+    let m_d3 = store
+        .place_many_at(
+            &owner,
+            m_d2.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(3),
+                site_id: Some(SiteId(s1.id)),
+                room_id: Some(RoomId(r1.id)),
+            }],
+            PlacementClock::Fixed(FIXTURE_T + 20),
+        )
+        .await
+        .unwrap();
+    let bulk = store
+        .place_many_at(
+            &owner,
+            m_d3.revision,
+            &[
+                PlaceEntry {
+                    device_id: DeviceId(3),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: Some(RoomId(r2.id)),
+                },
+                PlaceEntry {
+                    device_id: DeviceId(1),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: Some(RoomId(r1.id)),
+                },
+                PlaceEntry {
+                    device_id: DeviceId(2),
+                    site_id: Some(SiteId(s1.id)),
+                    room_id: Some(RoomId(r2.id)),
+                },
+            ],
+            PlacementClock::Fixed(FIXTURE_T + 10), // behind all boundaries!
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk.effective_at, Some(FIXTURE_T + 51));
+    assert_eq!(bulk.revision, m_d3.revision + 3);
+    assert_eq!(
+        bulk.moved.iter().map(|m| m.device_id).collect::<Vec<_>>(),
+        vec![DeviceId(1), DeviceId(2), DeviceId(3)]
+    );
+    let recent = store.location_audit(3).await.unwrap();
+    assert!(recent.iter().all(|e| e.at == FIXTURE_T + 51));
+
+    // 3. A move that waited on the revision lock is not timestamped before the revision it follows.
+    let mut blocker = db.connect_app().await;
+    let tx = blocker.transaction().await.unwrap();
+    let _rev: i64 = tx
+        .query_one(
+            "SELECT revision FROM app.location_revision WHERE singleton = 1 FOR UPDATE",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+
+    let store_clone = store.clone();
+    let owner_clone = owner.clone();
+    let rev_for_waiter = bulk.revision;
+    let s1_id = SiteId(s1.id);
+    let waiter = tokio::spawn(async move {
+        store_clone
+            .apply_location_change(
+                &owner_clone,
+                rev_for_waiter,
+                &LocationChange::Place {
+                    device_id: DeviceId(1),
+                    site_id: Some(s1_id),
+                    room_id: None,
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    tx.rollback().await.unwrap();
+    let waited = waiter.await.unwrap().unwrap();
+    assert!(waited.changed);
+    let audit_latest = store.location_audit(2).await.unwrap();
+    assert!(audit_latest[0].at > audit_latest[1].at);
+
+    // 4. place_many validation: 1 invalid entry changes nothing; stale revision -> no change;
+    //    65 entries -> refused; all unchanged -> changed: false.
+    let snap_before = store.locations_snapshot().await.unwrap();
+    let err_invalid = store
+        .place_many(
+            &owner,
+            snap_before.revision,
+            &[
+                PlaceEntry {
+                    device_id: DeviceId(1),
+                    site_id: None,
+                    room_id: None,
+                },
+                PlaceEntry {
+                    device_id: DeviceId(2),
+                    site_id: None,
+                    room_id: Some(RoomId(r1.id)), // invalid: room without site
+                },
+            ],
+        )
+        .await;
+    assert!(matches!(
+        err_invalid,
+        Err(LocationStoreError::RoomNotInSite)
+    ));
+    assert_eq!(store.locations_snapshot().await.unwrap(), snap_before);
+
+    let err_stale = store
+        .place_many(
+            &owner,
+            snap_before.revision - 1,
+            &[PlaceEntry {
+                device_id: DeviceId(1),
+                site_id: None,
+                room_id: None,
+            }],
+        )
+        .await;
+    assert!(matches!(err_stale, Err(LocationStoreError::StaleRevision)));
+
+    let too_many: Vec<PlaceEntry> = (1..=65)
+        .map(|id| PlaceEntry {
+            device_id: DeviceId(id),
+            site_id: None,
+            room_id: None,
+        })
+        .collect();
+    let err_65 = store
+        .place_many(&owner, snap_before.revision, &too_many)
+        .await;
+    assert!(matches!(err_65, Err(LocationStoreError::InvalidBatch(_))));
+
+    let noop = store
+        .place_many(
+            &owner,
+            snap_before.revision,
+            &[PlaceEntry {
+                device_id: DeviceId(1),
+                site_id: Some(SiteId(s1.id)),
+                room_id: None,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(!noop.changed);
+    assert_eq!(noop.revision, snap_before.revision);
+    assert!(noop.moved.is_empty());
+    assert_eq!(noop.unchanged, vec![DeviceId(1)]);
+
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(blocker);
+    drop(store);
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn fixture_8_8_numbers_buckets_moments_move_undo_bulk() {
+    let Some(db) = TestDb::create("m0008_f88").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (store, _) = db.connect_store().await;
+    let owner_sql = db.connect_owner().await;
+    owner_sql.batch_execute(BASE_SQL).await.unwrap();
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+    let disk_ratio = RatioSpec {
+        numerator: CapabilityId::extension("x.host.disk-used").unwrap(),
+        denominator: CapabilityId::extension("x.host.disk-total").unwrap(),
+    };
+    let temp = CapabilityId::matter(0x0402, 0x0000);
+
+    // 24 h page window: 10:00 SGT 27 Dec (02:00Z) to 10:00 SGT 28 Dec (02:00Z), 24 hourly buckets.
+    let page24_from: UnixMillis = 1_798_336_800_000;
+    let page24_to: UnixMillis = 1_798_423_200_000;
+    // 24 h moments: T - 24h .. T (25 instants, strictly ascending).
+    let moments24: Vec<UnixMillis> = (0..=24).rev().map(|k| FIXTURE_T - k * HOUR_MS).collect();
+
+    // 1. Living room 24h page window: 14 of 24 buckets, 156 of 279 samples; 24h moments: inside at 13 of 25.
+    let lr_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(3)),
+            capabilities: vec![temp.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lr_b.devices.len(), 1);
+    assert_eq!(lr_b.devices[0].device, DeviceId(7));
+    assert!(lr_b.devices[0].unknown.is_empty());
+    assert_eq!(lr_b.devices[0].series.len(), 1);
+    assert_eq!(lr_b.devices[0].series[0].points.len(), 14);
+    assert_eq!(lr_b.devices[0].series[0].samples, 156);
+
+    let lr_p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(3)),
+            capabilities: vec![temp.clone()],
+            ratios: vec![],
+            at: moments24.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let lr_inside = lr_p
+        .moments
+        .iter()
+        .filter(|m| m.devices[0].inside == Some(true))
+        .count();
+    let lr_outside = lr_p
+        .moments
+        .iter()
+        .filter(|m| m.devices[0].inside == Some(false))
+        .count();
+    assert_eq!(lr_inside, 13);
+    assert_eq!(lr_outside, 12);
+
+    // 2. Daikin CPU & disk-ratio request: 1 unsupported placeholder per inside moment, no series in bucket mode.
+    let lr_cpu_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(3)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![disk_ratio.clone()],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(lr_cpu_b.devices.len(), 1);
+    assert!(lr_cpu_b.devices[0].series.is_empty());
+
+    let lr_cpu_p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(3)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![disk_ratio.clone()],
+            at: moments24.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    for m in &lr_cpu_p.moments {
+        let d = &m.devices[0];
+        assert_eq!(d.readings.len(), 2);
+        if d.inside == Some(true) {
+            assert_eq!(d.readings[0].reason, PointReadingReason::Unsupported);
+            assert_eq!(d.readings[0].endpoint, None);
+            assert_eq!(d.readings[0].unit, None);
+            assert_eq!(d.readings[0].value, None);
+            assert_eq!(d.readings[1].kind, TelemetrySeriesKind::Ratio);
+            assert_eq!(d.readings[1].reason, PointReadingReason::Unsupported);
+        } else {
+            assert_eq!(d.readings[0].reason, PointReadingReason::Outside);
+            assert_eq!(d.readings[1].reason, PointReadingReason::Outside);
+        }
+    }
+
+    // 3. Home 24 h peaks & NAS disk ratio (0.67).
+    let home_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Site(SiteId(1)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![disk_ratio.clone()],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let zspace_cpu = home_b
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(2))
+        .unwrap()
+        .series
+        .iter()
+        .find(|s| s.kind == TelemetrySeriesKind::Capability)
+        .unwrap();
+    let z_peak = zspace_cpu
+        .points
+        .iter()
+        .max_by(|a, b| a.max.total_cmp(&b.max))
+        .unwrap();
+    assert!((z_peak.max - 35.6).abs() < 1e-9);
+    assert_eq!(z_peak.peak_at, FIXTURE_T - 540 * MIN_MS); // 28 Dec 00:12 SGT
+
+    let nas_dev = home_b
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(5))
+        .unwrap();
+    let nas_cpu = nas_dev
+        .series
+        .iter()
+        .find(|s| s.kind == TelemetrySeriesKind::Capability)
+        .unwrap();
+    let nas_peak = nas_cpu
+        .points
+        .iter()
+        .max_by(|a, b| a.max.total_cmp(&b.max))
+        .unwrap();
+    assert!((nas_peak.max - 34.1).abs() < 1e-9);
+    assert_eq!(nas_peak.peak_at, FIXTURE_T - 1020 * MIN_MS); // 27 Dec 16:12 SGT
+
+    let nas_disk = nas_dev
+        .series
+        .iter()
+        .find(|s| s.kind == TelemetrySeriesKind::Ratio)
+        .unwrap();
+    assert_eq!(nas_disk.unit, None);
+    assert!(nas_disk.points.iter().all(|p| (p.avg - 0.67).abs() < 1e-9));
+
+    // 4. C1: window before known_since (25 Dec), Mac mini spans, Home site coalescing, ever_occupied.
+    let pre_ks_from = FIXTURE_KNOWN_SINCE - 24 * HOUR_MS;
+    let c1_mac = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(4)),
+            from: Some(pre_ks_from),
+            to: Some(FIXTURE_T),
+            now: FIXTURE_T,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(c1_mac.known_since, FIXTURE_KNOWN_SINCE);
+    assert_eq!(c1_mac.spans.len(), 4);
+    assert_eq!(c1_mac.spans[0].kind, PlacementSpanKind::Unknown);
+    assert_eq!(c1_mac.spans[0].from, pre_ks_from);
+    assert_eq!(c1_mac.spans[0].to, Some(FIXTURE_KNOWN_SINCE));
+    assert_eq!(c1_mac.spans[1].kind, PlacementSpanKind::Unassigned);
+    assert_eq!(c1_mac.spans[2].kind, PlacementSpanKind::Placed);
+    assert_eq!(c1_mac.spans[2].room_id, Some(RoomId(1)));
+    assert_eq!(c1_mac.spans[3].kind, PlacementSpanKind::Placed);
+    assert_eq!(c1_mac.spans[3].room_id, Some(RoomId(2)));
+    assert_eq!(c1_mac.spans[3].to, None);
+
+    // Site coalescing on Home: Mac mini has 1 merged span starting 26 Dec 11:33, room_id = 2.
+    let c1_home = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Place(PlaceFilter::Site(SiteId(1))),
+            from: Some(FIXTURE_KNOWN_SINCE),
+            to: Some(FIXTURE_T),
+            now: FIXTURE_T,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    let mac_home_spans: Vec<_> = c1_home
+        .spans
+        .iter()
+        .filter(|s| s.device_id == DeviceId(4))
+        .collect();
+    assert_eq!(mac_home_spans.len(), 1);
+    assert_eq!(mac_home_spans[0].room_id, Some(RoomId(2)));
+    assert_eq!(mac_home_spans[0].to, None);
+    assert_eq!(c1_home.place.unwrap().ever_occupied, true);
+
+    let c1_bedroom = store
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Place(PlaceFilter::Room(SiteId(1), RoomId(4))),
+            from: Some(FIXTURE_KNOWN_SINCE),
+            to: Some(FIXTURE_T),
+            now: FIXTURE_T,
+            caller: admin_all(),
+        })
+        .await
+        .unwrap();
+    assert!(c1_bedroom.spans.is_empty());
+    assert_eq!(c1_bedroom.place.unwrap().ever_occupied, false);
+
+    // Pre-known_since instant in point mode -> inside: null, reason: unknown; in bucket mode -> unknown[].
+    let pre_pts = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: vec![pre_ks_from + HOUR_MS],
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        pre_pts.moments[0]
+            .devices
+            .iter()
+            .all(|d| d.inside.is_none() && d.readings[0].reason == PointReadingReason::Unknown)
+    );
+
+    let pre_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: pre_ks_from,
+            to: FIXTURE_KNOWN_SINCE + HOUR_MS,
+            buckets: 25,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert!(pre_b.devices.iter().all(|d| !d.unknown.is_empty()));
+
+    // Unassigned admits only unassigned spans (MacBook Pro all 279; Daikin 123 before 20:14).
+    let unass_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Unassigned,
+            capabilities: vec![cpu.clone(), temp.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let mbp = unass_b
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(3))
+        .unwrap();
+    assert_eq!(mbp.series[0].samples, 279);
+    let daikin_unass = unass_b
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(7))
+        .unwrap();
+    assert_eq!(daikin_unass.series[0].samples, 279 - 156);
+
+    // 5. Scenario `move-nas` at T: NAS Studio -> Study (one-entry place_many).
+    let owner = Principal::User(1);
+    let moved = store
+        .place_many_at(
+            &owner,
+            12,
+            &[PlaceEntry {
+                device_id: DeviceId(5),
+                site_id: Some(SiteId(1)),
+                room_id: Some(RoomId(1)),
+            }],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.revision, 13);
+    assert!(moved.changed);
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let count_nas_inside = |res: &penatia_store::PlacePointsResult| -> usize {
+        res.moments
+            .iter()
+            .filter(|m| {
+                m.devices
+                    .iter()
+                    .any(|d| d.device == DeviceId(5) && d.inside == Some(true))
+            })
+            .count()
+    };
+
+    let studio_p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: moments24.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let study_p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(1)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: moments24.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let home_p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Site(SiteId(1)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: moments24.clone(),
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(count_nas_inside(&studio_p), 24);
+    assert_eq!(count_nas_inside(&study_p), 1);
+    assert_eq!(count_nas_inside(&home_p), 25);
+
+    // Study's 1 reading for NAS at T is 6%, sample_at = T, age_ms = 0.
+    let nas_study_t = study_p
+        .moments
+        .last()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(5))
+        .unwrap();
+    assert_eq!(nas_study_t.inside, Some(true));
+    assert_eq!(nas_study_t.readings[0].value, Some(6.0));
+    assert_eq!(nas_study_t.readings[0].sample_at, Some(FIXTURE_T));
+    assert_eq!(nas_study_t.readings[0].age_ms, Some(0));
+    assert!(nas_study_t.readings[0].fresh);
+
+    // Page window (279 total): Studio 278, Study 1, Home 279; 34.1% peak stays in Studio.
+    let nas_samples = |res: &penatia_store::PlaceBucketsResult| -> i64 {
+        res.devices
+            .iter()
+            .find(|d| d.device == DeviceId(5))
+            .unwrap()
+            .series[0]
+            .samples
+    };
+    let studio_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let study_b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(1)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let home_b2 = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Site(SiteId(1)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(nas_samples(&studio_b), 278);
+    assert_eq!(nas_samples(&study_b), 1);
+    assert_eq!(nas_samples(&home_b2), 279);
+    let studio_nas_peak = studio_b
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(5))
+        .unwrap()
+        .series[0]
+        .points
+        .iter()
+        .max_by(|a, b| a.max.total_cmp(&b.max))
+        .unwrap();
+    assert!((studio_nas_peak.max - 34.1).abs() < 1e-9);
+    assert_eq!(studio_nas_peak.peak_at, FIXTURE_T - 1020 * MIN_MS);
+
+    // Explicit request: from = T - 24h, to = T + 5 min, 289 buckets -> Studio 288, Study 1, Home 289.
+    let exp_from = FIXTURE_T - 24 * HOUR_MS;
+    let exp_to = FIXTURE_T + 5 * MIN_MS;
+    for (pf, expected) in [
+        (PlaceFilter::Room(SiteId(1), RoomId(2)), 288),
+        (PlaceFilter::Room(SiteId(1), RoomId(1)), 1),
+        (PlaceFilter::Site(SiteId(1)), 289),
+    ] {
+        let res = store
+            .place_buckets(&PlaceBucketsQuery {
+                place: pf,
+                capabilities: vec![cpu.clone()],
+                ratios: vec![],
+                from: exp_from,
+                to: exp_to,
+                buckets: 289,
+                after_device: None,
+                caller: admin_all(),
+                allowed_active_caps: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(nas_samples(&res), expected, "explicit request {pf:?}");
+    }
+
+    // 6. Undo at T: revision 14, Study visit [T, T+1ms), reading at T STAYS in Study!
+    let undo = store
+        .place_many_at(
+            &owner,
+            13,
+            &[PlaceEntry {
+                device_id: DeviceId(5),
+                site_id: moved.moved[0].from.site_id(),
+                room_id: moved.moved[0].from.room_id(),
+            }],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert_eq!(undo.revision, 14);
+    assert_eq!(undo.effective_at, Some(FIXTURE_T + 1));
+    assert!(
+        store
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    for (pf, expected) in [
+        (PlaceFilter::Room(SiteId(1), RoomId(2)), 288),
+        (PlaceFilter::Room(SiteId(1), RoomId(1)), 1),
+        (PlaceFilter::Site(SiteId(1)), 289),
+    ] {
+        let res = store
+            .place_buckets(&PlaceBucketsQuery {
+                place: pf,
+                capabilities: vec![cpu.clone()],
+                ratios: vec![],
+                from: exp_from,
+                to: exp_to,
+                buckets: 289,
+                after_device: None,
+                caller: admin_all(),
+                allowed_active_caps: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(nas_samples(&res), expected, "after undo {pf:?}");
+    }
+
+    drop(owner_sql);
+    drop(store);
+    db.drop_db().await;
+
+    // 7. Bulk variant on fresh base: move devices 1 and 6 to Bedroom (1/4) and 3 to Home direct (1/NULL).
+    let Some(db2) = TestDb::create("m0008_bulk").await else {
+        return;
+    };
+    let (store2, _) = db2.connect_store().await;
+    let owner_sql2 = db2.connect_owner().await;
+    owner_sql2.batch_execute(BASE_SQL).await.unwrap();
+    let bulk = store2
+        .place_many_at(
+            &owner,
+            12,
+            &[
+                PlaceEntry {
+                    device_id: DeviceId(6),
+                    site_id: Some(SiteId(1)),
+                    room_id: Some(RoomId(4)),
+                },
+                PlaceEntry {
+                    device_id: DeviceId(3),
+                    site_id: Some(SiteId(1)),
+                    room_id: None,
+                },
+                PlaceEntry {
+                    device_id: DeviceId(1),
+                    site_id: Some(SiteId(1)),
+                    room_id: Some(RoomId(4)),
+                },
+            ],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bulk.revision, 15);
+    assert_eq!(bulk.id, 1);
+    assert_eq!(
+        bulk.moved.iter().map(|m| m.device_id).collect::<Vec<_>>(),
+        vec![DeviceId(1), DeviceId(3), DeviceId(6)]
+    );
+    let recent = store2.location_audit(3).await.unwrap();
+    assert_eq!(recent[0].revision, Some(15));
+    assert_eq!(recent[1].revision, Some(14));
+    assert_eq!(recent[2].revision, Some(13));
+    assert!(recent.iter().all(|e| e.at == FIXTURE_T));
+
+    // Repeating with revision 15 -> changed: false, revision stays 15.
+    let repeat = store2
+        .place_many_at(
+            &owner,
+            15,
+            &[
+                PlaceEntry {
+                    device_id: DeviceId(6),
+                    site_id: Some(SiteId(1)),
+                    room_id: Some(RoomId(4)),
+                },
+                PlaceEntry {
+                    device_id: DeviceId(3),
+                    site_id: Some(SiteId(1)),
+                    room_id: None,
+                },
+                PlaceEntry {
+                    device_id: DeviceId(1),
+                    site_id: Some(SiteId(1)),
+                    room_id: Some(RoomId(4)),
+                },
+            ],
+            PlacementClock::Fixed(FIXTURE_T),
+        )
+        .await
+        .unwrap();
+    assert!(!repeat.changed);
+    assert_eq!(repeat.revision, 15);
+    assert!(
+        store2
+            .check_placement_consistency()
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    drop(owner_sql2);
+    drop(store2);
+    db2.drop_db().await;
+}
+
+#[tokio::test]
+async fn fixture_overlays_offline_nas_reader_hidden_and_same_name_audit() {
+    let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+    let page24_from: UnixMillis = 1_798_336_800_000;
+    let page24_to: UnixMillis = 1_798_423_200_000;
+    let moments24: Vec<UnixMillis> = (0..=24).rev().map(|k| FIXTURE_T - k * HOUR_MS).collect();
+    let moments1h: Vec<UnixMillis> = (0..=12).rev().map(|k| FIXTURE_T - 5 * k * MIN_MS).collect();
+
+    // 1. offline-nas
+    let Some(db1) = TestDb::create("m0008_offnas").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (store1, _) = db1.connect_store().await;
+    let owner1 = db1.connect_owner().await;
+    owner1.batch_execute(BASE_SQL).await.unwrap();
+    owner1.batch_execute(OVERLAY_OFFLINE_NAS_SQL).await.unwrap();
+
+    let b = store1
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: page24_from,
+            to: page24_to,
+            buckets: 24,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let nas_b = b.devices.iter().find(|d| d.device == DeviceId(5)).unwrap();
+    assert_eq!(nas_b.series[0].points.len(), 21);
+
+    let p24 = store1
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: moments24,
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let fresh_24 = p24
+        .moments
+        .iter()
+        .filter(|m| {
+            let d = m.devices.iter().find(|d| d.device == DeviceId(5)).unwrap();
+            d.readings[0].fresh
+        })
+        .count();
+    assert_eq!(fresh_24, 22);
+    // At k=0 (T), stale value is still returned with sample_at = T - 150 min and age_ms = 150 min.
+    let nas_now = p24
+        .moments
+        .last()
+        .unwrap()
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(5))
+        .unwrap();
+    assert_eq!(nas_now.readings[0].reason, PointReadingReason::Ok);
+    assert!(!nas_now.readings[0].fresh);
+    assert!(nas_now.readings[0].value.is_some());
+    assert_eq!(
+        nas_now.readings[0].sample_at,
+        Some(FIXTURE_T - 150 * MIN_MS)
+    );
+    assert_eq!(nas_now.readings[0].age_ms, Some(150 * MIN_MS));
+
+    let p1h = store1
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: moments1h,
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let fresh_1h = p1h
+        .moments
+        .iter()
+        .filter(|m| {
+            let d = m.devices.iter().find(|d| d.device == DeviceId(5)).unwrap();
+            d.readings[0].fresh
+        })
+        .count();
+    assert_eq!(fresh_1h, 0);
+
+    drop(owner1);
+    drop(store1);
+    db1.drop_db().await;
+
+    // 2. reader-hidden
+    let Some(db2) = TestDb::create("m0008_reader").await else {
+        return;
+    };
+    let (store2, _) = db2.connect_store().await;
+    let owner2 = db2.connect_owner().await;
+    owner2.batch_execute(BASE_SQL).await.unwrap();
+    owner2
+        .batch_execute(OVERLAY_READER_HIDDEN_SQL)
+        .await
+        .unwrap();
+
+    let reader = PlacementCaller::Reader {
+        visible_active_devices: (1..=7).map(DeviceId).collect(),
+    };
+    // Study (1/1) is empty -> hidden from reader -> NotFound.
+    let hidden_err = store2
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Place(PlaceFilter::Room(SiteId(1), RoomId(1))),
+            from: Some(FIXTURE_KNOWN_SINCE),
+            to: Some(FIXTURE_T),
+            now: FIXTURE_T,
+            caller: reader.clone(),
+        })
+        .await;
+    assert!(matches!(hidden_err, Err(LocationStoreError::NotFound(_))));
+
+    // C1 on device 4 (Mac mini) as reader: Study visit [11:33, 18:00) is `unknown`, no revisions.
+    let c1_r = store2
+        .placement_spans(&PlacementsQuery {
+            target: PlacementsTarget::Device(DeviceId(4)),
+            from: Some(FIXTURE_KNOWN_SINCE),
+            to: Some(FIXTURE_T),
+            now: FIXTURE_T,
+            caller: reader.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(
+        c1_r.spans
+            .iter()
+            .all(|s| s.from_revision.is_none() && s.to_revision.is_none())
+    );
+    assert!(c1_r.place.is_none());
+    let study_from = FIXTURE_KNOWN_SINCE + 33 * MIN_MS;
+    let study_to = FIXTURE_KNOWN_SINCE + 7 * HOUR_MS; // 26 Dec 18:00 SGT
+    assert!(c1_r.spans.iter().any(|s| {
+        s.kind == PlacementSpanKind::Unknown
+            && s.site_id.is_none()
+            && s.room_id.is_none()
+            && s.from == study_from
+            && s.to == Some(study_to)
+    }));
+
+    // C2 bucket mode on Studio as reader: Study visit appears in Mac mini's unknown[].
+    let b_r = store2
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            from: FIXTURE_KNOWN_SINCE,
+            to: FIXTURE_T,
+            buckets: 48,
+            after_device: None,
+            caller: reader.clone(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let mac_b = b_r
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(4))
+        .unwrap();
+    assert_eq!(mac_b.unknown.len(), 1);
+    assert_eq!(mac_b.unknown[0].from, study_from);
+    assert_eq!(mac_b.unknown[0].to, study_to);
+
+    // C2 point mode on Studio as reader at 26 Dec 12:00 SGT (inside Study visit): inside=None, Unknown.
+    let at_1200 = FIXTURE_KNOWN_SINCE + HOUR_MS;
+    let p_r = store2
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(2)),
+            capabilities: vec![cpu.clone()],
+            ratios: vec![],
+            at: vec![at_1200],
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: reader,
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let mac_p = p_r.moments[0]
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(4))
+        .unwrap();
+    assert_eq!(mac_p.inside, None);
+    assert_eq!(mac_p.visit, None);
+    assert_eq!(mac_p.readings[0].reason, PointReadingReason::Unknown);
+
+    drop(owner2);
+    drop(store2);
+    db2.drop_db().await;
+
+    // 3. same-name audit + C5 paging
+    let Some(db3) = TestDb::create("m0008_audit").await else {
+        return;
+    };
+    let (store3, _) = db3.connect_store().await;
+    let owner3 = db3.connect_owner().await;
+    owner3.batch_execute(BASE_SQL).await.unwrap();
+    owner3.batch_execute(OVERLAY_SAME_NAME_SQL).await.unwrap();
+
+    // Filter by Home > Studio (1/2) must NOT include any Office (site 2 / room 5) event or denials.
+    let home_studio = store3
+        .location_audit_filtered(&LocationAuditQuery {
+            limit: 50,
+            place: Some(PlaceFilter::Room(SiteId(1), RoomId(2))),
+            before: None,
+            after: Some(0),
+        })
+        .await
+        .unwrap();
+    assert!(!home_studio.events.is_empty());
+    assert!(home_studio.events.iter().all(|e| e.outcome == "changed"));
+    assert!(home_studio.events.iter().all(|e| {
+        let touches_office = e
+            .before
+            .as_ref()
+            .and_then(|s| s.site.as_ref())
+            .is_some_and(|s| s.id == 2)
+            || e.after
+                .as_ref()
+                .and_then(|s| s.site.as_ref())
+                .is_some_and(|s| s.id == 2);
+        !touches_office
+    }));
+
+    // Filter by Office > Music (2/5): survives rename from Studio -> Music, includes create + place + rename.
+    let office_music = store3
+        .location_audit_filtered(&LocationAuditQuery {
+            limit: 50,
+            place: Some(PlaceFilter::Room(SiteId(2), RoomId(5))),
+            before: None,
+            after: Some(0),
+        })
+        .await
+        .unwrap();
+    assert_eq!(office_music.events.len(), 3);
+
+    // place=unassigned matches only placement events touching unassigned, never denials.
+    let unass_audit = store3
+        .location_audit_filtered(&LocationAuditQuery {
+            limit: 50,
+            place: Some(PlaceFilter::Unassigned),
+            before: None,
+            after: Some(0),
+        })
+        .await
+        .unwrap();
+    assert!(
+        unass_audit
+            .events
+            .iter()
+            .all(|e| e.outcome == "changed" && e.op == "place")
+    );
+    assert_eq!(unass_audit.events.len(), 7); // devs 1,2,4,5,6,7 + dev 3 in overlay
+
+    // Exclusive paging with limit=4, after=0, walking next_before to the end without repeating any seq.
+    let mut all_seqs = Vec::new();
+    let mut before = None;
+    loop {
+        let page = store3
+            .location_audit_filtered(&LocationAuditQuery {
+                limit: 4,
+                place: None,
+                before,
+                after: Some(0),
+            })
+            .await
+            .unwrap();
+        for ev in &page.events {
+            all_seqs.push(ev.seq);
+        }
+        match page.next_before {
+            Some(nb) => {
+                assert_eq!(nb, page.events.last().unwrap().seq);
+                before = Some(nb);
+            }
+            None => break,
+        }
+    }
+    let unique: BTreeSet<i64> = all_seqs.iter().copied().collect();
+    assert_eq!(all_seqs.len(), unique.len());
+    assert_eq!(all_seqs.len(), 17); // 13 base + 4 overlay
+
+    drop(owner3);
+    drop(store3);
+    db3.drop_db().await;
+}
+
+#[tokio::test]
+async fn edge_cases_two_visits_ties_ratio_capacity_multi_endpoint_mixed_units_and_c3() {
+    let Some(db) = TestDb::create("m0008_edge").await else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let (store, _) = db.connect_store().await;
+    let owner_sql = db.connect_owner().await;
+
+    // Seed 2 hosts (device 1 with CPU + disk + TWO climate endpoints in °C;
+    // device 2 with climate endpoint in °F + disk with mismatched units)
+    owner_sql
+        .batch_execute(
+            "BEGIN;
+             SET LOCAL ROLE penatia_telemetry;
+             SELECT telemetry.ensure_partition(DATE '2026-12-28');
+             RESET ROLE;
+             SET LOCAL ROLE penatia_app;
+             INSERT INTO app.plugins (id, version, sha256, manifest)
+             VALUES ('p1', '0.1.0', repeat('a', 64), '{}');
+             INSERT INTO app.sites (id, name) OVERRIDING SYSTEM VALUE VALUES (1, 'Home');
+             INSERT INTO app.rooms (id, site_id, name) OVERRIDING SYSTEM VALUE VALUES (1, 1, 'Lab'), (2, 1, 'Annex');
+             INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (1, 'p1', 'd1', 'Host 1', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 1),
+                 (2, 'p1', 'd2', 'Host 2', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 1),
+                 (3, 'p1', 'd3', 'Silent Host', 'ready', timestamptz '2026-12-20T00:00:00Z', 1, 1);
+             INSERT INTO app.endpoints (device_id, number, label) VALUES
+                 (1, 1, 'Main'), (1, 2, 'Sensor B'), (2, 1, 'Main'), (3, 1, 'Main');
+             INSERT INTO app.capabilities
+                 (id, device_id, endpoint, cluster, attribute, extension, value_type, readable, unit, fidelity)
+             OVERRIDING SYSTEM VALUE VALUES
+                 (101, 1, 1, NULL, NULL, 'x.host.cpu-percent', 'float', true, '%', 'reported'),
+                 (102, 1, 1, NULL, NULL, 'x.host.disk-used', 'int', true, 'B', 'reported'),
+                 (103, 1, 1, NULL, NULL, 'x.host.disk-total', 'int', true, 'B', 'reported'),
+                 (104, 1, 1, 1026, 0, NULL, 'float', true, '°C', 'reported'),
+                 (105, 1, 2, 1026, 0, NULL, 'float', true, '°C', 'reported'),
+                 (204, 2, 1, 1026, 0, NULL, 'float', true, '°F', 'reported'),
+                 (202, 2, 1, NULL, NULL, 'x.host.disk-used', 'int', true, 'KB', 'reported'),
+                 (203, 2, 1, NULL, NULL, 'x.host.disk-total', 'int', true, 'B', 'reported'),
+                 (301, 3, 1, NULL, NULL, 'x.host.cpu-percent', 'float', true, '%', 'reported');
+             UPDATE app.placement_history_start
+             SET known_since = timestamptz '2026-12-26T00:00:00Z',
+                 cutover_at = timestamptz '2026-12-26T00:00:00Z',
+                 known_since_source = 'migration_record'
+             WHERE id = true;
+             -- Device 1 has TWO separate visits to Lab inside one 1-hour bucket [01:00Z, 02:00Z):
+             -- Visit 1: [01:05Z, 01:20Z), out to Annex [01:20Z, 01:35Z), Visit 2: [01:35Z, NULL)
+             INSERT INTO app.device_placements
+                 (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
+             VALUES
+                 (1, 1, 1, timestamptz '2026-12-28T01:05:00Z', timestamptz '2026-12-28T01:20:00Z', 1, 2, 'live'),
+                 (1, 1, 2, timestamptz '2026-12-28T01:20:00Z', timestamptz '2026-12-28T01:35:00Z', 2, 3, 'live'),
+                 (1, 1, 1, timestamptz '2026-12-28T01:35:00Z', NULL, 3, NULL, 'live'),
+                 (2, 1, 1, timestamptz '2026-12-28T01:00:00Z', NULL, 4, NULL, 'live'),
+                 (3, 1, 1, timestamptz '2026-12-28T01:00:00Z', NULL, 5, NULL, 'live');
+             RESET ROLE;
+             SET LOCAL ROLE penatia_telemetry;
+             -- CPU for device 1:
+             --   01:02Z = 99 (before visit 1 -> excluded)
+             --   01:10Z = 40 (in visit 1)
+             --   01:25Z = 88 (in Annex -> excluded from Lab!)
+             --   01:40Z = 40 (in visit 2 -> ties 40, LATER timestamp must win peak_at!)
+             -- Disk for device 1 (capacity doubles mid-bucket):
+             --   01:10Z: used=90, total=100 -> ratio 0.90
+             --   01:40Z: used=100, total=200 -> ratio 0.50
+             --   01:45Z: used=50, total=0 -> zero denominator skipped!
+             --   (max(used)/avg(total) would be 100/150 = 0.667, NOT 0.90!)
+             -- Climate on two endpoints of device 1 and °F on device 2:
+             --   01:10Z: d1 ep1 = 22.5 °C, d1 ep2 = 25.0 °C, d2 ep1 = 77.0 °F
+             -- Disk on device 2 has mismatched units (KB vs B) -> skipped!
+             INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value) VALUES
+                 (timestamptz '2026-12-28T01:02:00Z', 1, 101, 99.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 1, 101, 40.0),
+                 (timestamptz '2026-12-28T01:25:00Z', 1, 101, 88.0),
+                 (timestamptz '2026-12-28T01:40:00Z', 1, 101, 40.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 1, 102, 90.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 1, 103, 100.0),
+                 (timestamptz '2026-12-28T01:40:00Z', 1, 102, 100.0),
+                 (timestamptz '2026-12-28T01:40:00Z', 1, 103, 200.0),
+                 (timestamptz '2026-12-28T01:45:00Z', 1, 102, 50.0),
+                 (timestamptz '2026-12-28T01:45:00Z', 1, 103, 0.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 1, 104, 22.5),
+                 (timestamptz '2026-12-28T01:10:00Z', 1, 105, 25.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 2, 204, 77.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 2, 202, 50.0),
+                 (timestamptz '2026-12-28T01:10:00Z', 2, 203, 100.0);
+             RESET ROLE;
+             COMMIT;",
+        )
+        .await
+        .unwrap();
+
+    let h_from: UnixMillis = 1_798_419_600_000; // 2026-12-28T01:00:00Z
+    let h_to: UnixMillis = h_from + HOUR_MS; // 2026-12-28T02:00:00Z
+    let t_0110 = h_from + 10 * MIN_MS;
+    let t_0136 = h_from + 36 * MIN_MS;
+    let t_0140 = h_from + 40 * MIN_MS;
+
+    let cpu = CapabilityId::extension("x.host.cpu-percent").unwrap();
+    let temp = CapabilityId::matter(0x0402, 0x0000);
+    let disk_ratio = RatioSpec {
+        numerator: CapabilityId::extension("x.host.disk-used").unwrap(),
+        denominator: CapabilityId::extension("x.host.disk-total").unwrap(),
+    };
+
+    // Bucket mode over [01:00Z, 02:00Z) in 1 bucket:
+    let b = store
+        .place_buckets(&PlaceBucketsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(1)),
+            capabilities: vec![cpu.clone(), temp.clone()],
+            ratios: vec![disk_ratio.clone()],
+            from: h_from,
+            to: h_to,
+            buckets: 1,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+
+    let d1 = b.devices.iter().find(|d| d.device == DeviceId(1)).unwrap();
+    assert_eq!(d1.visits.len(), 2);
+    // CPU: only 01:10 (40) and 01:40 (40) admitted -> n=2, avg=40, max=40, peak_at = 01:40 (later tie!)
+    let d1_cpu = d1
+        .series
+        .iter()
+        .find(|s| s.capability == "x.host.cpu-percent")
+        .unwrap();
+    assert_eq!(d1_cpu.samples, 2);
+    assert_eq!(d1_cpu.points[0].n, 2);
+    assert!((d1_cpu.points[0].max - 40.0).abs() < 1e-9);
+    assert_eq!(d1_cpu.points[0].peak_at, t_0140);
+
+    // Disk ratio: 0.90 at 01:10 and 0.50 at 01:40 (01:45 zero-den skipped!) -> max = 0.90, avg = 0.70!
+    let d1_disk = d1
+        .series
+        .iter()
+        .find(|s| s.kind == TelemetrySeriesKind::Ratio)
+        .unwrap();
+    assert_eq!(d1_disk.samples, 2);
+    assert!((d1_disk.points[0].max - 0.90).abs() < 1e-9);
+    assert!((d1_disk.points[0].avg - 0.70).abs() < 1e-9);
+    assert_eq!(d1_disk.points[0].peak_at, t_0110);
+
+    // Two climate endpoints on device 1 listed as TWO separate series (ep 1 and ep 2)!
+    let d1_temps: Vec<_> = d1
+        .series
+        .iter()
+        .filter(|s| s.capability == "0x0402/0x0000")
+        .collect();
+    assert_eq!(d1_temps.len(), 2);
+    assert_eq!(d1_temps[0].endpoint, 1);
+    assert_eq!(d1_temps[0].unit.as_deref(), Some("°C"));
+    assert_eq!(d1_temps[1].endpoint, 2);
+    assert_eq!(d1_temps[1].unit.as_deref(), Some("°C"));
+
+    // Device 2: temperature returned in °F untouched (never converted); mismatched-unit disk ratio skipped!
+    let d2 = b.devices.iter().find(|d| d.device == DeviceId(2)).unwrap();
+    assert_eq!(d2.series.len(), 1);
+    assert_eq!(d2.series[0].unit.as_deref(), Some("°F"));
+    assert!((d2.series[0].points[0].avg - 77.0).abs() < 1e-9);
+
+    // Point mode at 01:36Z (1 min after Visit 2 began at 01:35Z, BEFORE the 01:40Z sample!):
+    // Must NOT return the 01:10Z sample from Visit 1 or the 01:25Z sample from Annex or the future 01:40Z sample!
+    let p = store
+        .place_points(&PlacePointsQuery {
+            place: PlaceFilter::Room(SiteId(1), RoomId(1)),
+            capabilities: vec![cpu.clone(), temp.clone()],
+            ratios: vec![],
+            at: vec![t_0136],
+            max_age_ms: 900_000,
+            after_device: None,
+            caller: admin_all(),
+            allowed_active_caps: None,
+        })
+        .await
+        .unwrap();
+    let d1_p = p.moments[0]
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(1))
+        .unwrap();
+    assert_eq!(d1_p.inside, Some(true));
+    // CPU missing in Visit 2 at 01:36Z, and both climate endpoints missing in Visit 2!
+    assert_eq!(d1_p.readings.len(), 3); // 1 cpu + 2 temp endpoints
+    assert!(
+        d1_p.readings
+            .iter()
+            .all(|r| r.reason == PointReadingReason::Missing)
+    );
+    // Silent Host (device 3) is inside with CPU capability and no reading -> Missing.
+    let d3_p = p.moments[0]
+        .devices
+        .iter()
+        .find(|d| d.device == DeviceId(3))
+        .unwrap();
+    assert_eq!(d3_p.readings[0].reason, PointReadingReason::Missing);
+
+    // C3 device_measurement_stats counts ALL reported samples of device 1 regardless of placement (4 CPU samples).
+    let stats = store
+        .device_measurement_stats(DeviceId(1), &[SeriesId(101), SeriesId(104)], h_from, h_to)
+        .await
+        .unwrap();
+    assert_eq!(stats[0].series, SeriesId(101));
+    assert_eq!(stats[0].samples, 4);
+    assert_eq!(stats[0].first_at, Some(h_from + 2 * MIN_MS));
+    assert_eq!(stats[0].last_at, Some(t_0140));
+    assert_eq!(stats[1].series, SeriesId(104));
+    assert_eq!(stats[1].samples, 1);
+
+    drop(owner_sql);
     drop(store);
     db.drop_db().await;
 }

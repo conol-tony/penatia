@@ -2361,3 +2361,650 @@ async fn existing_endpoints_byte_preserved() {
         );
     }
 }
+
+// ============================================================================
+// Penatia #21: C1–C5 HTTP contract, compatibility, validation & authorization
+// ============================================================================
+
+fn build_p21_fixture() -> (App, Arc<Mutex<Core>>, MemoryLocations) {
+    let svc = MemoryLocations::new(&[DeviceId(1), DeviceId(2)]);
+    let app = fixture_app(Some(Arc::new(svc.clone())));
+    let core = app.core.clone();
+    (app, core, svc)
+}
+
+#[tokio::test]
+async fn compatibility_legacy_shapes_and_audit_without_next_before() {
+    let (app, _core, _svc) = build_p21_fixture();
+
+    // Seed site, room, placement using legacy ops.
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_site","revision":0,"name":"Home"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(body, json!({"revision":1,"changed":true,"id":1}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_room","revision":1,"site_id":1,"name":"Study"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(body, json!({"revision":2,"changed":true,"id":1}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"place","revision":2,"device_id":1,"site_id":1,"room_id":1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, json!({"revision":3,"changed":true,"id":1}));
+
+    // GET /api/v1/locations golden shape for admin and reader (no extra keys).
+    let (st, _, loc_admin) =
+        json_call(&app, "GET", "/api/v1/locations", Some("admin-user"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        loc_admin,
+        json!({
+            "can_manage": true,
+            "revision": 3,
+            "sites": [{"id": 1, "name": "Home"}],
+            "rooms": [{"id": 1, "site_id": 1, "name": "Study"}],
+            "placements": [
+                {"device_id": 1, "site_id": 1, "room_id": 1},
+                {"device_id": 2, "site_id": null, "room_id": null},
+            ],
+        })
+    );
+
+    let (st, _, loc_reader) =
+        json_call(&app, "GET", "/api/v1/locations", Some("view-user"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        loc_reader,
+        json!({
+            "can_manage": false,
+            "sites": [{"id": 1, "name": "Home"}],
+            "rooms": [{"id": 1, "site_id": 1, "name": "Study"}],
+            "placements": [
+                {"device_id": 1, "site_id": 1, "room_id": 1},
+                {"device_id": 2, "site_id": null, "room_id": null},
+            ],
+        })
+    );
+
+    // Legacy audit `?limit=5` returns ONLY `{"events":[...]}` without `next_before`.
+    let (st, _, audit_legacy) = json_call(
+        &app,
+        "GET",
+        "/api/v1/locations/audit?limit=5",
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let obj = audit_legacy.as_object().unwrap();
+    assert!(obj.contains_key("events"));
+    assert!(!obj.contains_key("next_before"));
+
+    // Extended audit `?after=0&limit=2` returns `next_before`.
+    let (st, _, audit_ext) = json_call(
+        &app,
+        "GET",
+        "/api/v1/locations/audit?after=0&limit=2",
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(audit_ext.as_object().unwrap().contains_key("next_before"));
+    assert_eq!(audit_ext["events"].as_array().unwrap().len(), 2);
+    assert!(audit_ext["next_before"].is_i64());
+
+    // Unknown audit key -> 400.
+    let (st, _, err) = json_call(
+        &app,
+        "GET",
+        "/api/v1/locations/audit?bogus=1",
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+}
+
+#[tokio::test]
+async fn place_many_validation_matrix_and_authorization() {
+    let (app, _core, svc) = build_p21_fixture();
+    // Create 2 sites and 2 rooms.
+    json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_site","revision":0,"name":"Home"})),
+    )
+    .await;
+    json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_site","revision":1,"name":"Office"})),
+    )
+    .await;
+    json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_room","revision":2,"site_id":1,"name":"Study"})),
+    )
+    .await;
+    json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_room","revision":3,"site_id":2,"name":"Lab"})),
+    )
+    .await;
+
+    // 0 entries -> 400
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"place_many","revision":4,"placements":[]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "bad_request");
+
+    // 65 entries -> 400
+    let entries_65: Vec<Json_> = (1..=65)
+        .map(|id| json!({"device_id":id,"site_id":1,"room_id":null}))
+        .collect();
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"place_many","revision":4,"placements":entries_65})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "bad_request");
+
+    // Duplicate device_id -> 400
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[
+                {"device_id":1,"site_id":1,"room_id":null},
+                {"device_id":1,"site_id":2,"room_id":null}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "bad_request");
+
+    // Room without site -> 422
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[{"device_id":1,"site_id":null,"room_id":1}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "room_not_in_site");
+
+    // Room of another site -> 422
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[
+                {"device_id":1,"site_id":1,"room_id":1},
+                {"device_id":2,"site_id":1,"room_id":2}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["code"], "room_not_in_site");
+
+    // Unknown / not-visible device -> 404, nothing changes
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[
+                {"device_id":1,"site_id":1,"room_id":1},
+                {"device_id":999,"site_id":1,"room_id":1}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "not_found");
+    assert_eq!(svc.0.lock().unwrap().revision, 4);
+
+    // Registration pending -> 409 registration_pending
+    svc.0.lock().unwrap().pending_devices.push(DeviceId(2));
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[{"device_id":2,"site_id":1,"room_id":1}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(body["code"], "registration_pending");
+    svc.0.lock().unwrap().pending_devices.clear();
+
+    // Non-admin place_many -> 403 and denial row recorded
+    let denials_before = svc
+        .events()
+        .iter()
+        .filter(|e| e.outcome == "denied")
+        .count();
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("view-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[{"device_id":1,"site_id":1,"room_id":1}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "forbidden");
+    let denials_after = svc
+        .events()
+        .iter()
+        .filter(|e| e.outcome == "denied" && e.op == "change_locations")
+        .count();
+    assert_eq!(denials_after, denials_before + 1);
+
+    // Valid place_many moving both devices -> 200 with consecutive revisions, moved[], unchanged[]
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({
+            "op":"place_many","revision":4,
+            "placements":[
+                {"device_id":2,"site_id":2,"room_id":2},
+                {"device_id":1,"site_id":1,"room_id":1}
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        body,
+        json!({
+            "revision": 6,
+            "changed": true,
+            "id": 1,
+            "moved": [
+                {"device_id": 1, "from": {"site_id": null, "room_id": null}},
+                {"device_id": 2, "from": {"site_id": null, "room_id": null}}
+            ],
+            "unchanged": []
+        })
+    );
+}
+
+#[tokio::test]
+async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
+    let (app, core, svc) = build_p21_fixture();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let t_past = now_ms - 60_000;
+
+    // 1. Agent, device-scoped user, and expired-grant user all get 403 on C1 and C2.
+    for token in ["admin-agent", "scoped-user", "expired-user"] {
+        let (st, _, body) = json_call(
+            &app,
+            "GET",
+            "/api/v1/locations/placements?device_id=1",
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "C1 {token}");
+        assert_eq!(body["code"], "forbidden");
+
+        let (st, _, body) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&at={t_past}"),
+            Some(token),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "C2 {token}");
+        assert_eq!(body["code"], "forbidden");
+    }
+
+    // 2. Bucket and point keys mixed -> 400; future `at` -> 400; non-ascending `at` -> 400.
+    for bad_q in [
+        format!(
+            "place=1&capabilities=0x0402/0x0000&from={}&to={}&at={t_past}",
+            t_past - 3_600_000,
+            t_past
+        ),
+        format!(
+            "place=1&capabilities=0x0402/0x0000&at={}",
+            now_ms + 3_600_000
+        ),
+        format!("place=1&capabilities=0x0402/0x0000&at={t_past},{t_past}"),
+        "place=1&from=1000&to=2000".to_owned(),
+    ] {
+        let (st, _, body) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/locations/telemetry?{bad_q}"),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "bad query {bad_q}");
+        assert_eq!(body["code"], "bad_request");
+    }
+
+    // 3. C1: Admin sees retired spans and revisions; Reader sees no revisions, no retired spans, no place occupancy.
+    svc.0.lock().unwrap().canned_placements = Some(Ok(PlacementsResult {
+        known_since: 1_000,
+        from: 1_000,
+        to: 5_000,
+        spans: vec![
+            penatia_app_http::PlacementSpan {
+                device_id: DeviceId(1),
+                retired: false,
+                kind: penatia_app_http::PlacementSpanKind::Placed,
+                site_id: Some(SiteId(1)),
+                room_id: Some(RoomId(1)),
+                from: 2_000,
+                to: None,
+                since_at_least: false,
+                from_revision: Some(Some(3)),
+                to_revision: Some(None),
+            },
+            penatia_app_http::PlacementSpan {
+                device_id: DeviceId(99),
+                retired: true,
+                kind: penatia_app_http::PlacementSpanKind::Placed,
+                site_id: Some(SiteId(1)),
+                room_id: Some(RoomId(1)),
+                from: 1_500,
+                to: Some(2_500),
+                since_at_least: false,
+                from_revision: Some(Some(1)),
+                to_revision: Some(Some(2)),
+            },
+        ],
+        place: Some(penatia_app_http::PlaceOccupancy {
+            ever_occupied: true,
+        }),
+        truncated: false,
+    }));
+
+    let (st, _, admin_c1) = json_call(
+        &app,
+        "GET",
+        "/api/v1/locations/placements?place=1/1",
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(admin_c1["spans"].as_array().unwrap().len(), 2);
+    assert_eq!(admin_c1["spans"][0]["from_revision"], 3);
+    assert_eq!(admin_c1["spans"][1]["retired"], true);
+    assert_eq!(admin_c1["place"]["ever_occupied"], true);
+
+    let (st, _, reader_c1) = json_call(
+        &app,
+        "GET",
+        "/api/v1/locations/placements?place=1/1",
+        Some("view-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(reader_c1["spans"].as_array().unwrap().len(), 1);
+    assert!(
+        !reader_c1["spans"][0]
+            .as_object()
+            .unwrap()
+            .contains_key("from_revision")
+    );
+    assert!(reader_c1["place"].is_null());
+
+    // 4. C2 pagination: 65 devices -> first page returns next_after_device = 64, after_device=64 forwarded.
+    svc.0.lock().unwrap().canned_buckets = Some(Ok(PlaceBucketsResult {
+        place: "1".into(),
+        from: t_past - 3_600_000,
+        to: t_past,
+        bucket_ms: 30_000.0,
+        devices: vec![],
+        next_after_device: Some(DeviceId(64)),
+    }));
+    let (st, _, p1) = json_call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=120",
+            t_past - 3_600_000,
+            t_past
+        ),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(p1["next_after_device"], 64);
+
+    let (st, _, _p2) = json_call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=120&after_device=64",
+            t_past - 3_600_000,
+            t_past
+        ),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        svc.0
+            .lock()
+            .unwrap()
+            .last_buckets_query
+            .as_ref()
+            .unwrap()
+            .after_device,
+        Some(DeviceId(64))
+    );
+
+    // 5. C3: Device measurements returns reported stats and leaves assumed uncounted; invisible device -> 404.
+    svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![MeasurementStats {
+        series: SeriesId(2),
+        first_at: Some(1_000),
+        last_at: Some(2_000),
+        samples: 42,
+    }]));
+    let (st, _, meas) = json_call(
+        &app,
+        "GET",
+        "/api/v1/devices/1/measurements?from=500&to=5000",
+        Some("scoped-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(meas["device"], 1);
+    let mlist = meas["measurements"].as_array().unwrap();
+    assert_eq!(mlist.len(), 2); // temperature (reported) + setpoint (assumed)
+    let temp_m = mlist
+        .iter()
+        .find(|m| m["capability"] == "0x0402/0x0000")
+        .unwrap();
+    assert_eq!(temp_m["fidelity"], "reported");
+    assert_eq!(temp_m["samples"], 42);
+    assert_eq!(temp_m["first_at"], 1_000);
+    let sp_m = mlist
+        .iter()
+        .find(|m| m["capability"] == "0x0201/0x0011")
+        .unwrap();
+    assert_eq!(sp_m["fidelity"], "assumed");
+    assert_eq!(sp_m["samples"], 0);
+    assert!(sp_m["first_at"].is_null());
+
+    // Device 2 is invisible to scoped-user -> 404.
+    let (st, _, _) = json_call(
+        &app,
+        "GET",
+        "/api/v1/devices/2/measurements",
+        Some("scoped-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // 5b. Unreadable capability omitted completely from C2 post-read intersection.
+    svc.0.lock().unwrap().canned_points = Some(Ok(PlacePointsResult {
+        place: "1/1".into(),
+        max_age_ms: 900_000,
+        moments: vec![penatia_app_http::PointMoment {
+            at: t_past,
+            devices: vec![penatia_app_http::PointMomentDevice {
+                device: DeviceId(1),
+                retired: false,
+                inside: Some(true),
+                visit: Some(penatia_app_http::VisitBounds {
+                    from: t_past - 60_000,
+                    to: None,
+                }),
+                readings: vec![
+                    penatia_app_http::PointReading {
+                        kind: penatia_app_http::TelemetrySeriesKind::Capability,
+                        endpoint: Some(1),
+                        capability: "0x0402/0x0000".into(),
+                        unit: Some("°C".into()),
+                        value: Some(25.5),
+                        sample_at: Some(t_past),
+                        age_ms: Some(0),
+                        fresh: true,
+                        reason: penatia_app_http::PointReadingReason::Ok,
+                    },
+                    penatia_app_http::PointReading {
+                        kind: penatia_app_http::TelemetrySeriesKind::Capability,
+                        endpoint: Some(1),
+                        capability: "x.secret.not-readable".into(),
+                        unit: None,
+                        value: Some(1.0),
+                        sample_at: Some(t_past),
+                        age_ms: Some(0),
+                        fresh: true,
+                        reason: penatia_app_http::PointReadingReason::Ok,
+                    },
+                ],
+            }],
+        }],
+        next_after_device: None,
+    }));
+    let (st, _, pts_r) = json_call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000,x.secret.not-readable&at={t_past}"
+        ),
+        Some("view-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let readings = pts_r["moments"][0]["devices"][0]["readings"]
+        .as_array()
+        .unwrap();
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0]["capability"], "0x0402/0x0000");
+
+    // 6. Access revoked between the read and the response -> 403 on C1 and C2!
+    let stall = Arc::new(Notify::new());
+    let entered = Arc::new(Notify::new());
+    {
+        let mut st_lock = svc.0.lock().unwrap();
+        st_lock.stall = Some(stall.clone());
+        st_lock.entered_stall = Some(entered.clone());
+    }
+    let app_clone = app.clone();
+    let req_task = tokio::spawn(async move {
+        json_call(
+            &app_clone,
+            "GET",
+            "/api/v1/locations/placements?place=1/1",
+            Some("view-user"),
+            None,
+        )
+        .await
+    });
+    entered.notified().await;
+    // Revoke view-user's grant while the store read is in flight!
+    {
+        let mut c = core.lock().unwrap();
+        let ids: Vec<_> = c.grants().of(&Principal::User(2)).map(|g| g.id).collect();
+        for gid in ids {
+            c.grants_mut().revoke(gid);
+        }
+    }
+    stall.notify_one();
+    let (st, _, body) = req_task.await.unwrap();
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "forbidden");
+}
