@@ -6,7 +6,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { chromium } = require("playwright");
 const { createWorld, T, KNOWN_SINCE, SGT } = require("./fixtures/places/engine.cjs");
-const { canonicalQuery, loadManifest, lookupResponse, verifyContractCheckValues } = require("./fixtures/places/manifest.cjs");
+const { canonicalQuery, loadManifest, lookupResponse, requestQuery, scriptEntries, scriptStates, verifyContractCheckValues } = require("./fixtures/places/manifest.cjs");
 
 // PENATIA_PLACES_DIST: another build to test (for example an older commit, to prove a regression test fails there).
 const DIST_DIR = process.env.PENATIA_PLACES_DIST || path.join(__dirname, "../dist");
@@ -31,6 +31,8 @@ async function launchBrowser() {
  * Strict Contract §8.1 manifest-backed replayer.
  * Serves exact recorded manifest entries by (overlay, role, method, path, canonicalQuery, step).
  * Validates POST content-type and JSON body, never rewrites windows/limits, and fails on any unrecorded call.
+ * With `script`, each write moves on to the next recorded state and every read is answered by its own operation;
+ * polling the same thing again in an unchanged state reuses that operation. `beforeReply` can delay a recorded reply.
  */
 function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
   const manifest = loadManifest();
@@ -39,8 +41,10 @@ function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
   const externalRequests = [];
   const unrecordedRequests = [];
   const expectedFailedUrls = new Set(opts.allowFailurePaths || []);
-  const postSteps = [...(opts.postSteps || [])];
-  let currentStep = opts.initialStep || "";
+  const states = opts.script ? scriptStates(manifest, overlay, role, opts.script) : null;
+  const servedSteps = []; // operations in the order they were first answered
+  let stateIndex = 0;
+  let stateReads = states ? states[0].reads : null;
   const pointGrids = new Map(); // place -> latest 25/13-instant point response served
 
   async function routeHandler(route) {
@@ -77,17 +81,13 @@ function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
       return reply(worldFallback.handleDeviceTelemetry(Number(devTelemMatch[1]), queryObj));
     }
 
-    let step = currentStep;
-    let nextAfterPost = null;
+    let step = "";
     if (opts.stepForRequest) {
-      const customStep = opts.stepForRequest({ method, pathname, query: queryObj, currentStep });
-      if (customStep !== undefined) step = customStep;
-    } else if (method === "POST" && postSteps.length > 0) {
-      const transition = postSteps.shift();
-      step = transition.postStep;
-      nextAfterPost = transition.afterStep;
-    } else if (pathname === "/api/v1/devices") {
-      step = "";
+      step = opts.stepForRequest({ method, pathname, query: queryObj });
+    } else if (states && method === "POST") {
+      step = states[stateIndex + 1]?.write.step ?? "(no further write in this script)";
+    } else if (states) {
+      step = stateReads.get(`${pathname}?${requestQuery(pathname, queryStr)}`) ?? "(not a read of this state)";
     }
 
     try {
@@ -95,8 +95,14 @@ function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
       if (method === "POST") {
         assert.equal(req.headers()["content-type"], found.entry.request.content_type, `POST content-type mismatch on ${step}`);
         assert.deepEqual(postBody, found.entry.request.body, `POST body mismatch on ${step}`);
-        if (nextAfterPost !== null) currentStep = nextAfterPost;
+        if (states) {
+          stateIndex += 1;
+          // A refused repeat changes nothing, so the reads recorded for the unchanged state stay valid.
+          if (states[stateIndex].reads.size > 0) stateReads = states[stateIndex].reads;
+        }
       }
+      if (step && !servedSteps.includes(step)) servedSteps.push(step);
+      if (opts.beforeReply) await opts.beforeReply({ method, pathname, query: queryObj, step });
       if (found.json?.mode === "points" && found.json.moments.length > 1) pointGrids.set(queryObj.place, found.json);
       return reply({ status: found.status, json: found.json });
     } catch (err) {
@@ -105,7 +111,7 @@ function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
     }
   }
 
-  return { manifest, pointGrids, requests, externalRequests, unrecordedRequests, expectedFailedUrls, routeHandler };
+  return { manifest, pointGrids, servedSteps, requests, externalRequests, unrecordedRequests, expectedFailedUrls, routeHandler };
 }
 
 /**
@@ -253,25 +259,148 @@ async function sumBucketTableReadings(page, sectionSelector) {
   });
 }
 
+/** Answer a place's own reads late, so a test that does not wait for them fails every time instead of now and then. */
+async function slowPlaceReads(rec) {
+  if (/^\/api\/v1\/locations\/(placements|telemetry|audit)$/.test(rec.pathname)) await new Promise((r) => setTimeout(r, 400));
+  return null;
+}
+
 const SGT_CLOCK = new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Singapore", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 
-/** The rendered row must state exactly the recorded value, sample time and age (or non-membership) of that moment. */
-function assertMomentRow(h, place, index, deviceId, capability, rowText, label) {
+const METRIC_CAPABILITY = {
+  CPU: "x.host.cpu-percent",
+  RAM: "x.host.memory-percent",
+  Disk: "x.host.disk-used:x.host.disk-total",
+  Temperature: "0x0402/0x0000",
+  Humidity: "0x0405/0x0000",
+};
+const NON_READING_WORDS = {
+  outside: "Not here then",
+  unknown: "Not known",
+  missing: "No reading",
+  unsupported: "Not measured by this device",
+};
+
+function expectedValue(reading) {
+  const value = Math.round(reading.value * (reading.kind === "ratio" ? 100 : 1) * 10) / 10;
+  const text = Number.isInteger(value) ? String(value) : value.toFixed(1);
+  if (reading.kind === "ratio" || reading.unit === "%") return `${text}%`;
+  return reading.unit ? `${text} ${reading.unit}` : text;
+}
+
+function expectedAge(ms) {
+  const min = Math.round(ms / 60_000);
+  if (min < 60) return `${min} min`;
+  return min % 60 === 0 ? `${min / 60} h` : `${Math.floor(min / 60)} h ${min % 60} min`;
+}
+
+/**
+ * The cell of one metric for one device at the shown moment must state exactly what C2 recorded for that metric:
+ * its value, that reading's own time and age, or the reason there is none. Other cells of the row cannot satisfy it.
+ * Returns the recorded reason ("ok" readings that are too old return "stale").
+ */
+async function assertMomentCell(h, dlg, { place, index, deviceId, metric, label }) {
   const moment = h.pointGrids.get(place).moments[index];
   const device = moment.devices.find((d) => d.device === deviceId);
-  if (!device || device.inside === false) {
-    assert.ok(rowText.includes("Not here then"), `${label} ${index}: expected "Not here then", got ${rowText}`);
-    return;
+  assert.ok(device, `${label} ${index}: device ${deviceId} must be recorded`);
+  const cells = await dlg.locator(`[data-device-id="${deviceId}"]`).evaluate((row) =>
+    [...row.querySelectorAll(".plc-sample-cell")].map((cell) => {
+      const text = (sel) => (cell.querySelector(sel)?.textContent ?? "").replace(/\s+/g, " ").trim();
+      return { name: text("small"), value: text("b"), meta: text(".plc-sample-meta") };
+    }),
+  );
+  const named = cells.filter((c) => c.name === metric);
+  assert.equal(named.length, 1, `${label} ${index}: exactly one ${metric} cell, got ${JSON.stringify(cells)}`);
+  const readings = device.readings.filter((x) => x.capability === METRIC_CAPABILITY[metric]);
+  assert.equal(readings.length, 1, `${label} ${index}: one recorded ${metric} reading`);
+  const reading = readings[0];
+  assert.equal(reading.reason === "outside", device.inside === false);
+  assert.equal(reading.reason === "unknown", device.inside === null);
+  if (reading.reason !== "ok") {
+    assert.deepEqual(named[0], { name: metric, value: "—", meta: NON_READING_WORDS[reading.reason] }, `${label} ${index}`);
+    return reading.reason;
   }
-  const reading = device.readings.find((r) => r.capability === capability);
-  assert.equal(reading.reason, "ok");
-  assert.equal(reading.sample_at, moment.at - reading.age_ms);
-  assert.equal(reading.age_ms, 0, `${label} ${index}: these scenarios sample exactly at the moment`);
-  const value = reading.unit === "%" ? `${Math.round(reading.value * 10) / 10}%` : `${reading.value.toFixed(1)} ${reading.unit}`;
-  const text = rowText.replace(/\s+/g, " ");
-  assert.ok(text.includes(` ${value} `), `${label} ${index}: expected value ${value} in ${text}`);
-  const when = `${SGT_CLOCK.format(reading.sample_at)}, 0 min before`;
-  assert.ok(text.includes(when), `${label} ${index}: expected "${when}" in ${text}`);
+  assert.equal(reading.age_ms, moment.at - reading.sample_at);
+  const when = `${SGT_CLOCK.format(reading.sample_at)}, ${expectedAge(reading.age_ms)} before`;
+  assert.deepEqual(
+    named[0],
+    { name: metric, value: expectedValue(reading), meta: reading.fresh ? when : `last reading ${when}` },
+    `${label} ${index}`,
+  );
+  return reading.fresh ? "ok" : "stale";
+}
+
+/** The shown time and coverage line must be the ones that follow from the recorded moment. */
+async function assertMomentCoverage(h, dlg, { place, index, metric, label }) {
+  const moment = h.pointGrids.get(place).moments[index];
+  const inside = moment.devices.filter((d) => d.inside === true);
+  const unknown = moment.devices.filter((d) => d.inside === null).length;
+  const fresh = inside.filter((d) =>
+    d.readings.some((x) => x.capability === METRIC_CAPABILITY[metric] && x.reason === "ok" && x.fresh),
+  );
+  const parts = (await dlg.locator("#plc-moment-coverage").innerText()).split(" · ");
+  if (inside.length === 0 && unknown === 0) {
+    assert.deepEqual(parts, ["No devices placed here at this moment"], `${label} ${index}`);
+  } else {
+    assert.equal(parts[0], `${fresh.length} of ${inside.length} devices here report ${metric}`, `${label} ${index}`);
+    assert.equal(parts.includes(`${unknown} not known`), unknown > 0, `${label} ${index}: ${parts}`);
+  }
+  const shown = await dlg.locator("#plc-moment-time").innerText();
+  assert.ok(shown.includes(SGT_CLOCK.format(moment.at)), `${label} ${index}: ${shown}`);
+}
+
+/** Walk every slider position; check the metric's cell for each device and the coverage. Counts the reasons per device. */
+async function assertEveryMoment(h, dlg, { place, metric, deviceIds, label }) {
+  const slider = dlg.getByRole("slider", { name: "Moment time" });
+  const count = h.pointGrids.get(place).moments.length;
+  assert.equal(await slider.getAttribute("max"), String(count - 1), `${label}: slider and recorded grid must have the same positions`);
+  const tally = Object.fromEntries(deviceIds.map((id) => [id, {}]));
+  for (let index = 0; index < count; index++) {
+    await slider.fill(String(index));
+    for (const deviceId of deviceIds) {
+      const reason = await assertMomentCell(h, dlg, { place, index, deviceId, metric, label });
+      tally[deviceId][reason] = (tally[deviceId][reason] || 0) + 1;
+    }
+    await assertMomentCoverage(h, dlg, { place, index, metric, label });
+  }
+  return tally;
+}
+
+/**
+ * waitForResponse for a promise that is awaited later. Should the case fail before that, the abandoned promise must not
+ * end the whole process: the failure is still thrown to whoever awaits it.
+ */
+function expectResponse(page, predicate) {
+  const response = page.waitForResponse(predicate);
+  response.catch(() => {});
+  return response;
+}
+
+async function until(condition, what) {
+  const deadline = Date.now() + 20_000;
+  while (!condition()) {
+    assert.ok(Date.now() < deadline, `Timed out waiting for ${what}`);
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
+
+/**
+ * Register before navigation, await before changing anything: the place's own first C1 and C2 reads (and the audit where
+ * asked) must have been answered with 200, or they would truthfully get a 404 after the place is gone.
+ */
+function firstPlaceReads(page, place, names = ["placements", "telemetry"]) {
+  const waits = names.map((name) =>
+    expectResponse(page, (res) => {
+      const url = new URL(res.url());
+      return url.pathname === `/api/v1/locations/${name}` && url.searchParams.get("place") === place;
+    }),
+  );
+  return async () => {
+    for (const res of await Promise.all(waits)) {
+      assert.equal(res.status(), 200, `${res.url()} must succeed before the place changes`);
+      await res.finished();
+    }
+  };
 }
 
 /** Hash navigation stays in one document, so wait for the views themselves: nothing on screen may still be loading. */
@@ -332,12 +461,34 @@ async function runSuite() {
       assert.equal(baseReaderLoc.json.rooms.length, 3);
       const catFail = lookupResponse(m, { overlay: "catalog-fail", role: "admin", method: "GET", path: "/api/v1/locations", query: "", step: "catalog-fail/001" });
       assert.equal(catFail.status, 503);
-      const c1 = lookupResponse(m, { overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", query: "", step: "conflict/001" });
-      assert.equal(c1.status, 409);
-      const c2 = lookupResponse(m, { overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", query: "", step: "conflict/002" });
-      assert.equal(c2.status, 200);
-      const c3 = lookupResponse(m, { overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", query: "", step: "conflict/003" });
-      assert.equal(c3.status, 409);
+      // Every read carries its concrete defaults, in the recording and in the lookup of a request that leaves them out.
+      const keysOf = (e) => new Set(e.query.split("&").map((x) => x.split("=")[0]));
+      const required = (e) => {
+        if (/\/measurements$/.test(e.path) || e.path.endsWith("/placements")) return ["from", "to"];
+        if (e.path.endsWith("/audit")) return ["limit"];
+        if (e.path.endsWith("/telemetry")) return keysOf(e).has("at") ? ["at", "max_age_ms"] : ["from", "to", "buckets"];
+        return [];
+      };
+      for (const e of m.entries) {
+        for (const key of required(e)) assert.ok(keysOf(e).has(key), `${e.path}?${e.query} must write out ${key}`);
+        if (keysOf(e).has("at")) assert.equal(keysOf(e).has("buckets"), false, "Point mode must not carry bucket defaults");
+      }
+      const bare = lookupResponse(m, { overlay: "base", role: "admin", method: "GET", path: "/api/v1/devices/5/measurements", query: "", step: "" });
+      assert.equal(bare.entry.query, `from=${T - 86_400_000}&to=${T}`);
+      const bareC1 = lookupResponse(m, { overlay: "base", role: "admin", method: "GET", path: "/api/v1/locations/placements", query: "device_id=5", step: "" });
+      assert.equal(bareC1.entry.query, `device_id=5&from=${KNOWN_SINCE}&to=${T}`);
+
+      // Every operation of a script has its own number; move-nas is exactly move, C1, Undo, C1.
+      const slugs = new Set(m.entries.filter((e) => e.step).map((e) => [e.overlay, e.role, e.step.split("/")[0]].join("|")));
+      for (const key of slugs) scriptEntries(m, ...key.split("|"));
+      assert.deepEqual(
+        scriptEntries(m, "move-nas", "admin", "move-nas").map((e) => `${e.method} ${e.path.split("/").pop()}`),
+        ["POST locations", "GET placements", "POST locations", "GET placements"],
+      );
+      assert.deepEqual(
+        scriptEntries(m, "move-nas", "admin", "conflict").filter((e) => e.method === "POST").map((e) => [e.request.body.revision, e.status]),
+        [[12, 409], [13, 200], [13, 409]],
+      );
 
       // A15: Verify engine.cjs Study point mode at [25 Dec noon, T] excludes non-current Mac mini
       const w = createWorld("base", "admin");
@@ -429,6 +580,13 @@ async function runSuite() {
       await page.keyboard.press("End");
       assert.equal(await inspDlg.locator("#plc-moment-time").innerText(), timeAtEnd, "End must return to latest moment");
 
+      // Every host cell at every one of the 25 positions, for each host metric.
+      for (const metric of ["CPU", "RAM", "Disk"]) {
+        await inspDlg.getByRole("button", { name: metric, exact: true }).click();
+        const tally = await assertEveryMoment(h, inspDlg, { place: "1/2", metric, deviceIds: [2, 4, 5], label: `Studio 24h ${metric}` });
+        assert.deepEqual(tally, { 2: { ok: 25 }, 4: { ok: 25 }, 5: { ok: 25 } });
+      }
+
       await inspDlg.getByRole("button", { name: "Temp", exact: true }).click();
       await inspDlg.getByText(/0 of 3 devices here report Temperature/).waitFor();
       await inspDlg.locator('[data-device-id="5"]').getByText("Not measured by this device").waitFor();
@@ -447,6 +605,12 @@ async function runSuite() {
       assert.ok(ptReq1, "1h Inspector must send 13-instant C2 point request");
       const instants1 = ptReq1.query.at.split(",").map(Number);
       for (let i = 1; i < instants1.length; i++) assert.ok(instants1[i] > instants1[i - 1], "13 instants must be strictly ascending");
+      for (const metric of ["CPU", "RAM", "Disk"]) {
+        const dlg1h = page.getByRole("dialog");
+        await dlg1h.getByRole("button", { name: metric, exact: true }).click();
+        const tally = await assertEveryMoment(h, dlg1h, { place: "1/2", metric, deviceIds: [2, 4, 5], label: `Studio 1h ${metric}` });
+        assert.deepEqual(tally, { 2: { ok: 13 }, 4: { ok: 13 }, 5: { ok: 13 } });
+      }
       await page.keyboard.press("Escape");
 
       // Living room: 0 of 1 CPU coverage, 14 populated buckets, 156 total samples, 10 Outside placement, "from 20:14", 13 of 25 moments inside
@@ -467,26 +631,31 @@ async function runSuite() {
       await lrDlg.getByText("0 of 1 devices here report CPU").waitFor();
       await lrDlg.locator('[data-device-id="7"]').getByText("Not measured by this device").waitFor();
       await lrDlg.getByRole("button", { name: "Temp", exact: true }).click();
-      let lrInsideCount = 0;
-      let lrOutsideCount = 0;
-      const lrSlider = lrDlg.getByRole("slider", { name: "Moment time" });
-      for (let i = 0; i < 25; i++) {
-        await lrSlider.fill(String(i));
-        const rowTxt = await lrDlg.locator('[data-device-id="7"]').innerText();
-        assertMomentRow(h, "1/3", i, 7, "0x0402/0x0000", rowTxt, "Living room");
-        const cov = await lrDlg.locator("#plc-moment-coverage").innerText();
-        if (rowTxt.includes("Not here then")) {
-          lrOutsideCount++;
-          assert.ok(cov.includes("No devices placed here at this moment"), `Unexpected outside coverage: ${cov}`);
-        } else {
-          assert.match(rowTxt, /\d+\.\d\s*°C/, "Inside Living room moment must render positive temperature");
-          assert.match(rowTxt, /\d{2}:\d{2},\s*0 min before/, "Inside Living room moment must render sample time and age");
-          assert.ok(cov.includes("1 of 1 devices here report Temperature"));
-          lrInsideCount++;
-        }
+      // 13 of 25 moments inside, each with its own temperature, time and age; the other 12 before it was placed here.
+      const lrTemp = await assertEveryMoment(h, lrDlg, { place: "1/3", metric: "Temperature", deviceIds: [7], label: "Living room 24h" });
+      assert.deepEqual(lrTemp, { 7: { outside: 12, ok: 13 } });
+      const lrHum = await (async () => {
+        await lrDlg.getByRole("button", { name: "Humidity", exact: true }).click();
+        return assertEveryMoment(h, lrDlg, { place: "1/3", metric: "Humidity", deviceIds: [7], label: "Living room 24h" });
+      })();
+      assert.deepEqual(lrHum, { 7: { outside: 12, ok: 13 } });
+      // The CPU placeholder at all 13 inside positions.
+      await lrDlg.getByRole("button", { name: "CPU", exact: true }).click();
+      const lrCpu = await assertEveryMoment(h, lrDlg, { place: "1/3", metric: "CPU", deviceIds: [7], label: "Living room 24h" });
+      assert.deepEqual(lrCpu, { 7: { outside: 12, unsupported: 13 } });
+      await page.keyboard.press("Escape");
+      await lrDlg.waitFor({ state: "hidden" });
+
+      // The same on the 13 positions of the 1h grid.
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/3?hours=1`);
+      await page.locator('.plc-climate-history[data-state="loaded"][data-hours="1"]').waitFor();
+      await page.getByRole("button", { name: "Compare readings" }).click();
+      await lrDlg.locator('[data-device-id="7"]').waitFor();
+      for (const [button, metric, reason] of [["Temp", "Temperature", "ok"], ["CPU", "CPU", "unsupported"]]) {
+        await lrDlg.getByRole("button", { name: button, exact: true }).click();
+        const tally = await assertEveryMoment(h, lrDlg, { place: "1/3", metric, deviceIds: [7], label: "Living room 1h" });
+        assert.deepEqual(tally, { 7: { [reason]: 13 } });
       }
-      assert.equal(lrInsideCount, 13, "Living room sensor must be inside at 13 of 25 moments in UI");
-      assert.equal(lrOutsideCount, 12, "Living room sensor must be outside at 12 of 25 moments in UI");
       await page.keyboard.press("Escape");
 
       // Study 24h: Mac mini not listed in roster or history
@@ -538,9 +707,10 @@ async function runSuite() {
     // 3. Strict §8.1 Manifest Replay of move-nas (24/1/25 moments with positive values/times/ages, 278/1/279 bucket totals, Study retains 6% at 09:12 age 0 after Undo!)
     await runCase("strict-manifest-move-nas-and-undo", async () => {
       const h = makeManifestHarness("move-nas", "admin", {
-        postSteps: [
-          { postStep: "move-nas/001", afterStep: "move-nas/002" },
-          { postStep: "move-nas/003", afterStep: "move-nas/004" },
+        script: [
+          { write: null, reads: ["move-nas-before"] },
+          { write: "move-nas/001", reads: ["move-nas/002", "move-nas-moved"] },
+          { write: "move-nas/003", reads: ["move-nas/004", "move-nas-undone"] },
         ],
       });
       const { context, page, assertClean } = await openContext(browser, h);
@@ -555,6 +725,14 @@ async function runSuite() {
       await moveDlg.waitFor({ state: "hidden" });
       await page.locator("#plc-move-result").getByText(/NAS/).waitFor();
 
+      // C1 of the moved device (move-nas/002): NAS is placed in Study since the move
+      const nasPlaced = () => page.locator(".plc-place-strip");
+      await page.goto(`${FIXTURE_ORIGIN}/#/devices/5`);
+      await nasPlaced().getByText("Home / Study").waitFor();
+      // C1's window ends at T and the new visit opens at T, so the recorded answer truthfully has no open span yet.
+      await nasPlaced().getByText("Placement time pending").waitFor();
+      assert.ok(h.servedSteps.includes("move-nas/002"));
+
       // Study (1/1): exact 1 sample in NAS bucket table + exact 1 inside moment (6% at 09:12, 0 min before) & 24 outside
       await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/1`);
       await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
@@ -563,24 +741,10 @@ async function runSuite() {
       assert.equal(await sumBucketTableReadings(page, ".plc-host-history"), 1, "move-nas: Study NAS bucket table must sum to 1 reading");
       await page.getByRole("button", { name: "Compare readings" }).click();
       const stDlg = page.getByRole("dialog");
-      const stSlider = stDlg.getByRole("slider", { name: "Moment time" });
-      let studyInside = 0;
-      let studyOutside = 0;
-      for (let i = 0; i < 25; i++) {
-        await stSlider.fill(String(i));
-        const rowTxt = await stDlg.locator('[data-device-id="5"]').innerText();
-        assertMomentRow(h, "1/1", i, 5, "x.host.cpu-percent", rowTxt, "Study NAS");
-        if (rowTxt.includes("Not here then")) {
-          studyOutside++;
-        } else {
-          assert.equal(i, 24, `Study NAS must only be inside at index 24 (09:12), got ${i}`);
-          assert.match(rowTxt, /\b6%/, "Study NAS at 09:12 must show 6%");
-          assert.match(rowTxt, /09:12,\s*0 min before/, "Study NAS at 09:12 must show 09:12, 0 min before");
-          studyInside++;
-        }
-      }
-      assert.equal(studyInside, 1, "move-nas: Study NAS inside moments must be 1");
-      assert.equal(studyOutside, 24, "move-nas: Study NAS outside moments must be 24");
+      const studyNas = await assertEveryMoment(h, stDlg, { place: "1/1", metric: "CPU", deviceIds: [5], label: "Study NAS" });
+      assert.deepEqual(studyNas, { 5: { outside: 24, ok: 1 } }, "move-nas: NAS is inside Study only at 09:12");
+      const studyNow = h.pointGrids.get("1/1").moments[24].devices.find((d) => d.device === 5).readings[0];
+      assert.deepEqual([studyNow.value, studyNow.sample_at, studyNow.age_ms], [6, T, 0]);
       await page.keyboard.press("Escape");
 
       // Studio (1/2): exact 278 samples in NAS bucket table + 24 inside moments (positive % & time/age) & 1 outside
@@ -593,24 +757,8 @@ async function runSuite() {
       await page.getByRole("button", { name: "Compare readings" }).click();
       const stuDlg = page.getByRole("dialog");
       await stuDlg.locator('[data-device-id="5"]').waitFor();
-      const stuSlider = stuDlg.getByRole("slider", { name: "Moment time" });
-      let studioInside = 0;
-      let studioOutside = 0;
-      for (let i = 0; i < 25; i++) {
-        await stuSlider.fill(String(i));
-        const rowTxt = await stuDlg.locator('[data-device-id="5"]').innerText();
-        assertMomentRow(h, "1/2", i, 5, "x.host.cpu-percent", rowTxt, "Studio NAS");
-        if (rowTxt.includes("Not here then")) {
-          assert.equal(i, 24, `Studio NAS must only be outside at index 24 (09:12), got ${i}`);
-          studioOutside++;
-        } else {
-          assert.match(rowTxt, /\d+(?:\.\d)?%/, `Studio NAS inside moment ${i} must show positive CPU%`);
-          assert.match(rowTxt, /\d{2}:\d{2},\s*0 min before/, `Studio NAS inside moment ${i} must show time and 0 min before`);
-          studioInside++;
-        }
-      }
-      assert.equal(studioInside, 24, "move-nas: Studio NAS inside moments must be 24");
-      assert.equal(studioOutside, 1, "move-nas: Studio NAS outside moments must be 1");
+      const studioNas = await assertEveryMoment(h, stuDlg, { place: "1/2", metric: "CPU", deviceIds: [5], label: "Studio NAS" });
+      assert.deepEqual(studioNas, { 5: { ok: 24, outside: 1 } }, "move-nas: NAS is inside Studio at 24 moments");
       await page.keyboard.press("Escape");
 
       // Home (1): exact 279 samples in NAS bucket table + 25 inside moments (0 outside)
@@ -622,18 +770,8 @@ async function runSuite() {
       await page.getByRole("button", { name: "Compare readings" }).click();
       const homeDlg = page.getByRole("dialog");
       await homeDlg.locator('[data-device-id="5"]').waitFor();
-      const homeSlider = homeDlg.getByRole("slider", { name: "Moment time" });
-      let homeInside = 0;
-      for (let i = 0; i < 25; i++) {
-        await homeSlider.fill(String(i));
-        const rowTxt = await homeDlg.locator('[data-device-id="5"]').innerText();
-        assertMomentRow(h, "1", i, 5, "x.host.cpu-percent", rowTxt, "Home NAS");
-        assert.equal(rowTxt.includes("Not here then"), false, `Home NAS must be inside at moment ${i}`);
-        assert.match(rowTxt, /\d+(?:\.\d)?%/);
-        assert.match(rowTxt, /\d{2}:\d{2},\s*0 min before/);
-        homeInside++;
-      }
-      assert.equal(homeInside, 25, "move-nas: Home NAS inside moments must be 25");
+      const homeNas = await assertEveryMoment(h, homeDlg, { place: "1", metric: "CPU", deviceIds: [5], label: "Home NAS" });
+      assert.deepEqual(homeNas, { 5: { ok: 25 } }, "move-nas: NAS is inside Home at all 25 moments");
       await page.keyboard.press("Escape");
 
       // Undo (strictly validated against move-nas/003 -> move-nas/004): Study STILL retains 6% at 09:12, 0 min before AND 1 reading!
@@ -650,10 +788,132 @@ async function runSuite() {
       await page.getByRole("button", { name: "Compare readings" }).click();
       const afterUndoDlg = page.getByRole("dialog");
       await afterUndoDlg.locator('[data-device-id="5"]').getByText(/\b6%/).first().waitFor();
-      await afterUndoDlg.locator('[data-device-id="5"]').getByText(/09:12,\s*0 min before/).first().waitFor();
+      const undone = await assertEveryMoment(h, afterUndoDlg, { place: "1/1", metric: "CPU", deviceIds: [5], label: "Study NAS after Undo" });
+      assert.deepEqual(undone, { 5: { outside: 24, ok: 1 } }, "Undo must leave the 09:12 reading in Study");
       await page.keyboard.press("Escape");
 
+      // C1 after Undo (move-nas/004): back in Studio, and the four prescribed operations ran in their order
+      await page.goto(`${FIXTURE_ORIGIN}/#/devices/5`);
+      await nasPlaced().getByText("Home / Studio").waitFor();
+      await contentLoaded(page);
+      assert.deepEqual(
+        h.servedSteps.filter((step) => step.startsWith("move-nas/")),
+        ["move-nas/001", "move-nas/002", "move-nas/003", "move-nas/004"],
+      );
+
       assertClean("strict-manifest-move-nas");
+      await context.close();
+    });
+
+    // 3b. Strict replay of the conflict script: stale write, changed-body retry, and the same body again with another status
+    await runCase("strict-manifest-conflict-replay", async () => {
+      let release = null;
+      let holdCatalogue = false;
+      const h = makeManifestHarness("move-nas", "admin", {
+        script: "conflict",
+        allowFailurePaths: ["/api/v1/locations"],
+        beforeReply: async ({ method, pathname }) => {
+          if (method === "POST" && !release) holdCatalogue = true;
+          else if (holdCatalogue && method === "GET" && pathname === "/api/v1/locations") {
+            holdCatalogue = false;
+            await new Promise((resolve) => { release = resolve; });
+          }
+        },
+      });
+      const { context, page, assertClean } = await openContext(browser, h);
+      const moveNas = page.getByRole("button", { name: "Move for NAS" });
+      const moveToStudy = async () => {
+        await moveNas.click();
+        const dlg = page.getByRole("dialog");
+        await dlg.getByRole("combobox", { name: "Room" }).selectOption("1");
+        await dlg.getByRole("button", { name: "Save" }).click();
+        await dlg.waitFor({ state: "hidden" });
+      };
+      const checkCompare = async (expected, label) => {
+        await page.getByRole("button", { name: "Compare readings" }).click();
+        const dlg = page.getByRole("dialog");
+        await dlg.locator('[data-device-id="5"]').waitFor();
+        assert.deepEqual(await assertEveryMoment(h, dlg, { place: "1/2", metric: "CPU", deviceIds: [5], label }), { 5: expected });
+        await page.keyboard.press("Escape");
+        await dlg.waitFor({ state: "hidden" });
+      };
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+      await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+      await checkCompare({ ok: 25 }, "before the conflict");
+
+      // The other client's rename made revision 12 stale. Editing stays locked while the recorded catalogue is held back.
+      await moveToStudy();
+      await page.locator("main .location-notice").waitFor();
+      await page.waitForFunction(() => document.querySelector('button[aria-label="Move for NAS"]')?.disabled === true);
+      await until(() => release, "the held request");
+      release();
+      await page.waitForFunction(() => document.querySelector('button[aria-label="Move for NAS"]')?.disabled === false);
+
+      await moveToStudy();
+      await page.locator("#plc-move-result").getByText(/NAS/).waitFor();
+      await page.locator('.plc-roster [data-member="5"]').waitFor({ state: "detached" });
+      await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+      await checkCompare({ ok: 24, outside: 1 }, "after the retry");
+
+      const writes = h.requests.filter((x) => x.method === "POST").map((x) => x.body);
+      assert.deepEqual(writes.map((b) => b.revision), [12, 13], "The retry must carry the new revision");
+      const repeated = await page.evaluate(async (body) => {
+        const res = await fetch("/api/v1/locations", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        return { status: res.status, json: await res.json() };
+      }, writes[1]);
+      assert.equal(repeated.status, 409);
+      assert.equal(repeated.json.code, "stale_revision");
+      const recordedWrites = scriptEntries(h.manifest, "move-nas", "admin", "conflict").filter((e) => e.method === "POST").map((e) => e.step);
+      assert.equal(recordedWrites.length, 3);
+      assert.deepEqual(h.servedSteps.filter((step) => recordedWrites.includes(step)), recordedWrites, "All three writes, in script order");
+      assertClean("strict-manifest-conflict-replay");
+      await context.close();
+    });
+
+    // 3c. The replay itself must refuse a write whose body or content type differs, and any read the state does not have
+    await runCase("strict-manifest-refuses-mismatches", async () => {
+      const h = makeManifestHarness("move-nas", "admin", { script: "conflict" });
+      const { context, page } = await openContext(browser, h);
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+      await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+      assert.deepEqual(h.unrecordedRequests, []);
+      const body = scriptEntries(h.manifest, "move-nas", "admin", "conflict").find((e) => e.method === "POST").request.body;
+      const send = (type, value) =>
+        page.evaluate(
+          async ([t, v]) => (await fetch("/api/v1/locations", { method: "POST", headers: { "content-type": t }, body: JSON.stringify(v) })).status,
+          [type, value],
+        );
+      assert.equal(await send("application/json", { ...body, revision: 11 }), 500);
+      assert.match(h.unrecordedRequests.at(-1), /POST body mismatch/);
+      assert.equal(await send("text/plain", body), 500);
+      assert.match(h.unrecordedRequests.at(-1), /POST content-type mismatch/);
+      assert.equal(await page.evaluate(async () => (await fetch("/api/v1/locations/placements?device_id=5")).status), 500);
+      assert.match(h.unrecordedRequests.at(-1), /not a read of this state/);
+      assert.equal(await send("application/json", body), 409, "The recorded write itself is answered");
+      await context.close();
+    });
+
+    // 3d. The cell check must fail when the right value stands in the wrong cell
+    await runCase("strict-manifest-cell-check-can-fail", async () => {
+      const h = makeManifestHarness("base", "admin");
+      const { context, page, assertClean } = await openContext(browser, h);
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+      await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+      await page.getByRole("button", { name: "Compare readings" }).click();
+      const dlg = page.getByRole("dialog");
+      await dlg.locator('[data-device-id="5"]').waitFor();
+      const at = { place: "1/2", index: 24, deviceId: 5, metric: "CPU", label: "swapped" };
+      assert.equal(await assertMomentCell(h, dlg, at), "ok");
+      const swap = (sel) =>
+        dlg.locator('[data-device-id="5"]').evaluate((row, target) => {
+          const [a, b] = [...row.querySelectorAll(".plc-sample-cell")].map((c) => c.querySelector(target));
+          [a.textContent, b.textContent] = [b.textContent, a.textContent];
+        }, sel);
+      await swap("b");
+      const rowText = (await dlg.locator('[data-device-id="5"]').innerText()).replace(/\s+/g, " ");
+      assert.ok(rowText.includes(" 6% ") && rowText.includes("09:12, 0 min before"), "The row as a whole still contains the value and time");
+      await assert.rejects(assertMomentCell(h, dlg, at), /swapped 24/);
+      assertClean("strict-manifest-cell-check-can-fail");
       await context.close();
     });
 
@@ -680,20 +940,9 @@ async function runSuite() {
         await page.getByRole("button", { name: "Compare readings" }).click();
         const dlg = page.getByRole("dialog");
         const slider = dlg.getByRole("slider", { name: "Moment time" });
-        let freshCount = 0;
-        let staleCount = 0;
-        for (let i = 0; i < 25; i++) {
-          await slider.fill(String(i));
-          const nasTxt = await dlg.locator('[data-device-id="5"]').innerText();
-          if (nasTxt.includes("last reading 06:42")) staleCount++;
-          else {
-            assert.match(nasTxt, /\d+(?:\.\d)?%/);
-            assert.match(nasTxt, /\d{2}:\d{2},\s*0 min before/);
-            freshCount++;
-          }
-        }
-        assert.equal(freshCount, 22, "offline-nas must be fresh at 22 of 25 moments");
-        assert.equal(staleCount, 3, "offline-nas must be stale at 3 of 25 moments");
+        await dlg.locator('[data-device-id="5"]').waitFor();
+        const off24 = await assertEveryMoment(h, dlg, { place: "1/2", metric: "CPU", deviceIds: [2, 4, 5], label: "offline-nas 24h" });
+        assert.deepEqual(off24, { 2: { ok: 25 }, 4: { ok: 25 }, 5: { ok: 22, stale: 3 } });
         await slider.fill("22");
         await dlg.locator('[data-device-id="5"]').getByText(/last reading 06:42, 30 min before/).first().waitFor();
         await slider.fill("23");
@@ -708,15 +957,9 @@ async function runSuite() {
         assert.equal(await page.locator(".plc-peaks").getByText("NAS").count(), 0);
         await page.getByRole("button", { name: "Compare readings" }).click();
         const d1h = page.getByRole("dialog");
-        const s1h = d1h.getByRole("slider", { name: "Moment time" });
-        let fresh1h = 0;
-        for (let i = 0; i < 13; i++) {
-          await s1h.fill(String(i));
-          const txt = await d1h.locator('[data-device-id="5"]').innerText();
-          assert.ok(txt.includes("last reading 06:42"), `offline-nas 1h moment ${i} must be stale`);
-          if (!txt.includes("last reading 06:42")) fresh1h++;
-        }
-        assert.equal(fresh1h, 0, "offline-nas must have 0 of 13 fresh moments in 1h");
+        await d1h.locator('[data-device-id="5"]').waitFor();
+        const off1 = await assertEveryMoment(h, d1h, { place: "1/2", metric: "CPU", deviceIds: [2, 4, 5], label: "offline-nas 1h" });
+        assert.deepEqual(off1, { 2: { ok: 13 }, 4: { ok: 13 }, 5: { stale: 13 } }, "offline-nas must have 0 of 13 fresh moments in 1h");
         await page.keyboard.press("Escape");
         assertClean("strict-manifest-offline-nas");
         await context.close();
@@ -739,26 +982,15 @@ async function runSuite() {
         // Step ALL 25 real moments: 12 moments (09:12..20:12) have 3 of 3 + 2 not known; 13 moments (21:12..09:12) have 5 of 5!
         await page.getByRole("button", { name: "Compare readings" }).click();
         const rDlg = page.getByRole("dialog");
-        const rSlider = rDlg.getByRole("slider", { name: "Moment time" });
-        let unknownPhase = 0;
-        let insidePhase = 0;
-        for (let i = 0; i < 25; i++) {
-          await rSlider.fill(String(i));
-          const cov = await rDlg.locator("#plc-moment-coverage").innerText();
-          const d1Txt = await rDlg.locator('[data-device-id="1"]').innerText();
-          const d6Txt = await rDlg.locator('[data-device-id="6"]').innerText();
-          if (cov.includes("3 of 3 devices here report CPU · 2 not known")) {
-            assert.ok(d1Txt.includes("Not known") && d6Txt.includes("Not known"));
-            unknownPhase++;
-          } else {
-            assert.ok(cov.includes("5 of 5 devices here report CPU"), `Unexpected coverage at ${i}: ${cov}`);
-            assert.match(d1Txt, /\d+(?:\.\d)?%/);
-            assert.match(d6Txt, /\d+(?:\.\d)?%/);
-            insidePhase++;
-          }
-        }
-        assert.equal(unknownPhase, 12, "reader-hidden Studio 24h must have 12 moments with 2 unknown devices");
-        assert.equal(insidePhase, 13, "reader-hidden Studio 24h must have 13 moments with 5 inside devices");
+        await rDlg.locator('[data-device-id="1"]').waitFor();
+        const rh = await assertEveryMoment(h, rDlg, { place: "1/2", metric: "CPU", deviceIds: [1, 2, 4, 5, 6], label: "reader-hidden" });
+        assert.deepEqual(rh, { 1: { unknown: 12, ok: 13 }, 2: { ok: 25 }, 4: { ok: 25 }, 5: { ok: 25 }, 6: { unknown: 12, ok: 13 } });
+        const grid = h.pointGrids.get("1/2").moments;
+        await rDlg.getByRole("slider", { name: "Moment time" }).fill("0");
+        await rDlg.getByText("3 of 3 devices here report CPU · 2 not known").waitFor();
+        assert.equal(grid[0].devices.filter((d) => d.inside === null).length, 2);
+        await rDlg.getByRole("slider", { name: "Moment time" }).fill("24");
+        await rDlg.getByText(/5 of 5 devices here report CPU/).waitFor();
         await page.keyboard.press("Escape");
         assertClean("strict-manifest-reader-hidden");
         await context.close();
@@ -846,6 +1078,15 @@ async function runSuite() {
         await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
         await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
         await page.locator(".plc-host-history").getByText("Not known before 26 Dec, 11:00.").waitFor();
+        // The moments themselves: at the 20 positions before 26 Dec 11:00 nobody's place is known; afterwards it is.
+        await page.getByRole("button", { name: "Compare readings" }).click();
+        const early = page.getByRole("dialog");
+        await early.locator('[data-device-id="5"]').waitFor();
+        const tally = await assertEveryMoment(h, early, { place: "1/2", metric: "CPU", deviceIds: [2, 4, 5], label: "pre-history" });
+        for (const id of [2, 4, 5]) assert.equal(tally[id].unknown, 20, `pre-history ${id}: ${JSON.stringify(tally[id])}`);
+        assert.equal(tally[4].outside, 5, "Mac mini was still in Study on 26 Dec before 18:00");
+        await early.getByRole("slider", { name: "Moment time" }).fill("0");
+        await early.getByText("0 of 0 devices here report CPU · 3 not known").waitFor();
         assertClean("strict-manifest-pre-history");
         await context.close();
       }
@@ -1057,10 +1298,7 @@ async function runSuite() {
     // 7. Bulk In & Out, 65-device limit, Rename keeps history, Find exact match, Catalogue delete lock & ever_occupied, Audit paging
     await runCase("bulk-in-out-manage-find-and-audit", async () => {
       const h = makeManifestHarness("manage-flow", "admin", {
-        postSteps: Array.from({ length: 8 }, (_, i) => ({
-          postStep: `manage-flow/${String(2 * i + 1).padStart(3, "0")}`,
-          afterStep: `manage-flow/${String(2 * i + 2).padStart(3, "0")}`,
-        })),
+        script: "manage-flow",
       });
       const { context, page, assertClean } = await openContext(browser, h);
 
@@ -1219,12 +1457,14 @@ async function runSuite() {
     // 8. Round 2 Regressions: Blocking deleted/vanished room (admin & reader), trace persistence & 2nd CPU endpoint, pending strip 1x, 90s CPU TTL, open Inspector external move & C3 503 Retry, 409 registration_pending & dialog error clearing & Rename conflict, mixed-age Daikin & silent probe label, silent Bedroom empty state, unknown availability, Stud vs Study focus, local delete focus -> H1, missing ever_occupied, mobile device switcher & 6h range sync!
     // R2 New #1 (BLOCKING): Admin deletes open Bedroom -> available -> unavailable -> available with working recovery link, zero page errors!
     await runCase("r2-blocking-admin-deleted-room", async () => {
-      const h = makeDynamicHarness("base", "admin");
+      const h = makeDynamicHarness("base", "admin", { onRequest: slowPlaceReads });
       const { context, page, assertClean } = await openContext(browser, h);
+      const firstReads = firstPlaceReads(page, "1/4", ["placements", "telemetry", "audit"]);
       await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/4`);
       await page.locator("h1", { hasText: "Bedroom" }).waitFor();
-      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
-      await page.waitForLoadState("networkidle");
+      await firstReads();
+      await page.getByText("Add a device to start recording here.").waitFor();
+      await contentLoaded(page);
       // External client deletes Bedroom (rev 12 -> 13)
       h.world.handleCatalogWrite({ op: "delete_room", revision: 12, room_id: 4 }, "admin");
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
@@ -1243,6 +1483,7 @@ async function runSuite() {
     await runCase("r2-blocking-reader-vanished-room", async () => {
       const h = makeDynamicHarness("base", "admin", {
         onRequest: async (rec, world) => {
+          await slowPlaceReads(rec);
           if (rec.method === "GET" && rec.pathname === "/api/v1/locations") return world.getLocations("reader");
           if (rec.pathname === "/api/v1/locations/placements") return world.handlePlacements(rec.query, "reader");
           if (rec.pathname === "/api/v1/locations/telemetry") return world.handleTelemetry(rec.query, "reader");
@@ -1250,10 +1491,12 @@ async function runSuite() {
         },
       });
       const { context, page, assertClean } = await openContext(browser, h);
+      const firstReads = firstPlaceReads(page, "1/3");
       await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/3`);
       await page.locator("h1", { hasText: "Living room" }).waitFor();
-      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
-      await page.waitForLoadState("networkidle");
+      await firstReads();
+      await page.locator('.plc-climate-history[data-state="loaded"]').waitFor();
+      await contentLoaded(page);
       // Admin empties Living room (rev 12 -> 13) -> disappears from reader's catalogue
       const outRes = h.world.handleCatalogWrite({ op: "place_many", revision: 12, placements: [{ device_id: 7, site_id: null, room_id: null }] }, "admin");
       assert.equal(outRes.status, 200);
@@ -1261,10 +1504,14 @@ async function runSuite() {
       await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
       await page.getByText("This place no longer exists or is no longer visible to you.").waitFor();
       // Admin moves Daikin back into Living room (rev 13 -> 14) -> Living room reappears cleanly on the same route!
+      const restoredReads = firstPlaceReads(page, "1/3");
       const backRes = h.world.handleCatalogWrite({ op: "place_many", revision: 13, placements: [{ device_id: 7, site_id: 1, room_id: 3 }] }, "admin");
       assert.equal(backRes.status, 200);
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
       await page.locator("h1", { hasText: "Living room" }).waitFor();
+      await restoredReads();
+      await page.locator('.plc-climate-history[data-state="loaded"]').waitFor();
+      await contentLoaded(page);
       assertClean("r2-blocking-reader-vanished-room");
       await context.close();
     });
@@ -1674,12 +1921,11 @@ async function runSuite() {
       const made = h.world.handleCatalogWrite({ op: "create_room", revision: 12, site_id: 1, name: "Attic" }, "admin");
       assert.equal(made.json.id, 5);
       // The new page's own first reads must be answered before the room goes away, or they truthfully get a 404.
-      const firstReads = ["placements", "audit"].map((name) =>
-        page.waitForResponse((res) => res.url().includes(`/locations/${name}`) && res.url().includes("1%2F5")),
-      );
+      const firstReads = firstPlaceReads(page, "1/5", ["placements", "telemetry", "audit"]);
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Attic" }).waitFor();
-      await Promise.all(firstReads);
+      await firstReads();
+      await page.getByText("Add a device to start recording here.").waitFor();
       h.world.handleCatalogWrite({ op: "delete_room", revision: 13, room_id: 5 }, "admin");
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
@@ -1711,7 +1957,7 @@ async function runSuite() {
             },
           });
           const { context, page, assertClean } = await openContext(browser, h);
-          const placements = page.waitForResponse((r) => r.url().includes("/api/v1/locations/placements"));
+          const placements = expectResponse(page, (r) => r.url().includes("/api/v1/locations/placements"));
           await page.goto(`${FIXTURE_ORIGIN}/${hash}`);
           await (await placements).finished();
           await page.locator(`${panel}[data-state="${mode === "failed" ? "error" : "loading"}"]`).waitFor();
@@ -1833,6 +2079,257 @@ async function runSuite() {
         await context.close();
       }
       assert.deepEqual([...new Set(problems)], []);
+    });
+
+    // Round 3, M-b: when the open place disappears, focus goes to the heading that says so, not to the document.
+    await runCase("r3-focus-when-the-open-place-disappears", async () => {
+      for (const start of ["dialog", "button", "rail"]) {
+        const h = makeDynamicHarness("base", "admin");
+        const { context, page, assertClean } = await openContext(browser, h);
+        const firstReads = firstPlaceReads(page, "1/4", ["placements", "telemetry", "audit"]);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/4`);
+        await firstReads();
+        await page.getByText("Add a device to start recording here.").waitFor();
+        await contentLoaded(page);
+        if (start === "dialog") {
+          await page.getByRole("button", { name: "Manage", exact: true }).click();
+          await page.getByRole("dialog").waitFor();
+        } else if (start === "button") {
+          await page.getByRole("button", { name: "Move devices here" }).focus();
+        } else {
+          await page.locator(".plc-rail-disclosure").focus();
+        }
+        h.world.handleCatalogWrite({ op: "delete_room", revision: 12, room_id: 4 }, "admin");
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
+        await page.waitForTimeout(100);
+        const focused = await page.evaluate(() => [document.activeElement?.tagName, document.activeElement?.className, document.activeElement?.textContent]);
+        if (start === "rail") assert.ok(focused[1].includes("plc-rail-disclosure"), `Focus outside the place must stay: ${focused}`);
+        else assert.deepEqual([focused[0], focused[2]], ["H1", "Place unavailable"], start);
+        assert.equal(await page.getByRole("status").getByText("This place no longer exists or is no longer visible to you.").count(), 1);
+        assertClean(`r3-focus ${start}`);
+        await context.close();
+      }
+    });
+
+    // Round 3, M-d: a stale reading adds its badge beside the sensor; the count and the sensor's name and link stay.
+    await runCase("r3-climate-heading-keeps-sensor-names", async () => {
+      const h = makeManifestHarness("stale-daikin", "admin");
+      const { context, page, assertClean } = await openContext(browser, h);
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/3`);
+      await page.locator('.plc-climate-history[data-state="loaded"]').waitFor();
+      const head = page.locator(".plc-climate-history header");
+      assert.match((await head.locator("p").innerText()).replace(/\s+/g, " "), /^1 sensor · Daikin remote .*Stale · 07:12/);
+      assert.match(await head.getByRole("link", { name: "Daikin remote" }).getAttribute("href"), /^#\/devices\/7/);
+      assertClean("r3-climate-heading");
+      await context.close();
+    });
+
+    // Round 3, new 1: a measurement without a value is "not reported"; it never takes the time of the other one.
+    await runCase("r3-missing-climate-is-not-stale", async () => {
+      const TEMP = "0x0402/0x0000";
+      const HUM = "0x0405/0x0000";
+      for (const [missing, label, kept] of [
+        [[TEMP], "Temperature not reported", "56%"],
+        [[HUM], "Humidity not reported", "24.6"],
+        [[TEMP, HUM], "Temperature and humidity not reported", null],
+      ]) {
+        const h = makeDynamicHarness("base", "admin", {
+          onRequest: async (rec, world) => {
+            if (rec.pathname !== "/api/v1/devices") return null;
+            const devices = world.getDevices().json.devices.map((d) =>
+              d.id !== 7
+                ? d
+                : {
+                    ...d,
+                    endpoints: d.endpoints.map((ep) => ({
+                      ...ep,
+                      capabilities: ep.capabilities.map((c) => (missing.includes(c.id) ? { ...c, value: null } : c)),
+                    })),
+                  },
+            );
+            return { status: 200, json: { devices } };
+          },
+        });
+        const { context, page, assertClean } = await openContext(browser, h);
+        const noStale = async (where) => {
+          const text = await page.locator("main").innerText();
+          assert.equal(/stale/i.test(text), false, `${label}, ${where}: nothing is stale, got ${text.match(/.{0,40}stale.{0,40}/i)?.[0]}`);
+        };
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/3`);
+        await page.locator('.plc-climate-history[data-state="loaded"]').waitFor();
+        await page.locator(".plc-climate-history header").getByText(label).waitFor();
+        await page.locator('[data-member="7"] .plc-member-health').getByText(label).waitFor();
+        await page.getByText(`Daikin remote: ${label}`).waitFor();
+        await noStale("room");
+        const values = await page.locator(".plc-climate-values").innerText();
+        for (const [cap, name] of [[TEMP, "Temperature"], [HUM, "Humidity"]]) {
+          const expected = missing.includes(cap) ? `${name} · Not reported` : `${name} · Latest · 09:12`;
+          assert.ok(values.includes(expected), `Expected "${expected}" in ${values}`);
+        }
+        const roster = await page.locator('[data-member="7"] .plc-member-readings').innerText();
+        for (const [cap, name] of [[TEMP, "Temperature"], [HUM, "Humidity"]]) {
+          assert.equal(roster.includes(`${name} not reported`), missing.includes(cap), roster);
+        }
+        if (kept) assert.ok(roster.includes(kept) && values.includes(kept), `The reported measurement stays current: ${roster}`);
+
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations`);
+        const tile = page.locator(".plc-room-tile", { hasText: "Living room" });
+        await tile.getByText(label).first().waitFor();
+        await tile.getByText("Not reported", { exact: true }).first().waitFor();
+        await page.getByText(/some climate readings not reported/).waitFor();
+        await noStale("map");
+
+        await page.goto(`${FIXTURE_ORIGIN}/#/devices?at=1/3`);
+        await page.getByText(label).first().waitFor();
+        assert.equal(await page.getByText(/all healthy/i).count(), 0);
+        await noStale("overview");
+        assertClean(`r3-missing-climate ${label}`);
+        await context.close();
+      }
+    });
+
+    // The same where climate readings stand beside a host, and in the Unassigned panel of the map.
+    await runCase("r3-missing-climate-on-host-and-unassigned", async () => {
+      const without = (world, deviceId, endpoint) => ({
+        status: 200,
+        json: {
+          devices: world.getDevices().json.devices.map((d) => ({
+            ...d,
+            endpoints: d.endpoints.map((ep) => ({
+              ...ep,
+              capabilities: ep.capabilities.map((c) =>
+                d.id === deviceId && (endpoint === null || ep.number === endpoint) && c.id === "0x0402/0x0000" ? { ...c, value: null } : c,
+              ),
+            })),
+          })),
+        },
+      });
+      {
+        const probes = createWorld("two-climate-endpoints", "admin").getDevices().json.devices.find((d) => d.id === 2);
+        const desk = probes.endpoints.find((ep) => ep.label === "Desk probe");
+        const h = makeDynamicHarness("two-climate-endpoints", "admin", {
+          onRequest: async (rec, world) => (rec.pathname === "/api/v1/devices" ? without(world, 2, desk.number) : null),
+        });
+        const { context, page, assertClean } = await openContext(browser, h);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+        await page.locator('.plc-climate-history[data-state="loaded"]').waitFor();
+        const hybrid = page.locator('[data-member="2"] .plc-hybrid-climate');
+        const rows = await hybrid.locator(":scope > span").allInnerTexts();
+        assert.match(rows.find((x) => x.includes("Desk probe")), /Temp not reported/);
+        assert.match(rows.find((x) => x.includes("Rack probe")), /\d°C|\d\s°C/);
+        assert.equal(/Temp not reported/.test(rows.find((x) => x.includes("Rack probe"))), false);
+        await page.locator(".plc-climate-history header").getByText("Desk probe temperature not reported").waitFor();
+        assert.equal(/stale/i.test(await page.locator("main").innerText()), false);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations`);
+        await page.locator('[data-host="2"]').getByText(/Temp not reported/).first().waitFor();
+        assertClean("r3-missing-climate host");
+        await context.close();
+      }
+      {
+        const h = makeDynamicHarness("base", "admin", {
+          onRequest: async (rec, world) => (rec.pathname === "/api/v1/devices" ? without(world, 7, null) : null),
+        });
+        h.world.handleCatalogWrite({ op: "place_many", revision: 12, placements: [{ device_id: 7, site_id: null, room_id: null }] }, "admin");
+        const { context, page, assertClean } = await openContext(browser, h);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations`);
+        await page.getByText("5 of 7 placed").waitFor();
+        await page.locator("main").getByText("Temp not reported").first().waitFor();
+        await page.locator("main").getByText("56%").first().waitFor();
+        assert.equal(/stale/i.test(await page.locator("main").innerText()), false);
+        assertClean("r3-missing-climate unassigned");
+        await context.close();
+      }
+    });
+
+    // Round 3, finding 3: after a move, rows asked for the old catalogue never stand under the new one, loading or failed.
+    await runCase("r3-compare-suppresses-readings-of-an-old-catalogue", async () => {
+      for (const mode of ["grid", "exact"]) {
+        let failing = false;
+        let release = null;
+        const isMode = (rec) =>
+          rec.pathname === "/api/v1/locations/telemetry" && rec.query.at && rec.query.at.includes(",") === (mode === "grid");
+        const h = makeDynamicHarness("base", "admin", {
+          allowFailurePaths: ["/api/v1/locations/telemetry"],
+          onRequest: async (rec) => {
+            if (!failing || !isMode(rec)) return null;
+            await new Promise((resolve) => { release = resolve; });
+            return { status: 503, json: { error: "unavailable" } };
+          },
+        });
+        const { context, page, assertClean } = await openContext(browser, h);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+        await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+        if (mode === "grid") await page.getByRole("button", { name: "Compare readings" }).click();
+        else await page.locator(".plc-peak").first().click();
+        const dlg = page.getByRole("dialog");
+        await dlg.locator('[data-device-id="5"]').getByText(/%/).first().waitFor();
+        const shownAt = await dlg.locator("#plc-moment-time").innerText();
+        const nothingOld = async (when) => {
+          assert.equal(await dlg.locator("[data-device-id]").count(), 0, `${mode}, ${when}: no row of the old catalogue`);
+          assert.equal((await dlg.locator("#plc-moment-coverage").innerText()).trim(), "", `${mode}, ${when}: no count or ranking`);
+          assert.equal(await dlg.locator("#plc-moment-time").innerText(), shownAt, `${mode}, ${when}: same instant`);
+        };
+
+        failing = true;
+        h.world.handleCatalogWrite({ op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] }, "admin");
+        await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+        await page.locator('.plc-roster [data-member="5"]').waitFor({ state: "detached" });
+        await until(() => release, "the held request");
+        await nothingOld("pending");
+        failing = false;
+        release();
+        await dlg.getByText("Readings could not be loaded.").waitFor();
+        await nothingOld("failed");
+
+        const asked = () => h.requests.filter(isMode).map((x) => x.query.at);
+        const failedAt = asked().at(-1);
+        await dlg.getByRole("button", { name: "Retry" }).click();
+        await dlg.locator('[data-device-id="5"]').getByText(mode === "grid" ? "Not here then" : /%/).first().waitFor();
+        assert.equal(asked().at(-1), failedAt, "Retry must ask for the same instants");
+        assert.equal(await dlg.locator("#plc-moment-time").innerText(), shownAt);
+        if (mode === "grid") await dlg.getByText(/2 of 2 devices here report CPU/).waitFor();
+        assertClean(`r3-compare-${mode}`);
+        await context.close();
+      }
+    });
+
+    // Round 3, finding 8: every former occupant is noted once, whichever charts exist, and readings are claimed only if C2 has them.
+    await runCase("r3-silent-occupants-are-noted-once", async () => {
+      const visit = (h, room) => {
+        h.world.handleCatalogWrite({ op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: room }] }, "admin");
+        h.world.handleCatalogWrite({ op: "place_many", revision: 13, placements: [{ device_id: 5, site_id: 1, room_id: 2 }] }, "admin");
+      };
+      const notes = (page) => page.locator("main .plc-history-note").allInnerTexts().then((x) => x.join(" ").replace(/\s+/g, " "));
+      const times = (text, part) => text.split(part).length - 1;
+      for (const [overlay, room, heading, ready] of [
+        ["nodata-nas", 4, "Bedroom", '[aria-label="Placement history notes"]'],
+        ["nodata-nas", 3, "Living room", '.plc-climate-history[data-state="loaded"]'],
+        ["base", 3, "Living room", '.plc-climate-history[data-state="loaded"]'],
+      ]) {
+        const h = makeDynamicHarness(overlay, "admin");
+        visit(h, room);
+        const { context, page, assertClean } = await openContext(browser, h);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/${room}`);
+        await page.locator("h1", { hasText: heading }).waitFor();
+        await page.locator(ready).waitFor();
+        await page.locator("main .plc-history-note").getByText(/NAS left at 28 Dec, 09:12/).waitFor();
+        const text = await notes(page);
+        assert.equal(times(text, "NAS "), 1, `${overlay} ${heading}: NAS once in ${text}`);
+        assert.equal(times(text, "Earlier readings remain here."), overlay === "base" ? 1 : 0, `${overlay} ${heading}: ${text}`);
+        if (room === 3) assert.equal(times(text, "Daikin remote arrived 27 Dec, 20:14"), 1, `${overlay} ${heading}: ${text}`);
+        assertClean(`r3-notes ${overlay} ${heading}`);
+        await context.close();
+      }
+      // The window's own note is stated once even where the host and the climate chart both exist.
+      const h = makeDynamicHarness("base", "admin");
+      const { context, page, assertClean } = await openContext(browser, h, { fixedTime: SGT(26, 15, 12) });
+      await page.goto(`${FIXTURE_ORIGIN}/#/locations/1`);
+      await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+      await contentLoaded(page);
+      assert.equal(times(await notes(page), "Not known before 26 Dec, 11:00."), 1);
+      assertClean("r3-notes window");
+      await context.close();
     });
 
     // 9. Responsive sweep across 10 widths × dark/light + BOTH width & height >= 44px on ALL phone actions + overflow + screenshots

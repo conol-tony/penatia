@@ -1,0 +1,47 @@
+{
+  "known_since": 1798254000000,
+  "from": 1798336800000,
+  "to": 1798423200000,
+  "spans": [
+    {
+      "device_id": 2,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false,
+      "from_revision": 7,
+      "to_revision": null
+    },
+    {
+      "device_id": 4,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": null,
+      "since_at_least": false,
+      "from_revision": 11,
+      "to_revision": null
+    },
+    {
+      "device_id": 5,
+      "retired": false,
+      "kind": "placed",
+      "site_id": 1,
+      "room_id": 2,
+      "from": 1798336800000,
+      "to": 1798420320000,
+      "since_at_least": false,
+      "from_revision": 9,
+      "to_revision": 14
+    }
+  ],
+  "place": {
+    "ever_occupied": true
+  },
+  "truncated": false
+}

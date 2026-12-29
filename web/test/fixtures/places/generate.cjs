@@ -4,7 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { createWorld, T, KNOWN_SINCE, SGT } = require("./engine.cjs");
-const { canonicalQuery, entryFileName, sortEntries, verifyContractCheckValues } = require("./manifest.cjs");
+const { entryFileName, materializeDefaults, requestQuery, sortEntries, verifyContractCheckValues } = require("./manifest.cjs");
 
 verifyContractCheckValues();
 
@@ -29,7 +29,7 @@ const entries = [];
 const seenFiles = new Set();
 
 function record({ overlay, role, method, path: reqPath, queryObj = {}, step = "", requestBody = null, status, json }) {
-  const query = canonicalQuery(queryObj);
+  const query = requestQuery(reqPath, queryObj);
   const file = entryFileName({ overlay, role, method, path: reqPath, query, step });
   assert.ok(!seenFiles.has(file), `Duplicate manifest key: ${overlay}/${role}/${method}/${reqPath}?${query}#${step}`);
   seenFiles.add(file);
@@ -51,7 +51,24 @@ function record({ overlay, role, method, path: reqPath, queryObj = {}, step = ""
   });
 }
 
-function recordPlaceSnapshot(w, { overlay, role, places, step = "", include1h = false, includeMapTiles = false, includePoints = false, deviceIds = [] }) {
+/** One read of a world, answered for its full query with every default written out. */
+function readOf(w, role, reqPath, queryObj = {}) {
+  const full = Object.fromEntries(materializeDefaults(reqPath, queryObj));
+  const measurements = /^\/api\/v1\/devices\/(\d+)\/measurements$/.exec(reqPath);
+  const res = measurements
+    ? w.handleMeasurements(Number(measurements[1]), full)
+    : {
+        "/api/v1/devices": () => w.getDevices(),
+        "/api/v1/locations": () => w.getLocations(role),
+        "/api/v1/locations/placements": () => w.handlePlacements(full, role),
+        "/api/v1/locations/telemetry": () => w.handleTelemetry(full, role),
+        "/api/v1/locations/audit": () => w.handleAudit(full, role),
+      }[reqPath]();
+  return { path: reqPath, queryObj: full, status: res.status, json: res.json };
+}
+
+function placeSnapshotReads(w, { role, places, include1h = false, includePoints = false, deviceIds = [] }) {
+  const reads = [];
   for (const place of places) {
     const windows = include1h
       ? [
@@ -60,33 +77,46 @@ function recordPlaceSnapshot(w, { overlay, role, places, step = "", include1h = 
         ]
       : [[W24_FROM, W24_TO, 24]];
     for (const [from, to, buckets] of windows) {
-      const qPl = { place, from, to };
-      record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: qPl, step, ...w.handlePlacements(qPl, role) });
-      const qCpu = { place, capabilities: PLACE_CPU_CLIM_CAPS, from, to, buckets };
-      record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpu, step, ...w.handleTelemetry(qCpu, role) });
-      if (includeMapTiles) {
-        const qCpuOnly = { place, capabilities: "x.host.cpu-percent", from, to, buckets };
-        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpuOnly, step, ...w.handleTelemetry(qCpuOnly, role) });
-        const qClimOnly = { place, capabilities: "0x0402/0x0000,0x0405/0x0000", from, to, buckets };
-        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qClimOnly, step, ...w.handleTelemetry(qClimOnly, role) });
-      }
+      reads.push(readOf(w, role, "/api/v1/locations/placements", { place, from, to }));
+      reads.push(readOf(w, role, "/api/v1/locations/telemetry", { place, capabilities: PLACE_CPU_CLIM_CAPS, from, to, buckets }));
     }
     if (includePoints) {
-      const p24 = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M24.join(","), max_age_ms: 900_000 };
-      record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: p24, step, ...w.handleTelemetry(p24, role) });
-      if (include1h) {
-        const p1 = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M1.join(","), max_age_ms: 900_000 };
-        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: p1, step, ...w.handleTelemetry(p1, role) });
+      for (const grid of include1h ? [M24, M1] : [M24]) {
+        const q = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: grid.join(",") };
+        reads.push(readOf(w, role, "/api/v1/locations/telemetry", q));
       }
     }
-    if (role === "admin") {
-      const qa = { limit: 4, place };
-      record({ overlay, role, method: "GET", path: "/api/v1/locations/audit", queryObj: qa, step, ...w.handleAudit(qa, role) });
-    }
+    if (role === "admin") reads.push(readOf(w, role, "/api/v1/locations/audit", { limit: 4, place }));
   }
-  for (const id of deviceIds) {
-    record({ overlay, role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: {}, step, ...w.handleMeasurements(id, {}) });
-  }
+  for (const id of deviceIds) reads.push(readOf(w, role, `/api/v1/devices/${id}/measurements`));
+  return reads;
+}
+
+function recordPlaceSnapshot(w, { overlay, ...opts }) {
+  for (const read of placeSnapshotReads(w, opts)) record({ overlay, role: opts.role, method: "GET", ...read });
+}
+
+/**
+ * One script: a slug whose operations are numbered 001, 002, … before anything is dispatched.
+ * Reads of one state are ordered by path, then canonical query (§8.1); every operation has its own number.
+ */
+function scriptRecorder(overlay, role, slug) {
+  let n = 0;
+  const next = () => `${slug}/${String(++n).padStart(3, "0")}`;
+  return {
+    write(body, res) {
+      record({ overlay, role, method: "POST", path: "/api/v1/locations", step: next(), requestBody: body, ...res });
+    },
+    reads(list) {
+      const keyed = list.map((read) => ({ read, query: requestQuery(read.path, read.queryObj) }));
+      keyed.sort((a, b) => (a.read.path < b.read.path ? -1 : a.read.path > b.read.path ? 1 : a.query < b.query ? -1 : 1));
+      keyed.forEach((k, i) => {
+        const prev = keyed[i - 1];
+        assert.ok(!prev || prev.read.path !== k.read.path || prev.query !== k.query, `${slug} reads ${k.read.path}?${k.query} twice in one state`);
+        record({ overlay, role, method: "GET", step: next(), ...k.read });
+      });
+    },
+  };
 }
 
 // 1. Base standalone GETs for admin and reader (replayed by #22 against live.sql!)
@@ -114,9 +144,7 @@ for (const role of ["admin", "reader"]) {
     }
   }
   for (let id = 1; id <= 7; id++) {
-    const qDefault = { device_id: id };
-    const resDefault = w.handlePlacements(qDefault, role);
-    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: qDefault, status: resDefault.status, json: resDefault.json });
+    record({ overlay: "base", role, method: "GET", ...readOf(w, role, "/api/v1/locations/placements", { device_id: id }) });
   }
   // Pre-history window starting 25 Dec (before history began) -> unknown span!
   const dec25 = SGT(25, 0, 0);
@@ -130,6 +158,9 @@ for (const role of ["admin", "reader"]) {
     const preFrom = preTo - 24 * 3_600_000;
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: { place: "1/2", from: preFrom, to: preTo }, ...w.handlePlacements({ place: "1/2", from: preFrom, to: preTo }, role) });
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: PLACE_CPU_CLIM_CAPS, from: preFrom, to: preTo, buckets: 24 }, ...w.handleTelemetry({ place: "1/2", capabilities: PLACE_CPU_CLIM_CAPS, from: preFrom, to: preTo, buckets: 24 }, role) });
+    // The moments the comparison shows at that clock: 20 of the 25 lie before history began.
+    const preAt = Array.from({ length: 25 }, (_, i) => SGT(26, 15, 12) - (24 - i) * 3_600_000).join(",");
+    record({ overlay: "base", role, method: "GET", ...readOf(w, role, "/api/v1/locations/telemetry", { place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: preAt }) });
   }
 
   // C2 bucket mode (24h and 1h, CPU / RAM / Disk / Host-only / Climate-only tile calls)
@@ -180,7 +211,7 @@ for (const role of ["admin", "reader"]) {
 
   // C3 device measurements (default representation materialized once per device, A15)
   for (let id = 1; id <= 7; id++) {
-    record({ overlay: "base", role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: {}, ...w.handleMeasurements(id, {}) });
+    record({ overlay: "base", role, method: "GET", ...readOf(w, role, `/api/v1/devices/${id}/measurements`) });
   }
 
   // C5 audit (admin only for standalone base GETs)
@@ -221,39 +252,30 @@ for (const role of ["admin", "reader"]) {
   assert.equal(studyPreNoon.moments[1].devices.some((d) => d.device === 4), false, "Study at [25 Dec noon, T] must NOT return non-current Mac mini (A15)");
 }
 
-// 2. Scripted move-nas scenario (complete manifest-backed replay: initial -> move-nas/001 -> move-nas/002 -> move-nas/003 -> move-nas/004!)
+// 2. Scripted move-nas scenario. Its own script is exactly move, C1, Undo, C1 = 001–004 (§8.1).
+// Everything else a page reads in each of the three states has its own script beside it.
 {
   const w = createWorld("move-nas", "admin");
-  // Initial state (step "") before move
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/devices", ...w.getDevices() });
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", ...w.getLocations("admin") });
-  recordPlaceSnapshot(w, {
-    overlay: "move-nas",
-    role: "admin",
-    places: ["1/2"],
-    step: "",
-    includePoints: false,
-    deviceIds: [1, 2, 4, 5, 6],
-  });
+  const script = scriptRecorder("move-nas", "admin", "move-nas");
+  const nasC1 = () => readOf(w, "admin", "/api/v1/locations/placements", { device_id: 5 });
+  const pageReads = (slug, places) =>
+    scriptRecorder("move-nas", "admin", slug).reads([
+      readOf(w, "admin", "/api/v1/devices"),
+      readOf(w, "admin", "/api/v1/locations"),
+      ...placeSnapshotReads(w, { role: "admin", places, includePoints: true, deviceIds: [1, 2, 4, 5, 6] }),
+    ]);
+  pageReads("move-nas-before", ["1/2"]);
 
   // Step move-nas/001: Move NAS Studio (1/2) -> Study (1/1)
   const moveReq = { op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
   const moveRes = w.handleCatalogWrite(moveReq, "admin");
   assert.equal(moveRes.status, 200);
   assert.equal(moveRes.json.revision, 13);
-  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "move-nas/001", requestBody: moveReq, ...moveRes });
+  script.write(moveReq, moveRes);
 
-  // Step move-nas/002: All post-move GETs (catalogue rev 13 + Studio/Study/Home C1/C2/C3/C5 + Device 5 C1)
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", step: "move-nas/002", ...w.getLocations("admin") });
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 5 }, step: "move-nas/002", ...w.handlePlacements({ device_id: 5 }, "admin") });
-  recordPlaceSnapshot(w, {
-    overlay: "move-nas",
-    role: "admin",
-    places: ["1/2", "1/1", "1"],
-    step: "move-nas/002",
-    includePoints: true,
-    deviceIds: [1, 2, 4, 5, 6],
-  });
+  // Step move-nas/002: C1 of the moved device. The page reads of this state are the script move-nas-moved.
+  script.reads([nasC1()]);
+  pageReads("move-nas-moved", ["1/2", "1/1", "1"]);
 
   // Verify §8.8 move-nas exact numbers!
   const studioPts = w.handleTelemetry({ place: "1/2", capabilities: "x.host.cpu-percent", at: M24.join(","), max_age_ms: 900_000 }).json;
@@ -281,19 +303,11 @@ for (const role of ["admin", "reader"]) {
   const undoRes = w.handleCatalogWrite(undoReq, "admin");
   assert.equal(undoRes.status, 200);
   assert.equal(undoRes.json.revision, 14);
-  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "move-nas/003", requestBody: undoReq, ...undoRes });
+  script.write(undoReq, undoRes);
 
-  // Step move-nas/004: Post-Undo GETs (catalogue rev 14 + Studio/Study/Home C1/C2/C3/C5 + Device 5 C1)
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", step: "move-nas/004", ...w.getLocations("admin") });
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 5 }, step: "move-nas/004", ...w.handlePlacements({ device_id: 5 }, "admin") });
-  recordPlaceSnapshot(w, {
-    overlay: "move-nas",
-    role: "admin",
-    places: ["1/2", "1/1", "1"],
-    step: "move-nas/004",
-    includePoints: true,
-    deviceIds: [1, 2, 4, 5, 6],
-  });
+  // Step move-nas/004: C1 of the moved device. The page reads of this state are the script move-nas-undone.
+  script.reads([nasC1()]);
+  pageReads("move-nas-undone", ["1/2", "1/1", "1"]);
 
   // After Undo, the 09:12 reading stays in Study!
   const studyBucketsAfterUndo = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", from: W24_FROM, to: W24_TO, buckets: 24 }).json;
@@ -303,26 +317,38 @@ for (const role of ["admin", "reader"]) {
   assert.equal(studyLatestAfterUndo.value, 6);
   assert.equal(studyLatestAfterUndo.sample_at, T);
   assert.equal(studyLatestAfterUndo.age_ms, 0);
+}
 
-  // Conflict steps: 409 stale_revision + changed-body retry + repeat-POST with different status (§8.1 / A15)
-  const wConflict = createWorld("base", "admin");
-  const staleReq = { op: "place_many", revision: 11, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
-  const staleRes = wConflict.handleCatalogWrite(staleReq, "admin");
-  assert.equal(staleRes.status, 409);
-  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/001", requestBody: staleReq, ...staleRes });
-
-  const retryReq = { op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: 4 }] };
-  const retryRes = wConflict.handleCatalogWrite(retryReq, "admin");
-  assert.equal(retryRes.status, 200);
-  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/002", requestBody: retryReq, ...retryRes });
-
-  const repeatRes = wConflict.handleCatalogWrite(retryReq, "admin");
-  assert.equal(repeatRes.status, 409);
-  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/003", requestBody: retryReq, ...repeatRes });
+// 2a. Scripted conflict: another client renames Bedroom, so the first move is stale (409); the retry carries the new
+// revision and succeeds; the same body sent again is refused with a different status. C2 is read in both modes.
+{
+  const w = createWorld("move-nas", "admin");
+  const script = scriptRecorder("move-nas", "admin", "conflict");
+  const pageReads = () =>
+    script.reads([
+      readOf(w, "admin", "/api/v1/devices"),
+      readOf(w, "admin", "/api/v1/locations"),
+      ...placeSnapshotReads(w, { role: "admin", places: ["1/2"], includePoints: true, deviceIds: [2, 4, 5] }),
+    ]);
+  const send = (revision, status, code) => {
+    const body = { op: "place_many", revision, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
+    const res = w.handleCatalogWrite(body, "admin");
+    assert.equal(res.status, status);
+    if (code) assert.equal(res.json.code, code);
+    script.write(body, res);
+  };
+  pageReads();
+  const other = w.handleCatalogWrite({ op: "rename_room", revision: 12, room_id: 4, name: "Guest room" }, "admin");
+  assert.equal(other.json.revision, 13);
+  send(12, 409, "stale_revision");
+  pageReads();
+  send(13, 200);
+  pageReads();
+  send(13, 409, "stale_revision");
 }
 
 // 2b. Scripted manage-flow scenario: every bulk move, Undo, rename and delete the browser suite performs.
-// Odd steps are the writes; the following even step holds the reads of the state each write leaves behind.
+// One script: each write is followed by the reads of the state it leaves behind, every operation with its own number.
 {
   const overlay = "manage-flow";
   const role = "admin";
@@ -343,21 +369,19 @@ for (const role of ["admin", "reader"]) {
     { write: { op: "rename_room", revision: 20, room_id: 1, name: "Studio Annex" }, places: ["1/1", "1/2"], deletePlace: "1/4" },
     { write: { op: "delete_room", revision: 21, room_id: 4 }, places: [] },
   ];
-  record({ overlay, role, method: "GET", path: "/api/v1/devices", ...w.getDevices() });
+  const recorder = scriptRecorder(overlay, role, "manage-flow");
   script.forEach(({ write, places, deletePlace }, i) => {
-    const stepName = (n) => `manage-flow/${String(n).padStart(3, "0")}`;
     if (write) {
       const res = w.handleCatalogWrite(write, role);
       assert.equal(res.status, 200, `manage-flow write ${i} must succeed: ${JSON.stringify(res.json)}`);
-      record({ overlay, role, method: "POST", path: "/api/v1/locations", step: stepName(2 * i - 1), requestBody: write, ...res });
+      recorder.write(write, res);
     }
-    const step = write ? stepName(2 * i) : "";
-    record({ overlay, role, method: "GET", path: "/api/v1/locations", step, ...w.getLocations(role) });
-    recordPlaceSnapshot(w, { overlay, role, places, step, deviceIds: [1, 2, 3, 4, 5, 6] });
-    if (deletePlace) {
-      const q = { place: deletePlace };
-      record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, step, ...w.handlePlacements(q, role) });
-    }
+    recorder.reads([
+      readOf(w, role, "/api/v1/devices"),
+      readOf(w, role, "/api/v1/locations"),
+      ...placeSnapshotReads(w, { role, places, deviceIds: [1, 2, 3, 4, 5, 6] }),
+      ...(deletePlace ? [readOf(w, role, "/api/v1/locations/placements", { place: deletePlace })] : []),
+    ]);
   });
 }
 
@@ -449,7 +473,7 @@ for (const [overlay, role] of [
     // Device 4 default C1 shows hidden 26 Dec Study visit as unknown; Studio 24h at normal T shows real time-specific unknown -> inside transitions for devices 1 & 6!
     const c1Dev4Default = w.handlePlacements({ device_id: 4 }, "reader");
     assert.ok(c1Dev4Default.json.spans.some((s) => s.kind === "unknown"), "reader-hidden device 4 default C1 must show unknown for hidden Study visit");
-    record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 4 }, ...c1Dev4Default });
+    record({ overlay, role, method: "GET", ...readOf(w, role, "/api/v1/locations/placements", { device_id: 4 }) });
 
     recordPlaceSnapshot(w, {
       overlay,
@@ -470,7 +494,8 @@ for (const [overlay, role] of [
     const from26 = SGT(26, 11, 0);
     const c1Dev4 = w.handlePlacements({ device_id: 4, from: from26, to: T }, "reader");
     assert.ok(c1Dev4.json.spans.some((s) => s.kind === "unknown"));
-    record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 4, from: from26, to: T }, ...c1Dev4 });
+    // The window from 26 Dec 11:00 to T is C1's own default, so it is the entry recorded above.
+    assert.equal(from26, KNOWN_SINCE);
 
     const bStudio = w.handleTelemetry({ place: "1/2", capabilities: "x.host.cpu-percent", from: from26, to: T, buckets: 46 }, "reader");
     assert.ok(bStudio.json.devices.find((d) => d.device === 4).unknown.length > 0);
