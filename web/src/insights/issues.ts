@@ -5,6 +5,7 @@ import type { Device } from "../api.ts";
 import type { HostHealth } from "../host.ts";
 import type { Catalog } from "../locations.ts";
 import {
+  addDays,
   formatDayRange,
   formatDayShort,
   formatDayTimeInOffset,
@@ -14,12 +15,10 @@ import {
 import { formatMoney, formatPercent } from "./money.ts";
 import { deviceHref, LOCATIONS_HREF, placeLinkForDevice } from "./placeLinks.ts";
 import { INSIGHTS_BASE } from "./routes.ts";
-import type { Attention, DayState, Source, SourcesResponse } from "./types.ts";
+import type { Attention, DayState, Issue, Source, SourcesResponse } from "./types.ts";
 
 const CAP_TEMP = "0x0402/0x0000";
 const CAP_HUMIDITY = "0x0405/0x0000";
-const CAP_BATTERY_PCT = "x.daikin.battery-percent";
-const CAP_CHARGE_STATE = "x.daikin.charge-state";
 const CLIMATE_STALE_MS = 60 * 60_000;
 
 export type IssueLevel = "crit" | "warn";
@@ -105,21 +104,12 @@ export function deviceHasNoData(device: Device): boolean {
   return caps.every((c) => c.reported_at === null);
 }
 
-function nonHostWarnings(device: Device): string[] {
-  const alerts: string[] = [];
-  for (const ep of device.endpoints) {
-    for (const c of ep.capabilities) {
-      if (typeof c.value === "number" && ((c.min !== null && c.value < c.min) || (c.max !== null && c.value > c.max))) {
-        alerts.push(`${c.label || c.id} out of range`);
-      }
-      if (c.id === CAP_BATTERY_PCT && typeof c.value === "number" && c.value <= 15) {
-        const charge = ep.capabilities.find((x) => x.id === CAP_CHARGE_STATE)?.value;
-        if (charge !== "not_present" && charge !== "charging") alerts.push("Low battery");
-      }
-      const warnChoice = c.choices.find((choice) => choice.warning && choice.value === c.value);
-      if (warnChoice) alerts.push(`${c.label || c.id} · ${warnChoice.label}`);
-    }
-  }
+/** Contract §5.2 counts host and climate warnings only; other readings are shown on the device's own page. */
+function climateWarnings(device: Device): string[] {
+  const alerts = allCapabilities(device)
+    .filter((c) => c.id === CAP_TEMP || c.id === CAP_HUMIDITY)
+    .filter((c) => typeof c.value === "number" && ((c.min !== null && c.value < c.min) || (c.max !== null && c.value > c.max)))
+    .map((c) => `${c.label || c.id} out of range`);
   return [...new Set(alerts)];
 }
 
@@ -174,7 +164,7 @@ export function evaluateDeviceIssue(
     }
   }
 
-  for (const w of nonHostWarnings(device)) {
+  for (const w of climateWarnings(device)) {
     if (!reasons.includes(w)) reasons.push(w);
     if (level === null) level = "warn";
   }
@@ -554,6 +544,32 @@ function hrefForServerIssueKey(key: string, sources: readonly Source[] | undefin
   return INSIGHTS_BASE;
 }
 
+function sourceForIssueKey(key: string, sources: readonly Source[]): Source | undefined {
+  const [kind, id] = [key.slice(0, key.indexOf(":")), key.slice(key.indexOf(":") + 1)];
+  if (kind === "source" || kind === "import") return sources.find((s) => s.id === id);
+  if (kind === "balance") return sources.find((s) => s.id === `manual:${id}`);
+  return undefined;
+}
+
+/**
+ * /today can be older than /sources. Its richer item is used only while it still describes the current problem:
+ * same level and, for a source or a balance, the same reason.
+ */
+function attentionMatchesIssue(item: Attention, issue: Issue, current: SourcesResponse): boolean {
+  if (item.level !== issue.level) return false;
+  const src = sourceForIssueKey(issue.key, current.sources);
+  if (!src) return true;
+  if (item.kind === "source") {
+    const reason =
+      src.status === "partial" ? (src.flags.includes("awaiting") ? "awaiting" : "incomplete") : src.status;
+    return item.reason === reason;
+  }
+  if (item.kind === "balance_overdue") {
+    return item.last_entry === src.covered_through;
+  }
+  return true;
+}
+
 /**
  * Merge server Attention items with authoritative /sources issues and browser issues,
  * ensuring Top-bar, Source status dialog and Today Needs attention always agree on keys.
@@ -568,10 +584,10 @@ export function mergeAttentionItems(
   const byKey = new Map<string, { item: RenderedAttention; order: number }>();
   let order = 0;
 
-  const richByKey = new Map<string, RenderedAttention>();
+  const richByKey = new Map<string, { item: RenderedAttention; source: Attention }>();
   for (const a of serverAttention ?? []) {
     const rendered = formatAttentionItem(a, hide);
-    richByKey.set(a.key, rendered);
+    richByKey.set(a.key, { item: rendered, source: a });
     // Keep non-issue attention items (budget, review, budget_watch) unconditionally;
     // keep server issue keys if /sources has not yet loaded to supersede them.
     if (!serverSources || !isServerIssueKey(a.key)) {
@@ -582,16 +598,19 @@ export function mergeAttentionItems(
   if (serverSources) {
     for (const iss of serverSources.issues) {
       const rich = richByKey.get(iss.key);
-      if (rich) {
-        byKey.set(iss.key, { item: rich, order: order++ });
+      if (rich && attentionMatchesIssue(rich.source, iss, serverSources)) {
+        byKey.set(iss.key, { item: rich.item, order: order++ });
       } else {
+        const src = sourceForIssueKey(iss.key, serverSources.sources);
         byKey.set(iss.key, {
           item: {
             key: iss.key,
             level: iss.level,
             icon: iss.level,
             title: iss.reason,
-            detail: "From latest source status",
+            detail: src
+              ? formatSourceStatus(src, serverSources.today.utc_offset_minutes).text
+              : "From latest source status",
             href: hrefForServerIssueKey(iss.key, serverSources.sources),
           },
           order: order++,
@@ -621,6 +640,33 @@ export function mergeAttentionItems(
     .map((x) => x.item);
 }
 
+const EXCLUDE_REASON: Record<string, string> = {
+  missing: "missing",
+  incomplete: "incomplete",
+  stale: "stale",
+  error: "fetch failed",
+};
+
+/** Join spans of one source only where they touch or overlap and share a reason; real gaps stay separate. */
+function mergeSpans(
+  excludes: readonly { reason: string; from: string | null; to: string | null }[],
+): { reason: string; from: string; to: string }[] {
+  const spans = excludes
+    .filter((ex): ex is { reason: string; from: string; to: string } => ex.from !== null && ex.to !== null)
+    .map(({ reason, from, to }) => ({ reason, from, to }))
+    .sort((a, b) => (a.from < b.from ? -1 : a.from > b.from ? 1 : 0));
+  const out: { reason: string; from: string; to: string }[] = [];
+  for (const span of spans) {
+    const prev = [...out].reverse().find((o) => o.reason === span.reason);
+    if (prev && span.from <= addDays(prev.to, 1)) {
+      if (span.to > prev.to) prev.to = span.to;
+    } else {
+      out.push(span);
+    }
+  }
+  return out;
+}
+
 /** Shared honest coverage qualifier formatter for totals, pace and readouts (Finding #9). */
 export function formatCoverageQualifications(coverage: {
   excludes: readonly { source: string; name: string; reason: string; from: string | null; to: string | null }[];
@@ -637,23 +683,26 @@ export function formatCoverageQualifications(coverage: {
   const excludesText =
     coverage.excludes.length > 0
       ? (() => {
-          // Group duplicate entries for the same source (e.g. AWS incomplete 26 Dec + stale 27-28 Dec -> AWS for 26-28 Dec).
-          const bySource = new Map<string, { name: string; reason: string; from: string | null; to: string | null }>();
+          type Exclude = (typeof coverage.excludes)[number];
+          const bySource = new Map<string, Exclude[]>();
           for (const ex of coverage.excludes) {
-            const prev = bySource.get(ex.source);
-            if (!prev) {
-              bySource.set(ex.source, { name: ex.name, reason: ex.reason, from: ex.from, to: ex.to });
-            } else {
-              const nextFrom = prev.from && ex.from ? (ex.from < prev.from ? ex.from : prev.from) : prev.from ?? ex.from;
-              const nextTo = prev.to && ex.to ? (ex.to > prev.to ? ex.to : prev.to) : prev.to ?? ex.to;
-              bySource.set(ex.source, { name: prev.name, reason: prev.reason, from: nextFrom, to: nextTo });
-            }
+            const list = bySource.get(ex.source);
+            if (list) list.push(ex);
+            else bySource.set(ex.source, [ex]);
           }
-          const parts = [...bySource.values()].map((ex) => {
-            if (ex.reason === "not_configured") return `${ex.name} (not configured)`;
-            if (ex.reason === "awaiting") return `${ex.name} (waiting for first run)`;
-            if (ex.from && ex.to) return `${ex.name} for ${formatDayRange(ex.from, ex.to)}`;
-            return ex.name;
+          const parts = [...bySource.values()].map((list) => {
+            const name = list[0]!.name;
+            const whole = list.find((ex) => ex.reason === "not_configured" || ex.reason === "awaiting");
+            if (whole) return `${name} (${whole.reason === "awaiting" ? "waiting for first run" : "not configured"})`;
+            const spans = mergeSpans(list);
+            if (spans.length === 0) return name;
+            // Reasons are spelled out only when one source is missing days for different reasons.
+            const mixed = new Set(spans.map((sp) => sp.reason)).size > 1;
+            const texts = spans.map(
+              (sp) => `${formatDayRange(sp.from, sp.to)}${mixed ? ` (${EXCLUDE_REASON[sp.reason] ?? sp.reason})` : ""}`,
+            );
+            const last = texts.pop()!;
+            return `${name} for ${texts.length > 0 ? `${texts.join(", ")} and ` : ""}${last}`;
           });
           return `Partial · excludes ${parts.join(", ")}`;
         })()

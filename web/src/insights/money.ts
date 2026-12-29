@@ -266,3 +266,54 @@ export function spokenText(text: string): string {
 export function centsToPlotNumber(cents: bigint): number {
   return Number(cents) / 100;
 }
+
+const CCY_TOKEN = "(?:S\\$|US\\$|[$€£¥]|SGD|USD|EUR|GBP|JPY)";
+/**
+ * Text that reads as an amount: digits next to a currency, any decimal or grouped number, "1.2k",
+ * or a whole number standing on its own. Digits that belong to a name ("7-Eleven", "3M") do not count.
+ */
+const AMOUNT_TEXT = new RegExp(
+  [
+    `[+−-]?${CCY_TOKEN}\\s*[+−-]?\\p{Nd}[\\p{Nd}.,' ]*k?`,
+    `[+−-]?\\p{Nd}[\\p{Nd}.,']*\\s*${CCY_TOKEN}(?!\\p{L})`,
+    `[+−-]?\\p{Nd}*[.,]\\p{Nd}[\\p{Nd}.,']*k?`,
+    `[+−-]?\\p{Nd}+k(?![\\p{L}\\p{Nd}])`,
+    `(?<![\\p{L}\\p{Nd}])\\p{Nd}+(?![\\p{L}\\p{Nd}]|-\\p{L})`,
+  ].join("|"),
+  "giu",
+);
+
+/** Remove everything that reads as an amount, so hidden figures cannot be matched by a search. */
+export function stripAmountText(text: string): string {
+  return text.normalize("NFKC").replace(AMOUNT_TEXT, " ");
+}
+
+/** True when search text looks like an amount and must be masked while amounts are hidden (§5.2). */
+export function looksLikeAmount(text: string): boolean {
+  const normal = text.normalize("NFKC");
+  return stripAmountText(normal) !== normal;
+}
+
+export interface SearchableRow {
+  merchant: string;
+  note: string;
+  label: string;
+  amount: string;
+}
+
+/**
+ * Match one ledger row against search text. While amounts are hidden the amount is not searchable, amounts
+ * inside merchants are removed first, and text with digits never reaches the note, so results reveal no figure.
+ */
+export function matchesSearch(row: SearchableRow, query: string, hide: boolean): boolean {
+  if (!hide) {
+    const q = query.trim().toLowerCase();
+    return q === "" || `${row.merchant} ${row.note} ${row.label} ${row.amount}`.toLowerCase().includes(q);
+  }
+  const q = query.normalize("NFKC").trim().toLowerCase();
+  if (q === "") return true;
+  if (looksLikeAmount(q)) return false;
+  const parts = [stripAmountText(row.merchant), row.label];
+  if (!/\p{Nd}/u.test(q)) parts.push(stripAmountText(row.note));
+  return parts.join(" ").toLowerCase().includes(q);
+}
