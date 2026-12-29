@@ -1,0 +1,126 @@
+# Example configuration for penatia-insights-collector.
+# Copy OUTSIDE this repository (e.g. /srv/penatia-insights/insights.toml) and
+# mount it read-only via PENATIA_INSIGHTS_DIR. Never commit real secrets,
+# owner names, repositories, accounts, or amounts.
+#
+# All secrets must be absolute file paths to mounted read-only secret files.
+# Literal tokens, keys, or passwords in this file are rejected.
+
+local_utc_offset = "+08:00"
+
+[github]
+enabled = false
+# GitHub login whose reviews are counted.
+actor = "example-user"
+# Up to 5 pinned repositories (colour slots 1..=5 in Activity).
+pinned_repos = ["example-user/example-repo"]
+
+# One [[github.owner]] entry per user or organisation, each with its own token file.
+[[github.owner]]
+login = "example-user"
+token_file = "/run/secrets/insights/github-example-user"
+repos = ["example-repo"]
+
+[anthropic]
+enabled = false
+token_file = "/run/secrets/insights/anthropic"
+
+[openai]
+enabled = false
+token_file = "/run/secrets/insights/openai"
+
+[openrouter]
+enabled = false
+token_file = "/run/secrets/insights/openrouter"
+
+[aws]
+enabled = false
+# Credentials file containing:
+#   access_key_id = ...
+#   secret_access_key = ...
+#   session_token = ...   # optional
+credentials_file = "/run/secrets/insights/aws"
+region = "us-east-1"
+
+[fixed]
+enabled = false
+
+[fx]
+enabled = false
+
+# Yahoo Finance uses an unofficial endpoint whose terms do not clearly permit
+# automated collection (§11 P4). It is off by default; set `enabled = true`
+# knowingly, or enter equity prices manually in the browser ("Set price" on Wealth).
+[yahoo]
+enabled = false
+
+[coingecko]
+enabled = false
+# Optional CoinGecko demo/pro API key file:
+# token_file = "/run/secrets/insights/coingecko"
+
+# Example budgets (USD for work providers, SGD for personal).
+[[budget]]
+scope = "anthropic"
+effective_from = "2026-01-01"
+amount = "100.00"
+ccy = "USD"
+
+[[budget]]
+scope = "personal"
+effective_from = "2026-01-01"
+amount = "1000.00"
+ccy = "SGD"
+
+# Example fixed bill version (USD only; posted once on its charge date).
+[[bill]]
+id = "example-subscription"
+name = "Example Subscription"
+starts_on = "2026-01-01"
+amount = "10.00"
+ccy = "USD"
+interval = "monthly"
+day_of_month = 1
+
+# Example wealth accounts, holdings, and market positions.
+[[account]]
+id = "example-bank"
+name = "Example Bank"
+sort = 1
+
+[[account]]
+id = "example-brokerage"
+name = "Example Brokerage"
+sort = 2
+
+[[holding]]
+id = "example-cash"
+account_id = "example-bank"
+name = "Example Cash"
+class = "cash"
+ccy = "SGD"
+liquid = true
+kind = "manual"
+sort = 1
+opened_on = "2026-01-01"
+
+[[holding]]
+id = "example-etf"
+account_id = "example-brokerage"
+name = "Example ETF"
+class = "equities"
+ccy = "USD"
+liquid = true
+kind = "market"
+symbol = "EXAMPLE"
+# Use "manual" (enter prices in the browser), "yahoo" (requires yahoo.enabled = true),
+# or "coingecko" (for crypto asset ids).
+price_source = "manual"
+sort = 2
+opened_on = "2026-01-01"
+
+[[position]]
+holding_id = "example-etf"
+as_of = "2026-01-01"
+quantity = "1"
+cost_total = "100.00"

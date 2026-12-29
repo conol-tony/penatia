@@ -40,6 +40,9 @@ services:
       PENATIA_DATABASE_URL: postgres://penatia:${PENATIA_DB_OWNER_PASSWORD}@postgres:5432/penatia
       PENATIA_APP_DB_PASSWORD: ${PENATIA_APP_DB_PASSWORD:?set it in .env}
       PENATIA_TELEMETRY_DB_PASSWORD: ${PENATIA_TELEMETRY_DB_PASSWORD:?set it in .env}
+      PENATIA_INSIGHTS_WEB_DB_PASSWORD: ${PENATIA_INSIGHTS_WEB_DB_PASSWORD:-}
+      PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD: ${PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD:-}
+      PENATIA_INSIGHTS_CONFIG_DB_PASSWORD: ${PENATIA_INSIGHTS_CONFIG_DB_PASSWORD:-}
       PENATIA_OWNER_TOKEN: ${PENATIA_OWNER_TOKEN:?set it in .env}
       # Needed only if [insights] is enabled in deploy/penatia.toml.
       PENATIA_INSIGHTS_WEB_DB_PASSWORD: ${PENATIA_INSIGHTS_WEB_DB_PASSWORD:-}
@@ -52,6 +55,22 @@ services:
       - "127.0.0.1:14628:14627/udp"
       # Plain HTTP, so loopback only.
       - "127.0.0.1:${PENATIA_HTTP_PORT:-18080}:8080"
+    restart: unless-stopped
+
+  insights-collector:
+    profiles: ["insights"]
+    image: penatia:dev
+    depends_on:
+      postgres:
+        condition: service_healthy
+    entrypoint: ["/usr/local/bin/penatia-insights-collector"]
+    command: ["run"]
+    environment:
+      PENATIA_INSIGHTS_CONFIG: /etc/penatia/insights.toml
+      PENATIA_INSIGHTS_DATABASE_URL: postgres://insights_collector:${PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD:-}@postgres:5432/penatia
+    volumes:
+      - ${PENATIA_INSIGHTS_DIR:-}/insights.toml:/etc/penatia/insights.toml:ro
+      - ${PENATIA_INSIGHTS_DIR:-}/secrets:/run/secrets/insights:ro
     restart: unless-stopped
 
 volumes:

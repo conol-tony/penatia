@@ -4,6 +4,10 @@ target
 .env
 web/node_modules
 web/dist
+web/dist-private
+insights.toml
+secrets/
+*.secret
 docs/screenshots
 
 # Local checkouts and their build outputs live below the deployed repo.
