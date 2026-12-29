@@ -1,0 +1,49 @@
+{
+  "holding": {
+    "id": "qqq",
+    "name": "QQQ",
+    "class": "equities",
+    "ccy": "USD",
+    "liquid": true,
+    "kind": "market",
+    "opened_on": "2025-12-23",
+    "value": "11447.90",
+    "native_value": "8804.38",
+    "share": "3.9",
+    "state": "ok",
+    "quantity": "13",
+    "unit_price": "677.26",
+    "price_day": "2026-12-28",
+    "price_source": "manual",
+    "price_configured": "yahoo",
+    "cost": "6475.30",
+    "pl": {
+      "amount": "2329.08",
+      "percent": "+36.0"
+    },
+    "overdue": null,
+    "history": [
+      {
+        "day": "2026-12-28",
+        "value": "677.26"
+      },
+      {
+        "day": "2026-12-18",
+        "value": "676.26"
+      },
+      {
+        "day": "2026-12-17",
+        "value": "676.01"
+      },
+      {
+        "day": "2026-12-16",
+        "value": "675.76"
+      },
+      {
+        "day": "2026-12-15",
+        "value": "675.51"
+      }
+    ],
+    "last_good": null
+  }
+}

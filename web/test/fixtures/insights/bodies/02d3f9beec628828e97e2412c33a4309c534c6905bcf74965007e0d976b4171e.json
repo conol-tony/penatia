@@ -1,0 +1,1034 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "dbs_csv",
+      "name": "DBS CSV",
+      "kind": "ledger",
+      "status": "current",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": "2026-12-26",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "months": [
+    "2026-12",
+    "2026-11",
+    "2026-10"
+  ],
+  "month": "2026-11",
+  "ccy": "SGD",
+  "state": "covered",
+  "coverage": {
+    "ranges": [
+      {
+        "from": "2026-11-01",
+        "to": "2026-11-30"
+      }
+    ],
+    "through": "2026-11-30",
+    "last_row": "2026-11-30",
+    "accounts": [
+      {
+        "account": "dbs-savings",
+        "through": "2026-11-30",
+        "rows_only": false
+      }
+    ]
+  },
+  "summary": {
+    "spent": "1494.13",
+    "budget": "3400.00",
+    "percent": 44,
+    "compared": {
+      "days": 30,
+      "current": "1494.13",
+      "previous": "1499.53",
+      "previous_month": "2026-10"
+    },
+    "later": "0.00",
+    "income": "7200.00",
+    "after_spending": "5705.87",
+    "income_recorded": "7200.00"
+  },
+  "review": {
+    "total_all_months": 6,
+    "in_month": 0,
+    "next_month": "2026-12",
+    "items": []
+  },
+  "categories": [
+    {
+      "name": "Groceries",
+      "spent": "444.55",
+      "previous": "440.70",
+      "matched": "444.55",
+      "refund": false
+    },
+    {
+      "name": "Dining",
+      "spent": "394.65",
+      "previous": "389.15",
+      "matched": "394.65",
+      "refund": false
+    },
+    {
+      "name": "Utilities",
+      "spent": "206.10",
+      "previous": "208.90",
+      "matched": "206.10",
+      "refund": false
+    },
+    {
+      "name": "Shopping",
+      "spent": "199.50",
+      "previous": "197.85",
+      "matched": "199.50",
+      "refund": false
+    },
+    {
+      "name": "Transport",
+      "spent": "108.45",
+      "previous": "122.60",
+      "matched": "108.45",
+      "refund": false
+    },
+    {
+      "name": "Subscriptions",
+      "spent": "89.88",
+      "previous": "89.88",
+      "matched": "89.88",
+      "refund": false
+    },
+    {
+      "name": "Health",
+      "spent": "51.00",
+      "previous": "50.45",
+      "matched": "51.00",
+      "refund": false
+    }
+  ],
+  "subscriptions": {
+    "state": "ok",
+    "monthly_total": "89.88",
+    "items": [
+      {
+        "merchant": "Disney+",
+        "merchant_key": "DISNEY+",
+        "amount": "18.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-22",
+        "next_expected": "2027-01-22"
+      },
+      {
+        "merchant": "iCloud+",
+        "merchant_key": "ICLOUD+",
+        "amount": "13.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-14",
+        "next_expected": "2027-01-14"
+      },
+      {
+        "merchant": "Netflix",
+        "merchant_key": "NETFLIX",
+        "amount": "22.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-03",
+        "next_expected": "2027-01-03"
+      },
+      {
+        "merchant": "Spotify",
+        "merchant_key": "SPOTIFY",
+        "amount": "11.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-08",
+        "next_expected": "2027-01-08"
+      },
+      {
+        "merchant": "Strava",
+        "merchant_key": "STRAVA",
+        "amount": "9.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-30",
+        "next_expected": "2026-12-30"
+      },
+      {
+        "merchant": "YouTube Premium",
+        "merchant_key": "YOUTUBE PREMIUM",
+        "amount": "11.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-19",
+        "next_expected": "2027-01-19"
+      }
+    ],
+    "candidate": {
+      "merchant": "Simply Fitness",
+      "merchant_key": "SIMPLY FITNESS",
+      "amount": "29.90",
+      "charges": [
+        "2026-10-11",
+        "2026-11-11",
+        "2026-12-11"
+      ]
+    },
+    "decided": null
+  },
+  "category_options": [
+    "Groceries",
+    "Dining",
+    "Transport",
+    "Utilities",
+    "Subscriptions",
+    "Health",
+    "Shopping",
+    "Travel"
+  ],
+  "merchants_recent": [
+    "PS.Cafe",
+    "NTUC FairPrice",
+    "Netflix",
+    "SimplyGo",
+    "Hawker centre",
+    "Singtel",
+    "Grab ride",
+    "Muji",
+    "Din Tai Fung",
+    "Spotify",
+    "Cold Storage",
+    "Simply Fitness",
+    "Sheng Siong",
+    "iCloud+"
+  ],
+  "accounts": [
+    "dbs-savings"
+  ],
+  "transactions": [
+    {
+      "id": "78",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-30",
+      "merchant": "Strava",
+      "description": "Strava",
+      "amount": "-9.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "STRAVA"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "77",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-29",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-67.40",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "76",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-27",
+      "merchant": "Sheng Siong",
+      "description": "Sheng Siong",
+      "amount": "-88.35",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SHENG SIONG"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "75",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-26",
+      "merchant": "SimplyGo",
+      "description": "SimplyGo",
+      "amount": "-10.20",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SIMPLYGO"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "74",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-25",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-60.00",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "73",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-24",
+      "merchant": "Salary",
+      "description": "Salary",
+      "amount": "7200.00",
+      "ccy": "SGD",
+      "flow": "income",
+      "category": null,
+      "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": false,
+      "note": ""
+    },
+    {
+      "id": "72",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-23",
+      "merchant": "Card repayment",
+      "description": "Card repayment",
+      "amount": "-1310.00",
+      "ccy": "SGD",
+      "flow": "transfer",
+      "category": null,
+      "category_source": null,
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": false,
+      "note": ""
+    },
+    {
+      "id": "71",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-22",
+      "merchant": "NTUC FairPrice",
+      "description": "NTUC FairPrice",
+      "amount": "-79.10",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "NTUC"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "70",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-22",
+      "merchant": "Disney+",
+      "description": "Disney+",
+      "amount": "-18.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "DISNEY"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "69",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-21",
+      "merchant": "Challenger",
+      "description": "Challenger",
+      "amount": "-81.30",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Shopping",
+      "category_source": {
+        "by": "rule",
+        "pattern": "CHALLENGER"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "68",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-21",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-52.60",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "67",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-20",
+      "merchant": "SimplyGo",
+      "description": "SimplyGo",
+      "amount": "-17.10",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SIMPLYGO"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "66",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-19",
+      "merchant": "SP Group",
+      "description": "SP Group",
+      "amount": "-148.30",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Utilities",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SP GROUP"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "65",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-19",
+      "merchant": "YouTube Premium",
+      "description": "YouTube Premium",
+      "amount": "-11.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YOUTUBE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "64",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-18",
+      "merchant": "Guardian",
+      "description": "Guardian",
+      "amount": "-21.10",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Health",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GUARDIAN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "63",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-18",
+      "merchant": "Din Tai Fung",
+      "description": "Din Tai Fung",
+      "amount": "-47.05",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "DIN TAI FUNG"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "62",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-17",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-11.55",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "61",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-17",
+      "merchant": "Cold Storage",
+      "description": "Cold Storage",
+      "amount": "-69.85",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "COLD STORAGE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "60",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-14",
+      "merchant": "Din Tai Fung",
+      "description": "Din Tai Fung",
+      "amount": "-39.65",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "DIN TAI FUNG"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "59",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-14",
+      "merchant": "iCloud+",
+      "description": "iCloud+",
+      "amount": "-13.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "ICLOUD"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "58",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-13",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-22.15",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "57",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-13",
+      "merchant": "NTUC FairPrice",
+      "description": "NTUC FairPrice",
+      "amount": "-62.45",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "NTUC"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "56",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-12",
+      "merchant": "Challenger",
+      "description": "Challenger",
+      "amount": "-64.65",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Shopping",
+      "category_source": {
+        "by": "rule",
+        "pattern": "CHALLENGER"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "55",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-12",
+      "merchant": "PS.Cafe",
+      "description": "PS.Cafe",
+      "amount": "-35.95",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "PS.CAFE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "54",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-11",
+      "merchant": "Simply Fitness",
+      "description": "Simply Fitness",
+      "amount": "-29.90",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Health",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SIMPLY FITNESS"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "53",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-10",
+      "merchant": "SimplyGo",
+      "description": "SimplyGo",
+      "amount": "-16.60",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SIMPLYGO"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "52",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-09",
+      "merchant": "Sheng Siong",
+      "description": "Sheng Siong",
+      "amount": "-55.05",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SHENG SIONG"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "51",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-08",
+      "merchant": "PS.Cafe",
+      "description": "PS.Cafe",
+      "amount": "-28.55",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "PS.CAFE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "50",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-08",
+      "merchant": "Spotify",
+      "description": "Spotify",
+      "amount": "-11.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SPOTIFY"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "49",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-07",
+      "merchant": "Hawker centre",
+      "description": "Hawker centre",
+      "amount": "-26.70",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "HAWKER"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "48",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-06",
+      "merchant": "Challenger",
+      "description": "Challenger",
+      "amount": "-53.55",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Shopping",
+      "category_source": {
+        "by": "rule",
+        "pattern": "CHALLENGER"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "47",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-06",
+      "merchant": "SimplyGo",
+      "description": "SimplyGo",
+      "amount": "-9.20",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SIMPLYGO"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "46",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-06",
+      "merchant": "Singtel",
+      "description": "Singtel",
+      "amount": "-57.80",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Utilities",
+      "category_source": {
+        "by": "rule",
+        "pattern": "SINGTEL"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "45",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-05",
+      "merchant": "Cold Storage",
+      "description": "Cold Storage",
+      "amount": "-47.65",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "COLD STORAGE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "44",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-04",
+      "merchant": "PS.Cafe",
+      "description": "PS.Cafe",
+      "amount": "-21.15",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "PS.CAFE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "43",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-03",
+      "merchant": "Grab ride",
+      "description": "Grab ride",
+      "amount": "-21.65",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Transport",
+      "category_source": {
+        "by": "rule",
+        "pattern": "GRAB"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "42",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-03",
+      "merchant": "Netflix",
+      "description": "Netflix",
+      "amount": "-22.98",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Subscriptions",
+      "category_source": {
+        "by": "rule",
+        "pattern": "NETFLIX"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "41",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-02",
+      "merchant": "Cold Storage",
+      "description": "Cold Storage",
+      "amount": "-42.10",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Groceries",
+      "category_source": {
+        "by": "rule",
+        "pattern": "COLD STORAGE"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    },
+    {
+      "id": "40",
+      "version": 1,
+      "account": "dbs-savings",
+      "day": "2026-11-01",
+      "merchant": "Ya Kun Kaya Toast",
+      "description": "Ya Kun Kaya Toast",
+      "amount": "-15.60",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "YA KUN"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": ""
+    }
+  ]
+}

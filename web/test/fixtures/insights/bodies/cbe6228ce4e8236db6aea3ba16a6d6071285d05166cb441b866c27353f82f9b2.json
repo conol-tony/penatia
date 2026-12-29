@@ -1,0 +1,16 @@
+{
+  "error": "CSV header layout not recognised.",
+  "code": "unknown_layout",
+  "columns_found": [
+    "Posting Dt",
+    "Narrative",
+    "Amt",
+    "Bal"
+  ],
+  "columns_required": [
+    "Transaction Date",
+    "Reference",
+    "Debit Amount",
+    "Credit Amount"
+  ]
+}

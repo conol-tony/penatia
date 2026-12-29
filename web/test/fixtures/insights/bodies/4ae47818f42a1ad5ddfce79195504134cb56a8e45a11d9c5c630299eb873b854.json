@@ -1,0 +1,827 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "fx",
+      "name": "USD / SGD",
+      "kind": "fx",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "last_attempt_at": 1798410600000,
+      "last_success_at": 1798410600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798497000000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "yahoo",
+      "name": "Yahoo Finance",
+      "kind": "prices",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "last_attempt_at": 1798412400000,
+      "last_success_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798498800000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "coingecko",
+      "name": "CoinGecko",
+      "kind": "prices",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798412400000,
+      "last_attempt_at": 1798412400000,
+      "last_success_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798498800000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:sgd",
+      "name": "SGD cash",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:usd",
+      "name": "USD cash",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:cpf",
+      "name": "CPF",
+      "kind": "manual",
+      "status": "stale",
+      "flags": [
+        "manual",
+        "overdue"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-09-12",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:prop",
+      "name": "Home equity",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-01",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "state": "ok",
+  "ccy": "SGD",
+  "scope": "all",
+  "total": "298179.55",
+  "partial": false,
+  "excludes": [],
+  "other_ccy": {
+    "ccy": "USD",
+    "total": "229324.77"
+  },
+  "fx": {
+    "pair": "USD/SGD",
+    "rate": "1.30025",
+    "day": "2026-12-24"
+  },
+  "excluded_illiquid": null,
+  "changes": {
+    "day": {
+      "since": "2026-12-27",
+      "amount": "-43.23",
+      "percent": "0.0"
+    },
+    "month": {
+      "since": "2026-11-30",
+      "amount": "4574.59",
+      "percent": "+1.6"
+    },
+    "year": {
+      "since": "2025-12-31",
+      "amount": "373.52",
+      "percent": "+0.1"
+    }
+  },
+  "allocation": [
+    {
+      "class": "property",
+      "name": "Property",
+      "slot": 5,
+      "value": "120000.00",
+      "share": "40.2",
+      "holdings": [
+        {
+          "holding_id": "prop",
+          "name": "Home equity",
+          "account": "Property",
+          "value": "120000.00"
+        }
+      ]
+    },
+    {
+      "class": "cash",
+      "name": "Cash",
+      "slot": 1,
+      "value": "71143.29",
+      "share": "23.9",
+      "holdings": [
+        {
+          "holding_id": "sgd",
+          "name": "SGD cash",
+          "account": "DBS savings",
+          "value": "4398.14"
+        },
+        {
+          "holding_id": "usd",
+          "name": "USD cash",
+          "account": "Brokerage",
+          "value": "66745.15"
+        }
+      ]
+    },
+    {
+      "class": "cpf",
+      "name": "CPF",
+      "slot": 4,
+      "value": "51000.00",
+      "share": "17.1",
+      "holdings": [
+        {
+          "holding_id": "cpf",
+          "name": "CPF",
+          "account": "CPF",
+          "value": "51000.00"
+        }
+      ]
+    },
+    {
+      "class": "equities",
+      "name": "Equities",
+      "slot": 2,
+      "value": "29699.90",
+      "share": "10.0",
+      "holdings": [
+        {
+          "holding_id": "dbs",
+          "name": "DBS",
+          "account": "Brokerage",
+          "value": "18252.00"
+        },
+        {
+          "holding_id": "qqq",
+          "name": "QQQ",
+          "account": "Brokerage",
+          "value": "11447.90"
+        }
+      ]
+    },
+    {
+      "class": "crypto",
+      "name": "Crypto",
+      "slot": 3,
+      "value": "26336.36",
+      "share": "8.8",
+      "holdings": [
+        {
+          "holding_id": "eth",
+          "name": "ETH",
+          "account": "Crypto wallet",
+          "value": "26336.36"
+        }
+      ]
+    }
+  ],
+  "series": {
+    "range": {
+      "token": "30d",
+      "from": "2026-11-29",
+      "to": "2026-12-28"
+    },
+    "days": [
+      "2026-11-29",
+      "2026-11-30",
+      "2026-12-01",
+      "2026-12-02",
+      "2026-12-03",
+      "2026-12-04",
+      "2026-12-05",
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+      "2026-12-11",
+      "2026-12-12",
+      "2026-12-13",
+      "2026-12-14",
+      "2026-12-15",
+      "2026-12-16",
+      "2026-12-17",
+      "2026-12-18",
+      "2026-12-19",
+      "2026-12-20",
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23",
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-26",
+      "2026-12-27",
+      "2026-12-28"
+    ],
+    "values": [
+      "293643.07",
+      "293604.96",
+      "297566.87",
+      "297528.79",
+      "297490.71",
+      "297452.64",
+      "297409.36",
+      "297366.08",
+      "297328.01",
+      "297289.95",
+      "297251.90",
+      "297213.86",
+      "297175.82",
+      "297132.56",
+      "297089.29",
+      "297051.27",
+      "297013.25",
+      "296975.24",
+      "296937.23",
+      "296899.23",
+      "296855.99",
+      "296812.74",
+      "296774.76",
+      "296736.76",
+      "296698.78",
+      "296660.82",
+      "296617.59",
+      "296574.35",
+      "298222.78",
+      "298179.55"
+    ],
+    "states": [
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "ok",
+      "live"
+    ],
+    "fx": [
+      "1.30215",
+      "1.30205",
+      "1.30195",
+      "1.30185",
+      "1.30175",
+      "1.30165",
+      "1.30165",
+      "1.30165",
+      "1.30155",
+      "1.30145",
+      "1.30135",
+      "1.30125",
+      "1.30115",
+      "1.30115",
+      "1.30115",
+      "1.30105",
+      "1.30095",
+      "1.30085",
+      "1.30075",
+      "1.30065",
+      "1.30065",
+      "1.30065",
+      "1.30055",
+      "1.30045",
+      "1.30035",
+      "1.30025",
+      "1.30025",
+      "1.30025",
+      "1.30025",
+      "1.30025"
+    ],
+    "fx_day": [
+      "2026-11-27",
+      "2026-11-30",
+      "2026-12-01",
+      "2026-12-02",
+      "2026-12-03",
+      "2026-12-04",
+      "2026-12-04",
+      "2026-12-04",
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+      "2026-12-11",
+      "2026-12-11",
+      "2026-12-11",
+      "2026-12-14",
+      "2026-12-15",
+      "2026-12-16",
+      "2026-12-17",
+      "2026-12-18",
+      "2026-12-18",
+      "2026-12-18",
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23",
+      "2026-12-24",
+      "2026-12-24",
+      "2026-12-24",
+      "2026-12-24",
+      "2026-12-24"
+    ],
+    "manual_updates": [
+      {
+        "day": "2026-12-01",
+        "holdings": [
+          "Home equity"
+        ]
+      },
+      {
+        "day": "2026-12-27",
+        "holdings": [
+          "SGD cash",
+          "USD cash"
+        ]
+      }
+    ]
+  },
+  "accounts": [
+    {
+      "name": "DBS savings",
+      "value": "4398.14",
+      "partial": false,
+      "holdings": [
+        {
+          "id": "sgd",
+          "name": "SGD cash",
+          "class": "cash",
+          "ccy": "SGD",
+          "liquid": true,
+          "kind": "manual",
+          "opened_on": "2025-12-23",
+          "value": "4398.14",
+          "native_value": "4398.14",
+          "share": "1.5",
+          "state": "ok",
+          "quantity": null,
+          "unit_price": null,
+          "price_day": null,
+          "price_source": null,
+          "price_configured": null,
+          "cost": null,
+          "pl": null,
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-27",
+              "value": "4398.14"
+            },
+            {
+              "day": "2026-10-01",
+              "value": "3905.77"
+            },
+            {
+              "day": "2026-05-04",
+              "value": "5310.40"
+            },
+            {
+              "day": "2025-12-23",
+              "value": "6120.00"
+            }
+          ],
+          "last_good": null
+        }
+      ]
+    },
+    {
+      "name": "Brokerage",
+      "value": "96445.05",
+      "partial": false,
+      "holdings": [
+        {
+          "id": "usd",
+          "name": "USD cash",
+          "class": "cash",
+          "ccy": "USD",
+          "liquid": true,
+          "kind": "manual",
+          "opened_on": "2025-12-23",
+          "value": "66745.15",
+          "native_value": "51332.55",
+          "share": "22.4",
+          "state": "ok",
+          "quantity": null,
+          "unit_price": null,
+          "price_day": null,
+          "price_source": null,
+          "price_configured": null,
+          "cost": null,
+          "pl": null,
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-27",
+              "value": "51332.55"
+            },
+            {
+              "day": "2026-08-17",
+              "value": "50410.20"
+            },
+            {
+              "day": "2026-03-02",
+              "value": "48950.00"
+            },
+            {
+              "day": "2025-12-23",
+              "value": "46800.00"
+            }
+          ],
+          "last_good": null
+        },
+        {
+          "id": "dbs",
+          "name": "DBS",
+          "class": "equities",
+          "ccy": "SGD",
+          "liquid": true,
+          "kind": "market",
+          "opened_on": "2025-12-23",
+          "value": "18252.00",
+          "native_value": "18252.00",
+          "share": "6.1",
+          "state": "ok",
+          "quantity": "300",
+          "unit_price": "60.84",
+          "price_day": "2026-12-24",
+          "price_source": "yahoo",
+          "price_configured": "yahoo",
+          "cost": "12360.00",
+          "pl": {
+            "amount": "5892.00",
+            "percent": "+47.7"
+          },
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-24",
+              "value": "60.84"
+            },
+            {
+              "day": "2026-12-23",
+              "value": "60.81"
+            },
+            {
+              "day": "2026-12-22",
+              "value": "60.78"
+            },
+            {
+              "day": "2026-12-21",
+              "value": "60.75"
+            },
+            {
+              "day": "2026-12-18",
+              "value": "60.72"
+            }
+          ],
+          "last_good": null
+        },
+        {
+          "id": "qqq",
+          "name": "QQQ",
+          "class": "equities",
+          "ccy": "USD",
+          "liquid": true,
+          "kind": "market",
+          "opened_on": "2025-12-23",
+          "value": "11447.90",
+          "native_value": "8804.38",
+          "share": "3.9",
+          "state": "ok",
+          "quantity": "13",
+          "unit_price": "677.26",
+          "price_day": "2026-12-24",
+          "price_source": "yahoo",
+          "price_configured": "yahoo",
+          "cost": "6475.30",
+          "pl": {
+            "amount": "2329.08",
+            "percent": "+36.0"
+          },
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-24",
+              "value": "677.26"
+            },
+            {
+              "day": "2026-12-23",
+              "value": "677.01"
+            },
+            {
+              "day": "2026-12-22",
+              "value": "676.76"
+            },
+            {
+              "day": "2026-12-21",
+              "value": "676.51"
+            },
+            {
+              "day": "2026-12-18",
+              "value": "676.26"
+            }
+          ],
+          "last_good": null
+        }
+      ]
+    },
+    {
+      "name": "Crypto wallet",
+      "value": "26336.36",
+      "partial": false,
+      "holdings": [
+        {
+          "id": "eth",
+          "name": "ETH",
+          "class": "crypto",
+          "ccy": "USD",
+          "liquid": true,
+          "kind": "market",
+          "opened_on": "2025-12-23",
+          "value": "26336.36",
+          "native_value": "20254.84",
+          "share": "8.8",
+          "state": "ok",
+          "quantity": "13.3",
+          "unit_price": "1522.92",
+          "price_day": "2026-12-28",
+          "price_source": "coingecko",
+          "price_configured": "coingecko",
+          "cost": "24100.00",
+          "pl": {
+            "amount": "-3845.16",
+            "percent": "-16.0"
+          },
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-28",
+              "value": "1522.92"
+            },
+            {
+              "day": "2026-12-27",
+              "value": "1525.42"
+            },
+            {
+              "day": "2026-12-26",
+              "value": "1527.92"
+            },
+            {
+              "day": "2026-12-25",
+              "value": "1530.42"
+            },
+            {
+              "day": "2026-12-24",
+              "value": "1532.92"
+            }
+          ],
+          "last_good": null
+        }
+      ]
+    },
+    {
+      "name": "CPF",
+      "value": "51000.00",
+      "partial": false,
+      "holdings": [
+        {
+          "id": "cpf",
+          "name": "CPF",
+          "class": "cpf",
+          "ccy": "SGD",
+          "liquid": false,
+          "kind": "manual",
+          "opened_on": "2025-12-23",
+          "value": "51000.00",
+          "native_value": "51000.00",
+          "share": "17.1",
+          "state": "ok",
+          "quantity": null,
+          "unit_price": null,
+          "price_day": null,
+          "price_source": null,
+          "price_configured": null,
+          "cost": null,
+          "pl": null,
+          "overdue": {
+            "days": 107
+          },
+          "history": [
+            {
+              "day": "2026-09-12",
+              "value": "51000.00"
+            },
+            {
+              "day": "2026-06-10",
+              "value": "48800.00"
+            },
+            {
+              "day": "2026-03-14",
+              "value": "46500.00"
+            },
+            {
+              "day": "2025-12-23",
+              "value": "44300.00"
+            }
+          ],
+          "last_good": null
+        }
+      ]
+    },
+    {
+      "name": "Property",
+      "value": "120000.00",
+      "partial": false,
+      "holdings": [
+        {
+          "id": "prop",
+          "name": "Home equity",
+          "class": "property",
+          "ccy": "SGD",
+          "liquid": false,
+          "kind": "manual",
+          "opened_on": "2025-12-23",
+          "value": "120000.00",
+          "native_value": "120000.00",
+          "share": "40.2",
+          "state": "ok",
+          "quantity": null,
+          "unit_price": null,
+          "price_day": null,
+          "price_source": null,
+          "price_configured": null,
+          "cost": null,
+          "pl": null,
+          "overdue": null,
+          "history": [
+            {
+              "day": "2026-12-01",
+              "value": "120000.00"
+            },
+            {
+              "day": "2025-12-23",
+              "value": "116000.00"
+            }
+          ],
+          "last_good": null
+        }
+      ]
+    }
+  ],
+  "manual_holdings": [
+    {
+      "holding_id": "sgd",
+      "name": "SGD cash",
+      "ccy": "SGD",
+      "min_day": "2025-12-23",
+      "latest": {
+        "day": "2026-12-27",
+        "amount": "4398.14"
+      }
+    },
+    {
+      "holding_id": "usd",
+      "name": "USD cash",
+      "ccy": "USD",
+      "min_day": "2025-12-23",
+      "latest": {
+        "day": "2026-12-27",
+        "amount": "51332.55"
+      }
+    },
+    {
+      "holding_id": "cpf",
+      "name": "CPF",
+      "ccy": "SGD",
+      "min_day": "2025-12-23",
+      "latest": {
+        "day": "2026-09-12",
+        "amount": "51000.00"
+      }
+    },
+    {
+      "holding_id": "prop",
+      "name": "Home equity",
+      "ccy": "SGD",
+      "min_day": "2025-12-23",
+      "latest": {
+        "day": "2026-12-01",
+        "amount": "120000.00"
+      }
+    }
+  ],
+  "attributions": [
+    "Crypto prices by CoinGecko",
+    "Equity closes by Yahoo Finance"
+  ]
+}

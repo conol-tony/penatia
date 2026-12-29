@@ -1,0 +1,92 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "dbs_csv",
+      "name": "DBS CSV",
+      "kind": "ledger",
+      "status": "current",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": "2026-12-26",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "months": [
+    "2026-12",
+    "2026-11",
+    "2026-10"
+  ],
+  "month": "2026-11",
+  "ccy": "SGD",
+  "state": "covered",
+  "coverage": {
+    "ranges": [
+      {
+        "from": "2026-11-01",
+        "to": "2026-11-30"
+      }
+    ],
+    "through": "2026-11-30",
+    "last_row": null,
+    "accounts": [
+      {
+        "account": "dbs-savings",
+        "through": "2026-11-30",
+        "rows_only": false
+      }
+    ]
+  },
+  "summary": {
+    "spent": "0.00",
+    "budget": "3400.00",
+    "percent": 0,
+    "compared": null,
+    "later": "0.00",
+    "income": null,
+    "after_spending": null,
+    "income_recorded": null
+  },
+  "review": {
+    "total_all_months": 0,
+    "in_month": 0,
+    "next_month": null,
+    "items": []
+  },
+  "categories": [],
+  "subscriptions": {
+    "state": "need_history",
+    "monthly_total": null,
+    "items": [],
+    "candidate": null,
+    "decided": null
+  },
+  "category_options": [
+    "Groceries",
+    "Dining",
+    "Transport",
+    "Utilities",
+    "Subscriptions",
+    "Health",
+    "Shopping",
+    "Travel"
+  ],
+  "merchants_recent": [],
+  "accounts": [
+    "dbs-savings"
+  ],
+  "transactions": []
+}

@@ -1,0 +1,4 @@
+{
+  "error": "A debit bank row cannot be changed to income.",
+  "code": "invalid_transition"
+}

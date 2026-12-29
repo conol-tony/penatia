@@ -1,0 +1,714 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "kind": "activity",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798423500000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "kind": "work",
+      "status": "partial",
+      "flags": [
+        "settling"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798405200000,
+      "last_attempt_at": 1798419720000,
+      "last_success_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798423320000,
+      "error": null,
+      "note": "Settles in about 4 h, up to 24 h"
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "kind": "work",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419720000,
+      "last_attempt_at": 1798419720000,
+      "last_success_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798423320000,
+      "error": null,
+      "note": "Daily cost buckets, UTC"
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "kind": "work",
+      "status": "partial",
+      "flags": [
+        "pending"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798415999000,
+      "last_attempt_at": 1798419600000,
+      "last_success_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798506000000,
+      "error": null,
+      "note": "Today is pending until the UTC day closes"
+    },
+    {
+      "id": "aws",
+      "name": "AWS",
+      "kind": "work",
+      "status": "current",
+      "flags": [
+        "estimated",
+        "open"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419600000,
+      "last_attempt_at": 1798419600000,
+      "last_success_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798506000000,
+      "error": null,
+      "note": "Estimated until the month is invoiced"
+    },
+    {
+      "id": "fixed",
+      "name": "Fixed bills",
+      "kind": "work",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798416000000,
+      "last_attempt_at": 1798416000000,
+      "last_success_at": 1798416000000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798502400000,
+      "error": null,
+      "note": "Posted on the charge date, from config"
+    },
+    {
+      "id": "fx",
+      "name": "USD / SGD",
+      "kind": "fx",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "last_attempt_at": 1798410600000,
+      "last_success_at": 1798410600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798497000000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "yahoo",
+      "name": "Yahoo Finance",
+      "kind": "prices",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "last_attempt_at": 1798412400000,
+      "last_success_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798498800000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "coingecko",
+      "name": "CoinGecko",
+      "kind": "prices",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798412400000,
+      "last_attempt_at": 1798412400000,
+      "last_success_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798498800000,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:sgd",
+      "name": "SGD cash",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:usd",
+      "name": "USD cash",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:cpf",
+      "name": "CPF",
+      "kind": "manual",
+      "status": "stale",
+      "flags": [
+        "manual",
+        "overdue"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-09-12",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "manual:prop",
+      "name": "Home equity",
+      "kind": "manual",
+      "status": "current",
+      "flags": [
+        "manual"
+      ],
+      "day_basis": "local",
+      "covered_through": "2026-12-01",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "dbs_csv",
+      "name": "DBS CSV",
+      "kind": "ledger",
+      "status": "current",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": "2026-12-26",
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "assets": {
+    "ccy": "SGD",
+    "total": "298179.55",
+    "partial": false,
+    "excludes": [],
+    "change_day": {
+      "since": "2026-12-27",
+      "amount": "-43.23"
+    },
+    "change_month": {
+      "since": "2026-11-30",
+      "amount": "4574.59"
+    },
+    "trend": {
+      "from": "2026-11-29",
+      "values": [
+        "293643.07",
+        "293604.96",
+        "297566.87",
+        "297528.79",
+        "297490.71",
+        "297452.64",
+        "297409.36",
+        "297366.08",
+        "297328.01",
+        "297289.95",
+        "297251.90",
+        "297213.86",
+        "297175.82",
+        "297132.56",
+        "297089.29",
+        "297051.27",
+        "297013.25",
+        "296975.24",
+        "296937.23",
+        "296899.23",
+        "296855.99",
+        "296812.74",
+        "296774.76",
+        "296736.76",
+        "296698.78",
+        "296660.82",
+        "296617.59",
+        "296574.35",
+        "298222.78",
+        "298179.55"
+      ]
+    }
+  },
+  "work": {
+    "ccy": "USD",
+    "month": "2026-12",
+    "spent": "488.29",
+    "budget": "700.00",
+    "percent": 70,
+    "coverage": {
+      "partial": true,
+      "excludes": [],
+      "pending": [
+        {
+          "source": "openrouter",
+          "name": "OpenRouter",
+          "day": "2026-12-28"
+        }
+      ],
+      "provisional": [
+        {
+          "source": "anthropic",
+          "name": "Anthropic",
+          "day": "2026-12-28",
+          "reason": "settling"
+        },
+        {
+          "source": "openai",
+          "name": "OpenAI",
+          "day": "2026-12-28",
+          "reason": "open"
+        },
+        {
+          "source": "aws",
+          "name": "AWS",
+          "day": "2026-12-28",
+          "reason": "open"
+        }
+      ],
+      "estimated": [
+        {
+          "source": "aws",
+          "name": "AWS"
+        }
+      ]
+    },
+    "trend": {
+      "from": "2026-12-01",
+      "values": [
+        "21.73",
+        "38.09",
+        "53.14",
+        "69.30",
+        "177.27",
+        "185.70",
+        "200.01",
+        "214.78",
+        "229.09",
+        "245.33",
+        "261.60",
+        "289.94",
+        "298.46",
+        "314.16",
+        "329.75",
+        "344.25",
+        "358.18",
+        "372.40",
+        "380.89",
+        "389.91",
+        "405.71",
+        "422.34",
+        "437.75",
+        "451.98",
+        "467.19",
+        "474.70",
+        "482.10",
+        "488.29"
+      ]
+    }
+  },
+  "personal": {
+    "ccy": "SGD",
+    "month": "2026-12",
+    "state": "covered",
+    "spent": "2066.25",
+    "budget": "3400.00",
+    "percent": 61,
+    "through": "2026-12-26",
+    "compared": {
+      "days": 26,
+      "current": "2066.25",
+      "previous": "1328.40"
+    },
+    "later": "0.00",
+    "daily": {
+      "from": "2026-12-01",
+      "values": [
+        "16.15",
+        "42.65",
+        "48.18",
+        "21.70",
+        "48.20",
+        "121.65",
+        "27.25",
+        "41.08",
+        "55.60",
+        "29.65",
+        "29.90",
+        "101.70",
+        "85.70",
+        "54.18",
+        "22.15",
+        "0.00",
+        "47.80",
+        "85.00",
+        "168.78",
+        "428.00",
+        "63.50",
+        "149.98",
+        "0.00",
+        "-20.00",
+        "204.60",
+        "192.85",
+        null,
+        null
+      ]
+    }
+  },
+  "pace": {
+    "personal": {
+      "ccy": "SGD",
+      "basis": "local",
+      "limit": 26,
+      "current": {
+        "month": "2026-12",
+        "cumulative": [
+          "16.15",
+          "58.80",
+          "106.98",
+          "128.68",
+          "176.88",
+          "298.53",
+          "325.78",
+          "366.86",
+          "422.46",
+          "452.11",
+          "482.01",
+          "583.71",
+          "669.41",
+          "723.59",
+          "745.74",
+          "745.74",
+          "793.54",
+          "878.54",
+          "1047.32",
+          "1475.32",
+          "1538.82",
+          "1688.80",
+          "1688.80",
+          "1668.80",
+          "1873.40",
+          "2066.25",
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "previous": {
+        "month": "2026-11",
+        "cumulative": [
+          "15.60",
+          "57.70",
+          "102.33",
+          "123.48",
+          "171.13",
+          "291.68",
+          "318.38",
+          "358.91",
+          "413.96",
+          "430.56",
+          "460.46",
+          "561.06",
+          "645.66",
+          "699.29",
+          "699.29",
+          "699.29",
+          "780.69",
+          "848.84",
+          "1009.12",
+          "1026.22",
+          "1160.12",
+          "1258.20",
+          "1258.20",
+          "1258.20",
+          "1318.20",
+          "1328.40",
+          "1416.75",
+          "1416.75",
+          "1484.15",
+          "1494.13",
+          null
+        ]
+      },
+      "delta": "737.85",
+      "coverage": {
+        "partial": false,
+        "excludes": [],
+        "pending": [],
+        "provisional": [],
+        "estimated": []
+      },
+      "later_excluded": false
+    },
+    "work": {
+      "ccy": "USD",
+      "basis": "utc",
+      "limit": 28,
+      "current": {
+        "month": "2026-12",
+        "cumulative": [
+          "21.73",
+          "38.09",
+          "53.14",
+          "69.30",
+          "177.27",
+          "185.70",
+          "200.01",
+          "214.78",
+          "229.09",
+          "245.33",
+          "261.60",
+          "289.94",
+          "298.46",
+          "314.16",
+          "329.75",
+          "344.25",
+          "358.18",
+          "372.40",
+          "380.89",
+          "389.91",
+          "405.71",
+          "422.34",
+          "437.75",
+          "451.98",
+          "467.19",
+          "474.70",
+          "482.10",
+          "488.29",
+          null,
+          null,
+          null
+        ]
+      },
+      "previous": {
+        "month": "2026-11",
+        "cumulative": [
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null,
+          null
+        ]
+      },
+      "delta": null,
+      "coverage": {
+        "partial": true,
+        "excludes": [],
+        "pending": [
+          {
+            "source": "openrouter",
+            "name": "OpenRouter",
+            "day": "2026-12-28"
+          }
+        ],
+        "provisional": [
+          {
+            "source": "anthropic",
+            "name": "Anthropic",
+            "day": "2026-12-28",
+            "reason": "settling"
+          },
+          {
+            "source": "openai",
+            "name": "OpenAI",
+            "day": "2026-12-28",
+            "reason": "open"
+          },
+          {
+            "source": "aws",
+            "name": "AWS",
+            "day": "2026-12-28",
+            "reason": "open"
+          }
+        ],
+        "estimated": [
+          {
+            "source": "aws",
+            "name": "AWS"
+          }
+        ]
+      },
+      "later_excluded": false
+    }
+  },
+  "attention": [
+    {
+      "key": "budget:aws",
+      "kind": "budget",
+      "level": "crit",
+      "state": "over",
+      "provider": "aws",
+      "name": "AWS",
+      "spent": "28.30",
+      "budget": "25.00",
+      "ccy": "USD",
+      "through": "2026-12-28",
+      "estimated": true
+    },
+    {
+      "key": "balance:cpf",
+      "kind": "balance_overdue",
+      "level": "warn",
+      "holding_id": "cpf",
+      "name": "CPF",
+      "reason": "overdue",
+      "last_entry": "2026-09-12"
+    },
+    {
+      "key": "review",
+      "kind": "review",
+      "level": "info",
+      "total": 6,
+      "uncategorised": 5,
+      "duplicates": 1,
+      "month": "2026-12"
+    },
+    {
+      "key": "budget:anthropic",
+      "kind": "budget_watch",
+      "level": "info",
+      "provider": "anthropic",
+      "name": "Anthropic",
+      "percent": 73,
+      "projected_percent": 83,
+      "month_end": "2026-12-31"
+    },
+    {
+      "key": "activity",
+      "kind": "activity_unavailable",
+      "level": "info"
+    }
+  ],
+  "shipped": {
+    "state": "not_configured",
+    "through": null,
+    "yesterday": null,
+    "last7": null,
+    "daily": []
+  },
+  "review": {
+    "total": 6,
+    "uncategorised": 5,
+    "duplicates": 1,
+    "first_month": "2026-12"
+  }
+}

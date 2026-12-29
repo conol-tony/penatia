@@ -1,0 +1,26 @@
+{
+  "kept": [
+    {
+      "id": "117",
+      "version": 2,
+      "account": "dbs-savings",
+      "day": "2026-12-25",
+      "merchant": "Burnt Ends",
+      "description": "Burnt Ends",
+      "amount": "-186.20",
+      "ccy": "SGD",
+      "flow": "spend",
+      "category": "Dining",
+      "category_source": {
+        "by": "rule",
+        "pattern": "BURNT ENDS"
+      },
+      "origin": "csv",
+      "provisional": false,
+      "duplicate_of": null,
+      "counted": true,
+      "note": "Birthday dinner"
+    }
+  ],
+  "review_total": 5
+}

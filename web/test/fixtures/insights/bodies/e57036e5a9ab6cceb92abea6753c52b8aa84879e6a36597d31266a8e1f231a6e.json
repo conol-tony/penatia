@@ -1,0 +1,241 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "kind": "activity",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "anthropic",
+      "name": "Anthropic",
+      "kind": "work",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": "Settles in about 4 h, up to 24 h"
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "kind": "work",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": "Daily cost buckets, UTC"
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "kind": "work",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": "Today is pending until the UTC day closes"
+    },
+    {
+      "id": "aws",
+      "name": "AWS",
+      "kind": "work",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": "Estimated until the month is invoiced"
+    },
+    {
+      "id": "fixed",
+      "name": "Fixed bills",
+      "kind": "work",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "utc",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": "Posted on the charge date, from config"
+    },
+    {
+      "id": "fx",
+      "name": "USD / SGD",
+      "kind": "fx",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "yahoo",
+      "name": "Yahoo Finance",
+      "kind": "prices",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "coingecko",
+      "name": "CoinGecko",
+      "kind": "prices",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "dbs_csv",
+      "name": "DBS CSV",
+      "kind": "ledger",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "issues": [
+    {
+      "key": "source:github",
+      "level": "warn",
+      "reason": "github not configured"
+    },
+    {
+      "key": "source:anthropic",
+      "level": "warn",
+      "reason": "anthropic not configured"
+    },
+    {
+      "key": "source:openai",
+      "level": "warn",
+      "reason": "openai not configured"
+    },
+    {
+      "key": "source:openrouter",
+      "level": "warn",
+      "reason": "openrouter not configured"
+    },
+    {
+      "key": "source:aws",
+      "level": "warn",
+      "reason": "aws not configured"
+    },
+    {
+      "key": "source:fixed",
+      "level": "warn",
+      "reason": "fixed not configured"
+    },
+    {
+      "key": "source:fx",
+      "level": "warn",
+      "reason": "fx not configured"
+    },
+    {
+      "key": "source:yahoo",
+      "level": "warn",
+      "reason": "yahoo not configured"
+    },
+    {
+      "key": "source:coingecko",
+      "level": "warn",
+      "reason": "coingecko not configured"
+    },
+    {
+      "key": "import:dbs_csv",
+      "level": "warn",
+      "reason": "No bank import"
+    }
+  ],
+  "to_check": 10,
+  "worst": "warn",
+  "review": {
+    "total": 0,
+    "uncategorised": 0,
+    "duplicates": 0,
+    "first_month": null
+  }
+}

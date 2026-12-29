@@ -1,0 +1,24 @@
+{
+  "tx": {
+    "id": "93",
+    "version": 2,
+    "account": "dbs-savings",
+    "day": "2026-12-10",
+    "merchant": "SQ *KIOSK 0174",
+    "description": "SQ *KIOSK 0174",
+    "amount": "-12.50",
+    "ccy": "SGD",
+    "flow": "spend",
+    "category": "Dining",
+    "category_source": {
+      "by": "manual"
+    },
+    "origin": "csv",
+    "provisional": false,
+    "duplicate_of": null,
+    "counted": true,
+    "note": ""
+  },
+  "rule_applied_to": 1,
+  "review_total": 4
+}

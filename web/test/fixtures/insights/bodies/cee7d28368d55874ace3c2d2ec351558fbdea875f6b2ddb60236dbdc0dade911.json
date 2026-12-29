@@ -1,0 +1,22 @@
+{
+  "tx": {
+    "id": "108",
+    "version": 2,
+    "account": "dbs-savings",
+    "day": "2026-12-21",
+    "merchant": "AMZN MKTP SG",
+    "description": "AMZN MKTP SG",
+    "amount": "-63.50",
+    "ccy": "SGD",
+    "flow": "spend",
+    "category": null,
+    "category_source": null,
+    "origin": "csv",
+    "provisional": false,
+    "duplicate_of": null,
+    "counted": true,
+    "note": "Gift"
+  },
+  "possible_duplicate": false,
+  "review_total": 6
+}

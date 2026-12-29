@@ -1,0 +1,80 @@
+{
+  "subscriptions": {
+    "state": "ok",
+    "monthly_total": "122.78",
+    "items": [
+      {
+        "merchant": "Disney+",
+        "merchant_key": "DISNEY+",
+        "amount": "18.98",
+        "delta": "0.00",
+        "last_charged": "2026-12-22",
+        "next_expected": "2027-01-22"
+      },
+      {
+        "merchant": "iCloud+",
+        "merchant_key": "ICLOUD+",
+        "amount": "13.98",
+        "delta": "0.00",
+        "last_charged": "2026-12-14",
+        "next_expected": "2027-01-14"
+      },
+      {
+        "merchant": "Netflix",
+        "merchant_key": "NETFLIX",
+        "amount": "25.98",
+        "delta": "3.00",
+        "last_charged": "2026-12-03",
+        "next_expected": "2027-01-03"
+      },
+      {
+        "merchant": "Simply Fitness",
+        "merchant_key": "SIMPLY FITNESS",
+        "amount": "29.90",
+        "delta": "0.00",
+        "last_charged": "2026-12-11",
+        "next_expected": "2027-01-11"
+      },
+      {
+        "merchant": "Spotify",
+        "merchant_key": "SPOTIFY",
+        "amount": "11.98",
+        "delta": "0.00",
+        "last_charged": "2026-12-08",
+        "next_expected": "2027-01-08"
+      },
+      {
+        "merchant": "Strava",
+        "merchant_key": "STRAVA",
+        "amount": "9.98",
+        "delta": "0.00",
+        "last_charged": "2026-11-30",
+        "next_expected": "2026-12-30"
+      },
+      {
+        "merchant": "YouTube Premium",
+        "merchant_key": "YOUTUBE PREMIUM",
+        "amount": "11.98",
+        "delta": "0.00",
+        "last_charged": "2026-12-19",
+        "next_expected": "2027-01-19"
+      }
+    ],
+    "candidate": {
+      "merchant": "Singtel",
+      "merchant_key": "SINGTEL",
+      "amount": "57.80",
+      "charges": [
+        "2026-10-06",
+        "2026-11-06",
+        "2026-12-06"
+      ]
+    },
+    "decided": {
+      "merchant": "Simply Fitness",
+      "merchant_key": "SIMPLY FITNESS",
+      "decision": "confirmed"
+    }
+  },
+  "review_total": 6
+}

@@ -1,0 +1,55 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "kind": "activity",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "last_attempt_at": 1798419900000,
+      "last_success_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798423500000,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "day": "2026-12-15",
+  "repo": null,
+  "state": "complete",
+  "commits": 0,
+  "reviews": 0,
+  "ci_passed": 0,
+  "ci_failed": 0,
+  "by_repo": [],
+  "pull_requests": [
+    {
+      "id": "pr:F216",
+      "repo": "fixture/daikin-ir",
+      "repo_name": "daikin-ir",
+      "number": 216,
+      "title": "Fixture PR 216",
+      "state": "merged",
+      "opened_on": "2026-12-15",
+      "merged_on": "2026-12-17",
+      "closed_on": null,
+      "reviewed": true,
+      "url": "https://github.com/fixture/daikin-ir/pull/216"
+    }
+  ],
+  "runs": [],
+  "lists_complete": true
+}

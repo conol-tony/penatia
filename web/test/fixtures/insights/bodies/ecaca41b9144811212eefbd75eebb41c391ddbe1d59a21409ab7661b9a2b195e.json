@@ -1,0 +1,81 @@
+{
+  "file_name": "dbs-savings-dec.csv",
+  "account": "dbs-savings",
+  "sha256": "1129c192f59e82d8719a5fba0e18886fb53436213c4ae6c1f480a921f5ca7db6",
+  "parser": "dbs-v1",
+  "preview": "32fec122a725cd40cafd875ae19d1240f419dc17774a7da58daf9ef7f5172858",
+  "rows": 9,
+  "new": 3,
+  "duplicate": 5,
+  "rejected": 1,
+  "period": {
+    "from": "2026-12-24",
+    "to": "2026-12-28"
+  },
+  "period_certified": false,
+  "warning": "rejected_rows",
+  "coverage_after": [
+    {
+      "month": "2026-12",
+      "through": "2026-12-26"
+    }
+  ],
+  "rows_from": "2026-12-24",
+  "rows_to": "2026-12-28",
+  "items": [
+    {
+      "line": 7,
+      "result": "new",
+      "day": "2026-12-28",
+      "merchant": "SHOPEE SG",
+      "amount": "-32.90",
+      "flow": "spend",
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 8,
+      "result": "new",
+      "day": "2026-12-27",
+      "merchant": "Grab ride",
+      "amount": "-14.60",
+      "flow": "spend",
+      "category": "Transport",
+      "rule": {
+        "id": "9",
+        "pattern": "GRAB"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 9,
+      "result": "new",
+      "day": "2026-12-27",
+      "merchant": "Ya Kun Kaya Toast",
+      "amount": "-8.40",
+      "flow": "spend",
+      "category": "Dining",
+      "rule": {
+        "id": "4",
+        "pattern": "YA KUN"
+      },
+      "manual_match": null,
+      "reason": null
+    },
+    {
+      "line": 10,
+      "result": "rejected",
+      "day": null,
+      "merchant": null,
+      "amount": null,
+      "flow": null,
+      "category": null,
+      "rule": null,
+      "manual_match": null,
+      "reason": "missing date"
+    }
+  ]
+}

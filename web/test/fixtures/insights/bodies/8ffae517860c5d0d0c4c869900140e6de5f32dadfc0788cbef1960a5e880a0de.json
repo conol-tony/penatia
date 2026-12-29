@@ -1,0 +1,6 @@
+{
+  "error": "A contains rule for this pattern already exists.",
+  "code": "rule_exists",
+  "category": "Transport",
+  "flow": null
+}

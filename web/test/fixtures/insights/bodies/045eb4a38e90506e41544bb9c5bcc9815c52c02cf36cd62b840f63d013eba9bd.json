@@ -1,0 +1,41 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "github",
+      "name": "GitHub",
+      "kind": "activity",
+      "status": "current",
+      "flags": [
+        "open"
+      ],
+      "day_basis": "utc",
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "last_attempt_at": 1798419900000,
+      "last_success_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": 1798423500000,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "day": "2026-04-10",
+  "repo": null,
+  "state": "missing",
+  "commits": null,
+  "reviews": null,
+  "ci_passed": null,
+  "ci_failed": null,
+  "by_repo": [],
+  "pull_requests": [],
+  "runs": [],
+  "lists_complete": false
+}

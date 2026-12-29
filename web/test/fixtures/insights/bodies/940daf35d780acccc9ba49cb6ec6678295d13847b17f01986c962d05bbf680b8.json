@@ -1,0 +1,89 @@
+{
+  "as_of": 1798420320000,
+  "today": {
+    "utc": "2026-12-28",
+    "local": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "sources": [
+    {
+      "id": "fx",
+      "name": "USD / SGD",
+      "kind": "fx",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "yahoo",
+      "name": "Yahoo Finance",
+      "kind": "prices",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    },
+    {
+      "id": "coingecko",
+      "name": "CoinGecko",
+      "kind": "prices",
+      "status": "not_configured",
+      "flags": [],
+      "day_basis": "local",
+      "covered_through": null,
+      "data_as_of": null,
+      "last_attempt_at": null,
+      "last_success_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "next_attempt_at": null,
+      "error": null,
+      "note": null
+    }
+  ],
+  "errors": {},
+  "state": "not_configured",
+  "ccy": "SGD",
+  "scope": "all",
+  "total": null,
+  "partial": false,
+  "excludes": [],
+  "other_ccy": null,
+  "fx": null,
+  "excluded_illiquid": null,
+  "changes": null,
+  "allocation": [],
+  "series": {
+    "range": {
+      "token": "12m",
+      "from": "2026-12-28",
+      "to": "2026-12-28"
+    },
+    "days": [],
+    "values": [],
+    "states": [],
+    "fx": [],
+    "fx_day": [],
+    "manual_updates": []
+  },
+  "accounts": [],
+  "manual_holdings": [],
+  "attributions": []
+}
