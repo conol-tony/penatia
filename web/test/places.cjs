@@ -2338,6 +2338,167 @@ async function runSuite() {
       await context.close();
     });
 
+    // Round 4, required: a failed history is stated with Retry whatever kinds of device are in the room, never "Checked".
+    await runCase("r4-failed-history-is-stated-for-any-device-kind", async () => {
+      const SWITCH = 8;
+      const switchDevice = (host) => ({
+        ...host,
+        id: SWITCH,
+        name: "Desk plug",
+        plugin: "matter",
+        endpoints: [
+          {
+            number: 1,
+            device_type: 0x010a,
+            label: "Plug",
+            capabilities: [{ ...host.endpoints[0].capabilities[0], id: "0x0006/0x0000", type: "bool", unit: null, min: null, max: null, label: "Power", value: true, reported_at: T }],
+          },
+        ],
+      });
+      const failing = { telemetry: false, placements: false };
+      // `room` is where the switch stands; the three Studio hosts have moved to Study.
+      const open = async (room) => {
+        const h = makeDynamicHarness("base", "admin", {
+          allowFailurePaths: ["/api/v1/locations/telemetry", "/api/v1/locations/placements"],
+          onRequest: async (rec, world) => {
+            if (rec.pathname === "/api/v1/devices") {
+              const devices = world.getDevices().json.devices;
+              return { status: 200, json: { devices: [...devices, switchDevice(devices.find((d) => d.id === 5))] } };
+            }
+            if (rec.method === "GET" && rec.pathname === "/api/v1/locations") {
+              const cat = world.getLocations("admin").json;
+              return { status: 200, json: { ...cat, placements: [...cat.placements, { device_id: SWITCH, site_id: 1, room_id: room }] } };
+            }
+            if (rec.pathname === `/api/v1/devices/${SWITCH}/measurements`) {
+              return { status: 200, json: { device: SWITCH, from: T - 86_400_000, to: T, measurements: [] } };
+            }
+            if (failing.telemetry && rec.pathname === "/api/v1/locations/telemetry") return { status: 503, json: { error: "unavailable" } };
+            if (failing.placements && rec.pathname === "/api/v1/locations/placements") return { status: 503, json: { error: "unavailable" } };
+            return null;
+          },
+        });
+        return { h, ...(await openContext(browser, h)) };
+      };
+      const foot = (page) => page.locator(".plc-place-foot").innerText();
+      const historyFailed = async (page, label) => {
+        const alert = page.locator("main").getByRole("alert").filter({ hasText: "Readings could not be loaded." }).first();
+        await alert.waitFor();
+        await alert.getByRole("button", { name: "Retry" }).waitFor();
+        assert.equal(/Checked/.test(await foot(page)), false, `${label}: a failed history is not checked`);
+        return alert;
+      };
+
+      {
+        const { h, context, page, assertClean } = await open(2);
+        const moved = h.world.handleCatalogWrite(
+          { op: "place_many", revision: 12, placements: [2, 4, 5].map((device_id) => ({ device_id, site_id: 1, room_id: 1 })) },
+          "admin",
+        );
+        assert.equal(moved.status, 200);
+        const former = async () => {
+          await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+          for (const name of ["zspace-t2", "Mac mini", "NAS"]) {
+            await page.locator(".plc-host-history .plc-history-note").getByText(new RegExp(`${name} left at 28 Dec, 09:12`)).waitFor();
+          }
+        };
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+        await page.locator('.plc-roster [data-member="8"]').waitFor();
+        await former();
+
+        // Range switch that fails, then a reload that fails, then Retry
+        failing.telemetry = true;
+        await page.locator(".plc-host-history").getByRole("button", { name: "1h", exact: true }).click();
+        await historyFailed(page, "range switch");
+        assert.equal(await page.locator("main").getByText(/left at/).count(), 0, "No note about readings nobody has seen");
+        await page.reload();
+        await page.locator('.plc-roster [data-member="8"]').waitFor();
+        const alert = await historyFailed(page, "reload");
+        await page.locator("main").getByRole("button", { name: "24h", exact: true }).waitFor();
+        failing.telemetry = false;
+        await alert.getByRole("button", { name: "Retry" }).click();
+        await former();
+        assert.equal(await page.evaluate(() => location.hash), "#/locations/1/2?hours=1");
+        assert.equal(await page.locator("main").getByText("Readings could not be loaded.").count(), 0);
+        assertClean("r4-failed-history switch only");
+        await context.close();
+      }
+
+      // The other kinds of occupancy, and a failed placement history
+      for (const [room, label] of [[2, "hosts"], [3, "climate sensor"], [4, "switch in a room without history"]]) {
+        const { context, page, assertClean } = await open(room === 4 ? 4 : 1);
+        failing.telemetry = true;
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/${room}`);
+        const alert = await historyFailed(page, label);
+        failing.telemetry = false;
+        await alert.getByRole("button", { name: "Retry" }).click();
+        await contentLoaded(page);
+        assert.equal(await page.locator("main").getByText("Readings could not be loaded.").count(), 0, label);
+        if (room === 4) {
+          await page.getByText(/^Checked 09:12/).waitFor();
+          failing.placements = true;
+          await page.reload();
+          await page.locator("main").getByText("Placement history could not be loaded.").waitFor();
+          assert.equal(/Checked/.test(await foot(page)), false, "A failed placement history is not checked either");
+          failing.placements = false;
+        }
+        assertClean(`r4-failed-history ${label}`);
+        await context.close();
+      }
+    });
+
+    // Round 4, minor: the slider grid and an opened peak fail separately, and each view states only its own failure.
+    await runCase("r4-compare-keeps-peak-and-slider-errors-apart", async () => {
+      for (const failingView of ["peak", "slider"]) {
+        let down = true;
+        const h = makeDynamicHarness("base", "admin", {
+          allowFailurePaths: ["/api/v1/locations/telemetry"],
+          onRequest: async (rec) => {
+            if (!down || rec.pathname !== "/api/v1/locations/telemetry" || !rec.query.at) return null;
+            const isPeak = !rec.query.at.includes(",");
+            return isPeak === (failingView === "peak") ? { status: 503, json: { error: "unavailable" } } : null;
+          },
+        });
+        const { context, page, assertClean } = await openContext(browser, h);
+        await page.goto(`${FIXTURE_ORIGIN}/#/locations/1/2`);
+        await page.locator('.plc-host-history[data-state="loaded"]').waitFor();
+        const answers = [true, false].map((single) =>
+          expectResponse(page, (res) => {
+            const at = new URL(res.url()).searchParams.get("at");
+            return at !== null && !at.includes(",") === single;
+          }),
+        );
+        await page.locator(".plc-peak").first().click();
+        for (const res of await Promise.all(answers)) await res.finished();
+        const dlg = page.getByRole("dialog");
+        const failure = dlg.getByText("Readings could not be loaded.");
+        const rows = dlg.locator("[data-device-id]");
+        const good = async (view) => {
+          await rows.first().waitFor();
+          assert.equal(await rows.count(), 3, `${failingView} failed, ${view}: rows`);
+          await page.waitForTimeout(100);
+          assert.equal(await failure.count(), 0, `${failingView} failed, ${view}: loaded readings carry no warning`);
+          assert.equal(await dlg.getByRole("button", { name: "Retry" }).count(), 0);
+        };
+        const bad = async (view) => {
+          await failure.waitFor();
+          assert.equal(await rows.count(), 0, `${failingView} failed, ${view}: no rows`);
+        };
+        if (failingView === "peak") await bad("peak");
+        else await good("peak");
+        await dlg.getByRole("button", { name: "Earlier moment" }).click();
+        if (failingView === "peak") {
+          await good("slider");
+        } else {
+          await bad("slider");
+          down = false;
+          await dlg.getByRole("button", { name: "Retry" }).click();
+          await good("slider after Retry");
+        }
+        assertClean(`r4-compare ${failingView}`);
+        await context.close();
+      }
+    });
+
     // 9. Responsive sweep across 10 widths × dark/light + BOTH width & height >= 44px on ALL phone actions + overflow + screenshots
     for (const colorScheme of ["dark", "light"]) {
       await runCase(`responsive-10-widths-${colorScheme}`, async () => {
