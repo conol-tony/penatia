@@ -5124,6 +5124,32 @@ const regressionCases = [
     }
   }]),
 
+  ["r7-5 without a hash a failed start shows Overview, also while the next attempt is on its way", async (browser) => {
+    const fix = makeFixture({ moduleMode: "abort", expectedFailPaths: START_PATHS });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "" });
+    const asked = () => fix.state.requests.filter((r) => r.pathname === START_PATHS[0]).length;
+    const overview = async (when) => {
+      assert.equal(await page.locator("header.page-title h1", { hasText: "Overview" }).count(), 1, `${when}: Overview`);
+      assert.ok((await page.locator(".tile").count()) > 0, `${when}: device tiles`);
+      assert.equal(await page.getByText("Part of this app could not be loaded.").count(), 1, `${when}: notice`);
+    };
+    await page.getByRole("button", { name: "Retry" }).waitFor();
+    await page.waitForTimeout(200);
+    await overview("after the first failure");
+    fix.state.moduleMode = "hang";
+    await page.getByRole("button", { name: "Retry" }).click();
+    await until(page, () => asked() === 2);
+    await overview("while retrying");
+    await page.clock.fastForward(8_100);
+    await page.getByRole("button", { name: "Retry", exact: true }).waitFor();
+    await overview("after the second failure");
+    startWorks(fix);
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
+    await assertClean("r7:no-hash");
+    await context.close();
+  }],
+
   ["r7-5 a shell without the module asks once and says nothing", async (browser) => {
     const fix = makeFixture({ moduleMode: "404", expectedFailPaths: START_PATHS });
     const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/" });

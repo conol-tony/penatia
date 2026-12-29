@@ -164,7 +164,7 @@ test("shell/loader: a discovery that fails is unavailable, claims the pages and 
     session.subscribe((snap) => seen.push(snap.state));
     const snap = await session.start();
     assert.deepEqual([snap.state, snap.module, imported, unauth, seen], ["unavailable", null, 0, 0, ["unavailable"]], label);
-    for (const [hash, claimed] of [["", true], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
+    for (const [hash, claimed] of [["", false], ["#", false], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
       assert.equal(claimsForState(snap.state, snap.module, hash), claimed, `${label} ${hash}`);
     }
   }

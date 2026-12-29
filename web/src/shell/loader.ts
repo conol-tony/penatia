@@ -1,7 +1,7 @@
 // Generic module discovery, validation, asset loading and generation-safe disposal.
 // Pure erasable TypeScript so unit tests can exercise every discovery and race case directly.
 
-import { pendingClaimsHash } from "./routes.ts";
+import { firstHashSegment, pendingClaimsHash } from "./routes.ts";
 import type { ModuleDescriptor, ShellModule, ShellModuleState } from "./types.ts";
 
 export const DISCOVERY_PATH = "/api/v1/modules";
@@ -107,7 +107,9 @@ export function claimsForState(state: ShellModuleState, mod: ShellModule | null,
       return false;
     }
   }
-  if (state === "pending" || state === "unavailable") return pendingClaimsHash(hash);
+  if (state === "pending") return pendingClaimsHash(hash);
+  // Without a hash the person asked for no particular page: the shell shows its own first page.
+  if (state === "unavailable") return firstHashSegment(hash) !== "" && pendingClaimsHash(hash);
   return false;
 }
 

@@ -186,9 +186,11 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     setBound({ token, snap: ref.session.snapshot() });
   }, [token]);
 
+  const failed = unavailable || (activeSnap.state === "pending" && attempts > 0);
+  // A further attempt claims what the failed one did, so the page does not change under the reader.
   const claims = useCallback(
-    (hash: string) => claimsForState(activeSnap.state, activeSnap.module, hash),
-    [activeSnap.state, activeSnap.module],
+    (hash: string) => claimsForState(failed ? "unavailable" : activeSnap.state, activeSnap.module, hash),
+    [failed, activeSnap.state, activeSnap.module],
   );
 
   return {
@@ -197,7 +199,7 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     claims,
     module: activeSnap.state === "loaded" ? activeSnap.module : null,
     generation: activeSnap.generation,
-    failed: unavailable || (activeSnap.state === "pending" && attempts > 0),
+    failed,
     retrying: activeSnap.state === "pending" && attempts > 0 && attempt.asked,
     retry,
     onGone,
