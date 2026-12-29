@@ -167,17 +167,14 @@ export function PhoneTabs({
                       : d.availability === "unknown"
                         ? "info"
                         : "ok";
+                const warning = iss ? (iss.level === "crit" ? "Critical" : "Attention") : null;
                 const word = !connected
                   ? "Unknown"
                   : d.availability === "unavailable"
                     ? "Offline"
-                    : iss
-                      ? iss.level === "crit"
-                        ? "Critical"
-                        : "Attention"
-                      : d.availability === "unknown"
-                        ? "Unknown"
-                        : "Online";
+                    : d.availability === "unknown"
+                      ? ["Unknown", warning].filter(Boolean).join(" · ")
+                      : (warning ?? "Online");
                 return (
                   <a
                     key={d.id}

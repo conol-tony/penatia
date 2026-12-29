@@ -225,7 +225,7 @@ export function Machines({
                             ? "Offline"
                             : deviceHasNoData(device)
                               ? "No data"
-                              : `${device.availability === "unknown" ? "Unknown · " : ""}${issue.detail}`}
+                              : issue.detail}
                         </StatusPill>
                       ))}
                       {silent.map((device) => (

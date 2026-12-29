@@ -54,6 +54,12 @@ export function TopBarControls(props: {
   const summary = combineUnifiedIssues(store.sources, browserInput, store.sourcesError);
   const browserIssues = buildBrowserIssues(browserInput);
   const issueKeySet = new Set(summary.items.map((x) => x.key));
+  // §5.2 does not count these as issues, so a count of zero says nothing about them.
+  const unknownDevices = props.connected ? (props.devices ?? []).filter((d) => d.availability === "unknown") : [];
+  const unknownNote =
+    unknownDevices.length > 0
+      ? ` ${unknownDevices.length} ${unknownDevices.length === 1 ? "device is" : "devices are"} unknown.`
+      : "";
 
   const pillTone: "ok" | "warn" | "crit" | "info" = summary.failed
     ? "crit"
@@ -227,6 +233,19 @@ export function TopBarControls(props: {
                 <StatusPill tone={b.level}>{b.level === "crit" ? "Critical" : "Attention"}</StatusPill>
               </div>
             ))}
+
+          {/* Devices that have not reported and have no issue of their own */}
+          {unknownDevices
+            .filter((d) => !issueKeySet.has(`device:${d.id}`))
+            .map((d) => (
+              <div key={`unknown:${d.id}`} className="ins-row">
+                <div className="ins-grow">
+                  <strong>{d.name}</strong>
+                  <small>Has not reported yet</small>
+                </div>
+                <StatusPill tone="info">Unknown</StatusPill>
+              </div>
+            ))}
         </div>
 
         <div className="ins-topline ins-between">
@@ -236,10 +255,12 @@ export function TopBarControls(props: {
               : summary.checking
                 ? "Checking all sources…"
                 : summary.staleRefresh
-                  ? `Could not refresh · showing ${summary.count} ${summary.count === 1 ? "item" : "items"} from cached status.`
+                  ? `Could not refresh · showing ${summary.count} ${summary.count === 1 ? "item" : "items"} from cached status.${unknownNote}`
                   : summary.count === 0
-                    ? "All sources and devices are current."
-                    : `${summary.count} ${summary.count === 1 ? "item" : "items"} to check.`}
+                    ? unknownNote
+                      ? `All sources are current.${unknownNote}`
+                      : "All sources and devices are current."
+                    : `${summary.count} ${summary.count === 1 ? "item" : "items"} to check.${unknownNote}`}
           </small>
           <button
             type="button"

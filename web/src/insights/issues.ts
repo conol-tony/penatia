@@ -170,6 +170,8 @@ export function evaluateDeviceIssue(
   }
 
   if (!level || reasons.length === 0) return null;
+  // The warning is about stored readings; nobody knows how the device is now.
+  if (device.availability === "unknown") reasons.unshift("Unknown");
   return {
     key: `device:${device.id}`,
     level,
