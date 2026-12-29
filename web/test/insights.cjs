@@ -4279,6 +4279,14 @@ const regressionCases = [
       await waitText(page, "the rest of Today is older");
       assert.deepEqual(await listed(page), []);
       assert.ok(!(await page.locator("main").innerText()).includes("Nothing needs you"), "§2.3: only an empty attention list allows the claim");
+      await page.setViewportSize({ width: 390, height: 844 });
+      const lines = await page.getByRole("button", { name: "Refresh Today" }).evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return new Set([...range.getClientRects()].map((box) => Math.round(box.top))).size;
+      });
+      assert.equal(lines, 1, "the button text stays on one line on a phone");
+      await page.setViewportSize({ width: 1440, height: 900 });
       answers[TODAY] = { body: at(clear(TODAY), 30) };
       await page.getByRole("button", { name: "Refresh Today" }).click();
       await allClear(page);

@@ -133,14 +133,14 @@ export function AttentionPanel({
         ) : failedParts || staleSources ? (
           <p>No known items. This is confirmed only after everything has loaded.</p>
         ) : attention && attention.length > 0 ? (
-          <div className="ins-between">
-            <p>
-              Source status now has no open items, but the rest of Today is older. Refresh it to confirm.
-            </p>
-            <button type="button" className="ins-link" onClick={onRetry}>
-              Refresh Today
-            </button>
-          </div>
+          <>
+            <p>Source status now has no open items, but the rest of Today is older. Refresh it to confirm.</p>
+            <div className="ins-actions ins-space-sm">
+              <button type="button" className="ins-btn" onClick={onRetry}>
+                Refresh Today
+              </button>
+            </div>
+          </>
         ) : null}
       </section>
     );
