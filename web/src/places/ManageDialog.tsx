@@ -1,0 +1,291 @@
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { normalizeLocationName, type Catalog, type LocationChange } from "../locations";
+import type { ResolvedPlace } from "./placeModel";
+import { PlaceIcon, PlaceModal } from "./ui";
+
+type Step = "menu" | "rename" | "add_room" | "delete";
+
+const BAD_CHARS_RE = /[\p{Cc}\u00a0\u00ad\u061c\u1680\u2000-\u200b\u200e\u200f\u2028-\u202f\u205f\u2060\u2066-\u2069\u3000\ufeff]/u;
+
+export function ManageDialog({
+  place,
+  catalog,
+  everOccupied,
+  busy,
+  error,
+  onSave,
+  onClose,
+}: {
+  place: ResolvedPlace;
+  catalog: Catalog & { can_manage: true };
+  everOccupied: boolean;
+  busy: boolean;
+  error: string;
+  onSave: (change: LocationChange, afterDeletePath?: string) => void;
+  onClose: () => void;
+}) {
+  const isRoom = place.room !== null;
+  const site = place.site!;
+  const room = place.room;
+  const siteRooms = catalog.rooms.filter((r) => r.site_id === site.id);
+  const deviceCount = place.deviceIds.length;
+  const roomCount = isRoom ? 0 : siteRooms.length;
+
+  const lockReason =
+    deviceCount > 0 && roomCount > 0
+      ? "Move devices and remove any rooms first."
+      : deviceCount > 0
+        ? "Move assigned devices first."
+        : roomCount > 0
+          ? "Remove the rooms first."
+          : "";
+
+  const [step, setStep] = useState<Step>("menu");
+  const [nameInput, setNameInput] = useState(place.name);
+  const [localError, setLocalError] = useState("");
+  const renameBtnRef = useRef<HTMLButtonElement>(null);
+  const addRoomBtnRef = useRef<HTMLButtonElement>(null);
+  const deleteBtnRef = useRef<HTMLButtonElement>(null);
+  const lastStepRef = useRef<Step>("menu");
+
+  // Restore focus to the menu button when stepping back from a sub-step via Escape/Back.
+  useEffect(() => {
+    if (step === "menu" && lastStepRef.current !== "menu") {
+      const target =
+        lastStepRef.current === "rename"
+          ? renameBtnRef.current
+          : lastStepRef.current === "add_room"
+            ? addRoomBtnRef.current
+            : deleteBtnRef.current;
+      target?.focus({ preventScroll: true });
+    }
+    lastStepRef.current = step;
+  }, [step]);
+
+  const handleClose = () => {
+    if (busy) return;
+    if (step !== "menu") {
+      setLocalError("");
+      setStep("menu");
+      return;
+    }
+    onClose();
+  };
+
+  const validateName = (raw: string, duplicateAgainst: readonly { id: number; name: string }[], selfId?: number): string | null => {
+    const normalized = normalizeLocationName(raw);
+    if (!normalized) return "Enter a name.";
+    if (BAD_CHARS_RE.test(raw) || Array.from(normalized).length > 64) {
+      return "Use at most 64 characters, ordinary spaces and no control characters.";
+    }
+    const fold = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
+    if (duplicateAgainst.some((x) => x.id !== selfId && fold(x.name) === fold(normalized))) {
+      return "That name is already in use. Choose another name.";
+    }
+    return null;
+  };
+
+  const handleRenameSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeLocationName(nameInput);
+    const problem = isRoom
+      ? validateName(nameInput, siteRooms, room!.id)
+      : validateName(nameInput, catalog.sites, site.id);
+    if (problem) {
+      setLocalError(problem);
+      return;
+    }
+    if (normalized === place.name) {
+      onClose();
+      return;
+    }
+    setLocalError("");
+    if (isRoom) onSave({ op: "rename_room", room_id: room!.id, name: normalized });
+    else onSave({ op: "rename_site", site_id: site.id, name: normalized });
+  };
+
+  const handleAddRoomSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const normalized = normalizeLocationName(nameInput);
+    const problem = validateName(nameInput, siteRooms);
+    if (problem) {
+      setLocalError(problem);
+      return;
+    }
+    setLocalError("");
+    onSave({ op: "create_room", site_id: site.id, name: normalized });
+  };
+
+  const handleDeleteSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    if (lockReason) {
+      setLocalError(lockReason);
+      return;
+    }
+    setLocalError("");
+    if (isRoom) onSave({ op: "delete_room", room_id: room!.id }, String(site.id));
+    else onSave({ op: "delete_site", site_id: site.id }, "");
+  };
+
+  const dialogTitle =
+    step === "menu"
+      ? `Manage ${isRoom ? "room" : "site"}`
+      : step === "rename"
+        ? `Rename ${isRoom ? "room" : "site"}`
+        : step === "add_room"
+          ? "New room"
+          : `Delete ${isRoom ? "room" : "site"}`;
+
+  return (
+    <PlaceModal title={dialogTitle} busy={busy} onClose={handleClose}>
+      {step === "menu" && (
+        <div className="plc-dialog-body">
+          <p>
+            <strong>{place.label}</strong>
+          </p>
+          <div className="plc-actions">
+            {!isRoom && (
+              <button
+                ref={addRoomBtnRef}
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={() => {
+                  setLocalError("");
+                  setNameInput("");
+                  setStep("add_room");
+                }}
+              >
+                <PlaceIcon name="plus" size={15} /> Add room
+              </button>
+            )}
+            <button
+              ref={renameBtnRef}
+              type="button"
+              className="button"
+              autoFocus
+              disabled={busy}
+              onClick={() => {
+                setLocalError("");
+                setNameInput(place.name);
+                setStep("rename");
+              }}
+            >
+              Rename
+            </button>
+            <button
+              ref={deleteBtnRef}
+              type="button"
+              className="button location-delete"
+              disabled={busy || Boolean(lockReason)}
+              aria-describedby="plc-lock-reason"
+              onClick={() => {
+                setLocalError("");
+                setStep("delete");
+              }}
+            >
+              Delete
+            </button>
+          </div>
+          <p id="plc-lock-reason" className="quiet small">
+            {lockReason || "Only empty places can be deleted."}
+          </p>
+        </div>
+      )}
+
+      {step === "rename" && (
+        <form onSubmit={handleRenameSubmit}>
+          <p className="quiet small">{place.label}</p>
+          <label className="plc-field">
+            {isRoom ? "Room name" : "Site name"}
+            <input
+              autoFocus
+              required
+              autoComplete="off"
+              value={nameInput}
+              disabled={busy}
+              onChange={(e) => {
+                setLocalError("");
+                setNameInput(e.target.value);
+              }}
+            />
+          </label>
+          <p className="quiet small">Up to 64 characters. Use ordinary spaces.</p>
+          {(localError || error) && (
+            <p className="plc-err" role="alert">
+              {localError || error}
+            </p>
+          )}
+          <div className="plc-dialog-actions">
+            <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
+              Back
+            </button>
+            <button type="submit" className="button button-primary" disabled={busy}>
+              {busy ? "Saving…" : "Save"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {step === "add_room" && (
+        <form onSubmit={handleAddRoomSubmit}>
+          <p className="quiet small">Site · {site.name}</p>
+          <label className="plc-field">
+            Room name
+            <input
+              autoFocus
+              required
+              autoComplete="off"
+              value={nameInput}
+              disabled={busy}
+              onChange={(e) => {
+                setLocalError("");
+                setNameInput(e.target.value);
+              }}
+            />
+          </label>
+          <p className="quiet small">Up to 64 characters. Use ordinary spaces.</p>
+          {(localError || error) && (
+            <p className="plc-err" role="alert">
+              {localError || error}
+            </p>
+          )}
+          <div className="plc-dialog-actions">
+            <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
+              Back
+            </button>
+            <button type="submit" className="button button-primary" disabled={busy}>
+              {busy ? "Saving…" : "Create"}
+            </button>
+          </div>
+        </form>
+      )}
+
+      {step === "delete" && (
+        <form onSubmit={handleDeleteSubmit}>
+          <p>
+            Delete <strong>{place.label}</strong>? Only empty {isRoom ? "rooms" : "sites"} can be deleted.
+          </p>
+          {everOccupied && (
+            <p className="plc-box" role="note">
+              Devices were placed here before; their history stays with the devices.
+            </p>
+          )}
+          {(localError || error) && (
+            <p className="plc-err" role="alert">
+              {localError || error}
+            </p>
+          )}
+          <div className="plc-dialog-actions">
+            <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
+              Back
+            </button>
+            <button type="submit" className="button location-delete" disabled={busy}>
+              {busy ? "Deleting…" : "Delete"}
+            </button>
+          </div>
+        </form>
+      )}
+    </PlaceModal>
+  );
+}
