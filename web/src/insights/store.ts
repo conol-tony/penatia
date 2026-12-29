@@ -4,6 +4,7 @@
 import { useSyncExternalStore } from "react";
 import { insightsApi, isGateGoneError, isUnauthorizedError } from "./api";
 import { clearAllViewMemory, clearSessionPreferences, readHidePreference, writeHidePreference } from "./privacy";
+import { latestSourceStatus } from "./issues";
 import { readSpendingSegment, type SpendingSegment, writeSpendingSegment } from "./routes";
 import type { SourcesResponse, TodayResponse } from "./types";
 
@@ -11,6 +12,7 @@ export interface InsightsStoreSnapshot {
   generation: number;
   alive: boolean;
   hide: boolean;
+  /** The newest known source status, from /sources or /today, whichever the server built last. */
   sources: SourcesResponse | undefined;
   sourcesError: unknown;
   sourcesDialogOpen: boolean;
@@ -36,6 +38,8 @@ class InsightsStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private spendingSegment: SpendingSegment = "work";
   private todayCache: TodayResponse | undefined = undefined;
+  /** Kept when the cache is invalidated: it still says how the sources were at that time. */
+  private latestToday: TodayResponse | undefined = undefined;
   private todayNonce = 0;
   private writeNonce = 0;
 
@@ -57,7 +61,7 @@ class InsightsStore {
       generation: this.generation,
       alive: this.alive,
       hide: this.hide,
-      sources: this.sources,
+      sources: latestSourceStatus(this.sources, this.latestToday),
       sourcesError: this.sourcesError,
       sourcesDialogOpen: this.sourcesDialogOpen,
       toast: this.toast,
@@ -271,6 +275,7 @@ class InsightsStore {
   setTodayCache(data: TodayResponse, gen: number) {
     if (!this.isCurrent(gen)) return;
     this.todayCache = data;
+    this.latestToday = data;
     this.emit();
   }
 
@@ -306,8 +311,7 @@ class InsightsStore {
           .today(token)
           .then((fresh) => {
             if (this.isCurrent(gen)) {
-              this.todayCache = fresh;
-              this.emit();
+              this.setTodayCache(fresh, gen);
             }
           })
           .catch((err) => {
@@ -330,6 +334,7 @@ class InsightsStore {
     this.sourcesDialogOpen = false;
     this.toast = null;
     this.todayCache = undefined;
+    this.latestToday = undefined;
     this.todayNonce = 0;
     this.writeNonce = 0;
     this.remembered.clear();

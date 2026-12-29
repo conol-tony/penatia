@@ -15,7 +15,7 @@ import {
 import { formatMoney, formatPercent } from "./money.ts";
 import { deviceHref, LOCATIONS_HREF, placeLinkForDevice } from "./placeLinks.ts";
 import { INSIGHTS_BASE } from "./routes.ts";
-import type { Attention, DayState, Issue, Source, SourcesResponse } from "./types.ts";
+import type { Attention, DayState, Issue, Source, SourcesResponse, TodayResponse } from "./types.ts";
 
 const CAP_TEMP = "0x0402/0x0000";
 const CAP_HUMIDITY = "0x0405/0x0000";
@@ -261,6 +261,63 @@ export function combineUnifiedIssues(
   return { items, count: items.length, worst, checking, failed, staleRefresh };
 }
 
+/** The §2.3 issue of one source from its status alone; used when Today's attention list could not be read. */
+function issueFromStatus(src: Source): Issue | null {
+  const incomplete = src.status === "partial" && src.flags.some((f) => f === "awaiting" || f === "incomplete");
+  if (src.status !== "error" && src.status !== "stale" && src.status !== "not_configured" && !incomplete) return null;
+  const key =
+    src.kind === "manual" && src.id.startsWith("manual:")
+      ? `balance:${src.id.slice("manual:".length)}`
+      : src.kind === "ledger"
+        ? `import:${src.id}`
+        : `source:${src.id}`;
+  return {
+    key,
+    level: src.status === "error" ? "crit" : "warn",
+    reason: `${src.name} · ${formatSourceStatus(src).text}`,
+  };
+}
+
+/**
+ * /sources and /today both report every source and issue, and either can be the newer one. The pill, the dialog and
+ * Needs attention all read the single snapshot returned here: the response the server built last.
+ */
+export function latestSourceStatus(
+  sources: SourcesResponse | undefined,
+  today: TodayResponse | undefined,
+): SourcesResponse | undefined {
+  if (!sources || !today || today.as_of <= sources.as_of) return sources;
+  const newer = new Map((today.sources ?? []).map((s) => [s.id, s]));
+  const known = new Set(sources.sources.map((s) => s.id));
+  const list = [
+    ...sources.sources.map((s) => newer.get(s.id) ?? s),
+    ...(today.sources ?? []).filter((s) => !known.has(s.id)),
+  ];
+  const issues: Issue[] = today.attention
+    ? today.attention.flatMap((a) =>
+        isServerIssueKey(a.key) && a.level !== "info"
+          ? [{ key: a.key, level: a.level, reason: formatAttentionItem(a, false).title }]
+          : [],
+      )
+    : [
+        ...list.flatMap((s) => issueFromStatus(s) ?? []),
+        // A missing price has no source of its own, so only the older response can name it.
+        ...sources.issues.filter((i) => i.key.startsWith("price:")),
+      ];
+  const reviewError = today.errors.review;
+  return {
+    ...sources,
+    as_of: today.as_of,
+    today: today.today,
+    sources: list,
+    issues,
+    to_check: issues.length,
+    worst: issues.some((i) => i.level === "crit") ? "crit" : issues.length > 0 ? "warn" : "ok",
+    review: today.review,
+    errors: reviewError ? { review: reviewError } : {},
+  };
+}
+
 /** True only when all inputs have loaded without error and there is genuinely nothing needing attention. */
 export function canClaimNothingNeedsYou(params: {
   checking: boolean;
@@ -269,6 +326,8 @@ export function canClaimNothingNeedsYou(params: {
   sourcesError?: unknown;
   todayErrors: Record<string, string> | undefined;
   sources: Source[] | undefined;
+  /** Today's own list as the server sent it. §2.3: only an empty array allows the claim. */
+  attention: readonly unknown[] | null | undefined;
   attentionCount: number;
   issueCount: number;
 }): boolean {
@@ -276,6 +335,7 @@ export function canClaimNothingNeedsYou(params: {
   if (!params.todayErrors || Object.keys(params.todayErrors).length > 0) return false;
   if (!params.sources) return false;
   if (params.sources.some((s) => s.flags.includes("awaiting") || s.flags.includes("incomplete"))) return false;
+  if (!params.attention || params.attention.length > 0) return false;
   return params.attentionCount === 0 && params.issueCount === 0;
 }
 

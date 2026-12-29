@@ -69,6 +69,7 @@ export function AttentionPanel({
     sourcesError: store.sourcesError,
     todayErrors,
     sources: store.sources?.sources ?? sources,
+    attention,
     attentionCount: merged.length,
     issueCount: unified.count,
   });
@@ -131,6 +132,15 @@ export function AttentionPanel({
           <p>Not complete yet · {unreported.map((s) => s.name).join(", ")}</p>
         ) : failedParts || staleSources ? (
           <p>No known items. This is confirmed only after everything has loaded.</p>
+        ) : attention && attention.length > 0 ? (
+          <div className="ins-between">
+            <p>
+              Source status now has no open items, but the rest of Today is older. Refresh it to confirm.
+            </p>
+            <button type="button" className="ins-link" onClick={onRetry}>
+              Refresh Today
+            </button>
+          </div>
         ) : null}
       </section>
     );

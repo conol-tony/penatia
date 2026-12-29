@@ -53,6 +53,7 @@ import {
   formatAttentionItem,
   formatCoverageQualifications,
   formatSourceStatus,
+  latestSourceStatus,
   mergeAttentionItems,
 } from "../src/insights/issues.ts";
 import { findDuplicatePair, findTransaction } from "../src/insights/dialogs/outcome.ts";
@@ -560,11 +561,22 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
       catalogError: undefined,
       todayErrors: {},
       sources: [baseSrc],
+      attention: [],
       attentionCount: 0,
       issueCount: 0,
     }),
     true,
   );
+  // §2.3: only an empty array allows the claim, also when a newer source status has overtaken the items in it.
+  for (const attention of [null, undefined, [{ key: "source:aws" }]]) {
+    assert.equal(
+      canClaimNothingNeedsYou({
+        checking: false, connected: true, catalogError: undefined, todayErrors: {}, sources: [baseSrc],
+        attention, attentionCount: 0, issueCount: 0,
+      }),
+      false,
+    );
+  }
 
   // Individual climate staleness: fresh humidity MUST NOT mask stale temperature
   const mixedClimateDevice = {
@@ -758,6 +770,40 @@ test("attention: an older Today item takes the severity and reason of the newer 
   assert.equal(item.level, "crit");
   assert.equal(item.title, "AWS fetch failed");
   assert.ok(!/stale/i.test(`${item.title} ${item.detail}`), JSON.stringify(item));
+});
+
+test("source status: the response the server built last decides, whichever arrived first", () => {
+  const src = (id, status = "current", extra = {}) => ({ id, name: id.toUpperCase(), kind: "work", flags: [], status, covered_through: null, last_failure_at: null, last_success_at: null, error: null, ...extra });
+  const today = (as_of, extra = {}) => ({ as_of, today: { local: "2026-12-28" }, errors: {}, sources: [src("aws")], attention: [], review: { total: 0 }, ...extra });
+  const sources = {
+    as_of: 100, today: {}, errors: { review: "timeout" }, review: null, to_check: 1, worst: "warn",
+    sources: [src("github"), src("aws", "stale")],
+    issues: [{ key: "source:aws", level: "warn", reason: "AWS data is stale" }, { key: "price:qqq", level: "warn", reason: "QQQ price missing" }],
+  };
+  const awsFailed = { key: "source:aws", kind: "source", level: "crit", source: "aws", name: "AWS", reason: "error", from: null, to: null, view: "work" };
+
+  assert.equal(latestSourceStatus(undefined, today(200)), undefined, "Today alone does not know every source");
+  assert.equal(latestSourceStatus(sources, undefined), sources);
+  assert.equal(latestSourceStatus(sources, today(99, { attention: [awsFailed] })), sources, "an older Today changes nothing");
+  assert.equal(latestSourceStatus(sources, today(100)), sources);
+
+  const cleared = latestSourceStatus(sources, today(101));
+  assert.deepEqual([cleared.issues, cleared.to_check, cleared.worst, cleared.as_of], [[], 0, "ok", 101]);
+  assert.deepEqual([cleared.review, cleared.errors], [{ total: 0 }, {}]);
+  assert.deepEqual(cleared.sources.map((s) => `${s.id} ${s.status}`), ["github current", "aws current"], "catalogue order, sources Today does not carry are kept");
+
+  const review = { key: "review", kind: "review", level: "info", total: 2, uncategorised: 2, duplicates: 0, month: "2026-12" };
+  const failed = latestSourceStatus(sources, today(101, { sources: [src("aws", "error")], attention: [awsFailed, review] }));
+  assert.deepEqual(failed.issues, [{ key: "source:aws", level: "crit", reason: "AWS fetch failed" }]);
+  assert.deepEqual([failed.to_check, failed.worst], [1, "crit"]);
+
+  // Today's list itself failed: the statuses it carries still count, and the unknown price issue is not dropped.
+  const unread = latestSourceStatus(sources, today(101, {
+    attention: null, review: null, errors: { attention: "timeout", review: "timeout" },
+    sources: [src("aws", "error"), src("fx", "partial", { flags: ["settling"] }), src("manual:cpf", "stale", { kind: "manual", flags: ["manual", "overdue"] })],
+  }));
+  assert.deepEqual(unread.issues.map((i) => `${i.key} ${i.level}`), ["source:aws crit", "balance:cpf warn", "price:qqq warn"]);
+  assert.deepEqual([unread.worst, unread.review, unread.errors], ["crit", null, { review: "timeout" }]);
 });
 
 test("conflict reload: rows are found in the review list too, and a resolved pair is gone", () => {
