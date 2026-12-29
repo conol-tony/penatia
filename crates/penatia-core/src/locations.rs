@@ -303,7 +303,7 @@ pub struct PlaceManyPlan {
     pub id: i64,
 }
 
-/// Location operations exposed by `POST /api/v1/locations`.
+/// The seven location operations exposed by `POST /api/v1/locations`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LocationChange {
     CreateSite {
@@ -568,7 +568,33 @@ pub fn plan_change(
             site_id,
             room_id,
         } => {
-            let (before, after) = resolve_place_target(catalog, *device_id, *site_id, *room_id)?;
+            let before = *catalog
+                .placements
+                .get(device_id)
+                .ok_or(LocationError::NotFound("device not found"))?;
+            let after = match (*site_id, *room_id) {
+                (None, None) => Placement::Unassigned,
+                (None, Some(_)) => return Err(LocationError::RoomNotInSite),
+                (Some(sid), None) => {
+                    if !catalog.sites.contains_key(&sid) {
+                        return Err(LocationError::NotFound("site not found"));
+                    }
+                    Placement::Site(sid)
+                }
+                (Some(sid), Some(rid)) => {
+                    if !catalog.sites.contains_key(&sid) {
+                        return Err(LocationError::NotFound("site not found"));
+                    }
+                    let room = catalog
+                        .rooms
+                        .get(&rid)
+                        .ok_or(LocationError::NotFound("room not found"))?;
+                    if room.site_id != sid {
+                        return Err(LocationError::RoomNotInSite);
+                    }
+                    Placement::Room(sid, rid)
+                }
+            };
             if before == after {
                 return Ok(PlanOutcome::NoOp { id: device_id.0 });
             }
@@ -586,42 +612,6 @@ pub fn plan_change(
             Ok(PlanOutcome::Apply(LocationDelta::PlaceMany(plan)))
         }
     }
-}
-
-fn resolve_place_target(
-    catalog: &Catalog,
-    device_id: DeviceId,
-    site_id: Option<SiteId>,
-    room_id: Option<RoomId>,
-) -> Result<(Placement, Placement), LocationError> {
-    let before = *catalog
-        .placements
-        .get(&device_id)
-        .ok_or(LocationError::NotFound("device not found"))?;
-    let after = match (site_id, room_id) {
-        (None, None) => Placement::Unassigned,
-        (None, Some(_)) => return Err(LocationError::RoomNotInSite),
-        (Some(sid), None) => {
-            if !catalog.sites.contains_key(&sid) {
-                return Err(LocationError::NotFound("site not found"));
-            }
-            Placement::Site(sid)
-        }
-        (Some(sid), Some(rid)) => {
-            if !catalog.sites.contains_key(&sid) {
-                return Err(LocationError::NotFound("site not found"));
-            }
-            let room = catalog
-                .rooms
-                .get(&rid)
-                .ok_or(LocationError::NotFound("room not found"))?;
-            if room.site_id != sid {
-                return Err(LocationError::RoomNotInSite);
-            }
-            Placement::Room(sid, rid)
-        }
-    };
-    Ok((before, after))
 }
 
 /// Validate a bulk `place_many` request against `catalog` without performing I/O.
@@ -654,16 +644,23 @@ pub fn plan_place_many(
     let mut moved = Vec::new();
     let mut unchanged = Vec::new();
     for entry in placements {
-        let (before, after) =
-            resolve_place_target(catalog, entry.device_id, entry.site_id, entry.room_id)?;
-        if before == after {
-            unchanged.push(entry.device_id);
-        } else {
-            moved.push(PlaceDelta {
-                device_id: entry.device_id,
+        let single = LocationChange::Place {
+            device_id: entry.device_id,
+            site_id: entry.site_id,
+            room_id: entry.room_id,
+        };
+        match plan_change(catalog, &single)? {
+            PlanOutcome::NoOp { .. } => unchanged.push(entry.device_id),
+            PlanOutcome::Apply(LocationDelta::Place {
+                device_id,
                 before,
                 after,
-            });
+            }) => moved.push(PlaceDelta {
+                device_id,
+                before,
+                after,
+            }),
+            PlanOutcome::Apply(_) => unreachable!("single Place only yields LocationDelta::Place"),
         }
     }
     moved.sort_by_key(|d| d.device_id);
@@ -1190,8 +1187,6 @@ pub mod verify_support {
             if !outcome.changed {
                 return Ok(outcome);
             }
-            let mut delta_rev = 1i64;
-            let mut delta_events = 1usize;
             match change {
                 LocationChange::CreateSite { name } => {
                     let parsed = LocationName::parse(name).expect("validated in expect");
@@ -1247,12 +1242,14 @@ pub mod verify_support {
                             count += 1;
                         }
                     }
-                    delta_rev = i64::try_from(count).expect("batch <= 64");
-                    delta_events = count;
+                    self.revision += i64::try_from(count).expect("batch <= 64");
+                    self.success_events += count;
+                    self.assert_invariants();
+                    return Ok(outcome);
                 }
             }
-            self.revision += delta_rev;
-            self.success_events += delta_events;
+            self.revision += 1;
+            self.success_events += 1;
             self.assert_invariants();
             Ok(outcome)
         }
@@ -1727,12 +1724,7 @@ mod tests {
                             device_id, after, ..
                         } => {
                             self.catalog.placements.insert(device_id, after);
-                            self.revision += 1;
-                            self.success_events += 1;
-                            return Ok(ModelOutcome {
-                                changed: true,
-                                id: device_id.0,
-                            });
+                            device_id.0
                         }
                         LocationDelta::PlaceMany(plan) => {
                             let count = plan.moved.len();

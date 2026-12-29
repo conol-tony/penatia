@@ -16,8 +16,8 @@ BEGIN
             PERFORM set_config(
                 'penatia.m0005_applied_at',
                 to_char(
-                    date_trunc('milliseconds', v_m0005) AT TIME ZONE 'UTC',
-                    'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'
+                    v_m0005 AT TIME ZONE 'UTC',
+                    'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'
                 ),
                 true
             );
@@ -103,9 +103,10 @@ DECLARE
     v_cur_site       bigint;
     v_cur_room       bigint;
     v_last_at        timestamptz;
-    v_saw_retired    boolean;
-    v_retired_at     timestamptz;
-    v_ev_at          timestamptz;
+    v_saw_retired      boolean;
+    v_retired_at       timestamptz;
+    v_audit_retired_at timestamptz;
+    v_ev_at            timestamptz;
     v_before_site    bigint;
     v_before_room    bigint;
     v_after_site     bigint;
@@ -114,7 +115,7 @@ DECLARE
     v_last_boundary  timestamptz;
 BEGIN
     IF v_m0005_text IS NOT NULL THEN
-        v_known_since := date_trunc('milliseconds', v_m0005_text::timestamptz);
+        v_known_since := v_m0005_text::timestamptz;
         v_source := 'migration_record';
         IF v_cutover_at < v_known_since THEN
             v_cutover_at := v_known_since;
@@ -151,8 +152,8 @@ BEGIN
     LOOP
         TRUNCATE _penatia_m0008_stage;
         v_created_ms := date_trunc('milliseconds', v_dev.created_at);
-        v_known_from := GREATEST(v_known_since, v_created_ms);
-        v_obs_at := GREATEST(v_cutover_at, v_created_ms);
+        v_known_from := GREATEST(date_trunc('milliseconds', v_known_since), v_created_ms);
+        v_obs_at := GREATEST(date_trunc('milliseconds', v_cutover_at), v_created_ms);
 
         v_clean := true;
         v_has_open := false;
@@ -249,6 +250,33 @@ BEGIN
             END IF;
         END LOOP;
 
+        -- For every removed device, resolve the latest changed `place` (`reason = 'retired'`)
+        -- audit event independently by sequence (whether replay was clean, stopped on a mismatch,
+        -- or ran via direct SQL where known_since = cutover_at) so a recorded retirement time
+        -- is never lost or downgraded to `legacy`.
+        v_audit_retired_at := NULL;
+        IF v_dev.lifecycle = 'removed' THEN
+            IF v_clean AND v_saw_retired AND v_cur_site IS NULL AND v_cur_room IS NULL THEN
+                v_audit_retired_at := v_retired_at;
+            ELSE
+                SELECT GREATEST(v_created_ms, date_trunc('milliseconds', at))
+                INTO v_audit_retired_at
+                FROM app.location_audit
+                WHERE outcome = 'changed'
+                  AND op = 'place'
+                  AND target_kind = 'device'
+                  AND target_id = v_dev.id
+                  AND reason = 'retired'
+                  AND date_trunc('milliseconds', at) <= v_obs_at
+                ORDER BY seq DESC
+                LIMIT 1;
+
+                IF v_audit_retired_at IS NOT NULL THEN
+                    DELETE FROM _penatia_m0008_stage WHERE to_at > v_audit_retired_at;
+                END IF;
+            END IF;
+        END IF;
+
         -- Insert retained positive-duration closed visits from the valid prefix.
         INSERT INTO app.device_placements
             (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
@@ -260,6 +288,18 @@ BEGIN
             IF v_clean AND v_saw_retired AND v_cur_site IS NULL AND v_cur_room IS NULL THEN
                 INSERT INTO app.device_removals (device_id, removed_at, provenance)
                 VALUES (v_dev.id, v_retired_at, 'audit');
+            ELSIF v_audit_retired_at IS NOT NULL THEN
+                SELECT COALESCE(MAX(to_at), v_known_from)
+                INTO v_last_boundary
+                FROM _penatia_m0008_stage;
+
+                IF v_last_boundary < v_audit_retired_at THEN
+                    INSERT INTO app.placement_unknown (device_id, from_at, to_at)
+                    VALUES (v_dev.id, v_last_boundary, v_audit_retired_at);
+                END IF;
+
+                INSERT INTO app.device_removals (device_id, removed_at, provenance)
+                VALUES (v_dev.id, v_audit_retired_at, 'audit');
             ELSE
                 SELECT COALESCE(MAX(to_at), v_known_from)
                 INTO v_last_boundary
@@ -306,5 +346,37 @@ BEGIN
     END LOOP;
 END
 $$;
+
+-- Record a removal timestamp atomically when a device is first inserted already
+-- `removed` (for example a late declaration arriving after pairing retirement).
+-- Installed after the backfill so pre-0008 legacy removals are unaffected, and
+-- uses ON CONFLICT DO NOTHING so existing removal rows are never overwritten.
+CREATE OR REPLACE FUNCTION app.record_late_device_removal()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.lifecycle = 'removed' THEN
+        INSERT INTO app.device_removals (device_id, removed_at, provenance)
+        VALUES (
+            NEW.id,
+            GREATEST(
+                date_trunc('milliseconds', clock_timestamp()),
+                date_trunc('milliseconds', NEW.created_at)
+            ),
+            'recorded'
+        )
+        ON CONFLICT (device_id) DO NOTHING;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_devices_record_late_removal ON app.devices;
+CREATE TRIGGER trg_devices_record_late_removal
+AFTER INSERT ON app.devices
+FOR EACH ROW
+WHEN (NEW.lifecycle = 'removed')
+EXECUTE FUNCTION app.record_late_device_removal();
 
 RESET ROLE;
