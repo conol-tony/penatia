@@ -2727,8 +2727,8 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
         })
     );
 
-    // Legacy audit `?limit=5` returns ONLY `{"events":[...]}` without `next_before`,
-    // with exact event payloads.
+    // Literal golden body for the legacy audit `?limit=5`: five events, nothing beside
+    // `events` (no `next_before`), and no field added to or missing from an event.
     let (st, _, audit_legacy) = json_call(
         &app,
         "GET",
@@ -2738,25 +2738,18 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let obj = audit_legacy.as_object().unwrap();
-    assert_eq!(obj.len(), 1);
-    assert!(obj.contains_key("events"));
-    assert!(!obj.contains_key("next_before"));
-    let evs = audit_legacy["events"].as_array().unwrap();
-    assert_eq!(evs.len(), 5);
-    assert_eq!(evs[0]["seq"], 9);
-    assert_eq!(evs[0]["principal"], "user:1");
-    assert_eq!(evs[0]["outcome"], "changed");
-    assert_eq!(evs[0]["op"], "delete_site");
-    assert_eq!(evs[0]["revision"], 9);
-    assert_eq!(evs[0]["target"], json!({"kind": "site", "id": 2}));
     assert_eq!(
-        evs[0]["before"],
-        json!({"site": {"id": 2, "name": "Temp Site Renamed"}, "room": null})
+        audit_legacy,
+        json!({
+            "events": [
+                {"seq": 9, "at": 1800000000009_i64, "principal": "user:1", "outcome": "changed", "op": "delete_site", "revision": 9, "target": {"id": 2, "kind": "site"}, "before": {"room": null, "site": {"id": 2, "name": "Temp Site Renamed"}}, "after": null, "reason": null},
+                {"seq": 8, "at": 1800000000008_i64, "principal": "user:1", "outcome": "changed", "op": "delete_room", "revision": 8, "target": {"id": 2, "kind": "room"}, "before": {"room": {"id": 2, "name": "Temp Room Renamed"}, "site": {"id": 2, "name": "Temp Site Renamed"}}, "after": null, "reason": null},
+                {"seq": 7, "at": 1800000000007_i64, "principal": "user:1", "outcome": "changed", "op": "rename_room", "revision": 7, "target": {"id": 2, "kind": "room"}, "before": {"room": {"id": 2, "name": "Temp Room"}, "site": {"id": 2, "name": "Temp Site Renamed"}}, "after": {"room": {"id": 2, "name": "Temp Room Renamed"}, "site": {"id": 2, "name": "Temp Site Renamed"}}, "reason": null},
+                {"seq": 6, "at": 1800000000006_i64, "principal": "user:1", "outcome": "changed", "op": "create_room", "revision": 6, "target": {"id": 2, "kind": "room"}, "before": null, "after": {"room": {"id": 2, "name": "Temp Room"}, "site": {"id": 2, "name": "Temp Site Renamed"}}, "reason": null},
+                {"seq": 5, "at": 1800000000005_i64, "principal": "user:1", "outcome": "changed", "op": "rename_site", "revision": 5, "target": {"id": 2, "kind": "site"}, "before": {"room": null, "site": {"id": 2, "name": "Temp Site"}}, "after": {"room": null, "site": {"id": 2, "name": "Temp Site Renamed"}}, "reason": null}
+            ]
+        })
     );
-    assert!(evs[0]["after"].is_null());
-    assert!(evs[0]["reason"].is_null());
-    assert!(evs[0]["at"].is_i64());
 
     // Extended audit `?after=0&limit=2` returns exact event payloads and `next_before`.
     let (st, _, audit_ext) = json_call(
