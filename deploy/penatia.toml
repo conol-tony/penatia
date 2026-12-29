@@ -43,3 +43,9 @@ serial = ["session://device"]
 
 [plugin.settings]
 port = "session://device"
+
+# Insights (money and work pages) is off unless enabled here.
+# [insights]
+# enabled = true
+# owner = "owner"    # the name of one [[principal]] of kind "user"
+# origin = "http://127.0.0.1:18080"    # exactly the address in your browser’s address bar (compose publishes 18080 by default), https://… behind a TLS terminator

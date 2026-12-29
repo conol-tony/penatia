@@ -18,6 +18,7 @@ hex.workspace = true
 penatia-wire.workspace = true
 penatia-app-http.workspace = true
 penatia-core.workspace = true
+penatia-insights.workspace = true
 penatia-plugin-host.workspace = true
 penatia-store.workspace = true
 rustix = { workspace = true, features = ["fs", "process"] }

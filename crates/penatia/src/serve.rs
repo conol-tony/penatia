@@ -68,6 +68,22 @@ pub struct Config {
     principals: Vec<PrincipalConfig>,
     #[serde(default, rename = "plugin")]
     plugins: Vec<PluginConfig>,
+    /// Optional Insights configuration; disabled unless enabled here.
+    #[serde(default)]
+    insights: InsightsConfig,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct InsightsConfig {
+    #[serde(default)]
+    enabled: bool,
+    /// The `name` of the one `[[principal]]` (kind `user`) that may use Insights.
+    #[serde(default)]
+    owner: Option<String>,
+    /// The one address the owner's browser uses, `scheme://host[:port]`.
+    #[serde(default)]
+    origin: Option<String>,
 }
 
 /// Someone who may call the API. Seeded into `app.principals` / `app.grants`
@@ -446,6 +462,129 @@ fn history(store: Store) -> History {
     })
 }
 
+async fn insights_precheck(config: &Config, store: &Store) -> Result<()> {
+    if !config.insights.enabled {
+        return Ok(());
+    }
+    let owner_name = config
+        .insights
+        .owner
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("insights.owner must name one [[principal]] of kind user"))?;
+
+    let matching: Vec<&PrincipalConfig> = config
+        .principals
+        .iter()
+        .filter(|p| matches!(p.kind, PrincipalKind::User) && p.name == owner_name)
+        .collect();
+    match matching.len() {
+        0 => bail!("insights.owner must name one [[principal]] of kind user"),
+        1 => {
+            if matching[0].grant != GrantLevel::Admin {
+                bail!("insights.owner principal must hold the admin grant");
+            }
+        }
+        _ => bail!("insights.owner matches more than one [[principal]]"),
+    }
+
+    let _web_pw = env("PENATIA_INSIGHTS_WEB_DB_PASSWORD")
+        .map_err(|_| anyhow!("PENATIA_INSIGHTS_WEB_DB_PASSWORD must be set and non-empty"))?;
+
+    let origin = config
+        .insights
+        .origin
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("insights.origin must be set when insights.enabled is true"))?;
+    penatia_app_http::insights::parse_canonical_origin(origin).map_err(|msg| anyhow!("{msg}"))?;
+
+    let existing_rows = store
+        .insights_owner_rows(owner_name)
+        .await
+        .context("checking existing Insights owner rows")?;
+    if existing_rows.len() > 1 {
+        bail!(
+            "more than one active user principal named `{owner_name}` exists in the database; revoke extra rows first"
+        );
+    }
+    Ok(())
+}
+
+async fn insights_state(
+    insights: &InsightsConfig,
+    insights_owner: Option<i64>,
+    store: &Store,
+    args: &ServeArgs,
+    app: App,
+) -> Result<Option<penatia_app_http::insights::InsightsState>> {
+    if !insights.enabled {
+        return Ok(None);
+    }
+    let owner_name = insights
+        .owner
+        .as_deref()
+        .ok_or_else(|| anyhow!("insights.owner must be set"))?;
+    let owner_id = insights_owner
+        .ok_or_else(|| anyhow!("insights.owner did not resolve to a principal id"))?;
+    let origin = insights
+        .origin
+        .clone()
+        .ok_or_else(|| anyhow!("insights.origin must be set"))?;
+
+    let rows = store
+        .insights_owner_rows(owner_name)
+        .await
+        .context("verifying Insights owner rows after seeding")?;
+    if rows != [owner_id] {
+        bail!("Insights owner rows changed unexpectedly during startup");
+    }
+    if !store
+        .insights_owner_live(owner_id, None, unix_now())
+        .await
+        .context("verifying Insights owner grant after seeding")?
+    {
+        bail!("Insights owner does not hold a live global admin grant");
+    }
+
+    let web_password = env("PENATIA_INSIGHTS_WEB_DB_PASSWORD")
+        .map_err(|_| anyhow!("PENATIA_INSIGHTS_WEB_DB_PASSWORD must be set and non-empty"))?;
+    let opt_env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let db =
+        penatia_store::insights::InsightsDb::connect(&penatia_store::insights::InsightsDbConfig {
+            owner_url: env("PENATIA_DATABASE_URL")?,
+            web_password,
+            collector_password: opt_env("PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD"),
+            config_password: opt_env("PENATIA_INSIGHTS_CONFIG_DB_PASSWORD"),
+        })
+        .await
+        .context("connecting Insights database pool")?;
+
+    let private_dir = app.web.as_ref().and_then(|root| {
+        root.file_name().map(|name| {
+            let mut private_name = name.to_os_string();
+            private_name.push("-private");
+            root.with_file_name(private_name)
+        })
+    });
+
+    if !args.listen.ip().is_loopback() && !args.listen.ip().is_unspecified() {
+        tracing::warn!(
+            listen = %args.listen,
+            "Insights is enabled on a non-loopback listener; ensure access is restricted to the TLS terminator for insights.origin"
+        );
+    }
+
+    Ok(Some(penatia_app_http::insights::InsightsState::new(
+        app,
+        store.clone(),
+        Arc::new(db),
+        owner_id,
+        origin,
+        private_dir,
+    )))
+}
+
 async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let listen = args.listen;
     let store = connect(&DbConfig {
@@ -457,8 +596,11 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     let partitions = store.ensure_partitions().await?;
     tracing::info!(?partitions, "telemetry partitions ready");
 
+    insights_precheck(config, &store).await?;
+
     // Principals and grants: the file seeds the database, the database is
     // what the core evaluates.
+    let mut insights_owner = None;
     for principal in &config.principals {
         let token = env(&principal.token_env)
             .with_context(|| format!("the token of principal `{}`", principal.name))?;
@@ -469,6 +611,12 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
         let id = store
             .ensure_principal(kind, &principal.name, &Tokens::digest(&token))
             .await?;
+        if config.insights.enabled
+            && matches!(principal.kind, PrincipalKind::User)
+            && config.insights.owner.as_deref() == Some(principal.name.as_str())
+        {
+            insights_owner = Some(id);
+        }
         let privilege = match principal.grant {
             GrantLevel::View => Privilege::View,
             GrantLevel::Operate => Privilege::Operate,
@@ -641,7 +789,17 @@ async fn start(config: &Config, args: &ServeArgs) -> Result<Service> {
     };
     let listener = tokio::net::TcpListener::bind(listen).await?;
     tracing::info!(%listen, "HTTP API listening");
-    let http = tokio::spawn(penatia_app_http::serve(listener, app, shutdown_signal()));
+    let insights =
+        insights_state(&config.insights, insights_owner, &store, args, app.clone()).await?;
+    let mut http_router = penatia_app_http::router(app);
+    if let Some(state) = insights {
+        http_router = http_router.merge(penatia_app_http::insights::router(state));
+    }
+    let http = tokio::spawn(penatia_app_http::serve_router(
+        listener,
+        http_router,
+        shutdown_signal(),
+    ));
     Ok(Service {
         core,
         store,
@@ -941,5 +1099,46 @@ mod tests {
         assert!(
             parse_config("[[plugin]]\nmanifest = \"p.toml\"\nallow_unsinged = true\n").is_err()
         );
+    }
+
+    #[test]
+    fn insights_config_defaults_to_disabled_and_rejects_unknown_keys() {
+        let cfg = parse_config("").unwrap();
+        assert!(!cfg.insights.enabled);
+        assert!(cfg.insights.owner.is_none());
+        assert!(cfg.insights.origin.is_none());
+
+        assert!(parse_config("[insights]\nenabled = true\nextra = 1\n").is_err());
+    }
+
+    #[test]
+    fn insights_origin_validation_matches_contract() {
+        use penatia_app_http::insights::parse_canonical_origin;
+
+        for ok in [
+            "http://127.0.0.1:18080",
+            "http://localhost:8080",
+            "http://localhost",
+            "http://[::1]:18080",
+            "https://penatia.example.com",
+            "https://penatia.example.com:8443",
+        ] {
+            assert!(parse_canonical_origin(ok).is_ok(), "should accept {ok}");
+        }
+        for bad in [
+            "",
+            "http://192.168.1.10:8080",
+            "http://penatia.example.com",
+            "http://localhost:80",
+            "https://penatia.example.com:443",
+            "https://Penatia.Example.Com",
+            "https://penatia.example.com/",
+            "https://penatia.example.com?a=1",
+            "https://penatia.example.com#x",
+            "https://user@penatia.example.com",
+            "ftp://localhost:8080",
+        ] {
+            assert!(parse_canonical_origin(bad).is_err(), "should reject {bad}");
+        }
     }
 }
