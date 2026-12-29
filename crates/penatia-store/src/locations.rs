@@ -163,6 +163,36 @@ LEFT JOIN LATERAL (
     LIMIT 1
 ) d ON true";
 
+const SQL_PLACE_POINTS_RATIO_FALLBACK_DENOMINATOR: &str = "\
+SELECT q.idx,
+       (n.value / d.value) AS ratio_val,
+       (extract(epoch FROM d.ts) * 1000)::bigint AS den_ts
+FROM unnest($1::int4[], $2::int8[], $3::int8[], $4::int8[], $5::timestamptz[], $6::timestamptz[])
+     AS q(idx, device_id, num_metric_id, den_metric_id, lo_ts, hi_ts)
+JOIN LATERAL (
+    SELECT td.value, td.ts
+    FROM telemetry.telemetry td
+    WHERE td.device_id = q.device_id
+      AND td.metric_id = q.den_metric_id
+      AND td.ts >= $7
+      AND td.ts <  $8
+      AND td.ts >= q.lo_ts
+      AND td.ts <  q.hi_ts
+      AND td.value > 0
+    ORDER BY td.ts DESC
+    LIMIT 1
+) d ON true
+LEFT JOIN LATERAL (
+    SELECT tn.value
+    FROM telemetry.telemetry tn
+    WHERE tn.device_id = q.device_id
+      AND tn.metric_id = q.num_metric_id
+      AND tn.ts = d.ts
+      AND tn.ts >= $7
+      AND tn.ts <  $8
+    LIMIT 1
+) n ON true";
+
 #[doc(hidden)]
 pub const SQL_PLACE_POINTS_RATIO_FALLBACK_JOIN: &str = "\
 SELECT q.idx,
@@ -1523,6 +1553,24 @@ struct PendingProbe {
 struct PendingGroup {
     probes: Vec<PendingProbe>,
     chunk_ms: i64,
+}
+
+type ChunkBounds = (
+    Vec<std::time::SystemTime>,
+    Vec<std::time::SystemTime>,
+    std::time::SystemTime,
+    std::time::SystemTime,
+);
+
+/// Per-key chunk bounds as SQL parameters, with the overall bounds that prune partitions.
+/// `lo` and `hi` must not be empty.
+fn ratio_chunk_bounds(lo: &[i64], hi: &[i64]) -> ChunkBounds {
+    (
+        lo.iter().map(|&ms| ms_to_system_time(ms)).collect(),
+        hi.iter().map(|&ms| ms_to_system_time(ms)).collect(),
+        ms_to_system_time(lo.iter().copied().min().unwrap()),
+        ms_to_system_time(hi.iter().copied().max().unwrap()),
+    )
 }
 
 /// Shared chunk-doubling backward fallback resolver for point-mode probes (capabilities
@@ -3536,28 +3584,66 @@ impl Store {
                         }
                     }
 
-                    // Only for keys whose newest numerator in this chunk had no valid
-                    // denominator (orphan numerator or denominator <= 0), scan the
-                    // bounded chunk [lo, num_ts) via pair join.
+                    // The newest numerator of these keys has no valid denominator. No pair can
+                    // be newer than the newest valid denominator either, so look there next:
+                    // one seek when the denominator is the rarer series, however long the gap.
                     if !u_idx.is_empty() {
-                        let u_lo_ts: Vec<std::time::SystemTime> =
-                            u_lo.iter().map(|&ms| ms_to_system_time(ms)).collect();
-                        let u_hi_ts: Vec<std::time::SystemTime> =
-                            u_hi.iter().map(|&ms| ms_to_system_time(ms)).collect();
-                        let u_min_lo = ms_to_system_time(u_lo.iter().copied().min().unwrap());
-                        let u_max_hi = ms_to_system_time(u_hi.iter().copied().max().unwrap());
-                        let join_rows = tx_ref
+                        let (lo_ts, hi_ts, min_lo, max_hi) = ratio_chunk_bounds(&u_lo, &u_hi);
+                        let rows = tx_ref
                             .query(
-                                SQL_PLACE_POINTS_RATIO_FALLBACK_JOIN,
+                                SQL_PLACE_POINTS_RATIO_FALLBACK_DENOMINATOR,
                                 &[
-                                    &u_idx, &u_dev, &u_num, &u_den, &u_lo_ts, &u_hi_ts, &u_min_lo,
-                                    &u_max_hi,
+                                    &u_idx, &u_dev, &u_num, &u_den, &lo_ts, &hi_ts, &min_lo,
+                                    &max_hi,
                                 ],
                             )
                             .await?;
-                        for row in join_rows {
-                            let pos = usize::try_from(row.get::<_, i32>(0)).map_err(corrupt)?;
-                            found_map.insert(pos, (row.get(1), row.get(2)));
+                        // Newest valid denominator of the keys that are still unanswered. A key
+                        // without a row has none in this chunk, so it has no pair here.
+                        let mut den_ts: BTreeMap<i32, i64> = BTreeMap::new();
+                        for row in rows {
+                            let idx: i32 = row.get(0);
+                            let ts: i64 = row.get(2);
+                            if let Some(value) = row.get::<_, Option<f64>>(1) {
+                                let pos = usize::try_from(idx).map_err(corrupt)?;
+                                found_map.insert(pos, (value, ts));
+                            } else {
+                                den_ts.insert(idx, ts);
+                            }
+                        }
+
+                        // Neither series is aligned at its newest sample: join the rest of the
+                        // bounded chunk.
+                        let (mut j_idx, mut j_dev, mut j_num, mut j_den) =
+                            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                        let (mut j_lo, mut j_hi) = (Vec::new(), Vec::new());
+                        for i in 0..u_idx.len() {
+                            if let Some(&ts) = den_ts.get(&u_idx[i])
+                                && u_lo[i] < ts
+                            {
+                                j_idx.push(u_idx[i]);
+                                j_dev.push(u_dev[i]);
+                                j_num.push(u_num[i]);
+                                j_den.push(u_den[i]);
+                                j_lo.push(u_lo[i]);
+                                j_hi.push(ts);
+                            }
+                        }
+                        if !j_idx.is_empty() {
+                            let (lo_ts, hi_ts, min_lo, max_hi) = ratio_chunk_bounds(&j_lo, &j_hi);
+                            let join_rows = tx_ref
+                                .query(
+                                    SQL_PLACE_POINTS_RATIO_FALLBACK_JOIN,
+                                    &[
+                                        &j_idx, &j_dev, &j_num, &j_den, &lo_ts, &hi_ts, &min_lo,
+                                        &max_hi,
+                                    ],
+                                )
+                                .await?;
+                            for row in join_rows {
+                                let pos = usize::try_from(row.get::<_, i32>(0)).map_err(corrupt)?;
+                                found_map.insert(pos, (row.get(1), row.get(2)));
+                            }
                         }
                     }
                     Ok(found_map)
