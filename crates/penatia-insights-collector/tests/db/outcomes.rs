@@ -718,11 +718,11 @@ async fn an_accepted_gap_is_neither_requested_nor_reported() {
             })),
         )
         .await;
-        rig.cfg = InsightsConfig::parse_and_validate(&format!(
+        // A run goes by an entry only when it is synced.
+        let entry = format!(
             "{toml}[[accepted_gap]]\nsource = \"openai\"\nfrom = \"2026-03-08\"\nto = \"2026-03-12\"\n"
-        ))
-        .unwrap()
-        .0;
+        );
+        rig.cfg = sync(&mut rig.cfg_store, &entry, "2026-12-28T00:30:00Z").await;
         let at = "2026-12-28T01:02:00Z";
         assert_eq!(rig.run(OpenAi, at).await.unwrap(), RunOutcome::Succeeded);
         assert_eq!(*seen.lock().unwrap(), ["2026-12-26", "2026-03-19"]);
@@ -733,7 +733,7 @@ async fn an_accepted_gap_is_neither_requested_nor_reported() {
         assert_eq!(rig.time(OpenAi, "last_success_at").await.as_deref(), Some(at));
 
         // Without the entry the gap is open again.
-        rig.cfg = InsightsConfig::parse_and_validate(&toml).unwrap().0;
+        rig.cfg = sync(&mut rig.cfg_store, &toml, "2026-12-28T01:30:00Z").await;
         assert_eq!(
             rig.run(OpenAi, "2026-12-28T02:02:00Z").await.unwrap(),
             RunOutcome::Incomplete

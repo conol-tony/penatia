@@ -1107,13 +1107,18 @@ impl Adapter for GitHubAdapter {
                 let mut certified_events = Vec::new();
 
                 for (repo_id, day_map) in &per_repo_results {
-                    let Some(st) = day_map.get(&day) else {
+                    let answer = day_map.get(&day);
+                    if !answer.is_some_and(|st| st.all_certified()) {
                         day_incomplete = true;
+                        batch
+                            .uncertified_entities
+                            .entry(day)
+                            .or_default()
+                            .insert(repo_id.clone());
+                    }
+                    let Some(st) = answer else {
                         continue;
                     };
-                    if !st.all_certified() {
-                        day_incomplete = true;
-                    }
 
                     let push_metric =
                         |out: &mut Vec<ObservationRow>, metric: &str, val: u64, certified: bool| {

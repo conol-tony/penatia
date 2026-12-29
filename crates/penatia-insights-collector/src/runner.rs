@@ -310,7 +310,10 @@ impl RunScope<'_> {
         progress: &Progress,
     ) -> Result<Option<RunOutcome>, StoreError> {
         let cursor = progress.cursor();
-        let gap = progress.gap();
+        // A run in which a range failed is no success, whatever is stored behind the failure.
+        let gap = progress
+            .gap()
+            .or_else(|| progress.failure.as_ref().map(|err| err.message.clone()));
         let (outcome, result) = match &gap {
             Some(gap) => (LiveOutcome::Incomplete { gap }, RunOutcome::Incomplete),
             None => (
@@ -379,6 +382,8 @@ struct Progress {
     live_gap: Option<Date>,
     /// Days that lack repositories added later, with those repositories.
     stale: Vec<(Date, Vec<String>)>,
+    /// GitHub: repositories that are known to lack a whole answer for an open day.
+    lacking: BTreeMap<Date, BTreeSet<String>>,
     retry_day: Option<Date>,
     resume_from: Option<Date>,
     stale_retry_day: Option<Date>,
@@ -439,16 +444,45 @@ impl Progress {
     /// Text for the first open range, or `None` when every day of the source is stored.
     fn gap(&self) -> Option<String> {
         if let Some(&day) = self.open_days.first() {
-            return Some(history_gap_text(day));
+            return Some(format!(
+                "{}; it and other open older days are requested again, newer days are collected",
+                self.uncertified_text(day)
+            ));
         }
         if let Some(day) = self.live_gap {
-            return Some(format!("day {} is uncertified", format_date(day)));
+            return Some(self.uncertified_text(day));
         }
-        let (day, _) = self.stale.first()?;
+        let (day, repos) = self.stale.first()?;
         Some(format!(
-            "days from {} on are uncertified for newly added repositories; they are requested again",
-            format_date(*day)
+            "days from {} on are uncertified for newly added repositories ({}); they are requested again",
+            format_date(*day),
+            name_repos(repos.iter())
         ))
+    }
+
+    fn uncertified_text(&self, day: Date) -> String {
+        match self.lacking.get(&day).filter(|repos| !repos.is_empty()) {
+            Some(repos) => format!(
+                "day {}{LACKING}{}",
+                format_date(day),
+                name_repos(repos.iter())
+            ),
+            None => format!("day {} is uncertified", format_date(day)),
+        }
+    }
+
+    /// An error of a source with an open day names that day's repositories too, so that a later
+    /// run can read them from the status.
+    fn with_open_day(&self, mut err: FetchError) -> FetchError {
+        if let Some(day) = self.open_days.first().copied().or(self.live_gap)
+            && self
+                .lacking
+                .get(&day)
+                .is_some_and(|repos| !repos.is_empty())
+        {
+            err.message = format!("{}; {}", err.message, self.uncertified_text(day));
+        }
+        err
     }
 
     /// Take over an answer for `[from, to]`, which may reach from older days into the live window.
@@ -457,6 +491,8 @@ impl Progress {
         let certified: BTreeSet<Date> = batch.certified_days().collect();
         self.open_days.retain(|day| !certified.contains(day));
         self.stale.retain(|(day, _)| !certified.contains(day));
+        self.lacking.retain(|day, _| !certified.contains(day));
+        self.lacking.extend(batch.uncertified_entities.clone());
         if to >= self.live_from {
             let names_no_day = batch.incomplete && batch.uncertified_days().next().is_none();
             self.live_gap = date_range_inclusive(self.live_from, self.today)
@@ -464,6 +500,24 @@ impl Progress {
                 // An answer that calls itself incomplete without naming a day is never whole.
                 .find(|day| names_no_day || !certified.contains(day));
             self.data_as_of = batch.data_as_of;
+        }
+    }
+
+    /// Take over an answer that concerns only `repos`, which were added later. It closes no day:
+    /// what another repository lacks is still missing.
+    fn absorb_added_repos(&mut self, batch: &FetchedBatch, repos: &BTreeSet<String>) {
+        let certified: BTreeSet<Date> = batch.certified_days().collect();
+        self.stale.retain(|(day, _)| !certified.contains(day));
+        for (day, lacking) in &mut self.lacking {
+            if certified.contains(day) {
+                lacking.retain(|repo| !repos.contains(repo));
+            }
+        }
+        for (day, more) in &batch.uncertified_entities {
+            self.lacking
+                .entry(*day)
+                .or_default()
+                .extend(more.iter().cloned());
         }
     }
 
@@ -524,11 +578,40 @@ fn is_window_specific(err: &FetchError) -> bool {
     matches!(err.kind, ErrorKind::Parse | ErrorKind::Upstream) && err.retry_after_s.is_none()
 }
 
-fn history_gap_text(first_open: Date) -> String {
-    format!(
-        "day {} is uncertified; it and other open older days are requested again, newer days are collected",
-        format_date(first_open)
-    )
+/// Between an open day and its repositories in `last_error`; also read back, because a run that
+/// does not request the day cannot know them otherwise.
+const LACKING: &str = " is uncertified for ";
+
+/// Repositories named in one status text.
+const MAX_NAMED_REPOS: usize = 3;
+
+fn name_repos<'a>(repos: impl ExactSizeIterator<Item = &'a String>) -> String {
+    let more = repos.len().saturating_sub(MAX_NAMED_REPOS);
+    let mut names: Vec<String> = repos.take(MAX_NAMED_REPOS).cloned().collect();
+    if more > 0 {
+        names.push(format!("{more} more"));
+    }
+    names.join(", ")
+}
+
+/// Open day and repositories that the last run named in `last_error`; only configured ones.
+fn named_repos(
+    last_error: Option<&str>,
+    configured: &BTreeMap<String, OffsetDateTime>,
+) -> BTreeMap<Date, BTreeSet<String>> {
+    let read = || {
+        let (before, after) = last_error?.rsplit_once(LACKING)?;
+        let day = parse_date(before.get(before.len().checked_sub(10)?..)?).ok()?;
+        let repos = after
+            .split(';')
+            .next()?
+            .split(", ")
+            .filter(|repo| configured.contains_key(*repo))
+            .map(str::to_owned)
+            .collect();
+        Some((day, repos))
+    };
+    read().into_iter().collect()
 }
 
 /// Oldest day this source collects by itself. CoinGecko starts with its first run, so its
@@ -571,8 +654,18 @@ async fn capture_plan(
     config: &InsightsConfig,
     source: SourceId,
     local_offset: i32,
+    is_backfill: bool,
 ) -> Result<ExpectedPlan, StoreError> {
     let mut plan = ExpectedPlan::default();
+    if !is_backfill {
+        let gaps = config.accepted_gaps_text(source);
+        if store.load_accepted_gaps(source).await? != gaps {
+            return Err(StoreError::StaleConfig(format!(
+                "the accepted gaps of '{source}' in insights.toml differ from the synced ones; run sync-config"
+            )));
+        }
+        plan.accepted_gaps = Some(gaps);
+    }
     match source {
         SourceId::Github => {
             let visible = store.load_visible_repos().await?;
@@ -742,7 +835,7 @@ async fn run_once_locked(
     let mounted_secrets = config.collect_mounted_secrets();
     let secret_refs: Vec<&str> = mounted_secrets.iter().map(String::as_str).collect();
 
-    let plan = match capture_plan(store, config, source, local_offset).await {
+    let plan = match capture_plan(store, config, source, local_offset, false).await {
         Ok(plan) => plan,
         Err(StoreError::StaleConfig(msg)) => {
             let err = FetchError::upstream(None, msg.clone());
@@ -927,6 +1020,11 @@ async fn run_once_locked(
         accepted,
         live_gap: None,
         stale: load_stale_days(store, config, source, live_win.from).await?,
+        lacking: plan
+            .repos
+            .as_ref()
+            .map(|repos| named_repos(row.last_error.as_deref(), repos))
+            .unwrap_or_default(),
         retry_day,
         resume_from: todo.first().map(|w| w.0),
         stale_retry_day: old_turn.and(passed_day).or(old_day("stale_retry_day")),
@@ -959,21 +1057,10 @@ async fn run_once_locked(
                 "the long Cost Explorer answer was paged; the live window and the older days follow in separate small runs"
             );
             progress.paged_day = Some(today);
-            store
-                .record_run_status(
-                    source,
-                    now_utc,
-                    &RunStatus {
-                        outcome: LiveOutcome::Incomplete {
-                            gap: &history_gap_text(from),
-                        },
-                        cursor: Some(&progress.cursor()),
-                        next_attempt_at: now_utc + AWS_FOLLOW_UP_DELAY,
-                        previous_incomplete_at: row.last_incomplete_at,
-                    },
-                )
-                .await?;
-            return Ok(RunOutcome::Incomplete);
+            progress.next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
+            // No data, but a checkpoint: it is checked against the configuration like data.
+            let stored = scope.commit(store, &FetchedBatch::new(), &progress).await?;
+            return Ok(stored.unwrap_or(RunOutcome::Failed));
         }
         // The request spans days that are verified or accepted already: they are left alone.
         batch.keep_days(|day| day >= live_win.from || progress.open_days.contains(&day));
@@ -1014,9 +1101,8 @@ async fn run_once_locked(
                     status = ?err.http_status,
                     "collection run failed; staged data discarded"
                 );
-                return scope
-                    .fail(store, &name_days(err, "", live_win.from, live_win.to))
-                    .await;
+                let err = progress.with_open_day(name_days(err, "", live_win.from, live_win.to));
+                return scope.fail(store, &err).await;
             }
         };
         progress.absorb(&batch, live_win.to);
@@ -1088,12 +1174,14 @@ async fn run_once_locked(
                 if is_outage || !is_window_specific(&err) {
                     // The cursor still names the first window behind the last stored one.
                     let err = progress.stop_with(err);
+                    let err = progress.with_open_day(err);
                     return scope.fail(store, &err).await;
                 }
                 upstream_failed = err.kind == ErrorKind::Upstream;
                 progress.advance(next);
                 // Only this range failed; it waits for the next daily pass.
                 let err = progress.failure.get_or_insert(err).clone();
+                let err = progress.with_open_day(err);
                 outcome = scope.record_failure(store, &err, next_slot).await?;
             }
         }
@@ -1122,11 +1210,12 @@ async fn run_once_locked(
             return Ok(RunOutcome::Cancelled);
         }
         let (from, to) = (days[0], days[days.len() - 1]);
-        let ctx = older_ctx(Some(repos.iter().cloned().collect()));
+        let added: BTreeSet<String> = repos.iter().cloned().collect();
+        let ctx = older_ctx(Some(added.clone()));
         match adapter.fetch(&ctx, window(from, to), None).await {
             Ok(mut batch) => {
                 batch.keep_days(|day| days.contains(&day));
-                progress.absorb(&batch, to);
+                progress.absorb_added_repos(&batch, &added);
                 if batch.incomplete {
                     progress.stale_after = Some(to);
                     progress.stale_retry_day = Some(today);
@@ -1146,20 +1235,23 @@ async fn run_once_locked(
                 );
                 if !is_window_specific(&err) {
                     let err = progress.stop_with(err);
+                    let err = progress.with_open_day(err);
                     return scope.fail(store, &err).await;
                 }
                 progress.stale_after = Some(to);
                 progress.stale_retry_day = Some(today);
                 let err = progress.failure.get_or_insert(err).clone();
+                let err = progress.with_open_day(err);
                 outcome = scope.record_failure(store, &err, next_slot).await?;
             }
         }
     }
-    if let Some(err) = &progress.failure
-        && outcome != RunOutcome::Failed
+    if outcome != RunOutcome::Failed
+        && let Some(err) = progress.failure.clone()
     {
+        let err = progress.with_open_day(err);
         // Chunks were stored behind the range that failed: the run is a failure all the same.
-        return scope.record_failure(store, err, next_slot).await;
+        return scope.record_failure(store, &err, next_slot).await;
     }
     Ok(outcome)
 }
@@ -1239,7 +1331,7 @@ pub async fn run_backfill(
 
     let mounted_secrets = config.collect_mounted_secrets();
 
-    let plan = capture_plan(store, config, source, local_offset).await?;
+    let plan = capture_plan(store, config, source, local_offset, true).await?;
     if plan.holdings.as_ref().is_some_and(Vec::is_empty) {
         return Err(StoreError::Config(format!(
             "no holding uses the price source '{}'; there is nothing to backfill",
@@ -1588,6 +1680,7 @@ mod tests {
             data_as_of: None,
             covered_through: None,
             last_error_kind: None,
+            last_error: None,
         }
     }
 

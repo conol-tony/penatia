@@ -312,6 +312,7 @@ pub struct SourceRow {
     pub data_as_of: Option<OffsetDateTime>,
     pub covered_through: Option<Date>,
     pub last_error_kind: Option<String>,
+    pub last_error: Option<String>,
 }
 
 /// Market holding read by price adapters (`yahoo`, `coingecko`) from `wealth.holding`.
@@ -383,6 +384,9 @@ pub struct ExpectedPlan {
     pub holdings: Option<Vec<MarketHolding>>,
     /// Local day boundary, for sources with local days.
     pub local_offset_minutes: Option<i32>,
+    /// Accepted gaps of the source ([`InsightsConfig::accepted_gaps_text`]) that decide which
+    /// days a live run leaves out. `None` for a backfill, which fetches them all the same.
+    pub accepted_gaps: Option<String>,
 }
 
 /// Database handle for the `insights_collector` role.
@@ -455,7 +459,7 @@ impl CollectorStore {
                         to_char(last_incomplete_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
                         to_char(next_attempt_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
                         to_char(data_as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"'), \
-                        covered_through::text, last_error_kind \
+                        covered_through::text, last_error_kind, last_error \
                  FROM activity.source \
                  ORDER BY sort",
                 &[],
@@ -510,6 +514,7 @@ impl CollectorStore {
                 data_as_of: parse_opt_ts(12)?,
                 covered_through,
                 last_error_kind: row.get(14),
+                last_error: row.get(15),
             });
         }
         Ok(out)
@@ -528,6 +533,11 @@ impl CollectorStore {
     /// Read configured `local_utc_offset_minutes` from `activity.setting` (fallback 480).
     pub async fn load_local_utc_offset_minutes(&self) -> Result<i32, StoreError> {
         query_local_offset(&self.client).await
+    }
+
+    /// Accepted gaps of `source` as `sync-config` stored them.
+    pub async fn load_accepted_gaps(&self, source: SourceId) -> Result<String, StoreError> {
+        query_accepted_gaps(&self.client, source).await
     }
 
     /// Read visible repositories from `activity.repo`.
@@ -1105,7 +1115,10 @@ fn cursor_text(cursor: Option<&serde_json::Value>) -> Result<Option<String>, Sto
 
 /// The one statement that writes the outcome of a live run (§3.3 #2 to #4).
 ///
-/// `last_success_at` and `data_as_of` move only with a complete run.
+/// `last_success_at` and `data_as_of` move only with a complete run. §2.2 shows the latest of the
+/// three outcome times, a failure only when it is strictly later. An outcome that is recorded at
+/// or before an older one, for example after the clock was set back, is therefore stored one
+/// microsecond behind it.
 async fn update_run_status(
     db: &impl GenericClient,
     source: SourceId,
@@ -1137,8 +1150,14 @@ async fn update_run_status(
              last_success_at = CASE WHEN $6::text = 'complete' \
                  THEN $2::text::timestamptz ELSE last_success_at END, \
              last_failure_at = CASE $6::text WHEN 'complete' THEN NULL \
-                 WHEN 'failed' THEN $2::text::timestamptz ELSE last_failure_at END, \
-             last_incomplete_at = CASE WHEN $6::text = 'incomplete' THEN $2::text::timestamptz \
+                 WHEN 'failed' THEN GREATEST($2::text::timestamptz, \
+                     last_success_at + interval '1 microsecond', \
+                     CASE WHEN last_incomplete_at = $2::text::timestamptz \
+                         THEN $7::text::timestamptz ELSE last_incomplete_at END \
+                         + interval '1 microsecond') \
+                 ELSE last_failure_at END, \
+             last_incomplete_at = CASE WHEN $6::text = 'incomplete' \
+                 THEN GREATEST($2::text::timestamptz, last_success_at + interval '1 microsecond') \
                  WHEN last_incomplete_at = $2::text::timestamptz THEN $7::text::timestamptz \
                  ELSE last_incomplete_at END, \
              last_error_kind = $8, \
@@ -1228,6 +1247,14 @@ async fn verify_plan_tx(
             source.as_str()
         )));
     }
+    if let Some(expected) = &plan.accepted_gaps
+        && query_accepted_gaps(tx, source).await? != *expected
+    {
+        return Err(StoreError::StaleConfig(format!(
+            "the accepted gaps of '{}' changed concurrently during fetch; aborting commit",
+            source.as_str()
+        )));
+    }
     if let Some(expected) = plan.local_offset_minutes
         && query_local_offset(tx).await? != expected
     {
@@ -1236,6 +1263,25 @@ async fn verify_plan_tx(
         ));
     }
     Ok(())
+}
+
+fn accepted_gaps_key(source: SourceId) -> String {
+    format!("accepted_gaps.{}", source.as_str())
+}
+
+/// Accepted gaps of `source` as `sync-config` stored them; empty without an entry.
+async fn query_accepted_gaps(
+    db: &impl GenericClient,
+    source: SourceId,
+) -> Result<String, StoreError> {
+    let row = db
+        .query_opt(
+            "SELECT value FROM activity.setting WHERE key = $1",
+            &[&accepted_gaps_key(source)],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
+    Ok(row.map(|r| r.get(0)).unwrap_or_default())
 }
 
 /// Configured `local_utc_offset_minutes` (fallback 480).
@@ -1487,6 +1533,20 @@ impl ConfigStore {
         )
         .await
         .map_err(StoreError::from_pg)?;
+
+        for source in SourceId::ALL {
+            // The role may not delete a setting: a source without entries keeps an empty value.
+            let (key, gaps) = (accepted_gaps_key(source), cfg.accepted_gaps_text(source));
+            let statement = if gaps.is_empty() {
+                "UPDATE activity.setting SET value = $2 WHERE key = $1"
+            } else {
+                "INSERT INTO activity.setting (key, value) VALUES ($1, $2) \
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value"
+            };
+            tx.execute(statement, &[&key, &gaps])
+                .await
+                .map_err(StoreError::from_pg)?;
+        }
 
         // 3. Repositories: clear slots first so slot swaps never collide on unique index.
         tx.execute(

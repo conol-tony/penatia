@@ -148,6 +148,9 @@ pub struct ToggleSourceConfig {
     pub enabled: bool,
 }
 
+/// Longest `activity.source.note` that `sync-config` writes.
+pub const MAX_SOURCE_NOTE_CHARS: usize = 200;
+
 /// Past days that a provider never answers. They are not collected or reported as an open gap any
 /// more; their coverage stays as it is, so totals still name them.
 #[derive(Debug, Clone, Deserialize)]
@@ -421,23 +424,68 @@ impl InsightsConfig {
         Ok(())
     }
 
-    /// Text for `activity.source.note`: what the source always says, plus its accepted gaps.
-    pub fn source_note(&self, source: SourceId) -> Option<String> {
-        let gaps = self
+    /// The accepted ranges of `source` in ascending order; overlapping and adjoining entries are
+    /// one range.
+    pub fn accepted_ranges(&self, source: SourceId) -> Vec<(Date, Date)> {
+        let mut entries: Vec<(Date, Date)> = self
             .accepted_gaps
             .iter()
             .filter_map(|gap| gap.parse().ok())
             .filter(|(id, _, _)| *id == source)
-            .map(|(_, from, to)| {
-                format!("accepted gap {} to {}", format_date(from), format_date(to))
-            });
-        let parts: Vec<String> = source
-            .default_note()
-            .map(str::to_owned)
-            .into_iter()
-            .chain(gaps)
+            .map(|(_, from, to)| (from, to))
             .collect();
-        (!parts.is_empty()).then(|| parts.join("; "))
+        entries.sort_unstable();
+        let mut ranges: Vec<(Date, Date)> = Vec::new();
+        for (from, to) in entries {
+            match ranges.last_mut() {
+                Some((_, end)) if end.next_day().is_none_or(|next| from <= next) => {
+                    *end = to.max(*end);
+                }
+                _ => ranges.push((from, to)),
+            }
+        }
+        ranges
+    }
+
+    /// Exact text of the accepted ranges. `sync-config` stores it, and every run compares it with
+    /// its own file, so that the collector and the source note cannot disagree.
+    pub fn accepted_gaps_text(&self, source: SourceId) -> String {
+        let ranges: Vec<String> = self
+            .accepted_ranges(source)
+            .into_iter()
+            .map(|(from, to)| format!("{}..{}", format_date(from), format_date(to)))
+            .collect();
+        ranges.join(",")
+    }
+
+    /// Text for `activity.source.note`: what the source always says, plus its accepted gaps, in
+    /// at most [`MAX_SOURCE_NOTE_CHARS`] characters. When they do not fit, their number and the
+    /// first ranges are named.
+    pub fn source_note(&self, source: SourceId) -> Option<String> {
+        let base = source.default_note();
+        let ranges: Vec<String> = self
+            .accepted_ranges(source)
+            .into_iter()
+            .map(|(from, to)| format!("{} to {}", format_date(from), format_date(to)))
+            .collect();
+        let gaps = |shown: usize| match (ranges.len(), ranges.len() - shown) {
+            (1, _) => format!("accepted gap {}", ranges[0]),
+            (all, 0) => format!("{all} accepted gaps: {}", ranges.join(", ")),
+            (all, more) => format!(
+                "{all} accepted gaps: {}, and {more} more",
+                ranges[..shown].join(", ")
+            ),
+        };
+        if ranges.is_empty() {
+            return base.map(str::to_owned);
+        }
+        (1..=ranges.len())
+            .rev()
+            .map(|shown| match base {
+                Some(base) => format!("{base}; {}", gaps(shown)),
+                None => gaps(shown),
+            })
+            .find(|note| note.chars().count() <= MAX_SOURCE_NOTE_CHARS)
     }
 
     /// Validate all structural and business rules (no DB, no token file reads).
@@ -1088,6 +1136,59 @@ token_file = "relative/path/token"
         assert!(gap("fixed", "2026-03-08", "2026-03-10").is_err());
         assert!(gap("openai", "2026-03-10", "2026-03-08").is_err());
         assert!(gap("openai", "2026-03-32", "2026-04-01").is_err());
+    }
+
+    #[test]
+    fn the_source_note_has_a_fixed_maximum_and_the_stored_text_is_exact() {
+        for source in SourceId::ALL
+            .into_iter()
+            .filter(|id| *id != SourceId::Fixed)
+        {
+            let gaps = |entries: &[(&str, &str)]| {
+                let toml: String = entries
+                    .iter()
+                    .map(|(from, to)| {
+                        format!("[[accepted_gap]]\nsource = \"{source}\"\nfrom = \"{from}\"\nto = \"{to}\"\n")
+                    })
+                    .collect();
+                InsightsConfig::parse_and_validate(&toml).unwrap().0
+            };
+            assert_eq!(
+                gaps(&[]).source_note(source).as_deref(),
+                source.default_note()
+            );
+            assert_eq!(gaps(&[]).accepted_gaps_text(source), "");
+            // Overlapping, adjoining and unordered entries are one range.
+            let one = gaps(&[
+                ("2026-03-05", "2026-03-06"),
+                ("2026-03-01", "2026-03-04"),
+                ("2026-03-02", "2026-03-03"),
+            ]);
+            assert_eq!(one.accepted_gaps_text(source), "2026-03-01..2026-03-06");
+            assert!(
+                one.source_note(source)
+                    .unwrap()
+                    .ends_with("accepted gap 2026-03-01 to 2026-03-06")
+            );
+            let two = gaps(&[("2026-03-01", "2026-03-01"), ("2026-03-03", "2026-03-04")]);
+            assert!(
+                two.source_note(source).unwrap().ends_with(
+                    "2 accepted gaps: 2026-03-01 to 2026-03-01, 2026-03-03 to 2026-03-04"
+                )
+            );
+            let days: Vec<String> = (1000..3000).map(|year| format!("{year}-01-01")).collect();
+            let entries: Vec<(&str, &str)> =
+                days.iter().map(|d| (d.as_str(), d.as_str())).collect();
+            let many = gaps(&entries);
+            let note = many.source_note(source).unwrap();
+            assert!(note.chars().count() <= MAX_SOURCE_NOTE_CHARS, "{note}");
+            assert!(
+                note.contains("2000 accepted gaps: 1000-01-01 to 1000-01-01, "),
+                "{note}"
+            );
+            assert!(note.ends_with(" more"), "{note}");
+            assert_eq!(many.accepted_gaps_text(source).split(',').count(), 2000);
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Core domain types shared by adapters, runner, and store (Contract §3.3, §6.2, §8.2).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::time::Instant;
 
@@ -526,6 +527,8 @@ pub struct FetchedBatch {
     pub data_as_of: Option<OffsetDateTime>,
     pub incomplete: bool,
     pub first_uncertified_day: Option<Date>,
+    /// GitHub: repositories without a whole answer, by day.
+    pub uncertified_entities: BTreeMap<Date, BTreeSet<String>>,
 }
 
 impl FetchedBatch {
@@ -538,6 +541,7 @@ impl FetchedBatch {
             data_as_of: None,
             incomplete: false,
             first_uncertified_day: None,
+            uncertified_entities: BTreeMap::new(),
         }
     }
 }
@@ -571,6 +575,7 @@ impl FetchedBatch {
     pub fn keep_days(&mut self, keep: impl Fn(Date) -> bool) {
         let names_no_day = self.incomplete && self.uncertified_days().next().is_none();
         self.days.retain(|(day, _)| keep(*day));
+        self.uncertified_entities.retain(|day, _| keep(*day));
         self.first_uncertified_day = self.uncertified_days().min();
         self.incomplete = names_no_day || self.first_uncertified_day.is_some();
     }

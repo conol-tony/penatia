@@ -105,7 +105,8 @@ async fn incomplete_then_new(
     rig
 }
 
-async fn assert_open_for_old(rig: &Rig) {
+/// `position` is the day before the first accepted one; it moves with the 365 days of history.
+async fn assert_open_for_old(rig: &Rig, position: &str) {
     assert_eq!(
         rig.coverage(Github, "2026-12-21").await.as_deref(),
         Some("incomplete")
@@ -137,7 +138,7 @@ async fn a_new_repository_does_not_close_the_day_of_another() {
                 RunOutcome::Incomplete,
                 "{at}"
             );
-            assert_open_for_old(&rig).await;
+            assert_open_for_old(&rig, "2025-12-28").await;
             assert_eq!(shown(&rig, Github).await, "incomplete");
         }
         // Only the new repository was asked; the open day waits for the pass of the next day.
@@ -185,7 +186,7 @@ async fn a_failed_retry_is_not_hidden_by_a_new_repository() {
             Some("parse")
         );
         assert_eq!(shown(&rig, Github).await, "error");
-        assert_open_for_old(&rig).await;
+        assert_open_for_old(&rig, "2025-12-29").await;
 
         // An hour later nothing is requested for the day; the status still names its repository.
         assert_eq!(
@@ -193,7 +194,7 @@ async fn a_failed_retry_is_not_hidden_by_a_new_repository() {
             RunOutcome::Incomplete
         );
         assert_eq!(shown(&rig, Github).await, "incomplete");
-        assert_open_for_old(&rig).await;
+        assert_open_for_old(&rig, "2025-12-29").await;
 
         mode.store(2, Ordering::SeqCst);
         assert_eq!(
