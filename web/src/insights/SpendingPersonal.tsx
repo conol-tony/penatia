@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { insightsApi, isApiError } from "./api";
 import {
   daysInMonth,
+  daysOutside,
   formatDayRange,
   formatDayShort,
   formatMonthName,
@@ -11,7 +12,6 @@ import {
   formatMonthYear,
   formatOffsetLabel,
   formatTimeInOffset,
-  gapsBetween,
 } from "./dates";
 import { AddEditTxDialog } from "./dialogs/AddEditTx";
 import { CategoriseDialog } from "./dialogs/Categorise";
@@ -401,17 +401,20 @@ export function SpendingPersonal({
   const hasLater = laterCents !== null && laterCents !== 0n;
   const coverageLine = (() => {
     const parts: string[] = [];
-    // §2.3: `ranges` are the verified days, so the gaps are what lies between them.
+    // §2.3: `ranges` are the verified days, so every other day is a gap: in a past month to its end, in the current one
+    // to today. Days still to come are not missing.
     const { ranges, through } = data.coverage;
+    const monthEnd = `${activeMonth}-${String(daysInMonth(activeMonth)).padStart(2, "0")}`;
+    const gaps = daysOutside(ranges, `${activeMonth}-01`, monthEnd < data.today.local ? monthEnd : data.today.local);
     const list = (days: typeof ranges) => days.map((r) => formatDayRange(r.from, r.to)).join(", ");
     if (through) {
       parts.push(`Bank data covered through ${formatDayShort(through)}`);
-      const gaps = gapsBetween(ranges);
-      if (gaps.length > 0) {
-        parts.push(`gaps (${list(gaps)})`, `last covered day ${formatDayShort(ranges[ranges.length - 1]!.to)}`);
-      }
+      if (gaps.length > 0) parts.push(`gaps (${list(gaps)})`);
+      const last = ranges[ranges.length - 1]?.to;
+      if (last && last !== through) parts.push(`last covered day ${formatDayShort(last)}`);
     } else if (ranges.length > 0) {
       parts.push(`Partial bank coverage: ${list(ranges)}`);
+      if (gaps.length > 0) parts.push(`gaps (${list(gaps)})`);
     } else if (data.state === "manual_only") {
       parts.push("Manual entries only");
     } else if (data.state === "partial") {
