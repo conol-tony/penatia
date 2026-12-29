@@ -1,0 +1,196 @@
+// Today's Machines block: summarizes connected devices and links to final place hashes (CONTRACT.md §5.2).
+
+import type { Device } from "../api";
+import { HOST, type HostHealth, hostCapabilities, isHost, reading } from "../host";
+import { CAP, capabilities } from "../model";
+import { getShellHost } from "./host/shell";
+import { deviceClimateStale, deviceHasNoData, evaluateDeviceIssue } from "./issues";
+import {
+  deviceHref,
+  LOCATIONS_HREF,
+  placeLinkForDevice,
+  readOverviewResumeHref,
+} from "./placeLinks";
+import { EmptyState, Icon, StatusPill } from "./ui";
+
+function deviceCompactReading(device: Device, now: number): string {
+  if (device.availability === "unavailable") return "—";
+  if (deviceHasNoData(device)) return "—";
+  if (isHost(device)) {
+    const cpu = reading(hostCapabilities(device), HOST.cpu);
+    return cpu !== null ? `${Math.round(cpu)}% CPU` : "—";
+  }
+  const caps = capabilities(device);
+  const temp = caps.find((c) => c.id === CAP.temperature);
+  const hum = caps.find((c) => c.id === CAP.humidity);
+  if (temp || hum) {
+    if (deviceClimateStale(device, now).stale) return "—";
+    const parts: string[] = [];
+    if (temp && typeof temp.value === "number") parts.push(`${temp.value.toFixed(1)} °C`);
+    if (hum && typeof hum.value === "number") parts.push(`${Math.round(hum.value)}%`);
+    return parts.length > 0 ? parts.join(" · ") : "—";
+  }
+  return "—";
+}
+
+export function Machines({
+  devices,
+  healthOf,
+  connected,
+  now,
+  offsetMinutes,
+}: {
+  devices: Device[] | undefined;
+  healthOf: (device: Device) => HostHealth | undefined;
+  connected: boolean;
+  now: number;
+  offsetMinutes: number;
+}) {
+  const { useLocations } = getShellHost();
+  const { catalog, error: catalogError } = useLocations();
+  const overviewHref = readOverviewResumeHref();
+
+  if (!devices) {
+    return (
+      <section className="ins-panel">
+        <div className="ins-head">
+          <div>
+            <h2>Machines</h2>
+            <p>{connected ? "Loading devices…" : "Gateway unreachable"}</p>
+          </div>
+          <a className="ins-link" href={overviewHref}>
+            Overview <Icon name="arrow" size={15} />
+          </a>
+        </div>
+        <p className="quiet small">Checking device registry…</p>
+      </section>
+    );
+  }
+
+  if (devices.length === 0) {
+    return (
+      <section className="ins-panel">
+        <div className="ins-head">
+          <div>
+            <h2>Machines</h2>
+            <p>0 devices</p>
+          </div>
+          <a className="ins-link" href={overviewHref}>
+            Overview <Icon name="arrow" size={15} />
+          </a>
+        </div>
+        <EmptyState
+          title="No devices registered"
+          description="Devices appear here once a plugin registers them."
+          action={
+            <a className="ins-link" href={LOCATIONS_HREF}>
+              Browse locations <Icon name="arrow" size={15} />
+            </a>
+          }
+        />
+      </section>
+    );
+  }
+
+  const onlineCount = devices.filter((d) => d.availability === "available").length;
+  const issuesByDevice = new Map(
+    devices
+      .map((d) => {
+        const iss = connected
+          ? evaluateDeviceIssue(d, { healthOf, catalog, catalogError, now, offsetMinutes })
+          : null;
+        return [d.id, iss] as const;
+      })
+      .filter(([, iss]) => iss !== null),
+  );
+  const issueCount = issuesByDevice.size;
+
+  // Group devices by place (when catalogue loaded), unassigned last; when catalogue unavailable, one flat group.
+  const groups = new Map<string, { href: string | null; label: string; isUnassigned: boolean; items: Device[] }>();
+  for (const d of devices) {
+    const info = placeLinkForDevice(d.id, catalog, catalogError);
+    let g = groups.get(info.groupKey);
+    if (!g) {
+      g = { href: info.href, label: info.label, isUnassigned: info.isUnassigned, items: [] };
+      groups.set(info.groupKey, g);
+    }
+    g.items.push(d);
+  }
+
+  const orderedGroups = [...groups.values()].sort((a, b) => {
+    if (a.isUnassigned !== b.isUnassigned) return a.isUnassigned ? 1 : -1;
+    return a.label.localeCompare(b.label);
+  });
+
+  const subtitle = !connected
+    ? "Gateway unreachable"
+    : `${onlineCount} online · ${issueCount > 0 ? `${issueCount} ${issueCount === 1 ? "issue" : "issues"}` : "all current"}`;
+
+  return (
+    <section className="ins-panel" aria-label="Machines">
+      <div className="ins-head">
+        <div>
+          <h2>Machines</h2>
+          <p>{subtitle}</p>
+        </div>
+        <a className="ins-link" href={overviewHref}>
+          Overview <Icon name="arrow" size={15} />
+        </a>
+      </div>
+
+      <div className="ins-rows">
+        {orderedGroups.map((g) => {
+          const groupIssues = g.items
+            .map((d) => ({ device: d, issue: issuesByDevice.get(d.id) }))
+            .filter((x): x is { device: Device; issue: NonNullable<typeof x.issue> } => Boolean(x.issue));
+
+          return (
+            <div key={g.label} className="ins-row ins-row-col">
+              <div className="ins-between ins-machine-heading">
+                {g.href ? (
+                  <a className="ins-place-link" href={g.href}>
+                    {g.label}
+                  </a>
+                ) : (
+                  <span className="quiet">{g.label}</span>
+                )}
+                <div className="ins-inline">
+                  {!connected ? (
+                    <StatusPill tone="crit">Offline</StatusPill>
+                  ) : groupIssues.length > 0 ? (
+                    groupIssues.map(({ device, issue }) => (
+                      <StatusPill key={device.id} tone={issue.level}>
+                        {g.items.length > 1 ? `${device.name} · ` : ""}
+                        {device.availability === "unavailable"
+                          ? "Offline"
+                          : deviceHasNoData(device)
+                            ? "No data"
+                            : issue.detail}
+                      </StatusPill>
+                    ))
+                  ) : (
+                    <StatusPill tone="ok">Online</StatusPill>
+                  )}
+                </div>
+              </div>
+              <div className="ins-machine-links">
+                {g.items.map((d) => (
+                  <span key={d.id}>
+                    <a href={deviceHref(d.id)}>{d.name}</a>
+                    <small>{deviceCompactReading(d, now)}</small>
+                  </span>
+                ))}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="ins-foot">
+        <a className="ins-link" href={LOCATIONS_HREF}>
+          Browse locations <Icon name="arrow" size={15} />
+        </a>
+      </div>
+    </section>
+  );
+}
