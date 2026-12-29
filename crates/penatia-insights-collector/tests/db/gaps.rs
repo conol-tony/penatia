@@ -7,7 +7,7 @@ use penatia_insights_collector::types::SourceId::{
     Aws, CoinGecko, Github, OpenAi, OpenRouter, Yahoo,
 };
 
-fn accept(source: &str, from: &str, to: &str) -> String {
+pub(crate) fn accept(source: &str, from: &str, to: &str) -> String {
     format!("[[accepted_gap]]\nsource = \"{source}\"\nfrom = \"{from}\"\nto = \"{to}\"\n")
 }
 

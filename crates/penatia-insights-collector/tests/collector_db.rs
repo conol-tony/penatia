@@ -17,6 +17,9 @@
 mod common {
     pub mod fixture_gen;
 }
+/// Open days of one repository and configuration changes during a run.
+#[path = "db/configured.rs"]
+mod configured;
 /// Cursor, accepted gaps and price sources without holdings.
 #[path = "db/gaps.rs"]
 mod gaps;

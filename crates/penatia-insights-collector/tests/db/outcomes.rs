@@ -20,7 +20,7 @@ async fn rows_before(rig: &Rig, source: SourceId, day: &str) -> Option<String> {
 }
 
 /// Mark the whole history of a source as collected at `at`, with `cursor` at `through`.
-async fn seed_history(rig: &Rig, source: SourceId, from: &str, through: &str, at: &str) {
+pub(crate) async fn seed_history(rig: &Rig, source: SourceId, from: &str, through: &str, at: &str) {
     rig.owner
         .batch_execute(&format!(
             "INSERT INTO activity.coverage (source, day, state, reason, fetched_at)
