@@ -308,6 +308,7 @@ impl InsightsConfig {
 
     pub fn local_utc_offset_minutes(&self) -> Result<i32, String> {
         parse_utc_offset_minutes(&self.local_utc_offset)
+            .map_err(|problem| format!("local_utc_offset: {problem}"))
     }
 
     /// Resolve all configured GitHub repositories and their pinned slots (1..=5).
@@ -1261,6 +1262,119 @@ month_of_year = 2
                 .collect::<Vec<_>>(),
             vec!["2026-02-28", "2027-02-28", "2028-02-29"]
         );
+    }
+
+    /// Every value of the example, replaced by others: accepted or refused, never a crash. A
+    /// running collector reads the file while the owner edits it.
+    #[test]
+    fn no_value_in_the_file_can_crash_the_program() {
+        fn paths(value: &toml::Value, at: &[String], out: &mut Vec<Vec<String>>) {
+            let children: Vec<(String, &toml::Value)> = match value {
+                toml::Value::Table(table) => table.iter().map(|(k, v)| (k.clone(), v)).collect(),
+                toml::Value::Array(items) => {
+                    (0..).map(|n: usize| n.to_string()).zip(items).collect()
+                }
+                _ => return out.push(at.to_vec()),
+            };
+            for (key, child) in children {
+                paths(child, &[at, &[key]].concat(), out);
+            }
+        }
+        fn set(value: &mut toml::Value, path: &[String], new: toml::Value) {
+            match path.split_first() {
+                None => *value = new,
+                Some((key, rest)) => match value {
+                    toml::Value::Table(table) => set(&mut table[key.as_str()], rest, new),
+                    toml::Value::Array(items) => {
+                        set(&mut items[key.parse::<usize>().unwrap()], rest, new);
+                    }
+                    _ => unreachable!(),
+                },
+            }
+        }
+        let example = include_str!("../../../deploy/insights.example.toml")
+            .replace("enabled = false", "enabled = true")
+            .replace("# [[accepted_gap]]", "[[accepted_gap]]")
+            .replace("# source = ", "source = ")
+            .replace("# from = ", "from = ")
+            .replace("# to = ", "to = ")
+            .replace("# token_file = ", "token_file = ")
+            .replace(
+                "day_of_month = 1",
+                "ends_on = \"2026-12-31\"\nday_of_month = 1",
+            );
+        let base: toml::Value = toml::from_str(&example).unwrap();
+        assert!(InsightsConfig::parse_and_validate(&example).is_ok());
+        let mut found = Vec::new();
+        paths(&base, &[], &mut found);
+        assert!(found.len() > 60, "{}", found.len());
+        let texts = [
+            "",
+            " ",
+            "东八",
+            "东",
+            "é",
+            "+0八:0",
+            "二〇二六-〇一-〇一",
+            "2026-0é-1",
+            "🙂🙂🙂🙂",
+            "0000-01-01",
+            "0001-01-01",
+            "9999-12-31",
+            "9999-12-01",
+            "-999-01-01",
+            "2026-02-30",
+            "-",
+            "+",
+            ".",
+            "/",
+            "a/b/c",
+            "/é",
+            "1e999999999",
+            "1e-999999999",
+            "-0",
+            "0.001",
+            "99999999999999999999999999999999999999999999999999",
+            "NaN",
+            "yearly",
+            "USD",
+        ]
+        .map(|text| toml::Value::String(text.to_owned()));
+        let others = [
+            toml::Value::Integer(i64::MAX),
+            toml::Value::Integer(i64::MIN),
+            toml::Value::Integer(-1),
+            toml::Value::Integer(0),
+            toml::Value::Float(f64::NAN),
+            toml::Value::Boolean(true),
+            toml::Value::Array(Vec::new()),
+            toml::Value::Table(toml::Table::new()),
+        ];
+        let now = crate::clock::parse_rfc3339("2026-12-28T22:30:00Z").unwrap();
+        let mut crashed = Vec::new();
+        for path in &found {
+            for new in texts.iter().chain(&others) {
+                let mut changed = base.clone();
+                set(&mut changed, path, new.clone());
+                let text = toml::to_string(&changed).unwrap();
+                let ran = std::panic::catch_unwind(|| {
+                    let Ok((cfg, warnings)) = InsightsConfig::parse_and_validate(&text) else {
+                        return;
+                    };
+                    let _ = cfg.check_accepted_gaps(now);
+                    let _ = cfg.check_report(now.date(), warnings);
+                    let _ = cfg.resolved_github_repos();
+                    for id in SourceId::ALL {
+                        let _ = (cfg.accepted_gaps_text(id), cfg.source_note(id));
+                        let _ = cfg.source_problem(id);
+                    }
+                });
+                if ran.is_err() {
+                    crashed.push(format!("{} = {new}", path.join(".")));
+                }
+            }
+        }
+        assert!(crashed.is_empty(), "{crashed:#?}");
     }
 
     #[test]

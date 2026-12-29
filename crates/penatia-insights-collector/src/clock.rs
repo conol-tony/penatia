@@ -37,25 +37,21 @@ pub fn parse_utc_offset_minutes(s: &str) -> Result<i32, String> {
     if s == "Z" || s == "z" {
         return Ok(0);
     }
-    if s.len() != 6 {
+    // Whole characters: the text comes from a file that a person edits.
+    let chars: Vec<char> = s.chars().collect();
+    let number =
+        |tens: char, ones: char| Some((tens.to_digit(10)? * 10 + ones.to_digit(10)?).cast_signed());
+    let parsed = match chars[..] {
+        [sign @ ('+' | '-'), h1, h2, ':', m1, m2] => number(h1, h2)
+            .zip(number(m1, m2))
+            .map(|(hours, mins)| (if sign == '-' { -1 } else { 1 }, hours, mins)),
+        _ => None,
+    };
+    let Some((sign, hours, mins)) = parsed else {
         return Err(format!(
             "invalid UTC offset '{s}': expected ±HH:MM (for example +08:00)"
         ));
-    }
-    let sign = match &s[0..1] {
-        "+" => 1,
-        "-" => -1,
-        _ => return Err(format!("invalid UTC offset '{s}': must start with + or -")),
     };
-    if &s[3..4] != ":" {
-        return Err(format!("invalid UTC offset '{s}': expected colon"));
-    }
-    let hours: i32 = s[1..3]
-        .parse()
-        .map_err(|_| format!("invalid UTC offset hours in '{s}'"))?;
-    let mins: i32 = s[4..6]
-        .parse()
-        .map_err(|_| format!("invalid UTC offset minutes in '{s}'"))?;
     if !(0..=14).contains(&hours) || !(0..=59).contains(&mins) || (hours == 14 && mins > 0) {
         return Err(format!("UTC offset '{s}' out of range (-14:00..=+14:00)"));
     }
@@ -163,6 +159,13 @@ mod tests {
         assert_eq!(parse_utc_offset_minutes("+08:00").unwrap(), 480);
         assert_eq!(parse_utc_offset_minutes("-05:30").unwrap(), -330);
         assert_eq!(parse_utc_offset_minutes("Z").unwrap(), 0);
+        assert_eq!(parse_utc_offset_minutes("+14:00").unwrap(), 840);
+        for bad in [
+            "东八", "+0八:0", "é8:00", "+08-00", "++8:00", "+8:000", "+08:+5", "+ 8:00", "+08:0",
+            "08:00", "+14:01", "+15:00", "+08:60", "", "٠٨٠",
+        ] {
+            assert!(parse_utc_offset_minutes(bad).is_err(), "{bad}");
+        }
         assert!(parse_utc_offset_minutes("08:00").is_err());
         assert!(parse_utc_offset_minutes("+15:00").is_err());
     }
