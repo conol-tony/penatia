@@ -227,7 +227,7 @@ function makeFixture(opts = {}) {
   const state = {
     overlay: opts.overlay ?? "base",
     role: opts.role ?? "owner",
-    moduleMode: opts.moduleMode ?? "owner", // owner | abort | 503 | 404 | empty-obj | html-200 | empty-modules | malformed | 401
+    moduleMode: opts.moduleMode ?? "owner", // owner | abort | hang | 500 | 502 | 503 | 503-proxy | 503-slow | 404 | empty-obj | html-200 | empty-modules | malformed | 401
     ticket: opts.ticket ?? VALID_TICKET,
     cssStatus: opts.cssStatus ?? 200,
     cssDelayMs: opts.cssDelayMs ?? 0,
@@ -384,6 +384,20 @@ function makeFixture(opts = {}) {
       state.orderLog.push(`m1:${state.moduleMode}`);
       if (state.moduleMode === "abort") return routeObj.abort("failed");
       if (state.moduleMode === "503") return routeObj.fulfill({ status: 503, json: { error: "The database cannot be reached.", code: "unavailable" } });
+      if (state.moduleMode === "hang") return; // never answered; the page gives up by itself
+      if (state.moduleMode === "503-slow") {
+        // What the gateway does with a database that hangs: its 503 comes after 4 s (CONTRACT.md §2.1).
+        await new Promise((r) => setTimeout(r, 4_100));
+        return routeObj.fulfill({ status: 503, json: { error: "The database cannot be reached.", code: "unavailable" } }).catch(() => {});
+      }
+      if (state.moduleMode === "500") return routeObj.fulfill({ status: 500, json: { error: "internal error" } });
+      if (state.moduleMode === "502" || state.moduleMode === "503-proxy") {
+        return routeObj.fulfill({
+          status: Number(state.moduleMode.slice(0, 3)),
+          contentType: "text/html; charset=utf-8",
+          body: "<!doctype html><html><body>The upstream server did not answer</body></html>",
+        });
+      }
       if (state.moduleMode === "404") return routeObj.fulfill({ status: 404, json: { error: "not found" } });
       if (state.moduleMode === "401") return routeObj.fulfill({ status: 401, json: { error: "unauthorized" } });
       if (state.moduleMode === "empty-obj") return routeObj.fulfill({ status: 200, json: {} });
@@ -437,6 +451,8 @@ function makeFixture(opts = {}) {
           state.holdJsTickets.delete(reqTicket);
           await waitIfHeld(`js:${reqTicket}`);
         }
+        if (state.jsStatus === "abort") return routeObj.abort("failed");
+        if (state.jsStatus === "hang") return;
         if (state.jsStatus !== 200) {
           state.orderLog.push(`m2:js:${state.jsStatus}`);
           return routeObj.fulfill({ status: state.jsStatus, body: "missing" });
@@ -451,6 +467,7 @@ function makeFixture(opts = {}) {
       if (pathname.endsWith("/module.css")) {
         state.orderLog.push("m2:css:start");
         if (state.cssDelayMs > 0) await new Promise((r) => setTimeout(r, state.cssDelayMs));
+        if (state.cssStatus === "abort") return routeObj.abort("failed");
         if (state.cssStatus !== 200) {
           state.orderLog.push(`m2:css:${state.cssStatus}`);
           return routeObj.fulfill({ status: state.cssStatus, body: "missing" });
@@ -778,12 +795,15 @@ async function shot(page, name) {
   await page.screenshot({ path: path.join(SHOTS_DIR, `${name}.png`), fullPage: true });
 }
 
+/** Nothing of this may be read in the shell before the module has loaded. */
+const PRIVATE_WORDS = /Insights|Money & work|Wealth|Spending|Budget|Ledger|Activity|Hide amounts/i;
+
 // ---- SUITE 1: Discovery negative states & CSS/JS failures (§5.1, §6.3) ----
 async function runDiscoverySuite(browser) {
   console.log("Suite 1: Discovery negative states, 401, CSS/JS failures & public shell preservation");
 
-  for (const mode of ["abort", "404", "empty-obj", "html-200", "empty-modules", "malformed"]) {
-    const expectedFails = mode === "abort" || mode === "404" ? ["/api/v1/modules"] : [];
+  for (const mode of ["404", "empty-obj", "html-200", "empty-modules", "malformed"]) {
+    const expectedFails = mode === "404" ? ["/api/v1/modules"] : [];
     const fix = makeFixture({ moduleMode: mode, expectedFailPaths: expectedFails });
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 390,
@@ -811,6 +831,24 @@ async function runDiscoverySuite(browser) {
     await context.close();
   }
 
+  // A network error does not say that there is no module: the shell says so in neutral words and stays usable.
+  {
+    const fix = makeFixture({ moduleMode: "abort", expectedFailPaths: ["/api/v1/modules"] });
+    const { context, page, assertClean } = await openApp(browser, fix, { width: 390, height: 844, hash: "#/insights" });
+    await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 5000 });
+    await page.waitForTimeout(200);
+    const count = (prefix) => fix.state.requests.filter((r) => r.pathname.startsWith(prefix)).length;
+    assert.equal(count("/api/v1/modules"), 1, "mode=abort: expected exactly 1 M1 request and no M2 request");
+    assert.equal(count("/api/v1/insights/"), 0, "mode=abort: expected 0 Insights API requests");
+    const text = await page.locator("body").innerText();
+    assert.ok(!PRIVATE_WORDS.test(text), `mode=abort: Insights UI leaked into public shell: ${text}`);
+    assert.equal(await page.locator(".switcher-row").isVisible(), true, "mode=abort: .switcher-row must stay visible");
+    await page.evaluate(() => { location.hash = "#/"; });
+    await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
+    await assertClean("discovery:abort");
+    await context.close();
+  }
+
   // 401 on /api/v1/modules returns cleanly to Sign-in screen with zero Insights loaded
   {
     const fix = makeFixture({ moduleMode: "401", expectedFailPaths: ["/api/v1/modules"] });
@@ -822,14 +860,14 @@ async function runDiscoverySuite(browser) {
     await context.close();
   }
 
-  // Failed CSS (404 on module.css) disposes cleanly and shows Overview with no private stylesheet
+  // Failed CSS (404 on module.css) disposes cleanly and shows the neutral message with no private stylesheet
   {
     const fix = makeFixture({
       cssStatus: 404,
       expectedFailPaths: [`/api/v1/modules/a/${VALID_TICKET}/module.css`],
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
-    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
+    await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 5000 });
     await page.waitForTimeout(150);
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "failed CSS link must be removed");
     assert.equal(await page.locator(".ins-page").count(), 0, "failed CSS must not mount Insights page");
@@ -844,7 +882,7 @@ async function runDiscoverySuite(browser) {
       expectedFailPaths: [`/api/v1/modules/a/${VALID_TICKET}/module.js`],
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
-    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
+    await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 5000 });
     await page.waitForTimeout(150);
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "failed JS must remove private CSS link");
     assert.equal(await page.locator(".ins-page").count(), 0, "failed JS must not mount Insights");
@@ -3054,6 +3092,13 @@ const sourceStatus = async (page, summary, names) => {
   await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
 };
 
+const START_PATHS = ["/api/v1/modules", ...["js", "css"].map((ext) => `/api/v1/modules/a/${VALID_TICKET}/module.${ext}`)];
+
+/** The backend is back; as on the gateway, the next answer names a new ticket. */
+function startWorks(fix) {
+  Object.assign(fix.state, { moduleMode: "owner", jsStatus: 200, cssStatus: 200, ticket: "c".repeat(64) });
+}
+
 const regressionCases = [
   ["new-1 search never shows or finds an amount while hidden", async (browser) => {
     const p = fixtureBody(PERSONAL, "month=2026-12");
@@ -4936,6 +4981,185 @@ const regressionCases = [
       await page.waitForFunction(() => !document.querySelector(".ins-page"));
       assert.equal(await retry.count(), 0, "switched off shows no Retry");
       await assertClean("r6:outage-start");
+      await context.close();
+    }
+  }],
+
+  // Every way in which loading can fail at start-up, other than the gateway's own prompt 503 (r6-7).
+  ...[
+    ["a network error", { moduleMode: "abort" }],
+    ["no answer", { moduleMode: "hang" }, 8],
+    ["the 503 of a database that hangs", { moduleMode: "503-slow" }],
+    ["a 500", { moduleMode: "500" }],
+    ["a 502 of a proxy", { moduleMode: "502" }],
+    ["a 503 of a proxy", { moduleMode: "503-proxy" }],
+    ["a network error for the module file", { jsStatus: "abort" }],
+    ["a 503 for the module file", { jsStatus: 503 }],
+    ["no answer for the module file", { jsStatus: "hang" }, 10],
+    ["a network error for the style sheet", { cssStatus: "abort" }],
+    ["a 503 for the style sheet", { cssStatus: 503 }],
+  ].map(([label, failure, wait]) => [`r7-3 start-up: ${label} ends in a neutral message and a Retry that works`, async (browser) => {
+    for (const [hash, width] of [["#/insights/wealth", 1440], ["#/", 390], ["#/", 1440]]) {
+      const fix = makeFixture({ ...failure, expectedFailPaths: START_PATHS });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash, width });
+      const retry = page.getByRole("button", { name: "Retry" });
+      await until(page, () => fix.state.requests.some((r) => r.pathname === (failure.moduleMode ? START_PATHS[0] : START_PATHS[1])));
+      if (wait) await page.clock.fastForward(wait * 1000 + 100);
+      await retry.waitFor();
+      const text = await page.locator("body").innerText();
+      assert.ok(text.includes("could not be loaded"), text);
+      assert.ok(!PRIVATE_WORDS.test(text), `the public shell names nothing private: ${text}`);
+      assert.equal(await page.locator("[href*='insights'], [class*='ins-']").count(), 0, "no private link or element");
+      if (hash === "#/") assert.equal(await page.locator("header.page-title h1").innerText(), "Overview");
+      await assertNoOverflow(page, `r7-3 ${label} ${width}`);
+      await shot(page, `start-${width}-${hash === "#/" ? "overview" : "page"}`);
+      await page.evaluate(() => { window.__samePage = true; });
+      startWorks(fix);
+      await retry.click();
+      if (hash === "#/") {
+        await page.locator("a[href^='#/insights']").first().waitFor({ state: "attached" });
+        assert.equal(await page.locator("header.page-title h1").innerText(), "Overview", "Overview stays where it is");
+      } else {
+        await page.locator(".ins-page h1", { hasText: "Wealth" }).waitFor();
+      }
+      assert.equal(await page.getByText("could not be loaded").count(), 0);
+      assert.equal(await page.evaluate(() => window.__samePage), true, "without a reload");
+      await assertClean(`r7:start ${label}`);
+      await context.close();
+    }
+  }]),
+
+  ...[
+    ["a network error", { moduleMode: "abort" }],
+    ["a timeout", { moduleMode: "hang" }, 8],
+    ["a 502", { moduleMode: "502" }],
+    ["a failing module file", { moduleMode: "owner", jsStatus: "abort" }],
+  ].map(([label, failure, wait]) => [`r7-4 the start-up Retry survives ${label} and works again`, async (browser) => {
+    const fix = makeFixture({ moduleMode: "503", expectedFailPaths: START_PATHS });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/wealth" });
+    const asked = () => fix.state.requests.filter((r) => r.pathname === START_PATHS[0]).length;
+    const heading = page.getByRole("heading", { name: "This page could not be loaded" });
+    const retry = page.getByRole("button", { name: /^Retry/ });
+    await heading.waitFor();
+    Object.assign(fix.state, failure);
+    await retry.focus();
+    for (const attempt of [2, 3]) {
+      await page.keyboard.press("Enter");
+      await until(page, () => asked() === attempt);
+      if (wait) {
+        await page.getByRole("button", { name: "Retrying…", exact: true }).waitFor();
+        await page.clock.fastForward(wait * 1000 + 100);
+      }
+      await page.waitForTimeout(250);
+      assert.equal(await heading.count(), 1, `the message stays after failed Retry ${attempt - 1}`);
+      await page.getByRole("button", { name: "Retry", exact: true }).waitFor();
+      assert.equal(await retry.evaluate((el) => document.activeElement === el), true, "Retry keeps the focus");
+      assert.equal(await page.evaluate(() => location.hash), "#/insights/wealth");
+    }
+    startWorks(fix);
+    await page.keyboard.press("Enter");
+    await page.locator(".ins-page h1", { hasText: "Wealth" }).waitFor();
+    assert.equal(await retry.count(), 0);
+    await assertClean(`r7:retry ${label}`);
+    await context.close();
+  }]),
+
+  ...[
+    ["at the next attempt", async (page) => page.clock.fastForward(15_100)],
+    ["when the tab is shown again", async (page) => page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")))],
+  ].map(([label, next]) => [`r7-5 an app started during an outage recovers by itself ${label}`, async (browser) => {
+    for (const hash of ["#/", "#/insights/wealth"]) {
+      const fix = makeFixture({ moduleMode: "503", expectedFailPaths: START_PATHS });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash });
+      const asked = () => fix.state.requests.filter((r) => r.pathname === START_PATHS[0]).length;
+      await until(page, () => asked() === 1);
+      await page.locator("nav.rail a").first().waitFor();
+      await page.waitForTimeout(200);
+      await page.evaluate(() => { window.__samePage = true; });
+      // An attempt nobody asked for is quiet: same message, same button.
+      fix.state.moduleMode = "hang";
+      await next(page);
+      await until(page, () => asked() === 2);
+      await page.waitForTimeout(100);
+      assert.equal(await page.getByRole("button", { name: "Retry", exact: true }).count(), 1);
+      await page.clock.fastForward(8_100);
+      await page.waitForTimeout(100);
+      // Back again, with the keyboard focus on a link of the shell: it stays there.
+      startWorks(fix);
+      const link = page.locator("nav.rail a[href='#/']");
+      await link.focus();
+      // The wait begins when the page has drawn the failure, so the clock moves on in steps, up to the next request.
+      const back = page.locator("nav.rail a[href^='#/insights/wealth']");
+      for (let i = 0; i < 10 && asked() === 2; i++) {
+        await page.clock.fastForward(10_100);
+        await page.waitForTimeout(200);
+      }
+      await back.waitFor();
+      if (hash !== "#/") await page.locator(".ins-page h1", { hasText: "Wealth" }).waitFor();
+      assert.equal(await page.getByRole("button", { name: "Retry" }).count(), 0);
+      assert.equal(await link.evaluate((el) => document.activeElement === el), true, "the focus is not taken away");
+      assert.equal(await page.evaluate(() => window.__samePage), true, "without a reload");
+      // Loaded: nothing asks any more.
+      const before = asked();
+      await page.clock.fastForward(120_000);
+      await page.waitForTimeout(100);
+      assert.equal(asked(), before);
+      await assertClean(`r7:recovery ${label}`);
+      await context.close();
+    }
+  }]),
+
+  ["r7-5 a shell without the module asks once and says nothing", async (browser) => {
+    const fix = makeFixture({ moduleMode: "404", expectedFailPaths: START_PATHS });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/" });
+    await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
+    await page.clock.fastForward(120_000);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.waitForTimeout(200);
+    assert.equal(fix.state.requests.filter((r) => r.pathname === START_PATHS[0]).length, 1);
+    assert.equal(await page.getByText("could not be loaded").count(), 0);
+    await assertClean("r7:switched-off");
+    await context.close();
+  }],
+
+  ["r7-6 after a successful start-up Retry the keyboard goes on in the page", async (browser) => {
+    for (const hash of ["#/insights/wealth", "#/insights/spending/personal", ""]) {
+      const fix = makeFixture({ moduleMode: "503", expectedFailPaths: START_PATHS });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash });
+      const retry = page.getByRole("button", { name: "Retry" });
+      await retry.waitFor();
+      startWorks(fix);
+      await retry.focus();
+      await page.keyboard.press("Enter");
+      await page.waitForSelector(".ins-page h1");
+      await settled(page);
+      assert.equal(await page.evaluate(() => document.activeElement?.tagName), "MAIN", `${hash}: focus on the main part`);
+      await page.keyboard.press("Tab");
+      assert.equal(await page.evaluate(() => Boolean(document.activeElement?.closest("main .ins-page"))), true, `${hash}: Tab enters the page`);
+      await assertClean("r7:start-focus");
+      await context.close();
+    }
+  }],
+
+  ["r7-7 Retry stays on one line in Needs attention", async (browser) => {
+    for (const width of [390, 768, 1024, 1440]) {
+      const fix = makeFixture({});
+      const { context, page } = await openApp(browser, fix, { hash: "#/insights", width });
+      await page.waitForSelector(".ins-page h1");
+      await settled(page);
+      fix.state.customInsightsHandler = ({ pathname }) =>
+        pathname.endsWith("/sources") ? { status: 503, body: { error: "The database cannot be reached.", code: "unavailable" } } : null;
+      fix.state.expectedFailPaths.add("/api/v1/insights/sources");
+      await refreshNow(page);
+      const notice = page.locator(".ins-warn", { hasText: "Could not refresh source status" }).first();
+      await notice.waitFor();
+      const lines = await notice.getByRole("button", { name: "Retry" }).evaluate((el) => {
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        return new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size;
+      });
+      assert.equal(lines, 1, `${width}: Retry on ${lines} lines`);
+      await assertNoOverflow(page, `r7-7 ${width}`);
       await context.close();
     }
   }],

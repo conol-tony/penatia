@@ -8,6 +8,8 @@ import {
   isValidShellModule,
   ModuleSession,
   parseModuleDescriptor,
+  DISCOVERY_TIMEOUT_MS,
+  retryDelayMs,
 } from "../src/shell/loader.ts";
 import { firstHashSegment, pendingClaimsHash } from "../src/shell/routes.ts";
 
@@ -97,15 +99,9 @@ test("shell/loader: parseModuleDescriptor accepts valid M2 paths and rejects mal
   );
 });
 
-test("shell/loader: every negative discovery answer resolves to none with zero asset imports", async () => {
+test("shell/loader: every answer that there is no module resolves to none with zero asset imports", async () => {
   const cases = [
-    ["abort", async () => { throw new DOMException("Aborted", "AbortError"); }],
-    ["timeout", (_url, init) => new Promise((_res, rej) => init.signal.addEventListener("abort", () => rej(new Error("timeout"))))],
     ["404", async () => makeResponse({ status: 404, body: { error: "not found" } })],
-    ["500", async () => makeResponse({ status: 500, body: { error: "boom" } })],
-    // Only the gateway's own 503 is worth a Retry, not one of a proxy in front of it.
-    ["503 HTML", async () => makeResponse({ status: 503, body: "<!doctype html><html></html>" })],
-    ["503 without a code", async () => makeResponse({ status: 503, body: { error: "busy" } })],
     ["404 with the code of an outage", async () => makeResponse({ status: 404, body: { error: "not found", code: "unavailable" } })],
     ["200 HTML", async () => makeResponse({ status: 200, body: "<!doctype html><html></html>" })],
     ["200 empty object", async () => makeResponse({ status: 200, body: {} })],
@@ -141,23 +137,63 @@ test("shell/loader: every negative discovery answer resolves to none with zero a
   }
 });
 
-test("shell/loader: the gateway's own 503 is unavailable, claims the pages and imports nothing", async () => {
-  let imported = 0;
-  let unauth = 0;
-  const seen = [];
-  const session = new ModuleSession("tok", () => { unauth++; }, {
-    origin: ORIGIN,
-    fetchImpl: async () => makeResponse({ status: 503, body: { error: "The database cannot be reached.", code: "unavailable" } }),
-    importModule: async () => { imported++; return { default: makeValidModule() }; },
-    loadStyle: async () => () => {},
-    publishHost: () => {},
-  });
-  session.subscribe((snap) => seen.push(snap.state));
-  const snap = await session.start();
-  assert.deepEqual([snap.state, snap.module, imported, unauth, seen], ["unavailable", null, 0, 0, ["unavailable"]]);
-  for (const [hash, claimed] of [["", true], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
-    assert.equal(claimsForState(snap.state, snap.module, hash), claimed, hash);
+test("shell/loader: a discovery that fails is unavailable, claims the pages and imports nothing", async () => {
+  const cases = [
+    ["network error", async () => { throw new TypeError("Failed to fetch"); }],
+    ["timeout", (_url, init) => new Promise((_res, rej) => init.signal.addEventListener("abort", () => rej(new Error("timeout"))))],
+    ["connection lost in the body", async () => ({ ...makeResponse(), text: async () => { throw new TypeError("network error"); } })],
+    ["503 of the gateway", async () => makeResponse({ status: 503, body: { error: "The database cannot be reached.", code: "unavailable" } })],
+    ["503 HTML", async () => makeResponse({ status: 503, body: "<!doctype html><html></html>" })],
+    ["503 without a code", async () => makeResponse({ status: 503, body: { error: "busy" } })],
+    ["500", async () => makeResponse({ status: 500, body: { error: "boom" } })],
+    ["502", async () => makeResponse({ status: 502, body: "<!doctype html><html></html>" })],
+    ["429", async () => makeResponse({ status: 429 })],
+  ];
+  for (const [label, fetchImpl] of cases) {
+    let imported = 0;
+    let unauth = 0;
+    const seen = [];
+    const session = new ModuleSession("tok", () => { unauth++; }, {
+      origin: ORIGIN,
+      fetchImpl,
+      importModule: async () => { imported++; return { default: makeValidModule() }; },
+      loadStyle: async () => () => {},
+      publishHost: () => {},
+      discoveryTimeoutMs: 40,
+    });
+    session.subscribe((snap) => seen.push(snap.state));
+    const snap = await session.start();
+    assert.deepEqual([snap.state, snap.module, imported, unauth, seen], ["unavailable", null, 0, 0, ["unavailable"]], label);
+    for (const [hash, claimed] of [["", true], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
+      assert.equal(claimsForState(snap.state, snap.module, hash), claimed, `${label} ${hash}`);
+    }
   }
+});
+
+test("shell/loader: an announced module that does not load is unavailable", async () => {
+  const cases = [
+    ["script", { importModule: async () => { throw new TypeError("Failed to fetch dynamically imported module"); } }],
+    ["invalid module", { importModule: async () => ({ default: {} }) }],
+    ["host", { publishHost: () => { throw new Error("no host"); } }],
+  ];
+  for (const [label, overrides] of cases) {
+    let styleRemoved = 0;
+    const session = new ModuleSession("tok", () => {}, {
+      origin: ORIGIN,
+      fetchImpl: async () => makeResponse({ body: { modules: [{ id: "m1", script: VALID_SCRIPT, style: VALID_STYLE }] } }),
+      publishHost: () => {},
+      importModule: async () => ({ default: makeValidModule() }),
+      loadStyle: async () => () => { styleRemoved++; },
+      ...overrides,
+    });
+    assert.equal((await session.start()).state, "unavailable", label);
+    assert.equal(styleRemoved, label === "host" ? 0 : 1, label);
+  }
+});
+
+test("shell/loader: waits longer than the gateway's 4 s and repeats at growing intervals", () => {
+  assert.ok(DISCOVERY_TIMEOUT_MS > 5_000);
+  assert.deepEqual([0, 1, 2, 3, 50].map(retryDelayMs), [15_000, 30_000, 60_000, 60_000, 60_000]);
 });
 
 test("shell/loader: 401 calls onUnauthorized and settles to none", async () => {
@@ -227,7 +263,7 @@ test("shell/loader: valid descriptor publishes host before import, waits for CSS
 });
 
 test("shell/loader: CSS failure or late JS import disposes module without mounting", async () => {
-  // Case 1: CSS fails after JS succeeds -> module disposed, state none
+  // Case 1: CSS fails after JS succeeds -> module disposed, state unavailable
   const mod1 = makeValidModule();
   const s1 = new ModuleSession("tok", () => {}, {
     origin: ORIGIN,
@@ -237,7 +273,7 @@ test("shell/loader: CSS failure or late JS import disposes module without mounti
     loadStyle: async () => { throw new Error("css 404"); },
   });
   const snap1 = await s1.start();
-  assert.equal(snap1.state, "none");
+  assert.equal(snap1.state, "unavailable");
   assert.equal(mod1.disposedCount, 1);
 
   // Case 2: Session invalidated while JS import is still in flight -> late module disposed immediately
@@ -274,7 +310,7 @@ test("shell/loader: CSS failure or late JS import disposes module without mounti
   });
   const p3 = s3.start();
   await until(() => s3.snapshot().state !== "pending");
-  assert.equal(s3.snapshot().state, "none");
+  assert.equal(s3.snapshot().state, "unavailable");
   resolveSlow({ default: mod3 });
   await p3;
   assert.equal(mod3.disposedCount, 1);
