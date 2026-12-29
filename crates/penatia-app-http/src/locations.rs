@@ -1888,8 +1888,7 @@ pub(crate) async fn get_placements(
             caller,
         };
 
-        let result = match tokio::time::timeout_at(deadline, service.placements(query)).await
-        {
+        let result = match tokio::time::timeout_at(deadline, service.placements(query)).await {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => return map_service_error(err),
             Err(_) => {
@@ -2065,8 +2064,7 @@ pub(crate) async fn get_place_telemetry(
                     allowed_active_caps: allowed_before.clone(),
                 };
                 let result =
-                    match tokio::time::timeout_at(deadline, service.place_buckets(query)).await
-                    {
+                    match tokio::time::timeout_at(deadline, service.place_buckets(query)).await {
                         Ok(Ok(res)) => res,
                         Ok(Err(err)) => return map_service_error(err),
                         Err(_) => {
@@ -2214,22 +2212,18 @@ pub(crate) async fn get_place_telemetry(
                     caller,
                     allowed_active_caps: allowed_before.clone(),
                 };
-                let result = match tokio::time::timeout_at(
-                    deadline,
-                    service.place_points(query),
-                )
-                .await
-                {
-                    Ok(Ok(res)) => res,
-                    Ok(Err(err)) => return map_service_error(err),
-                    Err(_) => {
-                        return loc_error(
-                            StatusCode::SERVICE_UNAVAILABLE,
-                            "unavailable",
-                            "locations storage is unavailable",
-                        );
-                    }
-                };
+                let result =
+                    match tokio::time::timeout_at(deadline, service.place_points(query)).await {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(err)) => return map_service_error(err),
+                        Err(_) => {
+                            return loc_error(
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                "unavailable",
+                                "locations storage is unavailable",
+                            );
+                        }
+                    };
 
                 // Recheck access, visible devices, and readable capabilities after the read.
                 let (access_after, visible_after, allowed_after) = {
