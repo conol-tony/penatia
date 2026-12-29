@@ -1,0 +1,546 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  claimsInsightsHash,
+  parseInsightsRoute,
+  serializeInsightsRoute,
+  validateEventUrl,
+} from "../src/insights/routes.ts";
+import {
+  centsToMoney,
+  formatMoney,
+  formatMoneyAxis,
+  formatPercent,
+  formatQuantity,
+  formatRate,
+  formatShare,
+  formatSignedPercentString,
+  formatUnitPrice,
+  formatUsage,
+  MASK,
+  parseMoneyCents,
+  parseUserMoneyInput,
+  parseUserPriceInput,
+  spokenText,
+  sumMoneyCents,
+  TRUE_MINUS,
+} from "../src/insights/money.ts";
+import {
+  addDays,
+  daysBetween,
+  daysInMonth,
+  formatDayFull,
+  formatDayLong,
+  formatDayRange,
+  formatDayShort,
+  formatDuration,
+  formatOffsetLabel,
+  formatTimeInOffset,
+  isValidDay,
+  mondayIndex,
+  prevMonth,
+} from "../src/insights/dates.ts";
+import {
+  buildBrowserIssues,
+  canClaimNothingNeedsYou,
+  combineUnifiedIssues,
+  dayStateMark,
+  formatAttentionItem,
+  formatSourceStatus,
+  mergeAttentionItems,
+} from "../src/insights/issues.ts";
+import {
+  deviceHref,
+  isValidOverviewScope,
+  LOCATIONS_HREF,
+  OVERVIEW_RESUME_KEY,
+  placeLinkForDevice,
+  readOverviewResumeHref,
+  roomHref,
+  siteDirectHref,
+  siteHref,
+  UNASSIGNED_HREF,
+} from "../src/insights/placeLinks.ts";
+import {
+  buildHeatmapGrid,
+  heatmapIntensity,
+  monthTickIndices,
+  niceTicks,
+  regularTicks,
+} from "../src/insights/charts/scale.ts";
+
+test("routes: claims, round-trips, defaults, and normalization", () => {
+  assert.equal(claimsInsightsHash("#/insights"), true);
+  assert.equal(claimsInsightsHash("#/insights/activity?range=7d"), true);
+  assert.equal(claimsInsightsHash("#/insights/spending/work"), true);
+  assert.equal(claimsInsightsHash("#/devices"), false);
+  assert.equal(claimsInsightsHash("#/locations"), false);
+  assert.equal(claimsInsightsHash("#/"), false);
+  assert.equal(claimsInsightsHash(""), false);
+
+  // Today default and stripping unknown keys
+  const t = parseInsightsRoute("#/insights?foo=bar");
+  assert.deepEqual(t.route, { view: "today" });
+  assert.equal(t.normalizedHash, "#/insights");
+  assert.equal(t.changed, true);
+
+  // Spending redirect respects defaultSegment
+  assert.equal(parseInsightsRoute("#/insights/spending").normalizedHash, "#/insights/spending/work?range=mtd");
+  assert.equal(
+    parseInsightsRoute("#/insights/spending", { defaultSegment: "personal" }).normalizedHash,
+    "#/insights/spending/personal",
+  );
+
+  // Activity round-trip & invalid normalization
+  const act = parseInsightsRoute("#/insights/activity?range=7d&repo=fixture%2Fpenatia&day=2026-12-28&focus=events");
+  assert.equal(act.changed, false);
+  assert.equal(serializeInsightsRoute(act.route), "#/insights/activity?range=7d&repo=fixture%2Fpenatia&day=2026-12-28&focus=events");
+
+  const actBad = parseInsightsRoute("#/insights/activity?range=999d&day=2026-02-30&focus=events&bogus=1");
+  assert.deepEqual(actBad.route, { view: "activity", range: "30d", repo: "", day: null, focus: null });
+  assert.equal(actBad.normalizedHash, "#/insights/activity?range=30d");
+  assert.equal(actBad.changed, true);
+
+  // Work round-trip & fixed=0
+  const work = parseInsightsRoute("#/insights/spending/work?range=30d&provider=aws&fixed=0");
+  assert.equal(work.changed, false);
+  assert.deepEqual(work.route, { view: "work", range: "30d", provider: "aws", fixed: false });
+
+  const workBad = parseInsightsRoute("#/insights/spending/work?range=28d&fixed=1");
+  assert.deepEqual(workBad.route, { view: "work", range: "mtd", provider: "", fixed: true });
+  assert.equal(workBad.normalizedHash, "#/insights/spending/work?range=mtd");
+
+  // Personal round-trip & invalid month
+  const pers = parseInsightsRoute("#/insights/spending/personal?month=2026-12&category=Dining&all=1&focus=review");
+  assert.equal(pers.changed, false);
+  const persBad = parseInsightsRoute("#/insights/spending/personal?month=2026-13&all=0&focus=other");
+  assert.deepEqual(persBad.route, { view: "personal", month: null, category: "", all: false, focus: null });
+
+  // Wealth round-trip & normalization
+  const wealth = parseInsightsRoute("#/insights/wealth?range=90d&ccy=USD&scope=liquid&holding=qqq");
+  assert.equal(wealth.changed, false);
+  const wealthBad = parseInsightsRoute("#/insights/wealth?range=5y&ccy=EUR&scope=all");
+  assert.equal(wealthBad.normalizedHash, "#/insights/wealth?range=12m&ccy=SGD");
+});
+
+test("routes: canonical GitHub event URL validation rejects every invalid form", () => {
+  // Valid PR and CI run
+  assert.equal(
+    validateEventUrl("https://github.com/fixture/penatia/pull/101", "pull_request", "fixture/penatia", 101),
+    "https://github.com/fixture/penatia/pull/101",
+  );
+  assert.equal(
+    validateEventUrl("https://github.com/fixture/penatia/actions/runs/7300000000", "ci_run", "fixture/penatia", "run:7300000000"),
+    "https://github.com/fixture/penatia/actions/runs/7300000000",
+  );
+
+  // Wrong host, http scheme, path kind, repo, ID, zero, dot segment, userinfo, query, fragment
+  assert.equal(validateEventUrl("https://evil.example/fixture/penatia/pull/101", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("http://github.com/fixture/penatia/pull/101", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/issues/101", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/other/pull/101", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/pull/102", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/pull/0", "pull_request", "fixture/penatia", 0), null);
+  assert.equal(validateEventUrl("https://github.com/../penatia/pull/101", "pull_request", "../penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/./penatia/pull/101", "pull_request", "./penatia", 101), null);
+  assert.equal(validateEventUrl("https://user@github.com/fixture/penatia/pull/101", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/pull/101?tab=1", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/pull/101#diff", "pull_request", "fixture/penatia", 101), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/actions/runs/0", "ci_run", "fixture/penatia", "run:0"), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/actions/runs/41000", "ci_run", "fixture/penatia", "run:7300000000"), null);
+  assert.equal(validateEventUrl("https://github.com/fixture/penatia/pull/7300000000", "ci_run", "fixture/penatia", "run:7300000000"), null);
+  assert.equal(validateEventUrl(null, "pull_request", "fixture/penatia", 101), null);
+});
+
+test("money: exact bigint arithmetic, formatting, true minus, masking, null never zero", () => {
+  assert.equal(parseMoneyCents("0.10"), 10n);
+  assert.equal(parseMoneyCents("0.20"), 20n);
+  assert.equal(parseMoneyCents("-39.90"), -3990n);
+  assert.equal(parseMoneyCents("99999999.99"), 9999999999n);
+  assert.equal(parseMoneyCents("12.345"), null);
+  assert.equal(parseMoneyCents(null), null);
+
+  assert.equal(centsToMoney(sumMoneyCents(["0.10", "0.20"]) ?? 0n), "0.30");
+  assert.equal(sumMoneyCents([null, null]), null);
+  assert.equal(sumMoneyCents(["10.00", null, "-3.50"]), 650n);
+
+  // Formatting & true minus
+  assert.equal(formatMoney(null, "SGD"), "—");
+  assert.equal(formatMoney(undefined, "USD"), "—");
+  assert.equal(formatMoney("0.00", "SGD"), "S$0.00");
+  assert.equal(formatMoney("298179.55", "SGD"), "S$298,179.55");
+  assert.equal(formatMoney("-39.90", "SGD"), `${TRUE_MINUS}S$39.90`);
+  assert.equal(formatMoney("737.85", "SGD", { signed: true }), "+S$737.85");
+  assert.equal(formatMoney("488.29", "USD", { decimals: 0 }), "US$488");
+  assert.equal(formatMoney("488.50", "USD", { decimals: 0 }), "US$489");
+
+  // Masking hides sign and digits
+  assert.equal(formatMoney("-39.90", "SGD", { signed: true, hide: true }), `S$${MASK}`);
+  assert.equal(formatMoney("488.29", "USD", { hide: true }), `US$${MASK}`);
+  assert.equal(formatMoneyAxis(12000000n, "SGD", false, true), "S$120k");
+  assert.equal(formatMoneyAxis(12000000n, "SGD", true, true), `S$${MASK}`);
+  assert.equal(spokenText(`S$${MASK}`), "S$amount hidden");
+
+  // Shares & percent strings pass through untouched
+  assert.equal(formatShare("58.0"), "58.0%");
+  assert.equal(formatShare(null), "—");
+  assert.equal(formatShare("58.0", true), MASK);
+  assert.equal(formatPercent(70), "70%");
+  assert.equal(formatPercent(-2, { signed: true, suffix: " pp" }), `${TRUE_MINUS}2 pp`);
+  assert.equal(formatPercent(null), "—");
+  assert.equal(formatPercent(70, { hide: true }), MASK);
+  assert.equal(formatSignedPercentString("+47.7"), "+47.7%");
+  assert.equal(formatSignedPercentString("-16.0"), `${TRUE_MINUS}16.0%`);
+  assert.equal(formatSignedPercentString(null), "—");
+  assert.equal(formatSignedPercentString("+47.7", true), MASK);
+
+  // Rates, prices, quantities, usage
+  assert.equal(formatRate("1.30025"), "1.30025");
+  assert.equal(formatRate("1.30025", true), MASK);
+  assert.equal(formatUnitPrice("677.26", "USD"), "US$677.26");
+  assert.equal(formatUnitPrice("0.000125", "USD"), "US$0.000125");
+  assert.equal(formatUnitPrice("677.26", "USD", true), `US$${MASK}`);
+  assert.equal(formatQuantity("13.300"), "13.3");
+  assert.equal(formatQuantity("13.3", true), MASK);
+  assert.equal(formatUsage(null), "—");
+  assert.equal(formatUsage({ value: "672", unit: "hours", kind: "sum" }), "672 h");
+  assert.equal(formatUsage({ value: "412", unit: "gb", kind: "level" }), "412 GB");
+  assert.equal(formatUsage({ value: "3", unit: "zones", kind: "level" }), "3 zones");
+  assert.equal(formatUsage({ value: "41200000", unit: "tokens", kind: "sum" }), "41.2 M");
+
+  // User input validation
+  assert.equal(parseUserMoneyInput("1,234.5"), "1234.50");
+  assert.equal(parseUserMoneyInput("0", { allowZero: false }), null);
+  assert.equal(parseUserMoneyInput("0", { allowZero: true }), "0.00");
+  assert.equal(parseUserMoneyInput("12.345"), null);
+  assert.equal(parseUserPriceInput("677.26"), "677.26");
+  assert.equal(parseUserPriceInput("0.00000001"), "0.00000001");
+  assert.equal(parseUserPriceInput("0.000000001"), null);
+  assert.equal(parseUserPriceInput("0"), null);
+});
+
+test("dates: explicit UTC and server-offset formatting independent of browser zone", () => {
+  const T = Date.parse("2026-12-28T01:12:00Z");
+  assert.equal(formatTimeInOffset(T, 480), "09:12");
+  assert.equal(formatTimeInOffset(T, 0), "01:12");
+  assert.equal(formatOffsetLabel(480), "SGT");
+  assert.equal(formatOffsetLabel(0), "UTC");
+  assert.equal(formatOffsetLabel(-300), `UTC${TRUE_MINUS}05:00`);
+
+  assert.equal(isValidDay("2026-12-28"), true);
+  assert.equal(isValidDay("2024-02-29"), true);
+  assert.equal(isValidDay("2026-02-29"), false);
+  assert.equal(formatDayShort("2026-12-28"), "28 Dec");
+  assert.equal(formatDayFull("2026-12-28"), "Mon 28 Dec 2026");
+  assert.equal(formatDayLong("2026-12-28"), "Monday, 28 December 2026");
+  assert.equal(formatDayRange("2026-12-27", "2026-12-28"), "27–28 Dec");
+  assert.equal(formatDayRange("2026-11-29", "2026-12-28"), "29 Nov – 28 Dec");
+  assert.equal(formatDayRange("2025-12-29", "2026-12-28"), "29 Dec 2025 – 28 Dec 2026");
+  assert.equal(addDays("2026-12-28", -364), "2025-12-29");
+  assert.equal(daysBetween("2026-09-12", "2026-12-28"), 107);
+  assert.equal(daysInMonth("2026-02"), 28);
+  assert.equal(prevMonth("2026-01"), "2025-12");
+  assert.equal(mondayIndex("2026-12-28"), 0); // Monday
+  assert.equal(formatDuration(192), "3m 12s");
+  assert.equal(formatDuration(41), "41s");
+  assert.equal(formatDuration(null), "—");
+});
+
+test("placeLinks: room, site, direct, unassigned, failed catalogue, overview resume", () => {
+  const catalog = {
+    can_manage: true,
+    revision: 12,
+    sites: [{ id: 1, name: "Home" }],
+    rooms: [{ id: 2, site_id: 1, name: "Studio" }],
+    placements: [
+      { device_id: 1, site_id: 1, room_id: 2 },
+      { device_id: 2, site_id: 1, room_id: null },
+      { device_id: 3, site_id: null, room_id: null },
+    ],
+  };
+
+  assert.equal(LOCATIONS_HREF, "#/locations");
+  assert.equal(UNASSIGNED_HREF, "#/locations/unassigned");
+  assert.equal(siteHref(1), "#/locations/1");
+  assert.equal(roomHref(1, 2), "#/locations/1/2");
+  assert.equal(siteDirectHref(1), "#/locations/1/direct");
+  assert.equal(deviceHref(5), "#/devices/5");
+
+  assert.deepEqual(placeLinkForDevice(1, catalog, undefined), {
+    href: "#/locations/1/2",
+    label: "Home › Studio",
+    groupKey: "1/2",
+    isUnassigned: false,
+  });
+  assert.deepEqual(placeLinkForDevice(2, catalog, undefined), {
+    href: "#/locations/1/direct",
+    label: "Home › Site only",
+    groupKey: "1/direct",
+    isUnassigned: false,
+  });
+  assert.deepEqual(placeLinkForDevice(3, catalog, undefined), {
+    href: "#/locations/unassigned",
+    label: "Unassigned",
+    groupKey: "unassigned",
+    isUnassigned: true,
+  });
+
+  // Catalogue error renders no place link
+  const failed = placeLinkForDevice(1, catalog, new Error("503"));
+  assert.equal(failed.href, null);
+  assert.equal(failed.label, "Locations unavailable");
+
+  // Overview resume key validation
+  const makeStore = (val) => ({ getItem: (k) => (k === OVERVIEW_RESUME_KEY ? val : null) });
+  assert.equal(isValidOverviewScope("1"), true);
+  assert.equal(isValidOverviewScope("1/2"), true);
+  assert.equal(isValidOverviewScope("1/direct"), true);
+  assert.equal(isValidOverviewScope("unassigned"), true);
+  assert.equal(isValidOverviewScope("1/2/3"), false);
+  assert.equal(isValidOverviewScope("../evil"), false);
+  assert.equal(readOverviewResumeHref(makeStore("1/2")), "#/devices?at=1%2F2");
+  assert.equal(readOverviewResumeHref(makeStore("unassigned")), "#/devices?at=unassigned");
+  assert.equal(readOverviewResumeHref(makeStore("bad-value")), "#/devices");
+  assert.equal(readOverviewResumeHref(makeStore(null)), "#/devices");
+});
+
+test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and unified keys", () => {
+  const T = Date.parse("2026-12-28T01:12:00Z");
+  const baseSrc = {
+    id: "github",
+    name: "GitHub",
+    kind: "activity",
+    status: "current",
+    flags: ["open"],
+    day_basis: "utc",
+    covered_through: "2026-12-28",
+    data_as_of: Date.parse("2026-12-28T01:05:00Z"),
+    last_attempt_at: Date.parse("2026-12-28T01:05:00Z"),
+    last_success_at: Date.parse("2026-12-28T01:05:00Z"),
+    last_failure_at: null,
+    last_incomplete_at: null,
+    next_attempt_at: Date.parse("2026-12-28T02:05:00Z"),
+    error: null,
+    note: null,
+  };
+
+  assert.deepEqual(formatSourceStatus(baseSrc, 480), { tone: "ok", text: "Current · 09:05" });
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "anthropic", status: "partial", flags: ["settling"], data_as_of: Date.parse("2026-12-27T21:00:00Z") }, 480),
+    { tone: "info", text: "Settling · through 05:00" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "openrouter", status: "partial", flags: ["pending"] }, 480),
+    { tone: "info", text: "Pending UTC close" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "aws", status: "current", flags: ["estimated", "open"], last_success_at: Date.parse("2026-12-28T01:00:00Z") }, 480),
+    { tone: "info", text: "Estimated · 09:00" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "aws", status: "stale", flags: [], covered_through: "2026-12-26" }, 480),
+    { tone: "warn", text: "Stale · through 26 Dec" },
+  );
+  assert.deepEqual(
+    formatSourceStatus(
+      {
+        ...baseSrc,
+        id: "openai",
+        status: "error",
+        flags: [],
+        last_failure_at: Date.parse("2026-12-28T01:02:00Z"),
+        last_success_at: Date.parse("2026-12-28T00:02:00Z"),
+        error: { kind: "auth", http_status: 401, message: "Unauthorized" },
+      },
+      480,
+    ),
+    { tone: "crit", text: "Fetch failed · 401 at 09:02 · last success 08:02" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "openrouter", status: "not_configured", flags: [] }, 480),
+    { tone: "warn", text: "Not configured" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "fixed", status: "current", flags: ["manual"] }, 480),
+    { tone: "info", text: "Manual schedule" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "manual:cpf", status: "stale", flags: ["manual", "overdue"], covered_through: "2026-09-12" }, 480),
+    { tone: "warn", text: "Update due · 12 Sep" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "manual:new", status: "partial", flags: ["awaiting", "manual"], covered_through: null }, 480),
+    { tone: "warn", text: "No balance entered yet" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "github", status: "partial", flags: ["awaiting"], covered_through: null }, 480),
+    { tone: "warn", text: "Waiting for the first run" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "github", status: "partial", flags: ["incomplete"] }, 480),
+    { tone: "warn", text: "Partly fetched" },
+  );
+  assert.deepEqual(
+    formatSourceStatus({ ...baseSrc, id: "dbs_csv", status: "not_configured", flags: [] }, 480),
+    { tone: "warn", text: "No bank import" },
+  );
+
+  // All 8 Attention kinds & Hide amounts
+  const attentions = [
+    { key: "source:aws", kind: "source", level: "warn", source: "aws", name: "AWS", reason: "stale", from: "2026-12-27", to: "2026-12-28", view: "work" },
+    { key: "price:qqq", kind: "price_missing", level: "warn", holding_id: "qqq", name: "QQQ" },
+    { key: "budget:aws", kind: "budget", level: "crit", state: "over", provider: "aws", name: "AWS", spent: "28.30", budget: "25.00", ccy: "USD", through: "2026-12-28", estimated: true },
+    { key: "balance:new", kind: "balance_overdue", level: "warn", holding_id: "new", name: "New acct", reason: "no_balance", last_entry: null },
+    { key: "personal_budget", kind: "personal_budget", level: "warn", percent: 85, spent: "2890.00", budget: "3400.00", ccy: "SGD", month: "2026-12" },
+    { key: "review", kind: "review", level: "info", total: 6, uncategorised: 5, duplicates: 1, month: "2026-12" },
+    { key: "budget:anthropic", kind: "budget_watch", level: "info", provider: "anthropic", name: "Anthropic", percent: 73, projected_percent: 83, month_end: "2026-12-31" },
+    { key: "activity", kind: "activity_unavailable", level: "info" },
+  ];
+  for (const a of attentions) {
+    const shown = formatAttentionItem(a, false);
+    const hidden = formatAttentionItem(a, true);
+    assert.ok(shown.title.length > 0 && shown.href.startsWith("#/insights"));
+    if (a.kind === "budget" || a.kind === "personal_budget" || a.kind === "budget_watch") {
+      assert.ok(hidden.title.includes(MASK) || hidden.detail.includes(MASK));
+      assert.ok(!hidden.detail.includes("28.30") && !hidden.detail.includes("2,890"));
+    }
+  }
+  assert.ok(formatAttentionItem(attentions[3], false).detail.includes("No balance entered yet"));
+
+  // DayState marks
+  assert.equal(dayStateMark("complete").hatched, false);
+  assert.equal(dayStateMark("estimated").estimated, true);
+  assert.equal(dayStateMark("open").hatched, true);
+  assert.equal(dayStateMark("settling").hatched, true);
+  assert.equal(dayStateMark("incomplete").hatched, true);
+  assert.equal(dayStateMark("pending").missing, true);
+  assert.equal(dayStateMark("missing").missing, true);
+
+  // Unified issue keys & deduplication
+  const server = {
+    as_of: T,
+    today: { utc: "2026-12-28", local: "2026-12-28", utc_offset_minutes: 480 },
+    sources: [baseSrc],
+    errors: {},
+    issues: [{ key: "balance:cpf", level: "warn", reason: "CPF balance overdue" }],
+    to_check: 1,
+    worst: "warn",
+    review: null,
+  };
+  const devices = [
+    { id: 1, name: "node-1", model: null, vendor: null, plugin: "host", lifecycle: "ready", availability: "unavailable", endpoints: [] },
+    {
+      id: 2,
+      name: "sensor-1",
+      model: null,
+      vendor: null,
+      plugin: "climate",
+      lifecycle: "ready",
+      availability: "available",
+      endpoints: [
+        {
+          number: 1,
+          device_type: 0x0302,
+          label: "Sensor",
+          capabilities: [
+            {
+              id: "0x0402/0x0000",
+              type: "float",
+              unit: "°C",
+              min: null,
+              max: null,
+              writable: false,
+              can_set: false,
+              nullable: false,
+              label: "Temperature",
+              choices: [],
+              fidelity: "reported",
+              value: 24.6,
+              reported_at: T - 120 * 60_000,
+              pending: false,
+            },
+          ],
+        },
+      ],
+    },
+  ];
+  const browserIssues = buildBrowserIssues({
+    connected: true,
+    devices,
+    healthOf: () => undefined,
+    catalog: undefined,
+    catalogError: new Error("503"),
+    now: T,
+    offsetMinutes: 480,
+  });
+  const combined = combineUnifiedIssues(server, {
+    connected: true,
+    devices,
+    healthOf: () => undefined,
+    catalog: undefined,
+    catalogError: new Error("503"),
+    now: T,
+    offsetMinutes: 480,
+  });
+  // balance:cpf + locations + device:1 + device:2 = 4 distinct keys, worst = crit (device:1 offline)
+  assert.equal(combined.count, 4);
+  assert.equal(combined.worst, "crit");
+  assert.equal(combined.checking, false);
+
+  const merged = mergeAttentionItems([], browserIssues, false);
+  assert.equal(merged[0].level, "crit");
+  assert.equal(merged.length, 3);
+
+  assert.equal(
+    canClaimNothingNeedsYou({
+      checking: true,
+      connected: true,
+      catalogError: undefined,
+      todayErrors: {},
+      sources: [baseSrc],
+      attentionCount: 0,
+      issueCount: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    canClaimNothingNeedsYou({
+      checking: false,
+      connected: true,
+      catalogError: undefined,
+      todayErrors: {},
+      sources: [baseSrc],
+      attentionCount: 0,
+      issueCount: 0,
+    }),
+    true,
+  );
+});
+
+test("charts/scale: niceTicks, regularTicks, heatmapIntensity and Monday-first grid", () => {
+  assert.ok(niceTicks(0, 100).includes(100));
+  assert.deepEqual(niceTicks(5, 5), [0, 1.5, 3, 4.5, 6]);
+  assert.deepEqual(niceTicks(5, 5, true), [0, 2, 4, 6]);
+  assert.deepEqual(regularTicks(7, 40, () => 24), [0, 2, 4, 6]);
+  assert.deepEqual(monthTickIndices(["2026-10-31", "2026-11-01", "2026-11-30", "2026-12-01", "2026-12-28"]), [0, 1, 3, 4]);
+
+  assert.equal(heatmapIntensity(null), null);
+  assert.equal(heatmapIntensity(0), 0);
+  assert.equal(heatmapIntensity(1), 1);
+  assert.equal(heatmapIntensity(2), 1);
+  assert.equal(heatmapIntensity(3), 2);
+  assert.equal(heatmapIntensity(6), 2);
+  assert.equal(heatmapIntensity(7), 3);
+  assert.equal(heatmapIntensity(11), 3);
+  assert.equal(heatmapIntensity(12), 4);
+
+  const grid = buildHeatmapGrid(
+    ["2026-12-27", "2026-12-28"],
+    [1, 5],
+    ["complete", "open"],
+  );
+  assert.equal(grid.cells[0].row, 6); // Sunday
+  assert.equal(grid.cells[1].row, 0); // Monday
+  assert.equal(grid.weeks, 2);
+});
