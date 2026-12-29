@@ -5025,7 +5025,15 @@ const regressionCases = [
       assert.ok(text.includes("could not be loaded"), text);
       assert.ok(!PRIVATE_WORDS.test(text), `the public shell names nothing private: ${text}`);
       assert.equal(await page.locator("[href*='insights'], [class*='ins-']").count(), 0, "no private link or element");
-      if (hash === "#/") assert.equal(await page.locator("header.page-title h1").innerText(), "Overview");
+      if (hash === "#/") {
+        assert.equal(await page.locator("header.page-title h1").innerText(), "Overview");
+        // The notice takes room of its own: in view at the top, and never over a chart or a control.
+        const [notice, main] = await page.evaluate(() => [".workspace > .notice", "main"].map((s) => {
+          const { top, bottom } = document.querySelector(s).getBoundingClientRect();
+          return { top, bottom };
+        }));
+        assert.ok(notice.top >= 0 && notice.bottom <= main.top, `the notice covers the page: ${JSON.stringify([notice, main])}`);
+      }
       await assertNoOverflow(page, `r7-3 ${label} ${width}`);
       await shot(page, `start-${width}-${hash === "#/" ? "overview" : "page"}`);
       await page.evaluate(() => { window.__samePage = true; });

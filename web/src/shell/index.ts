@@ -257,7 +257,7 @@ function UnavailablePage({ shell }: { shell: ShellModuleHandle }) {
   );
 }
 
-/** The same on the shell's own pages, below their content and in view at every scroll position. */
+/** The same on the shell's own pages: a row of its own above them, so it never covers a chart or a control. */
 function UnavailableNotice({ shell }: { shell: ShellModuleHandle }) {
   return createElement(
     "div",
@@ -265,12 +265,10 @@ function UnavailableNotice({ shell }: { shell: ShellModuleHandle }) {
       className: "notice",
       style: {
         gridColumn: "1 / -1",
-        justifySelf: "center",
-        position: "sticky",
-        bottom: 16,
-        zIndex: 10,
+        order: -1,
         display: "flex",
         alignItems: "center",
+        justifyContent: "space-between",
         gap: 12,
       },
     },
