@@ -161,6 +161,14 @@ export function formatDayRange(from: Day, to: Day): string {
   return `${a.d} ${MONTHS_SHORT[a.m - 1]} ${a.y} – ${b.d} ${MONTHS_SHORT[b.m - 1]} ${b.y}`;
 }
 
+/** The days between separate, ascending ranges: nothing for one range, and nothing before the first or after the last. */
+export function gapsBetween(ranges: readonly { from: Day; to: Day }[]): { from: Day; to: Day }[] {
+  return ranges.slice(1).flatMap((next, i) => {
+    const gap = { from: addDays(ranges[i]!.to, 1), to: addDays(next.from, -1) };
+    return gap.from <= gap.to ? [gap] : [];
+  });
+}
+
 /** Format milliseconds as HH:MM in an explicit UTC offset (minutes). */
 export function formatTimeInOffset(ms: number, offsetMinutes: number): string {
   const shifted = new Date(ms + offsetMinutes * 60_000);

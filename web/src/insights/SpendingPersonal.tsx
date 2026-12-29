@@ -11,6 +11,7 @@ import {
   formatMonthYear,
   formatOffsetLabel,
   formatTimeInOffset,
+  gapsBetween,
 } from "./dates";
 import { AddEditTxDialog } from "./dialogs/AddEditTx";
 import { CategoriseDialog } from "./dialogs/Categorise";
@@ -37,7 +38,7 @@ import { readCurrentViewMemory, writeCurrentViewMemory } from "./privacy";
 import { serializeInsightsRoute } from "./routes";
 import { SpendingHeader } from "./SpendingWork";
 import { insightsStore, useInsightsStore } from "./store";
-import type { Month, PersonalResponse, Tx } from "./types";
+import type { Day, Month, PersonalResponse, Tx } from "./types";
 import {
   BlockErrorCard,
   EmptyState,
@@ -55,6 +56,18 @@ function txFlowLabel(tx: Tx): string {
   if (tx.flow === "income") return "Income";
   if (tx.flow === "transfer") return "Transfer · excluded";
   return "Work · excluded";
+}
+
+/**
+ * A suggestion has one amount and three dates, and its amounts may differ within 10 % of their median (§2.3). The amount
+ * the gateway sends is the newest charge's; the other two are not in the response, so the text does not give them one.
+ */
+function candidateNote(charges: readonly Day[], latestAmount: string): string {
+  const days = [...charges].sort().map((d) => formatDayShort(d));
+  const latest = days.pop();
+  if (!latest) return `Latest charge ${latestAmount}`;
+  const earlier = days.length > 0 ? `. Similar charges on ${days.join(" and ")}; their amounts can differ by about 10%.` : "";
+  return `Latest charge ${latestAmount} on ${latest}${earlier}`;
 }
 
 export function SpendingPersonal({
@@ -381,15 +394,17 @@ export function SpendingPersonal({
   const hasLater = laterCents !== null && laterCents !== 0n;
   const coverageLine = (() => {
     const parts: string[] = [];
-    if (data.coverage.through && data.coverage.ranges.length <= 1) {
-      parts.push(`Bank data covered through ${formatDayShort(data.coverage.through)}`);
-    } else if (data.coverage.ranges.length > 0) {
-      const rangeList = data.coverage.ranges.map((r) => formatDayRange(r.from, r.to)).join(", ");
-      parts.push(
-        data.coverage.through
-          ? `Bank data covered through ${formatDayShort(data.coverage.through)} · gaps (${rangeList})`
-          : `Partial bank coverage: ${rangeList}`,
-      );
+    // §2.3: `ranges` are the verified days, so the gaps are what lies between them.
+    const { ranges, through } = data.coverage;
+    const list = (days: typeof ranges) => days.map((r) => formatDayRange(r.from, r.to)).join(", ");
+    if (through) {
+      parts.push(`Bank data covered through ${formatDayShort(through)}`);
+      const gaps = gapsBetween(ranges);
+      if (gaps.length > 0) {
+        parts.push(`gaps (${list(gaps)})`, `last covered day ${formatDayShort(ranges[ranges.length - 1]!.to)}`);
+      }
+    } else if (ranges.length > 0) {
+      parts.push(`Partial bank coverage: ${list(ranges)}`);
     } else if (data.state === "manual_only") {
       parts.push("Manual entries only");
     } else if (data.state === "partial") {
@@ -410,7 +425,8 @@ export function SpendingPersonal({
     return parts.join(" · ");
   })();
 
-  // Compared delta & clamped previous-month window (e.g. Mar 1–31 vs Feb 1–28, never 1–31 Feb!)
+  // §2.3: a past month is only ever compared whole against whole, whichever of the two is longer. The current month
+  // compares days 1–through, cut to the previous month's length.
   const comparedDeltaCents = (() => {
     if (!data.summary.compared) return null;
     const cur = parseMoneyCents(data.summary.compared.current);
@@ -423,8 +439,7 @@ export function SpendingPersonal({
   const isWholeMonthCompare = Boolean(
     data.summary.compared &&
       !isCurrentMonth &&
-      data.summary.compared.days >= daysInMonth(activeMonth) &&
-      prevComparedDays >= daysInMonth(data.summary.compared.previous_month),
+      data.summary.compared.days >= daysInMonth(activeMonth),
   );
 
   // Lookup active dialog transactions from latest loaded `data`
@@ -934,8 +949,10 @@ export function SpendingPersonal({
                       Is {hide ? MASK : data.subscriptions.candidate.merchant} recurring?
                     </strong>
                     <p className="quiet small">
-                      {formatMoney(data.subscriptions.candidate.amount, data.ccy, { hide })} on{" "}
-                      {data.subscriptions.candidate.charges.map((d) => formatDayShort(d)).join(", ")}
+                      {candidateNote(
+                        data.subscriptions.candidate.charges,
+                        formatMoney(data.subscriptions.candidate.amount, data.ccy, { hide }),
+                      )}
                     </p>
                     <div className="ins-actions ins-space-sm">
                       <button
