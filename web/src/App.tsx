@@ -65,7 +65,6 @@ import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostVi
 import { type Cursor, MiniTrend, formatBucketSpan } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
 import { useTelemetryWindow } from "./useTelemetryWindow";
-import { ModuleSlot, useShellModule } from "./shell";
 
 const TOKEN_KEY = "penatia.token";
 const RANGE_KEY = "penatia.range";
@@ -132,10 +131,6 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const registry = usePoll("devices", 4000, (signal) => api.devices(token, signal));
   const provisioning = useProvisioning(token);
   const [hash, setHash] = useState(location.hash);
-  const shell = useShellModule(token, onUnauthorized);
-  const moduleRoute = shell.claims(hash);
-
-  useEffect(() => { if (shell.home && (hash === "" || hash === "#")) location.replace(shell.home); }, [shell.home, hash]);
 
   useEffect(() => {
     clearLegacyOverviewPrefs(window.sessionStorage);
@@ -221,7 +216,6 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const overviewResumeHref = overviewHash(overviewResumeAt);
 
   useEffect(() => {
-    if (moduleRoute) return;
     document.title = `${
       isUpdatesRoute
         ? "Updates"
@@ -235,7 +229,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 : "Locations"
           : selected?.name ?? "Overview"
     } · Penatia`;
-  }, [isUpdatesRoute, locationsPage, placeTitle, route.kind, selected?.name, moduleRoute]);
+  }, [isUpdatesRoute, locationsPage, placeTitle, route.kind, selected?.name]);
   useEffect(() => {
     document.querySelector('nav [aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }, [id, isUpdatesRoute, locationsPage, selected?.id, hash]);
@@ -279,12 +273,11 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       <LocationProvider token={token} devices={devices} onUnauthorized={onUnauthorized}>
       <PlaceTitleTracker route={route} onTitle={setPlaceTitle} />
       <header className="top">
-        <a className="brand" href={shell.home ?? "#/"}>
+        <a className="brand" href="#/">
           <img src="/favicon.svg" width="32" height="32" alt="" />
           <span className="brand-name">Penatia</span>
         </a>
         <div className="top-right">
-          <ModuleSlot shell={shell} name="topBar" token={token} devices={devices} healthOf={healthOf} connected={!failed} now={now} />
           <span className={`link-state link-${link}`} role="status" title={failed ? undefined : "Gateway online"}>
             <span className="link-dot" aria-hidden="true" />
             <span className={link === "live" ? "visually-hidden" : undefined}>
@@ -309,7 +302,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
       <div className="workspace">
         <nav className="rail" aria-label="Monitoring">
           <div className="rail-label">Monitoring</div>
-          <a href={overviewResumeHref} aria-current={!id && !locationsPage && !isUpdatesRoute && !moduleRoute ? "page" : undefined}>
+          <a href={overviewResumeHref} aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
             <svg
               width="16"
               height="16"
@@ -393,10 +386,9 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               Updates
             </a>
           )}
-          <ModuleSlot shell={shell} name="rail" hash={hash} />
         </nav>
         <div className="switcher-row plc-switcher-row">
-          <a href={overviewResumeHref} className="switcher-home" aria-current={!id && !locationsPage && !isUpdatesRoute && !moduleRoute ? "page" : undefined}>
+          <a href={overviewResumeHref} className="switcher-home" aria-current={!id && !locationsPage && !isUpdatesRoute ? "page" : undefined}>
             Overview
           </a>
           <a
@@ -465,7 +457,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 {registry.at && ` Showing results from ${ago(registry.at, now)}.`}
               </p>
             )}
-            {moduleRoute ? (<ModuleSlot shell={shell} name="page" token={token} hash={hash} devices={devices} healthOf={healthOf} connected={!failed} now={now} onUnauthorized={onUnauthorized} />) : isUpdatesRoute ? (
+            {isUpdatesRoute ? (
               <UpdatesPage
                 token={token}
                 now={now}
@@ -537,7 +529,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 <a href={overviewResumeHref}>Return to overview</a>
               </section>
             )}
-            {!moduleRoute && devices && !id && !locationsPage && !isUpdatesRoute && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
+            {devices && !id && !locationsPage && !isUpdatesRoute && (devices.length === 0 || !discoveryActive(provisioning, devices, !failed)) && (
               <Provisioning
                 state={provisioning}
                 token={token}
@@ -547,7 +539,6 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
               />
             )}
         </main>
-        <ModuleSlot shell={shell} name="tabs" hash={hash} devices={devices} healthOf={healthOf} connected={!failed} updates={canShowUpdates} />
       </div>
       </LocationProvider>
     </div>
