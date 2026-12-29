@@ -1859,9 +1859,11 @@ pub(crate) async fn get_placements(
         Err(msg) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", msg),
     };
 
-    // Bounded retry (at most 2 attempts): if role or visible device set shrinks while
-    // the store read is in flight, discard the stale projection and recompute under the
-    // narrowed projection so hidden places return 404 and hidden visits redact to unknown.
+    // Bounded retry (at most 2 attempts) within one shared timeout budget: if role or
+    // visible device set shrinks while the store read is in flight, discard the stale
+    // projection and recompute under the narrowed projection so hidden places return 404
+    // and hidden visits redact to unknown.
+    let deadline = tokio::time::Instant::now() + LOCATIONS_TIMEOUT;
     for attempt in 0..2 {
         if let PlacementsTarget::Device(did) = parsed.target
             && access_before == LocationAccess::Reader
@@ -1886,7 +1888,7 @@ pub(crate) async fn get_placements(
             caller,
         };
 
-        let result = match tokio::time::timeout(LOCATIONS_TIMEOUT, service.placements(query)).await
+        let result = match tokio::time::timeout_at(deadline, service.placements(query)).await
         {
             Ok(Ok(res)) => res,
             Ok(Err(err)) => return map_service_error(err),
@@ -2027,10 +2029,12 @@ pub(crate) async fn get_place_telemetry(
         Err(msg) => return loc_error(StatusCode::BAD_REQUEST, "bad_request", msg),
     };
 
-    // Bounded retry (at most 2 attempts): if role, visible devices, or readable capabilities
-    // shrink while the store read is in flight, discard and recompute under the narrowed
-    // projection so hidden places return 404, hidden spans redact to unknown, cursors stay
-    // accurate, and endpoint-less placeholders never leak for revoked capabilities.
+    // Bounded retry (at most 2 attempts) within one shared timeout budget: if role,
+    // visible devices, or readable capabilities shrink while the store read is in flight,
+    // discard and recompute under the narrowed projection so hidden places return 404,
+    // hidden spans redact to unknown, cursors stay accurate, and endpoint-less placeholders
+    // never leak for revoked capabilities.
+    let deadline = tokio::time::Instant::now() + LOCATIONS_TIMEOUT;
     for attempt in 0..2 {
         let caller = match access_before {
             LocationAccess::Admin => PlacementCaller::Admin {
@@ -2061,8 +2065,7 @@ pub(crate) async fn get_place_telemetry(
                     allowed_active_caps: allowed_before.clone(),
                 };
                 let result =
-                    match tokio::time::timeout(LOCATIONS_TIMEOUT, service.place_buckets(query))
-                        .await
+                    match tokio::time::timeout_at(deadline, service.place_buckets(query)).await
                     {
                         Ok(Ok(res)) => res,
                         Ok(Err(err)) => return map_service_error(err),
@@ -2211,8 +2214,8 @@ pub(crate) async fn get_place_telemetry(
                     caller,
                     allowed_active_caps: allowed_before.clone(),
                 };
-                let result = match tokio::time::timeout(
-                    LOCATIONS_TIMEOUT,
+                let result = match tokio::time::timeout_at(
+                    deadline,
                     service.place_points(query),
                 )
                 .await
