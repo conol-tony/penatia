@@ -83,10 +83,17 @@ class InsightsStore {
 
   /** Called when a slot mounts for a token; initializes session UI preferences lazily. */
   activate(token: string, onGone: () => void, onUnauthorized?: () => void) {
-    if (!this.alive || this.activeToken !== token) {
+    if (this.activeToken !== null && this.activeToken !== token) {
       this.resetData();
       this.alive = true;
       this.generation += 1;
+      this.activeToken = token;
+      this.hide = readHidePreference();
+      this.spendingSegment = readSpendingSegment();
+      this.emit();
+    } else if (!this.alive || this.activeToken === null) {
+      // Fresh generation (initial mount or after dispose() already advanced generation).
+      this.alive = true;
       this.activeToken = token;
       this.hide = readHidePreference();
       this.spendingSegment = readSpendingSegment();

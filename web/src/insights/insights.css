@@ -1421,6 +1421,27 @@
     display: none !important;
   }
 
+  .ins-top-tools {
+    gap: 2px;
+    min-width: 0;
+  }
+
+  .ins-sources-btn,
+  .ins-privacy-btn {
+    padding: 0;
+    border: 0;
+    gap: 2px;
+    min-height: 36px;
+    min-width: 0;
+  }
+
+  .ins-sources-btn .ins-status {
+    padding: 2px 4px;
+    font-size: 11px;
+    gap: 3px;
+    white-space: nowrap;
+  }
+
   .ins-trio,
   .ins-personal-kpis {
     grid-template-columns: minmax(0, 1fr);

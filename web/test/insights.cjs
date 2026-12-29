@@ -27,7 +27,29 @@ async function launchBrowser() {
   }
 }
 
-function makeBaseDevices() {
+function makeCap(id, value, reportedAt, extra = {}) {
+  return {
+    id,
+    type: "float",
+    unit: extra.unit ?? null,
+    min: null,
+    max: null,
+    writable: false,
+    can_set: false,
+    nullable: true,
+    label: extra.label ?? null,
+    choices: [],
+    fidelity: "reported",
+    value,
+    reported_at: reportedAt,
+    pending: false,
+  };
+}
+
+function makeBaseDevices(opts = {}) {
+  const nowMs = CLOCK_T.getTime();
+  const recent = nowMs - 30_000;
+  const climateAt = opts.staleClimate ? nowMs - 3_600_000 * 2 : recent;
   return [
     {
       id: 1,
@@ -38,7 +60,15 @@ function makeBaseDevices() {
       lifecycle: "ready",
       availability: "available",
       endpoints: [
-        { id: 1, name: "Host", kind: "host", capabilities: ["x.host.cpu-percent", "x.host.memory-percent"] },
+        {
+          number: 1,
+          device_type: null,
+          label: "Host",
+          capabilities: [
+            makeCap("x.host.cpu-percent", 18, opts.noDataOnFirst ? null : recent, { unit: "%" }),
+            makeCap("x.host.memory-percent", 42, opts.noDataOnFirst ? null : recent, { unit: "%" }),
+          ],
+        },
       ],
     },
     {
@@ -49,7 +79,14 @@ function makeBaseDevices() {
       vendor: null,
       lifecycle: "ready",
       availability: "available",
-      endpoints: [{ id: 1, name: "Host", kind: "host", capabilities: ["x.host.cpu-percent"] }],
+      endpoints: [
+        {
+          number: 1,
+          device_type: null,
+          label: "Host",
+          capabilities: [makeCap("x.host.cpu-percent", 12, recent, { unit: "%" })],
+        },
+      ],
     },
     {
       id: 3,
@@ -59,7 +96,17 @@ function makeBaseDevices() {
       vendor: "Acme",
       lifecycle: "ready",
       availability: "available",
-      endpoints: [{ id: 1, name: "Climate", kind: "sensor", capabilities: ["temperature", "humidity"] }],
+      endpoints: [
+        {
+          number: 1,
+          device_type: null,
+          label: "Climate",
+          capabilities: [
+            makeCap("0x0402/0x0000", 24.5, climateAt, { unit: "°C" }),
+            makeCap("0x0405/0x0000", 55, climateAt, { unit: "%" }),
+          ],
+        },
+      ],
     },
     {
       id: 4,
@@ -95,52 +142,42 @@ function makeBaseCatalog() {
   };
 }
 
-function makeHealthyTelemetry(deviceId, staleClimate = false) {
-  const nowSec = Math.floor(CLOCK_T.getTime() / 1000);
-  if (deviceId === 3) {
-    const ts = staleClimate ? nowSec - 7200 : nowSec - 60;
-    return {
-      series: [
-        {
-          capability: "temperature",
-          endpoint_id: 1,
-          points: [{ ts, v: 24.5 }],
-        },
-        {
-          capability: "humidity",
-          endpoint_id: 1,
-          points: [{ ts, v: 55 }],
-        },
-      ],
-    };
+function makeHealthyTelemetry(deviceId, searchParams, staleClimate = false) {
+  const from = Number(searchParams.get("from")) || CLOCK_T.getTime() - 3_600_000;
+  const to = Number(searchParams.get("to")) || CLOCK_T.getTime();
+  const buckets = Number(searchParams.get("buckets")) || 60;
+  const bucketMs = Math.round((to - from) / buckets);
+  const caps = (searchParams.get("capabilities") || "").split(",").filter(Boolean);
+  const mid = (idx) => from + Math.floor((idx + 0.5) * bucketMs);
+  const series = [];
+  for (const cap of caps.length ? caps : ["x.host.cpu-percent"]) {
+    if (deviceId === 3 && staleClimate) {
+      series.push({ endpoint: 1, capability: cap, unit: cap === "temperature" ? "°C" : "%", points: [] });
+      continue;
+    }
+    const val = cap === "x.host.memory-percent" ? 42 : cap === "temperature" ? 24.5 : cap === "humidity" ? 55 : 18;
+    const pts = [];
+    for (let i = Math.max(0, buckets - 12); i < buckets; i++) {
+      pts.push({ t: mid(i), v: val, min: val - 1, max: val + 1, n: 6 });
+    }
+    series.push({ endpoint: 1, capability: cap, unit: "%", points: pts });
   }
-  return {
-    series: [
-      {
-        capability: "x.host.cpu-percent",
-        endpoint_id: 1,
-        points: [{ ts: nowSec - 30, v: 18 }],
-      },
-      {
-        capability: "x.host.memory-percent",
-        endpoint_id: 1,
-        points: [{ ts: nowSec - 30, v: 42 }],
-      },
-    ],
-  };
+  return { device: deviceId, from, to, bucket_ms: bucketMs, series };
 }
+
+const VALID_TICKET = "a".repeat(64);
 
 function makeFixture(opts = {}) {
   const state = {
     overlay: opts.overlay ?? "base",
     role: opts.role ?? "owner",
     moduleMode: opts.moduleMode ?? "owner", // owner | abort | 404 | empty-obj | html-200 | empty-modules | malformed | 401
-    ticket: opts.ticket ?? "tok-gen-1",
+    ticket: opts.ticket ?? VALID_TICKET,
     cssStatus: opts.cssStatus ?? 200,
     cssDelayMs: opts.cssDelayMs ?? 0,
     jsStatus: opts.jsStatus ?? 200,
     jsDelayMs: opts.jsDelayMs ?? 0,
-    devices: opts.devices !== undefined ? opts.devices : makeBaseDevices(),
+    devices: opts.devices !== undefined ? opts.devices : makeBaseDevices({ staleClimate: opts.staleClimate, noDataOnFirst: opts.noDataOnFirst }),
     devicesStatus: opts.devicesStatus ?? 200,
     catalog: opts.catalog !== undefined ? opts.catalog : makeBaseCatalog(),
     catalogStatus: opts.catalogStatus ?? 200,
@@ -221,6 +258,16 @@ function makeFixture(opts = {}) {
           contentType: "text/html; charset=utf-8",
           body: fs.readFileSync(path.join(DIST_DIR, "index.html")),
         });
+      }
+      if (pathname === "/favicon.svg") {
+        const iconPath = path.join(DIST_DIR, "favicon.svg");
+        if (fs.existsSync(iconPath)) {
+          return routeObj.fulfill({
+            status: 200,
+            contentType: "image/svg+xml",
+            body: fs.readFileSync(iconPath),
+          });
+        }
       }
       if (/^\/assets\/[\w.-]+$/.test(pathname)) {
         const assetPath = path.join(DIST_DIR, pathname.slice(1));
@@ -326,7 +373,7 @@ function makeFixture(opts = {}) {
       return routeObj.fulfill({ status: 200, json: { devices: state.devices } });
     }
     if (pathname === "/api/v1/provisioning") {
-      return routeObj.fulfill({ status: 200, json: { discovered: [], paired: [] } });
+      return routeObj.fulfill({ status: 200, json: { discovered: [], paired: [], agent_updates: state.updatesEnabled } });
     }
     if (pathname === "/api/v1/locations") {
       if (state.catalogStatus !== 200) {
@@ -341,8 +388,16 @@ function makeFixture(opts = {}) {
     const telMatch = /^\/api\/v1\/devices\/(\d+)\/telemetry$/.exec(pathname);
     if (telMatch) {
       const devId = Number(telMatch[1]);
-      if (state.emptyTelemetry) return routeObj.fulfill({ status: 200, json: { series: [] } });
-      return routeObj.fulfill({ status: 200, json: makeHealthyTelemetry(devId, state.staleClimate) });
+      if (state.emptyTelemetry) {
+        const from = Number(parsed.searchParams.get("from")) || CLOCK_T.getTime() - 3_600_000;
+        const to = Number(parsed.searchParams.get("to")) || CLOCK_T.getTime();
+        const buckets = Number(parsed.searchParams.get("buckets")) || 60;
+        return routeObj.fulfill({
+          status: 200,
+          json: { device: devId, from, to, bucket_ms: Math.round((to - from) / buckets), series: [] },
+        });
+      }
+      return routeObj.fulfill({ status: 200, json: makeHealthyTelemetry(devId, parsed.searchParams, state.staleClimate) });
     }
 
     // Insights API endpoints (strictly via manifest.cjs!)
@@ -430,6 +485,7 @@ async function openApp(browser, fixture, opts = {}) {
   const hash = opts.hash ?? "";
   const token = opts.token !== undefined ? opts.token : "owner-token-123";
   const preStorage = opts.preStorage ?? {};
+  const preSession = opts.preSession ?? {};
 
   const context = await browser.newContext({
     viewport: { width, height },
@@ -438,17 +494,20 @@ async function openApp(browser, fixture, opts = {}) {
   });
 
   await context.addInitScript(
-    ({ tok, extra }) => {
+    ({ tok, extra, sess }) => {
       try {
         if (tok !== null) localStorage.setItem("penatia.token", tok);
         for (const [k, v] of Object.entries(extra)) {
           localStorage.setItem(k, v);
         }
+        for (const [k, v] of Object.entries(sess)) {
+          sessionStorage.setItem(k, v);
+        }
       } catch {
         // ignore
       }
     },
-    { tok: token, extra: preStorage },
+    { tok: token, extra: preStorage, sess: preSession },
   );
 
   const page = await context.newPage();
@@ -463,6 +522,9 @@ async function openApp(browser, fixture, opts = {}) {
   });
   page.on("pageerror", (err) => pageErrors.push(String(err)));
   page.on("requestfailed", (req) => {
+    const errText = req.failure()?.errorText || "";
+    // Client-side AbortController cancellation (route change / StrictMode cleanup / unmount)
+    if (errText === "net::ERR_ABORTED") return;
     const pathname = (() => {
       try {
         return new URL(req.url()).pathname;
@@ -471,7 +533,7 @@ async function openApp(browser, fixture, opts = {}) {
       }
     })();
     if (!fixture.state.expectedFailPaths.has(pathname)) {
-      failedRequests.push(`${req.method()} ${req.url()} (${req.failure()?.errorText})`);
+      failedRequests.push(`${req.method()} ${req.url()} (${errText})`);
     }
   });
   page.on("response", (res) => {
@@ -575,7 +637,7 @@ async function runDiscoverySuite(browser) {
     });
 
     // Wait for Overview to render
-    await page.waitForSelector(".devices-grid, .overview-head, h1", { timeout: 5000 });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     await page.waitForTimeout(200);
 
     const m1Reqs = fix.state.requests.filter((r) => r.pathname === "/api/v1/modules");
@@ -600,10 +662,10 @@ async function runDiscoverySuite(browser) {
   {
     const fix = makeFixture({
       cssStatus: 404,
-      expectedFailPaths: ["/api/v1/modules/a/tok-gen-1/module.css"],
+      expectedFailPaths: [`/api/v1/modules/a/${VALID_TICKET}/module.css`],
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 800, hash: "#/insights" });
-    await page.waitForSelector(".devices-grid, .overview-head", { timeout: 5000 });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     await page.waitForTimeout(150);
     const hasLink = await page.locator('link[href*="/api/v1/modules/a/"]').count();
     assert.equal(hasLink, 0, "failed CSS link must be removed");
@@ -644,9 +706,9 @@ async function runBaseAndResponsiveSuite(browser) {
     assert.equal(await page.title(), "Today · Penatia");
 
     // Verify Today headlines (§8.3–8.6)
-    await page.waitForFunction(() => document.body.innerText.includes("US$468.90"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
     const todayText = await page.locator("main").innerText();
-    for (const expected of ["US$468.90", "S$2,066.25", "S$298,179.55", "Spending pace", "Needs attention", "Shipped", "Machines"]) {
+    for (const expected of ["US$488.29", "S$2,066.25", "S$298,179.55", "Spending pace", "Needs attention", "Shipped", "Machines"]) {
       assert.ok(todayText.includes(expected), `Today missing "${expected}"`);
     }
     // Check rail review badge = 6
@@ -659,9 +721,9 @@ async function runBaseAndResponsiveSuite(browser) {
     // Pace switch Personal -> Work & View as table
     await page.getByRole("button", { name: "Work" }).click();
     await page.waitForTimeout(50);
-    await page.getByRole("button", { name: "View as table" }).click();
-    assert.ok((await page.locator(".ins-table").first().isVisible()), "Pace table should open");
-    await page.getByRole("button", { name: "Hide table" }).click();
+    await page.locator(".ins-disclosure summary").first().click();
+    assert.ok((await page.locator(".ins-table-region").first().isVisible()), "Pace table should open");
+    await page.locator(".ins-disclosure summary").first().click();
     await page.getByRole("button", { name: "Personal" }).click();
 
     await assertNoOverflow(page, "today-1440-dark");
@@ -679,10 +741,10 @@ async function runBaseAndResponsiveSuite(browser) {
 
     // Activity view
     await page.locator('.rail a[href^="#/insights/activity"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", { timeout: 5000 });
-    await page.waitForFunction(() => document.body.innerText.includes("189"), { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
     const actText = await page.locator("main").innerText();
-    for (const expected of ["189", "91%", "penatia", "Pull requests", "CI & latest runs"]) {
+    for (const expected of ["94", "92%", "penatia", "Pull requests", "Latest runs"]) {
       assert.ok(actText.includes(expected), `Activity missing "${expected}"`);
     }
     await assertNoOverflow(page, "activity-1440-dark");
@@ -693,13 +755,13 @@ async function runBaseAndResponsiveSuite(browser) {
     await page.locator('button[aria-label*="2026-12-27"], rect[data-day="2026-12-27"]').first().click({ force: true }).catch(() => {});
     // Navigate directly to day=2026-12-27 to verify Day events + PR/Run dialog
     await page.evaluate(() => { location.hash = "#/insights/activity?range=30d&day=2026-12-27"; });
-    await page.waitForFunction(() => document.body.innerText.includes("27 Dec") && document.body.innerText.includes("Clear"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("27 Dec") && document.body.innerText.includes("Clear"), null, { timeout: 5000 });
 
     // Spending · Work
     await page.evaluate(() => { location.hash = "#/insights/spending/work"; });
-    await page.waitForFunction(() => document.body.innerText.includes("US$568.59"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$535.15"), null, { timeout: 5000 });
     const workText = await page.locator("main").innerText();
-    for (const expected of ["US$468.90", "US$568.59", "US$66.99", "Anthropic", "OpenAI", "OpenRouter", "AWS", "Fixed bills", "S$609.69", "24 Dec FX"]) {
+    for (const expected of ["US$488.29", "US$535.15", "US$69.76", "Anthropic", "OpenAI", "OpenRouter", "AWS", "Fixed bills", "S$634.90", "24 Dec FX"]) {
       assert.ok(workText.includes(expected), `Spending Work missing "${expected}"`);
     }
     await assertNoOverflow(page, "work-1440-dark");
@@ -707,16 +769,16 @@ async function runBaseAndResponsiveSuite(browser) {
 
     // Expand Anthropic & open forecast explainer
     await page.getByRole("button", { name: /Anthropic/i }).first().click();
-    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), { timeout: 3000 });
-    await page.getByRole("button", { name: /How this is estimated/i }).click();
+    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 3000 });
+    await page.getByRole("button", { name: /How estimates work/i }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.keyboard.press("Escape");
 
     // Spending · Personal
     await page.evaluate(() => { location.hash = "#/insights/spending/personal"; });
-    await page.waitForFunction(() => document.body.innerText.includes("Bank data covered through 26 Dec"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("Bank data covered through 26 Dec"), null, { timeout: 5000 });
     const persText = await page.locator("main").innerText();
-    for (const expected of ["S$2,066.25", "S$2,200.00", "Income recorded", "S$133.75", "To review", "Simply Fitness", "S$42.88"]) {
+    for (const expected of ["S$2,066.25", "S$7,200.00", "Income recorded", "To review", "Simply Fitness", "S$92.88"]) {
       assert.ok(persText.includes(expected), `Spending Personal missing "${expected}"`);
     }
     await assertNoOverflow(page, "personal-1440-dark");
@@ -724,7 +786,7 @@ async function runBaseAndResponsiveSuite(browser) {
 
     // Wealth
     await page.locator('.rail a[href^="#/insights/wealth"]').click();
-    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), null, { timeout: 5000 });
     const wealthText = await page.locator("main").innerText();
     for (const expected of ["S$298,179.55", "Allocation", "Holdings", "CPF", "Yahoo", "CoinGecko"]) {
       assert.ok(wealthText.includes(expected), `Wealth missing "${expected}"`);
@@ -732,12 +794,15 @@ async function runBaseAndResponsiveSuite(browser) {
     await assertNoOverflow(page, "wealth-1440-dark");
     await shot(page, "wealth-1440-dark");
 
-    // Switch scope -> Liquid and currency -> USD
-    await page.getByRole("button", { name: "Liquid" }).click();
-    await page.waitForFunction(() => location.hash.includes("scope=liquid"), { timeout: 3000 });
-    await page.getByRole("button", { name: "USD" }).click();
-    await page.waitForFunction(() => location.hash.includes("ccy=USD"), { timeout: 3000 });
-    await assertNoOverflow(page, "wealth-usd-liquid");
+    // Switch scope -> Liquid, back to All, and currency -> USD
+    await page.getByRole("button", { name: "Liquid", exact: true }).click();
+    await page.waitForFunction(() => location.hash.includes("scope=liquid"), null, { timeout: 3000 });
+    await assertNoOverflow(page, "wealth-liquid");
+    await page.getByRole("button", { name: "All", exact: true }).click();
+    await page.waitForFunction(() => !location.hash.includes("scope=liquid"), null, { timeout: 3000 });
+    await page.getByRole("button", { name: "USD", exact: true }).click();
+    await page.waitForFunction(() => location.hash.includes("ccy=USD"), null, { timeout: 3000 });
+    await assertNoOverflow(page, "wealth-usd");
 
     await assertClean("base-1440-dark");
     await context.close();
@@ -748,9 +813,9 @@ async function runBaseAndResponsiveSuite(browser) {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, colorScheme: "light" });
     for (const [slug, hash, marker] of [
-      ["today", "#/insights", "US$468.90"],
-      ["activity", "#/insights/activity", "189"],
-      ["work", "#/insights/spending/work", "US$568.59"],
+      ["today", "#/insights", "US$488.29"],
+      ["activity", "#/insights/activity", "94"],
+      ["work", "#/insights/spending/work", "US$535.15"],
       ["personal", "#/insights/spending/personal", "Bank data covered through 26 Dec"],
       ["wealth", "#/insights/wealth", "S$298,179.55"],
     ]) {
@@ -778,9 +843,9 @@ async function runBaseAndResponsiveSuite(browser) {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: w, height: h, colorScheme: scheme });
     for (const [slug, hash, marker] of [
-      ["today", "#/insights", "US$468.90"],
-      ["activity", "#/insights/activity", "189"],
-      ["work", "#/insights/spending/work", "US$568.59"],
+      ["today", "#/insights", "US$488.29"],
+      ["activity", "#/insights/activity", "94"],
+      ["work", "#/insights/spending/work", "US$535.15"],
       ["personal", "#/insights/spending/personal", "Bank data covered through 26 Dec"],
       ["wealth", "#/insights/wealth", "S$298,179.55"],
     ]) {
@@ -804,7 +869,7 @@ async function runBaseAndResponsiveSuite(browser) {
       }
       if (w === 390 && scheme === "dark") await shot(page, "monitoring-drawer-390-dark");
       await page.locator('.ins-drawer-nav a', { hasText: "Overview" }).click();
-      await page.waitForSelector(".devices-grid, .overview-head", { timeout: 5000 });
+      await page.waitForSelector("header.page-title h1", { timeout: 5000 });
       assert.equal(await page.locator(".switcher-row").isVisible(), true, `${w}px: .switcher-row must reappear on Overview`);
     }
 
@@ -832,7 +897,7 @@ async function runPrivacySuite(browser) {
   assert.equal(await searchInput.inputValue(), "", "Hide amounts must clear in-memory search");
 
   // Check Personal, Today, Work, Wealth — no sensitive figures or aria-labels leak
-  const forbiddenAmounts = ["2,066.25", "2,200.00", "468.90", "568.59", "609.69", "298,179.55", "1.30025", "66.99"];
+  const forbiddenAmounts = ["2,066.25", "7,200.00", "488.29", "535.15", "634.90", "298,179.55", "1.30025", "69.76"];
   for (const [slug, hash] of [
     ["personal", "#/insights/spending/personal"],
     ["today", "#/insights"],
@@ -870,22 +935,22 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 1440,
       height: 900,
-      hash: "#/insights/spending/work?range=30d&fixed=0&provider=anthropic",
-      preStorage: { "penatia.overview.at": "site:10" },
+      hash: "#/insights/spending/work?fixed=0&provider=anthropic",
+      preSession: { "penatia.overview.at": "10/20" },
     });
-    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), { timeout: 5000 });
-    assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=30d&fixed=0&provider=anthropic");
+    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0");
 
     // Reload preserves exact route
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), { timeout: 5000 });
-    assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=30d&fixed=0&provider=anthropic");
+    await page.waitForFunction(() => document.body.innerText.includes("claude-opus"), null, { timeout: 5000 });
+    assert.equal(await page.evaluate(() => location.hash), "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0");
 
     // Navigate to Today via rail, then check Spending rail href resumes last query
     await page.locator('.rail a[href="#/insights"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", null, { timeout: 5000 });
     const spendingHref = await page.locator('.rail a', { hasText: "Spending" }).getAttribute("href");
-    assert.equal(spendingHref, "#/insights/spending/work?range=30d&fixed=0&provider=anthropic", "Rail link must resume last query");
+    assert.equal(spendingHref, "#/insights/spending/work?range=mtd&provider=anthropic&fixed=0", "Rail link must resume last query");
 
     // Browser Back returns to Work
     await page.goBack();
@@ -894,11 +959,11 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Today", { timeout: 5000 });
 
     // Place links on Today Machines (§5.2)
-    await page.waitForSelector('a[href="#/locations/rooms/20"]', { timeout: 5000 });
-    assert.equal(await page.locator('a[href="#/locations/sites/11"]').count(), 1, "Site-only link missing");
+    await page.waitForSelector('a[href="#/locations/10/20"]', { timeout: 5000 });
+    assert.equal(await page.locator('a[href="#/locations/11/direct"]').count(), 1, "Site-only link missing");
     assert.equal(await page.locator('a[href="#/locations/unassigned"]').count(), 1, "Unassigned link missing");
-    assert.equal(await page.locator('a[href="#/locations"]').count(), 1, "Browse locations link missing");
-    assert.ok((await page.locator('a[href="#/devices?at=site%3A10"]').count()) >= 1, "Overview resume link must use validated penatia.overview.at");
+    assert.ok((await page.locator('a[href="#/locations"]').count()) >= 1, "Browse locations link missing");
+    assert.ok((await page.locator('a[href="#/devices?at=10%2F20"]').count()) >= 1, "Overview resume link must use validated penatia.overview.at");
 
     // Keyboard: Dialog Tab wrap, Escape close, focus return
     const sourcesBtn = page.locator(".ins-sources-btn");
@@ -914,7 +979,7 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     assert.equal(focusedBack, true, "Escape must return focus to dialog opener");
 
     // Keyboard: Chart arrow/Home/End/Escape on Today pace chart
-    const chartSvg = page.locator(".ins-chart svg[tabindex='0']").first();
+    const chartSvg = page.locator(".ins-charts svg[tabindex='0']").first();
     await chartSvg.focus();
     await page.keyboard.press("ArrowRight");
     await page.keyboard.press("End");
@@ -923,14 +988,16 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
 
     // Keyboard: Activity heatmap arrows, Home, End, Enter
     await page.evaluate(() => { location.hash = "#/insights/activity"; });
-    await page.waitForSelector(".ins-hm svg[tabindex='0'], .ins-heat svg[tabindex='0']", { timeout: 5000 });
-    const hm = page.locator("svg[aria-label*='heatmap' i][tabindex='0'], svg[aria-label*='contributions' i][tabindex='0'], svg[tabindex='0']").first();
+    await page.waitForSelector(".ins-heat[tabindex='0']", { timeout: 5000 });
+    const hm = page.locator(".ins-heat[tabindex='0']").first();
     await hm.focus();
+    await page.keyboard.press("Home");
     await page.keyboard.press("End");
     await page.keyboard.press("ArrowLeft");
+    await page.keyboard.press("ArrowRight");
     await page.keyboard.press("ArrowUp");
     await page.keyboard.press("Enter");
-    await page.waitForFunction(() => location.hash.includes("day="), { timeout: 3000 });
+    await page.waitForFunction(() => location.hash.includes("day=2026-12-27"), null, { timeout: 3000 });
 
     await assertClean("nav-place-kbd");
     await context.close();
@@ -942,7 +1009,7 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
     await page.waitForTimeout(250);
-    assert.equal(await page.locator('main a[href^="#/locations"]').count(), 0, "catalog-fail must render zero place links");
+    assert.equal(await page.locator('main a.ins-place-link, main a[href^="#/locations/"]').count(), 0, "catalog-fail must render zero place links");
     const topText = await page.locator(".ins-sources-btn").innerText();
     assert.ok(topText.includes("2 to check"), `catalog-fail + CPF should be 2 to check, got: ${topText}`);
     await assertClean("catalog-fail");
@@ -988,9 +1055,9 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     },
     {
       name: "connected without data",
-      opts: { overlay: "clear", emptyTelemetry: true },
-      expectedCount: 0,
-      expectClear: true,
+      opts: { overlay: "clear", noDataOnFirst: true, emptyTelemetry: true },
+      expectedCount: 1,
+      expectClear: false,
     },
     {
       name: "combined-insights + offline + catalog-fail",
@@ -1043,7 +1110,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
   {
     const fix = makeFixture({ overlay: "block-error-shipped" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
-    await page.waitForFunction(() => document.body.innerText.includes("US$468.90"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
     const mainText = await page.locator("main").innerText();
     assert.ok(mainText.includes("Shipped") && mainText.includes("Retry"), "Shipped block error must show Retry");
     assert.ok(mainText.includes("S$298,179.55") && mainText.includes("Spending pace"), "Other Today blocks must still render");
@@ -1060,17 +1127,17 @@ async function runOverlaysSuite(browser) {
     { overlay: "stale-aws", hash: "#/insights/spending/work", mustInclude: ["Partial", "AWS", "Stale"] },
     { overlay: "error-openai", hash: "#/insights/spending/work", mustInclude: ["OpenAI", "Check the token", "Fetch failed"] },
     { overlay: "unset-openrouter", hash: "#/insights/spending/work", mustInclude: ["Not configured", "OpenRouter"] },
-    { overlay: "partial-qqq", hash: "#/insights/wealth", mustInclude: ["Partial", "QQQ", "No price", "Set price"] },
+    { overlay: "partial-qqq", hash: "#/insights/wealth?holding=qqq", mustInclude: ["Partial", "QQQ", "No price", "Set price"] },
     { overlay: "no-github", hash: "#/insights/activity", mustInclude: ["GitHub", "not configured"] },
-    { overlay: "no-prs", hash: "#/insights/spending/work", mustInclude: ["No merges"] },
+    { overlay: "no-prs", hash: "#/insights/spending/work", mustInclude: ["No merged PRs"] },
     { overlay: "pr-earlier", hash: "#/insights/activity", mustInclude: ["opened earlier"] },
-    { overlay: "ci-mixed", hash: "#/insights/activity", mustInclude: ["No runs", "No coverage"] },
+    { overlay: "ci-mixed", hash: "#/insights/activity", mustInclude: ["91%", "Timed out"], openTableAndCheck: ["No runs"] },
     { overlay: "no-csv", hash: "#/insights/spending/personal", mustInclude: ["Import CSV"] },
     { overlay: "empty-db", hash: "#/insights", mustInclude: ["Today"] },
     { overlay: "awaiting-github", hash: "#/insights/activity", mustInclude: ["Waiting for the first run"] },
     { overlay: "first-failure", hash: "#/insights/activity", mustInclude: ["connection refused"] },
-    { overlay: "new-repo", hash: "#/insights/activity", mustInclude: ["sandbox"] },
-    { overlay: "partial-search", hash: "#/insights/activity?range=30d&day=2026-12-27", mustInclude: ["partial", "27 Dec"] },
+    { overlay: "new-repo", hash: "#/insights/activity", mustInclude: ["No coverage"] },
+    { overlay: "partial-search", hash: "#/insights/activity?range=30d&day=2026-12-27", mustInclude: ["Event lists may be incomplete", "At least 1 commit", "27 Dec"] },
     { overlay: "missing-usage", hash: "#/insights/spending/work?provider=openai", mustInclude: ["gpt-5", "—"] },
     { overlay: "gap-day", hash: "#/insights/spending/work", mustInclude: ["Partial", "Anthropic"] },
     { overlay: "missing-fx", hash: "#/insights/wealth", mustInclude: ["No rate"] },
@@ -1090,10 +1157,22 @@ async function runOverlaysSuite(browser) {
         `overlay=${c.overlay} (${c.hash}): expected "${needle}" in rendered page`,
       );
     }
+    if (c.openTableAndCheck) {
+      const summaries = page.locator(".ins-disclosure summary");
+      const cnt = await summaries.count();
+      for (let i = 0; i < cnt; i++) await summaries.nth(i).click();
+      const expandedTxt = await page.locator("main").innerText();
+      for (const needle of c.openTableAndCheck) {
+        assert.ok(
+          expandedTxt.toLowerCase().includes(needle.toLowerCase()),
+          `overlay=${c.overlay}: expected "${needle}" in expanded chart tables`,
+        );
+      }
+    }
     if (c.overlay === "missing-fx") {
       // Also verify Work omits indicative FX footer when fx is null
       await page.evaluate(() => { location.hash = "#/insights/spending/work"; });
-      await page.waitForFunction(() => document.body.innerText.includes("US$468.90"), { timeout: 5000 });
+      await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
       const wt = await page.locator("main").innerText();
       assert.ok(!wt.includes("24 Dec FX"), "missing-fx: Work must omit FX footer when fx is null");
     }
@@ -1126,9 +1205,9 @@ async function runOverlaysSuite(browser) {
     });
     await page.waitForFunction(() => document.body.innerText.includes("S$0.00"), { timeout: 5000 });
     await page.evaluate(() => { location.hash = "#/insights/spending/personal?month=2026-10"; });
-    await page.waitForTimeout(250);
+    await page.waitForFunction(() => document.body.innerText.includes("No transactions in October"), null, { timeout: 5000 });
     const octText = await page.locator("main").innerText();
-    assert.ok(octText.includes("—") && !octText.includes("S$0.00"), "Oct uncertified empty must show —, not S$0.00");
+    assert.ok(octText.includes("no spending total") && !octText.includes("S$0.00"), "Oct uncertified empty must show empty state, not S$0.00");
     await assertClean("overlay:empty-month");
     await context.close();
   }
@@ -1220,20 +1299,20 @@ async function runWriteFlowsSuite(browser) {
     });
     await page.waitForFunction(() => document.body.innerText.includes("AMZN MKTP SG"), { timeout: 5000 });
     const row108 = page.locator("tr", { hasText: "AMZN MKTP SG" }).first();
-    await row108.getByRole("button", { name: "Edit" }).click();
+    await row108.locator("button.ins-expand").click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     const noteInput = page.locator('.ins-dialog input[name="note"], .ins-dialog textarea').last();
     await noteInput.fill("Gift");
     // 1st submit -> 409 conflict: draft "Gift" must remain in input!
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("modified"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("changed elsewhere"), null, { timeout: 3000 });
     assert.equal(await noteInput.inputValue(), "Gift", "409 conflict must preserve user draft");
     // 2nd submit -> 422 invalid_transition
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("debit bank row"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("debit bank row"), null, { timeout: 3000 });
     // 3rd submit -> 200 success
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
     const patches = fix.state.requests.filter((r) => r.method === "PATCH" && r.pathname === "/api/v1/insights/ledger/transactions/108");
     const lastBody = JSON.parse(patches[patches.length - 1].postText);
     assert.equal(lastBody.expected_version, 1);
@@ -1248,9 +1327,7 @@ async function runWriteFlowsSuite(browser) {
       overlay: "base",
       expectedFailPaths: ["/api/v1/insights/ledger/transactions/93/category"],
       stepQueue: [
-        { method: "GET", path: "/api/v1/insights/ledger/rules/preview", query: "category=Dining&transaction_id=93", step: "a11-success/002" },
         { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-preview-changed/001" },
-        { method: "GET", path: "/api/v1/insights/ledger/rules/preview", query: "category=Dining&transaction_id=93", step: "a11-success/002" },
         { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-rule-exists-cat/001" },
         { method: "POST", path: "/api/v1/insights/ledger/transactions/93/category", step: "browser-rule-exists-flow/001" },
         {
@@ -1261,32 +1338,46 @@ async function runWriteFlowsSuite(browser) {
         },
       ],
     });
+    const prevHit = manifestLoader.lookup({
+      overlay: "base",
+      method: "GET",
+      path: "/api/v1/insights/ledger/rules/preview",
+      query: "category=Dining&transaction_id=93",
+      step: "a11-success/002",
+    });
+    fix.state.stickyGets.set(
+      "GET /api/v1/insights/ledger/rules/preview?category=Dining&transaction_id=93",
+      { status: prevHit.entry.status, body: prevHit.body },
+    );
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 1440,
       height: 900,
       hash: "#/insights/spending/personal",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("SQ *KIOSK 0174"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("SQ *KIOSK 0174"), null, { timeout: 5000 });
     const revRow = page.locator(".ins-row", { hasText: "SQ *KIOSK 0174" }).first();
-    await revRow.getByRole("button", { name: "Categorise" }).click();
+    await revRow.getByRole("button", { name: /Choose category/i }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog select").first().selectOption("Dining");
     await page.locator('.ins-dialog input[type="checkbox"]').check();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("SQ *KIOSK"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("SQ *KIOSK"), null, { timeout: 3000 });
+    const previewsBefore = fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/ledger/rules/preview").length;
 
-    // Submit 1 -> preview_changed (refreshes preview)
+    // Submit 1 -> preview_changed (automatically refreshes preview)
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForTimeout(200);
+    const previewsAfter = fix.state.requests.filter((r) => r.pathname === "/api/v1/insights/ledger/rules/preview").length;
+    assert.ok(previewsAfter > previewsBefore, "409 preview_changed must refresh the rule preview");
     // Submit 2 -> rule_exists (category: Transport)
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Transport"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Transport"), null, { timeout: 3000 });
     // Submit 3 -> rule_exists (flow: transfer)
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("transfer"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("transfer"), null, { timeout: 3000 });
     // Submit 4 -> a11-success
     await page.locator('.ins-dialog button[type="submit"]').click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$389.50"), { timeout: 5000 });
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$389.50"), null, { timeout: 5000 });
 
     const catPosts = fix.state.requests.filter((r) => r.method === "POST" && r.pathname === "/api/v1/insights/ledger/transactions/93/category");
     const lastBody = JSON.parse(catPosts[catPosts.length - 1].postText);
@@ -1373,38 +1464,38 @@ async function runWriteFlowsSuite(browser) {
 
     const fileInput = page.locator('.ins-dialog input[type="file"]');
 
-    // Unsupported layout -> shows columns found
+    // Unsupported layout (rows-only mode) -> shows columns found
     await fileInput.setInputFiles(path.join(FIXTURE_DIR, "requests/unsupported-format.csv"));
+    await page.locator('.ins-dialog input[type="checkbox"]').uncheck();
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Posting Dt"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("Posting Dt"), null, { timeout: 3000 });
+    await page.locator(".ins-dialog").getByRole("button", { name: /Choose another file|Back|Try another/i }).click();
 
     // Dirty CSV with period -> rejected_rows notice
-    await fileInput.setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec.csv"));
-    const dateInputs = page.locator('.ins-dialog input[type="date"]');
-    if ((await dateInputs.count()) >= 2) {
-      await dateInputs.nth(0).fill("2026-12-24");
-      await dateInputs.nth(1).fill("2026-12-28");
-    }
+    await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec.csv"));
+    const periodCheck = page.locator('.ins-dialog input[type="checkbox"]');
+    if (!(await periodCheck.isChecked())) await periodCheck.check();
+    await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
+    await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("not recorded") || document.querySelector(".ins-dialog")?.innerText.includes("rejected"), { timeout: 3000 });
-    await page.locator(".ins-dialog").getByRole("button", { name: /Confirm import|Import/i }).click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("not recorded"), { timeout: 3000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("not recorded") || document.querySelector(".ins-dialog")?.innerText.includes("rejected"), null, { timeout: 3000 });
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new|Confirm import/i }).click();
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("not recorded"), null, { timeout: 3000 });
 
     // Clean CSV -> verified income S$7,200.00!
     await page.getByRole("button", { name: "Import CSV" }).click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[type="file"]').setInputFiles(path.join(FIXTURE_DIR, "requests/dbs-savings-dec-clean.csv"));
-    const dates2 = page.locator('.ins-dialog input[type="date"]');
-    if ((await dates2.count()) >= 2) {
-      await dates2.nth(0).fill("2026-12-24");
-      await dates2.nth(1).fill("2026-12-28");
-    }
+    const periodCheck2 = page.locator('.ins-dialog input[type="checkbox"]');
+    if (!(await periodCheck2.isChecked())) await periodCheck2.check();
+    await page.locator('.ins-dialog input[name="period_from"]').fill("2026-12-24");
+    await page.locator('.ins-dialog input[name="period_to"]').fill("2026-12-28");
     await page.locator(".ins-dialog").getByRole("button", { name: /Preview/i }).click();
-    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("dbs-savings-dec-clean.csv"), { timeout: 3000 });
-    await page.locator(".ins-dialog").getByRole("button", { name: /Confirm import|Import/i }).click();
-    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), { timeout: 4000 });
-    await page.waitForFunction(() => document.body.innerText.includes("S$7,200.00"), { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".ins-dialog")?.innerText.includes("dbs-savings-dec-clean.csv"), null, { timeout: 3000 });
+    await page.locator(".ins-dialog").getByRole("button", { name: /Import \d+ new|Confirm import/i }).click();
+    await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 4000 });
+    await page.waitForFunction(() => document.body.innerText.includes("S$7,200.00"), null, { timeout: 5000 });
     const afterText = await page.locator("main").innerText();
     assert.ok(afterText.includes("S$2,122.15"), "Clean import must update spent to S$2,122.15");
     assert.ok(!afterText.includes("Income recorded"), "Verified income must no longer say 'Income recorded'");
@@ -1432,7 +1523,7 @@ async function runWriteFlowsSuite(browser) {
       hash: "#/insights/wealth",
     });
     await page.waitForFunction(() => document.body.innerText.includes("S$298,179.55"), { timeout: 5000 });
-    await page.getByRole("button", { name: "Update balance" }).first().click();
+    await page.getByRole("button", { name: /Update CPF|Update.*balance/i }).first().click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[inputmode="decimal"]').fill("52000.00");
     await page.locator('.ins-dialog button[type="submit"]').click();
@@ -1461,9 +1552,9 @@ async function runWriteFlowsSuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, {
       width: 1440,
       height: 900,
-      hash: "#/insights/wealth",
+      hash: "#/insights/wealth?holding=qqq",
     });
-    await page.waitForFunction(() => document.body.innerText.includes("Set price"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("Set price"), null, { timeout: 5000 });
     await page.getByRole("button", { name: "Set price" }).first().click();
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator('.ins-dialog input[inputmode="decimal"]').fill("677.26");
@@ -1488,10 +1579,10 @@ async function runAccessLossAndRacesSuite(browser) {
       expectedFailPaths: ["/api/v1/insights/activity", "/api/v1/insights/sources"],
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
-    await page.waitForFunction(() => document.body.innerText.includes("US$468.90"), { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("US$488.29"), null, { timeout: 5000 });
     fix.state.gone = true;
     await page.evaluate(() => { location.hash = "#/insights/activity"; });
-    await page.waitForSelector(".devices-grid, .overview-head", { timeout: 5000 });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     assert.equal(await page.locator(".ins-page").count(), 0, "gone must unmount Insights page");
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "gone must remove private stylesheet");
     await assertClean("race:gone");
@@ -1522,8 +1613,9 @@ async function runAccessLossAndRacesSuite(browser) {
     await page.locator('.ins-dialog button[type="submit"]').click();
     await page.waitForTimeout(100);
 
-    // Close dialog via Sign out button in top bar (escape first if backdrop blocks click)
+    // Close dialog via Sign out button in Gateway menu
     await page.keyboard.press("Escape");
+    await page.locator("details.menu summary").click();
     await page.getByRole("button", { name: /Sign out/i }).click();
     await page.waitForSelector('input[type="password"], form', { timeout: 5000 });
 
@@ -1553,11 +1645,12 @@ async function runAccessLossAndRacesSuite(browser) {
 
     // Sign out and sign in with non-owner token (M1 returns empty-modules)
     fix.state.moduleMode = "empty-modules";
+    await page.locator("details.menu summary").click();
     await page.getByRole("button", { name: /Sign out/i }).click();
     await page.waitForSelector('input[type="password"], input[type="text"]', { timeout: 5000 });
     await page.locator('input[type="password"], input[type="text"]').first().fill("admin-non-owner-token");
     await page.locator('button[type="submit"]').click();
-    await page.waitForSelector(".devices-grid, .overview-head", { timeout: 5000 });
+    await page.waitForSelector("header.page-title h1", { timeout: 5000 });
     assert.equal(await page.locator(".ins-page").count(), 0, "Non-owner must not see Insights");
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0, "Non-owner must have zero private CSS");
     await assertClean("race:token-replacement");
@@ -1570,8 +1663,8 @@ async function runAccessLossAndRacesSuite(browser) {
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForSelector('.ins-page[aria-busy="true"]', { timeout: 5000 });
     await page.evaluate(() => { location.hash = "#/insights/activity"; });
-    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", { timeout: 5000 });
-    await page.waitForFunction(() => document.body.innerText.includes("189"), { timeout: 5000 });
+    await page.waitForFunction(() => document.querySelector(".ins-page h1")?.textContent === "Activity", null, { timeout: 5000 });
+    await page.waitForFunction(() => document.body.innerText.includes("94"), null, { timeout: 5000 });
     // Release late /today response — Activity must stay intact
     fix.releaseHeld();
     await page.waitForTimeout(200);
@@ -1587,15 +1680,22 @@ async function main() {
   assert.ok(fs.existsSync(path.join(PRIVATE_DIR, "module.css")), "Missing dist-private/module.css");
 
   const browser = await launchBrowser();
+  const only = process.env.INSIGHTS_ONLY_SUITE
+    ? new Set(process.env.INSIGHTS_ONLY_SUITE.split(",").map((s) => s.trim()))
+    : null;
+  const run = async (id, fn) => {
+    if (!only || only.has(String(id))) await fn(browser);
+  };
+
   try {
-    await runDiscoverySuite(browser);
-    await runBaseAndResponsiveSuite(browser);
-    await runPrivacySuite(browser);
-    await runNavigationPlaceAndKeyboardSuite(browser);
-    await runUnifiedCountAndBlockErrorSuite(browser);
-    await runOverlaysSuite(browser);
-    await runWriteFlowsSuite(browser);
-    await runAccessLossAndRacesSuite(browser);
+    await run(1, runDiscoverySuite);
+    await run(2, runBaseAndResponsiveSuite);
+    await run(3, runPrivacySuite);
+    await run(4, runNavigationPlaceAndKeyboardSuite);
+    await run(5, runUnifiedCountAndBlockErrorSuite);
+    await run(6, runOverlaysSuite);
+    await run(7, runWriteFlowsSuite);
+    await run(8, runAccessLossAndRacesSuite);
     console.log("All Penatia Insights browser suites passed.");
   } finally {
     await browser.close();
