@@ -5,7 +5,8 @@ import { pendingClaimsHash } from "./routes.ts";
 import type { ModuleDescriptor, ShellModule, ShellModuleState } from "./types.ts";
 
 export const DISCOVERY_PATH = "/api/v1/modules";
-export const DISCOVERY_TIMEOUT_MS = 3_000;
+/** Longer than the 4 s after which the gateway answers 503 for a database that hangs. */
+export const DISCOVERY_TIMEOUT_MS = 8_000;
 export const ASSET_TIMEOUT_MS = 10_000;
 
 const SCRIPT_PATH_RE = /^\/api\/v1\/modules\/a\/([0-9a-f]{64})\/module\.js$/;
@@ -92,13 +93,9 @@ export function isValidShellModule(candidate: unknown): candidate is ShellModule
   return true;
 }
 
-/** The gateway's own 503 (CONTRACT.md §2.1), not one of a proxy in front of it. */
-function isUnavailableBody(rawText: string): boolean {
-  try {
-    return (JSON.parse(rawText) as { code?: unknown } | null)?.code === "unavailable";
-  } catch {
-    return false;
-  }
+/** Pause before attempt `count + 1` that nobody asked for, after `count` further attempts failed. */
+export function retryDelayMs(count: number): number {
+  return Math.min(60_000, 15_000 * 2 ** count);
 }
 
 /** Compute whether a hash is claimed in a given loader state. */
@@ -229,7 +226,11 @@ export class ModuleSession {
     if (wasActive) this.emit();
   }
 
-  private failToNone(state: "none" | "unavailable" = "none") {
+  /**
+   * End without a module. `none` is an answer: there is no module for this token. Everything that prevents an
+   * answer, or a module that was announced from loading, is `unavailable`, so that the shell can say so.
+   */
+  private fail(state: "none" | "unavailable") {
     if (this.disposed) return;
     this.disposed = true;
     const prevMod = this.mod;
@@ -270,30 +271,29 @@ export class ModuleSession {
         try {
           const finalUrl = new URL(response.url, this.env.origin);
           if (finalUrl.origin !== this.env.origin) {
-            this.failToNone();
+            this.fail("none");
             return;
           }
         } catch {
-          this.failToNone();
+          this.fail("none");
           return;
         }
       }
 
       if (response.status === 401) {
-        this.failToNone();
+        this.fail("none");
         this.onUnauthorized();
         return;
       }
 
       if (response.status !== 200) {
-        const unavailable = response.status === 503 && isUnavailableBody(await response.text());
-        this.failToNone(unavailable ? "unavailable" : "none");
+        this.fail(response.status === 404 ? "none" : "unavailable");
         return;
       }
 
       rawText = await response.text();
     } catch {
-      this.failToNone();
+      this.fail("unavailable");
       return;
     } finally {
       clearTimeout(discoveryTimer);
@@ -305,13 +305,13 @@ export class ModuleSession {
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      this.failToNone();
+      this.fail("none");
       return;
     }
 
     const descriptor = parseModuleDescriptor(parsed, this.env.origin);
     if (!descriptor) {
-      this.failToNone();
+      this.fail("none");
       return;
     }
 
@@ -319,7 +319,7 @@ export class ModuleSession {
     try {
       this.env.publishHost();
     } catch {
-      this.failToNone();
+      this.fail("unavailable");
       return;
     }
 
@@ -327,7 +327,7 @@ export class ModuleSession {
     const assetTimer = setTimeout(() => {
       assetTimedOut = true;
       this.assetAbort.abort();
-      this.failToNone();
+      this.fail("unavailable");
     }, assetMs);
     this.timers.push(assetTimer);
 
@@ -371,7 +371,7 @@ export class ModuleSession {
           // Ignore.
         }
       }
-      this.failToNone();
+      this.fail("unavailable");
       return;
     }
 

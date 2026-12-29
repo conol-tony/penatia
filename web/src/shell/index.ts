@@ -1,8 +1,8 @@
 // Public shell hook and slot component (CONTRACT.md §5.1).
 
-import { createElement, useCallback, useEffect, useRef, useState } from "react";
+import { createElement, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { publishShellHost } from "./expose";
-import { claimsForState, type LoaderEnv, type LoaderSnapshot, ModuleSession } from "./loader";
+import { claimsForState, type LoaderEnv, type LoaderSnapshot, ModuleSession, retryDelayMs } from "./loader";
 import type {
   PageSlotProps,
   RailSlotProps,
@@ -102,8 +102,8 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
       ? bound.snap
       : (activeByToken.get(token)?.session.snapshot() ?? PENDING_SNAPSHOT);
 
-  // Counts the retries of one token; a new token starts again at zero.
-  const [attempt, setAttempt] = useState({ token, count: 0 });
+  // Counts the further attempts of one token; a new token starts again at zero.
+  const [attempt, setAttempt] = useState({ token, count: 0, asked: false });
   const attempts = attempt.token === token ? attempt.count : 0;
 
   useEffect(() => {
@@ -146,11 +146,34 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     };
   }, [token, attempts]);
 
-  const retry = useCallback(() => {
-    if (activeByToken.get(token)?.session.snapshot().state !== "unavailable") return;
-    activeByToken.delete(token);
-    setAttempt((prev) => ({ token, count: prev.token === token ? prev.count + 1 : 1 }));
+  const again = useCallback((asked: boolean) => {
+    const state = activeByToken.get(token)?.session.snapshot().state;
+    if (state === "unavailable") {
+      activeByToken.delete(token);
+      setAttempt((prev) => ({ token, count: prev.token === token ? prev.count + 1 : 1, asked }));
+    } else if (state === "pending" && asked) {
+      // An attempt is on its way already; from now on the person waits for it.
+      setAttempt((prev) => (prev.token === token ? { ...prev, asked } : prev));
+    }
   }, [token]);
+  const retry = useCallback(() => again(true), [again]);
+
+  // While it is unavailable, ask again from time to time, and at once when the person or the network comes back.
+  const unavailable = activeSnap.state === "unavailable";
+  useEffect(() => {
+    if (!unavailable) return;
+    const next = () => {
+      if (document.visibilityState !== "hidden") again(false);
+    };
+    const timer = setTimeout(next, retryDelayMs(attempts));
+    document.addEventListener("visibilitychange", next);
+    window.addEventListener("online", next);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", next);
+      window.removeEventListener("online", next);
+    };
+  }, [unavailable, attempts, again]);
 
   const onGone = useCallback(() => {
     const ref = sessionRef.current;
@@ -174,7 +197,8 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     claims,
     module: activeSnap.state === "loaded" ? activeSnap.module : null,
     generation: activeSnap.generation,
-    retrying: activeSnap.state === "pending" && attempts > 0,
+    failed: unavailable || (activeSnap.state === "pending" && attempts > 0),
+    retrying: activeSnap.state === "pending" && attempts > 0 && attempt.asked,
     retry,
     onGone,
   };
@@ -186,26 +210,79 @@ type ModuleSlotProps =
   | ({ shell: ShellModuleHandle; name: "page" } & Omit<PageSlotProps, "onGone">)
   | ({ shell: ShellModuleHandle; name: "tabs" } & Omit<TabsSlotProps, "onGone">);
 
-/** What stands in for the page while the gateway cannot say whether there is one. */
+/** The main part of the app outlives every page in it, so the next Tab goes on in whatever page appears. */
+function focusMain() {
+  const main = document.querySelector("main");
+  if (!main || (document.activeElement && document.activeElement !== document.body)) return;
+  main.tabIndex = -1;
+  main.style.outline = "none";
+  main.addEventListener("blur", () => {
+    main.removeAttribute("tabindex");
+    main.style.outline = "";
+  }, { once: true });
+  main.focus({ preventScroll: true });
+}
+
+function RetryButton({ shell }: { shell: ShellModuleHandle }) {
+  const ref = useRef<HTMLButtonElement>(null);
+  // The button goes away when an attempt succeeds. The keyboard focus must not go with it.
+  useLayoutEffect(() => {
+    const button = ref.current;
+    return () => {
+      if (button && document.activeElement === button) queueMicrotask(focusMain);
+    };
+  }, []);
+  // It stays in place while the answer is on its way, so it keeps the focus.
+  return createElement(
+    "button",
+    { ref, type: "button", className: "button", "aria-disabled": shell.retrying || undefined, onClick: shell.retry },
+    shell.retrying ? "Retrying…" : "Retry",
+  );
+}
+
+/** Stands in for the page while nobody can say whether there is one. */
 function UnavailablePage({ shell }: { shell: ShellModuleHandle }) {
   return createElement(
     "section",
-    { className: "empty panel", role: "alert" },
-    createElement("h1", null, "This page could not be loaded"),
-    createElement("p", { className: "quiet" }, "The gateway cannot answer this request right now. Device pages still work."),
-    // The button stays in place while the answer is on its way, so it keeps the keyboard focus.
+    { className: "empty panel" },
     createElement(
-      "button",
-      { type: "button", className: "button", "aria-disabled": shell.retrying || undefined, onClick: shell.retry },
-      shell.retrying ? "Retrying…" : "Retry",
+      "div",
+      { role: "alert" },
+      createElement("h1", null, "This page could not be loaded"),
+      createElement("p", { className: "quiet" }, "The gateway did not answer this request as expected. The app tries again by itself."),
     ),
+    createElement(RetryButton, { shell }),
+  );
+}
+
+/** The same on the shell's own pages, below their content and in view at every scroll position. */
+function UnavailableNotice({ shell }: { shell: ShellModuleHandle }) {
+  return createElement(
+    "div",
+    {
+      className: "notice",
+      style: {
+        gridColumn: "1 / -1",
+        justifySelf: "center",
+        position: "sticky",
+        bottom: 16,
+        zIndex: 10,
+        display: "flex",
+        alignItems: "center",
+        gap: 12,
+      },
+    },
+    createElement("span", { role: "status" }, "Part of this app could not be loaded."),
+    createElement(RetryButton, { shell }),
   );
 }
 
 export function ModuleSlot(props: ModuleSlotProps) {
   const { shell, name } = props;
-  if (name === "page" && (shell.state === "unavailable" || shell.retrying)) {
-    return createElement(UnavailablePage, { shell });
+  if (shell.failed) {
+    if (name === "page") return createElement(UnavailablePage, { shell });
+    // The tabs slot is the last one in the shell. The page itself says it where the page is missing.
+    return name === "tabs" && !shell.claims(props.hash) ? createElement(UnavailableNotice, { shell }) : null;
   }
   if (shell.state === "pending") {
     return name === "page" ? createElement("p", { className: "quiet" }, "Loading…") : null;

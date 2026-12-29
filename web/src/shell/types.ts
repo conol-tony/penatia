@@ -57,7 +57,7 @@ export interface ShellModule {
   slots: ShellModuleSlots;
 }
 
-/** `unavailable`: the gateway could not decide now (503); unlike `none`, asking again is worthwhile. */
+/** `none`: there is no module. `unavailable`: it could not be found out or loaded; asking again is worthwhile. */
 export type ShellModuleState = "pending" | "loaded" | "none" | "unavailable";
 
 export interface ShellModuleHandle {
@@ -66,9 +66,11 @@ export interface ShellModuleHandle {
   claims(hash: string): boolean;
   module: ShellModule | null;
   generation: number;
-  /** A discovery asked for with retry() is on its way. */
+  /** The last attempt failed; stays true while the next one is on its way. */
+  failed: boolean;
+  /** An attempt asked for with retry() is on its way. */
   retrying: boolean;
-  /** Ask once more after `unavailable`. */
+  /** Ask again now. Attempts also repeat by themselves while `failed`. */
   retry(): void;
   onGone(): void;
 }
