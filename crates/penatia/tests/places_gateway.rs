@@ -123,10 +123,7 @@ fn http_request(
 fn decode_chunked(input: &str) -> String {
     let mut out = String::new();
     let mut rest = input;
-    loop {
-        let Some((len_line, after_len)) = rest.split_once("\r\n") else {
-            break;
-        };
+    while let Some((len_line, after_len)) = rest.split_once("\r\n") {
         let len_hex = len_line.split(';').next().unwrap_or("").trim();
         let len = usize::from_str_radix(len_hex, 16).unwrap_or(0);
         if len == 0 {

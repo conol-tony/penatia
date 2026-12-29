@@ -2598,7 +2598,8 @@ async fn placement_backfill_and_same_timestamp_drops_zero_length() {
 
     let app = db.connect_app().await;
     // Device 1: 4 intervals (Study, Studio, Study, Studio open)
-    let d1: Vec<(i64, Option<i64>, Option<i64>, Option<i64>, String)> = app
+    type PlacementTuple = (i64, Option<i64>, Option<i64>, Option<i64>, String);
+    let d1: Vec<PlacementTuple> = app
         .query(
             "SELECT site_id, room_id, from_revision, to_revision, provenance
              FROM app.device_placements WHERE device_id = 1 ORDER BY from_at",
@@ -3581,7 +3582,7 @@ async fn fixture_8_8_numbers_buckets_moments_move_undo_bulk() {
     assert_eq!(mac_home_spans.len(), 1);
     assert_eq!(mac_home_spans[0].room_id, Some(RoomId(2)));
     assert_eq!(mac_home_spans[0].to, None);
-    assert_eq!(c1_home.place.unwrap().ever_occupied, true);
+    assert!(c1_home.place.unwrap().ever_occupied);
 
     let c1_bedroom = store
         .placement_spans(&PlacementsQuery {
@@ -3594,7 +3595,7 @@ async fn fixture_8_8_numbers_buckets_moments_move_undo_bulk() {
         .await
         .unwrap();
     assert!(c1_bedroom.spans.is_empty());
-    assert_eq!(c1_bedroom.place.unwrap().ever_occupied, false);
+    assert!(!c1_bedroom.place.unwrap().ever_occupied);
 
     // Pre-known_since instant in point mode -> inside: null, reason: unknown; in bucket mode -> unknown[].
     let pre_pts = store
