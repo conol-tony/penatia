@@ -6850,12 +6850,11 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             .is_some_and(|c| c.merchant_key == "AAA PLAN");
         (listed, offered)
     };
-    let mut newest = None;
-    for day in ["2026-10-02", "2026-11-02", "2026-12-02"] {
-        newest = Some(ledger.manual("AAA Plan", "8.00", day).await.tx);
+    for day in ["2026-10-02", "2026-11-02"] {
+        ledger.manual("AAA Plan", "8.00", day).await;
     }
+    let newest = ledger.manual("AAA Plan", "8.00", "2026-12-02").await.tx;
     assert_eq!(shown().await, (false, true));
-    let newest = newest.unwrap();
     let categorise = |category: &'static str, version: i32| {
         let (idb, id) = (&idb, newest.id.parse().unwrap());
         async move {
@@ -6882,7 +6881,8 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
         (SubscriptionAction::Confirmed, (true, false)),
     ] {
         let req = PutSubscriptionRequest { decision };
-        idb.put_subscription(LATER_MS, "AAA PLAN", december.unwrap(), req, allow_commit())
+        let month = Month::parse("2026-12").unwrap();
+        idb.put_subscription(LATER_MS, "AAA PLAN", month, req, allow_commit())
             .await
             .unwrap();
         assert_eq!(shown().await, expected);
