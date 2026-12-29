@@ -9,6 +9,7 @@
 mod reads;
 mod writes;
 
+#[doc(hidden)]
 pub use tokio_postgres;
 
 use deadpool_postgres::Pool;
@@ -159,7 +160,9 @@ impl Store {
 
     /// Lock the owner's principal row and all its `all`/`admin` grant rows
     /// `FOR SHARE` on `penatia_app`, sample `clock` *after* the locks return,
-    /// and verify condition (e) against the locked rows (Contract §2.1 step 3).
+    /// and verify condition (e) strictly against the locked rows (Contract §2.1
+    /// step 3, Finding 1). Cancels the underlying PostgreSQL query if the caller
+    /// drops the future before locks are acquired (Finding 4).
     /// Returns `Ok(Some((sampled_ms, guard)))` when live, `Ok(None)` when
     /// withdrawn/expired/mismatched.
     pub async fn insights_owner_hold(
@@ -168,67 +171,107 @@ impl Store {
         token_sha256: [u8; 32],
         clock: Box<dyn Fn() -> i64 + Send + Sync>,
     ) -> Result<Option<(i64, OwnerHold)>, StoreError> {
+        struct CancelGuard {
+            tx: Option<oneshot::Sender<()>>,
+        }
+        impl Drop for CancelGuard {
+            fn drop(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
         let app_pool = self.app.clone();
         let (ready_tx, ready_rx) = oneshot::channel::<Result<Option<i64>, StoreError>>();
         let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        let mut cancel_guard = CancelGuard {
+            tx: Some(cancel_tx),
+        };
 
         tokio::spawn(async move {
-            let mut client = match app_pool.get().await {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(StoreError::from(e)));
-                    return;
+            let mut client = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => return,
+                res = app_pool.get() => match res {
+                    Ok(c) => c,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(StoreError::from(e)));
+                        return;
+                    }
                 }
             };
-            let tx = match client.transaction().await {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = ready_tx.send(Err(StoreError::from(e)));
+            let cancel_token = client.cancel_token();
+            let tx = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = cancel_token.cancel_query(NoTls).await;
                     return;
+                }
+                res = client.transaction() => match res {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(StoreError::from(e)));
+                        return;
+                    }
                 }
             };
 
-            let p_row = match tx
-                .query_opt(
+            let id_params: &[&(dyn tokio_postgres::types::ToSql + Sync)] = &[&id];
+            let p_row = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = cancel_token.cancel_query(NoTls).await;
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                res = tx.query_opt(
                     "SELECT kind, revoked_at IS NULL, token_sha256
                      FROM app.principals
                      WHERE id = $1
                      FOR SHARE",
-                    &[&id],
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    let _ = ready_tx.send(Err(StoreError::from(e)));
-                    return;
+                    id_params,
+                ) => match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        let _ = ready_tx.send(Err(StoreError::from(e)));
+                        return;
+                    }
                 }
             };
 
-            // Lock all `all`/`admin` grant rows for this principal.
-            let g_rows = match tx
-                .query(
-                    "SELECT id
+            // Lock all `all`/`admin` grant rows for this principal and read their exact
+            // expiry timestamps (in Unix microseconds) from the locked rows themselves.
+            let g_rows = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = cancel_token.cancel_query(NoTls).await;
+                    let _ = tx.rollback().await;
+                    return;
+                }
+                res = tx.query(
+                    "SELECT (extract(epoch FROM expires_at) * 1000000)::bigint
                      FROM app.grants
                      WHERE principal_id = $1 AND scope = 'all' AND privilege = 'admin'
                      ORDER BY id
                      FOR SHARE",
-                    &[&id],
-                )
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    let _ = ready_tx.send(Err(StoreError::from(e)));
-                    return;
+                    id_params,
+                ) => match res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        let _ = tx.rollback().await;
+                        let _ = ready_tx.send(Err(StoreError::from(e)));
+                        return;
+                    }
                 }
             };
 
-            // Sample the clock AFTER locks return (§2.1 step 3).
+            // Sample the clock AFTER locks return (§2.1 step 3) and decide liveness
+            // solely from the locked rows (never querying unlocked grants, Finding 1).
             let at_ms = clock();
-            let at_rfc3339 = format_utc_rfc3339(at_ms);
+            let at_us = i128::from(at_ms) * 1_000;
 
             let principal_ok = p_row.is_some_and(|row| {
                 let kind: &str = row.get(0);
@@ -237,35 +280,12 @@ impl Store {
                 kind == "user" && not_revoked && stored == Some(token_sha256.as_slice())
             });
 
-            if !principal_ok || g_rows.is_empty() {
-                let _ = tx.rollback().await;
-                let _ = ready_tx.send(Ok(None));
-                return;
-            }
+            let grant_live = g_rows.iter().any(|row| {
+                row.get::<_, Option<i64>>(0)
+                    .is_none_or(|exp_us| at_us < i128::from(exp_us))
+            });
 
-            let grant_live: bool = match tx
-                .query_one(
-                    "SELECT EXISTS (
-                         SELECT 1
-                         FROM app.grants
-                         WHERE principal_id = $1
-                           AND scope = 'all'
-                           AND privilege = 'admin'
-                           AND (expires_at IS NULL OR ($2::text)::timestamptz < expires_at)
-                     )",
-                    &[&id, &at_rfc3339],
-                )
-                .await
-            {
-                Ok(r) => r.get(0),
-                Err(e) => {
-                    let _ = tx.rollback().await;
-                    let _ = ready_tx.send(Err(StoreError::from(e)));
-                    return;
-                }
-            };
-
-            if !grant_live {
+            if !principal_ok || !grant_live {
                 let _ = tx.rollback().await;
                 let _ = ready_tx.send(Ok(None));
                 return;
@@ -280,7 +300,9 @@ impl Store {
             let _ = tx.rollback().await;
         });
 
-        match ready_rx.await {
+        let res = ready_rx.await;
+        cancel_guard.tx = None;
+        match res {
             Ok(Ok(Some(sampled_ms))) => Ok(Some((
                 sampled_ms,
                 OwnerHold {
@@ -520,9 +542,14 @@ impl InsightsStore for InsightsDb {
 }
 
 pub(crate) fn map_pg_err(err: tokio_postgres::Error) -> InsightsError {
-    InsightsError::Unavailable(err.to_string())
+    if let Some(db_err) = err.as_db_error()
+        && db_err.code().code() == "57014"
+    {
+        return InsightsError::Timeout("insights query timed out".to_owned());
+    }
+    InsightsError::Unavailable("insights data temporarily unavailable".to_owned())
 }
 
-pub(crate) fn map_pool_err(err: deadpool_postgres::PoolError) -> InsightsError {
-    InsightsError::Unavailable(err.to_string())
+pub(crate) fn map_pool_err(_err: deadpool_postgres::PoolError) -> InsightsError {
+    InsightsError::Unavailable("insights data temporarily unavailable".to_owned())
 }
