@@ -1,0 +1,24 @@
+{
+  "matches": [
+    {
+      "account": "dbs-savings",
+      "amount": "-19.90",
+      "category": null,
+      "category_source": null,
+      "ccy": "SGD",
+      "counted": true,
+      "day": "2026-12-24",
+      "description": "SQ *KIOSK 0291",
+      "duplicate_of": null,
+      "flow": "spend",
+      "id": "114",
+      "merchant": "SQ *KIOSK 0291",
+      "note": "",
+      "origin": "csv",
+      "provisional": false,
+      "version": 1
+    }
+  ],
+  "pattern": "SQ *KIOSK",
+  "preview": "b6007eb82d0cacd878b74ecd76f3ff6ddeadbe40467c2ec7d1e78f2e63b04d24"
+}

@@ -1,0 +1,298 @@
+{
+  "as_of": 1798420320000,
+  "errors": {},
+  "issues": [
+    {
+      "key": "source:fixed",
+      "level": "warn",
+      "reason": "Fixed bills waiting for the first run"
+    },
+    {
+      "key": "balance:cpf",
+      "level": "warn",
+      "reason": "CPF balance overdue"
+    }
+  ],
+  "review": {
+    "duplicates": 1,
+    "first_month": "2026-12",
+    "total": 6,
+    "uncategorised": 5
+  },
+  "sources": [
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "github",
+      "kind": "activity",
+      "last_attempt_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419900000,
+      "name": "GitHub",
+      "next_attempt_at": 1798423500000,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798405200000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "settling"
+      ],
+      "id": "anthropic",
+      "kind": "work",
+      "last_attempt_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419720000,
+      "name": "Anthropic",
+      "next_attempt_at": 1798423320000,
+      "note": "Settles in about 4 h, up to 24 h",
+      "status": "partial"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419720000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "openai",
+      "kind": "work",
+      "last_attempt_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419720000,
+      "name": "OpenAI",
+      "next_attempt_at": 1798423320000,
+      "note": "Daily cost buckets, UTC",
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798415999000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "pending"
+      ],
+      "id": "openrouter",
+      "kind": "work",
+      "last_attempt_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419600000,
+      "name": "OpenRouter",
+      "next_attempt_at": 1798506000000,
+      "note": "Today is pending until the UTC day closes",
+      "status": "partial"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419600000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "estimated",
+        "open"
+      ],
+      "id": "aws",
+      "kind": "work",
+      "last_attempt_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419600000,
+      "name": "AWS",
+      "next_attempt_at": 1798506000000,
+      "note": "Estimated until the month is invoiced",
+      "status": "current"
+    },
+    {
+      "covered_through": null,
+      "data_as_of": null,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "awaiting",
+        "manual"
+      ],
+      "id": "fixed",
+      "kind": "work",
+      "last_attempt_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": null,
+      "name": "Fixed bills",
+      "next_attempt_at": null,
+      "note": "Posted on the charge date, from config",
+      "status": "partial"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "fx",
+      "kind": "fx",
+      "last_attempt_at": 1798410600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798410600000,
+      "name": "USD / SGD",
+      "next_attempt_at": 1798497000000,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "yahoo",
+      "kind": "prices",
+      "last_attempt_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798412400000,
+      "name": "Yahoo Finance",
+      "next_attempt_at": 1798498800000,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798412400000,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "coingecko",
+      "kind": "prices",
+      "last_attempt_at": 1798412400000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798412400000,
+      "name": "CoinGecko",
+      "next_attempt_at": 1798498800000,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "manual"
+      ],
+      "id": "manual:sgd",
+      "kind": "manual",
+      "last_attempt_at": 1798344000000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798344000000,
+      "name": "SGD cash",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-27",
+      "data_as_of": null,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "manual"
+      ],
+      "id": "manual:usd",
+      "kind": "manual",
+      "last_attempt_at": 1798344000000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798344000000,
+      "name": "USD cash",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-09-12",
+      "data_as_of": null,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "manual",
+        "overdue"
+      ],
+      "id": "manual:cpf",
+      "kind": "manual",
+      "last_attempt_at": 1789185600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1789185600000,
+      "name": "CPF",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "stale"
+    },
+    {
+      "covered_through": "2026-12-01",
+      "data_as_of": null,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "manual"
+      ],
+      "id": "manual:prop",
+      "kind": "manual",
+      "last_attempt_at": 1796097600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1796097600000,
+      "name": "Home equity",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-26",
+      "data_as_of": null,
+      "day_basis": "local",
+      "error": null,
+      "flags": [],
+      "id": "dbs_csv",
+      "kind": "ledger",
+      "last_attempt_at": 1798336800000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798336800000,
+      "name": "DBS CSV",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "current"
+    }
+  ],
+  "to_check": 2,
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  },
+  "worst": "warn"
+}

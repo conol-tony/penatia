@@ -1,0 +1,601 @@
+//! Private Insights HTTP API (`/api/v1/insights/*`) and module routes
+//! (`/api/v1/modules` and `/api/v1/modules/a/{ticket}/{file}`), Contract A.
+//!
+//! All routes are registered only when Insights is enabled and sit behind a
+//! single fail-closed gate that runs before any query, method, or body
+//! extractor and answers identically to the base fallback (`404 {"error":"not found"}`).
+
+mod handlers;
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use penatia_core::model::Principal;
+use penatia_insights::ports::{CommitGate, InsightsError, InsightsStore, OwnerLivePort};
+use serde_json::json;
+
+use crate::{App, Tokens, is_global_user_admin};
+
+/// Maximum duration for any Insights request (including gate and store I/O).
+pub const INSIGHTS_TIMEOUT: Duration = Duration::from_secs(4);
+/// Ticket validity duration (120 seconds, §2.1).
+pub const TICKET_TTL_MS: i64 = 120_000;
+/// Maximum number of concurrently live tickets (oldest evicted, §2.1).
+pub const MAX_LIVE_TICKETS: usize = 16;
+
+/// Clock returning Unix milliseconds.
+pub type InsightsClock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// Parsed canonical `[insights] origin` (`scheme://host[:port]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CanonicalOrigin {
+    pub raw: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: Option<u16>,
+}
+
+/// Validate and parse `[insights] origin` per Contract §5.4 S3:
+/// - `http://` followed by a loopback host (`localhost`, `127.0.0.1`, `[::1]`)
+///   or `https://` followed by any valid lowercase host;
+/// - canonical browser serialization: lower-case DNS name, no explicit default
+///   port (`80` for http, `443` for https), non-default port `1..=65535` allowed;
+/// - no userinfo, path, query, fragment, whitespace, or control characters.
+pub fn parse_canonical_origin(origin: &str) -> Result<CanonicalOrigin, String> {
+    if origin.is_empty() || origin.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("insights.origin must be a canonical scheme://host[:port] origin".to_owned());
+    }
+    let (scheme, rest) = if let Some(r) = origin.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = origin.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        return Err("insights.origin must start with http:// or https://".to_owned());
+    };
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', '\\']) {
+        return Err(
+            "insights.origin must not contain userinfo, path, query, or fragment".to_owned(),
+        );
+    }
+
+    let (host, port) = if rest.starts_with('[') {
+        let close = rest
+            .find(']')
+            .ok_or_else(|| "insights.origin has an unclosed IPv6 literal".to_owned())?;
+        let h = &rest[..=close];
+        let after = &rest[close + 1..];
+        let p = parse_optional_port(after, scheme)?;
+        if h.len() <= 2
+            || !h[1..h.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':')
+            || h.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return Err("insights.origin has an invalid IPv6 host".to_owned());
+        }
+        (h.to_owned(), p)
+    } else {
+        let (h, after) = match rest.find(':') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, ""),
+        };
+        let p = parse_optional_port(after, scheme)?;
+        if h.is_empty()
+            || h.bytes().any(|b| b.is_ascii_uppercase())
+            || h.starts_with('.')
+            || h.ends_with('.')
+            || h.contains("..")
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+        {
+            return Err("insights.origin must use a canonical lowercase host".to_owned());
+        }
+        (h.to_owned(), p)
+    };
+
+    if scheme == "http" && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+        return Err(
+            "insights.origin with http:// is only allowed for loopback hosts (localhost, 127.0.0.1, [::1])"
+                .to_owned(),
+        );
+    }
+
+    Ok(CanonicalOrigin {
+        raw: origin.to_owned(),
+        scheme: scheme.to_owned(),
+        host,
+        port,
+    })
+}
+
+fn parse_optional_port(after: &str, scheme: &str) -> Result<Option<u16>, String> {
+    if after.is_empty() {
+        return Ok(None);
+    }
+    let digits = after
+        .strip_prefix(':')
+        .ok_or_else(|| "insights.origin has invalid port syntax".to_owned())?;
+    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("insights.origin has an invalid port".to_owned());
+    }
+    let port: u16 = digits
+        .parse()
+        .map_err(|_| "insights.origin port out of range 1..=65535".to_owned())?;
+    if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+        return Err("insights.origin must not include the default port".to_owned());
+    }
+    Ok(Some(port))
+}
+
+/// Compare an HTTP `Host` header against the expected canonical authority (§2.1 (a)).
+fn host_matches_origin(headers: &HeaderMap, origin: &CanonicalOrigin) -> bool {
+    let mut iter = headers.get_all(header::HOST).iter();
+    let Some(first) = iter.next() else {
+        return false;
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    let Ok(raw) = first.to_str() else {
+        return false;
+    };
+    let (h, p_str) = if raw.starts_with('[') {
+        let Some(close) = raw.find(']') else {
+            return false;
+        };
+        let host_part = &raw[..=close];
+        let rest = &raw[close + 1..];
+        if rest.is_empty() {
+            (host_part, None)
+        } else if let Some(digits) = rest.strip_prefix(':') {
+            (host_part, Some(digits))
+        } else {
+            return false;
+        }
+    } else if let Some((host_part, digits)) = raw.split_once(':') {
+        (host_part, Some(digits))
+    } else {
+        (raw, None)
+    };
+
+    if !h.eq_ignore_ascii_case(&origin.host) {
+        return false;
+    }
+    match (origin.port, p_str) {
+        (None, None) => true,
+        (Some(expected), Some(digits)) => {
+            !digits.starts_with('0') && digits.parse::<u16>().ok() == Some(expected)
+        }
+        _ => false,
+    }
+}
+
+/// Compare an optional `Origin` header against `[insights] origin` (§2.1 (b)).
+fn origin_header_matches(headers: &HeaderMap, origin: &CanonicalOrigin) -> bool {
+    let mut iter = headers.get_all(header::ORIGIN).iter();
+    let Some(first) = iter.next() else {
+        return true; // Optional when not sent
+    };
+    if iter.next().is_some() {
+        return false;
+    }
+    first.to_str().ok() == Some(origin.raw.as_str())
+}
+
+#[derive(Clone, Debug)]
+struct TicketEntry {
+    ticket: String,
+    owner_id: i64,
+    token_sha256: [u8; 32],
+    expires_at_ms: i64,
+}
+
+#[derive(Default)]
+struct TicketTable {
+    entries: Mutex<VecDeque<TicketEntry>>,
+}
+
+impl TicketTable {
+    fn mint(
+        &self,
+        owner_id: i64,
+        token_sha256: [u8; 32],
+        now_ms: i64,
+    ) -> Result<String, InsightsError> {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes)
+            .map_err(|_| InsightsError::Unavailable("random source unavailable".to_owned()))?;
+        let ticket = hex::encode(bytes);
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| InsightsError::Unavailable("ticket store poisoned".to_owned()))?;
+        // Prune expired entries first
+        guard.retain(|e| now_ms < e.expires_at_ms);
+        while guard.len() >= MAX_LIVE_TICKETS {
+            guard.pop_front();
+        }
+        guard.push_back(TicketEntry {
+            ticket: ticket.clone(),
+            owner_id,
+            token_sha256,
+            expires_at_ms: now_ms.saturating_add(TICKET_TTL_MS),
+        });
+        Ok(ticket)
+    }
+
+    fn lookup(&self, ticket: &str, now_ms: i64) -> Option<(i64, [u8; 32])> {
+        if ticket.len() != 64
+            || !ticket
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return None;
+        }
+        let mut guard = self.entries.lock().ok()?;
+        guard.retain(|e| now_ms < e.expires_at_ms);
+        guard
+            .iter()
+            .find(|e| e.ticket == ticket && now_ms < e.expires_at_ms)
+            .map(|e| (e.owner_id, e.token_sha256))
+    }
+
+    fn discard_for(&self, owner_id: i64, token_sha256: [u8; 32]) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|e| !(e.owner_id == owner_id && e.token_sha256 == token_sha256));
+        }
+    }
+
+    fn discard_all_for_owner(&self, owner_id: i64) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.retain(|e| e.owner_id != owner_id);
+        }
+    }
+}
+
+/// Verified owner credentials attached by the gate middleware.
+#[derive(Clone, Debug)]
+pub(crate) struct VerifiedOwner {
+    pub owner_id: i64,
+    pub token_sha256: [u8; 32],
+    pub ticket: Option<String>,
+}
+
+/// Self-contained state for the Insights router (A5).
+#[derive(Clone)]
+pub struct InsightsState {
+    pub(crate) app: App,
+    pub(crate) owner_live: Arc<dyn OwnerLivePort>,
+    pub(crate) db: Arc<dyn InsightsStore>,
+    pub(crate) owner_id: i64,
+    pub(crate) origin: CanonicalOrigin,
+    pub(crate) private_dir: Option<PathBuf>,
+    pub(crate) clock: InsightsClock,
+    tickets: Arc<TicketTable>,
+}
+
+impl InsightsState {
+    /// Construct Insights state using the system wall clock.
+    pub fn new<L: OwnerLivePort + 'static>(
+        app: App,
+        owner_live: L,
+        db: Arc<dyn InsightsStore>,
+        owner_id: i64,
+        origin: String,
+        private_dir: Option<PathBuf>,
+    ) -> Self {
+        Self::with_clock(
+            app,
+            Arc::new(owner_live),
+            db,
+            owner_id,
+            origin,
+            private_dir,
+            Arc::new(crate::now),
+        )
+    }
+
+    /// Construct Insights state with an injected clock (for pinned tests).
+    pub fn with_clock(
+        app: App,
+        owner_live: Arc<dyn OwnerLivePort>,
+        db: Arc<dyn InsightsStore>,
+        owner_id: i64,
+        origin: String,
+        private_dir: Option<PathBuf>,
+        clock: InsightsClock,
+    ) -> Self {
+        let canonical = parse_canonical_origin(&origin)
+            .expect("InsightsState requires a pre-validated canonical origin");
+        Self {
+            app,
+            owner_live,
+            db,
+            owner_id,
+            origin: canonical,
+            private_dir,
+            clock,
+            tickets: Arc::new(TicketTable::default()),
+        }
+    }
+
+    pub(crate) fn now_ms(&self) -> i64 {
+        (self.clock)()
+    }
+
+    /// Check in-memory condition (d) for the owner at `at_ms`.
+    pub(crate) fn check_memory_admin(&self, at_ms: i64) -> bool {
+        let Ok(core) = self.app.core.lock() else {
+            return false;
+        };
+        is_global_user_admin(&core, &Principal::User(self.owner_id), at_ms)
+    }
+
+    /// Re-verify conditions (c)–(e) (and ticket liveness when present) at a
+    /// freshly sampled clock (§2.1 step 3). Discards affected tickets on failure.
+    pub(crate) async fn recheck_read(&self, owner: &VerifiedOwner) -> bool {
+        let at_ms = self.now_ms();
+        if let Some(ref ticket) = owner.ticket
+            && self.tickets.lookup(ticket, at_ms).is_none()
+        {
+            return false;
+        }
+        if !self.check_memory_admin(at_ms) {
+            self.tickets.discard_all_for_owner(self.owner_id);
+            return false;
+        }
+        match tokio::time::timeout(
+            INSIGHTS_TIMEOUT,
+            self.owner_live
+                .owner_live(owner.owner_id, Some(owner.token_sha256), at_ms),
+        )
+        .await
+        {
+            Ok(Ok(true)) => true,
+            _ => {
+                self.tickets.discard_for(owner.owner_id, owner.token_sha256);
+                false
+            }
+        }
+    }
+
+    /// Build a `CommitGate` closure for writes (§2.1 step 3):
+    /// acquires `FOR SHARE` on `app.principals` and `app.grants`, samples the
+    /// clock *after* locks return, checks (d) and (e) against the locked rows,
+    /// and holds the lock through the Insights commit.
+    pub(crate) fn make_commit_gate(&self, owner: &VerifiedOwner) -> CommitGate {
+        let state = self.clone();
+        let owner_id = owner.owner_id;
+        let token_sha256 = owner.token_sha256;
+        Box::new(move || {
+            Box::pin(async move {
+                let clock = state.clock.clone();
+                let clock_box: Box<dyn Fn() -> i64 + Send + Sync> = Box::new(move || (clock)());
+                let held = state
+                    .owner_live
+                    .owner_hold(owner_id, token_sha256, clock_box)
+                    .await?;
+                match held {
+                    Some((sampled_ms, guard)) => {
+                        if state.check_memory_admin(sampled_ms) {
+                            Ok(guard)
+                        } else {
+                            drop(guard);
+                            state.tickets.discard_all_for_owner(owner_id);
+                            Err(InsightsError::GateRejected)
+                        }
+                    }
+                    None => {
+                        state.tickets.discard_for(owner_id, token_sha256);
+                        Err(InsightsError::GateRejected)
+                    }
+                }
+            })
+        })
+    }
+
+    pub(crate) fn mint_ticket(
+        &self,
+        owner: &VerifiedOwner,
+        now_ms: i64,
+    ) -> Result<String, InsightsError> {
+        self.tickets
+            .mint(owner.owner_id, owner.token_sha256, now_ms)
+    }
+}
+
+/// Ordinary fallback 404 identical to the base router's `/api/v1/nope` answer (§2.1).
+pub(crate) fn fallback_not_found() -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        axum::Json(json!({ "error": "not found" })),
+    )
+        .into_response()
+}
+
+/// Attach `Cache-Control: no-store` to every response that passed the gate (§2.1).
+pub(crate) fn with_no_store(mut resp: Response) -> Response {
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// Gate middleware running in front of EVERY Insights and module route BEFORE
+/// any method check, query parse, or body read (§2.1).
+async fn gate_middleware(
+    State(state): State<InsightsState>,
+    mut req: Request,
+    next: Next,
+) -> Response {
+    // (a) Authority check
+    if !host_matches_origin(req.headers(), &state.origin) {
+        return fallback_not_found();
+    }
+    // (b) Origin check (when present)
+    if !origin_header_matches(req.headers(), &state.origin) {
+        return fallback_not_found();
+    }
+
+    let path = req.uri().path().to_owned();
+    let now_ms = state.now_ms();
+
+    // (c) Identify owner: ticket for M2 asset route, bearer token for everything else
+    let verified = if let Some(rest) = path.strip_prefix("/api/v1/modules/a/") {
+        let Some((ticket, file)) = rest.split_once('/') else {
+            return fallback_not_found();
+        };
+        if file != "module.js" && file != "module.css" {
+            return fallback_not_found();
+        }
+        let Some((owner_id, token_sha256)) = state.tickets.lookup(ticket, now_ms) else {
+            return fallback_not_found();
+        };
+        if owner_id != state.owner_id {
+            return fallback_not_found();
+        }
+        VerifiedOwner {
+            owner_id,
+            token_sha256,
+            ticket: Some(ticket.to_owned()),
+        }
+    } else {
+        let Some(token) = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.strip_prefix("Bearer "))
+        else {
+            return fallback_not_found();
+        };
+        let digest = Tokens::digest(token);
+        let Some(principal) = state.app.tokens.principal(token) else {
+            return fallback_not_found();
+        };
+        if *principal != Principal::User(state.owner_id) {
+            return fallback_not_found();
+        }
+        VerifiedOwner {
+            owner_id: state.owner_id,
+            token_sha256: digest,
+            ticket: None,
+        }
+    };
+
+    // (d) Live grant in memory
+    if !state.check_memory_admin(now_ms) {
+        state.tickets.discard_all_for_owner(state.owner_id);
+        return fallback_not_found();
+    }
+
+    // (e) Live grant in database (penatia_app pool)
+    let live = matches!(
+        tokio::time::timeout(
+            INSIGHTS_TIMEOUT,
+            state
+                .owner_live
+                .owner_live(verified.owner_id, Some(verified.token_sha256), now_ms),
+        )
+        .await,
+        Ok(Ok(true))
+    );
+    if !live {
+        state
+            .tickets
+            .discard_for(verified.owner_id, verified.token_sha256);
+        return fallback_not_found();
+    }
+
+    req.extensions_mut().insert(verified);
+    next.run(req).await
+}
+
+/// Assemble the self-contained Insights + module router (Contract §2.4 & S2).
+///
+/// Every path is registered for every HTTP method (`any(...)`) so unsupported
+/// methods still go through the gate and answer the fallback `404` (never `405`).
+pub fn router(state: InsightsState) -> Router {
+    Router::new()
+        .route("/api/v1/modules", any(handlers::modules_descriptor))
+        .route(
+            "/api/v1/modules/a/{ticket}/{file}",
+            any(handlers::module_asset),
+        )
+        .route("/api/v1/insights/sources", any(handlers::get_sources))
+        .route("/api/v1/insights/today", any(handlers::get_today))
+        .route("/api/v1/insights/activity", any(handlers::get_activity))
+        .route(
+            "/api/v1/insights/activity/day",
+            any(handlers::get_activity_day),
+        )
+        .route(
+            "/api/v1/insights/activity/repo",
+            any(handlers::get_activity_repo),
+        )
+        .route(
+            "/api/v1/insights/spending/work",
+            any(handlers::get_spending_work),
+        )
+        .route(
+            "/api/v1/insights/spending/personal",
+            any(handlers::get_spending_personal),
+        )
+        .route(
+            "/api/v1/insights/ledger/rules/preview",
+            any(handlers::get_rule_preview),
+        )
+        .route(
+            "/api/v1/insights/ledger/transactions",
+            any(handlers::post_transaction),
+        )
+        .route(
+            "/api/v1/insights/ledger/transactions/{id}",
+            any(handlers::patch_transaction),
+        )
+        .route(
+            "/api/v1/insights/ledger/transactions/{id}/category",
+            any(handlers::post_transaction_category),
+        )
+        .route(
+            "/api/v1/insights/ledger/transactions/{id}/duplicate",
+            any(handlers::post_transaction_duplicate),
+        )
+        .route(
+            "/api/v1/insights/ledger/subscriptions/{merchant_key}",
+            any(handlers::put_subscription),
+        )
+        .route(
+            "/api/v1/insights/ledger/imports/preview",
+            any(handlers::post_import_preview),
+        )
+        .route(
+            "/api/v1/insights/ledger/imports",
+            any(handlers::post_import_commit),
+        )
+        .route("/api/v1/insights/wealth", any(handlers::get_wealth))
+        .route(
+            "/api/v1/insights/wealth/balances",
+            any(handlers::post_wealth_balance),
+        )
+        .route(
+            "/api/v1/insights/wealth/prices",
+            any(handlers::post_wealth_price),
+        )
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            gate_middleware,
+        ))
+        .with_state(state)
+}
+
+#[allow(dead_code)]
+fn _body_type_check(_: Body) {}

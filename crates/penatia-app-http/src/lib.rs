@@ -42,6 +42,7 @@ use serde_json::{Value as Json_, json};
 use sha2::{Digest, Sha256};
 
 pub mod agent_updates;
+pub mod insights;
 pub mod locations;
 
 pub use crate::agent_updates::{
@@ -178,6 +179,17 @@ pub async fn serve(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<()> {
     axum::serve(listener, router(app))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
+/// Serve an already assembled router until `shutdown` resolves.
+pub async fn serve_router(
+    listener: tokio::net::TcpListener,
+    router: Router,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> std::io::Result<()> {
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
 }

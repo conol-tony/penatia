@@ -1,0 +1,142 @@
+{
+  "as_of": 1798420320000,
+  "errors": {},
+  "failed_runs": [
+    {
+      "duration_s": 204,
+      "finished_at": 1797642240000,
+      "id": "run:7300000755",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "result": "failed",
+      "run_number": 41755,
+      "timed_out": false,
+      "url": "https://github.com/fixture/penatia/actions/runs/7300000755",
+      "workflow": "web"
+    },
+    {
+      "duration_s": 222,
+      "finished_at": 1796753820000,
+      "id": "run:7300000730",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "result": "failed",
+      "run_number": 41730,
+      "timed_out": false,
+      "url": "https://github.com/fixture/penatia/actions/runs/7300000730",
+      "workflow": "web"
+    }
+  ],
+  "lists_complete": true,
+  "pull_requests": [
+    {
+      "closed_on": null,
+      "id": "pr:F221",
+      "merged_on": "2026-12-27",
+      "number": 221,
+      "opened_on": "2026-12-27",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "merged",
+      "title": "Fixture PR 221",
+      "url": "https://github.com/fixture/penatia/pull/221"
+    },
+    {
+      "closed_on": null,
+      "id": "pr:F219",
+      "merged_on": "2026-12-24",
+      "number": 219,
+      "opened_on": "2026-12-24",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "merged",
+      "title": "Fixture PR 219",
+      "url": "https://github.com/fixture/penatia/pull/219"
+    },
+    {
+      "closed_on": null,
+      "id": "pr:F220",
+      "merged_on": null,
+      "number": 220,
+      "opened_on": "2026-12-24",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "open",
+      "title": "Fixture PR 220",
+      "url": "https://github.com/fixture/penatia/pull/220"
+    },
+    {
+      "closed_on": null,
+      "id": "pr:F218",
+      "merged_on": "2026-12-21",
+      "number": 218,
+      "opened_on": "2026-12-21",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "merged",
+      "title": "Fixture PR 218",
+      "url": "https://github.com/fixture/penatia/pull/218"
+    },
+    {
+      "closed_on": null,
+      "id": "pr:F217",
+      "merged_on": "2026-12-18",
+      "number": 217,
+      "opened_on": "2026-12-18",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "merged",
+      "title": "Fixture PR 217",
+      "url": "https://github.com/fixture/penatia/pull/217"
+    },
+    {
+      "closed_on": null,
+      "id": "pr:F213",
+      "merged_on": "2026-12-03",
+      "number": 213,
+      "opened_on": "2026-12-03",
+      "repo": "fixture/penatia",
+      "repo_name": "penatia",
+      "reviewed": false,
+      "state": "merged",
+      "title": "Fixture PR 213",
+      "url": "https://github.com/fixture/penatia/pull/213"
+    }
+  ],
+  "range": {
+    "from": "2026-11-29",
+    "to": "2026-12-28"
+  },
+  "repo": "fixture/penatia",
+  "sources": [
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "github",
+      "kind": "activity",
+      "last_attempt_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419900000,
+      "name": "GitHub",
+      "next_attempt_at": 1798423500000,
+      "note": null,
+      "status": "current"
+    }
+  ],
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  }
+}

@@ -11,9 +11,11 @@ publish.workspace = true
 
 [dependencies]
 axum.workspace = true
+getrandom.workspace = true
 hex.workspace = true
 http-body-util.workspace = true
 penatia-core.workspace = true
+penatia-insights.workspace = true
 penatia-wire.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -24,6 +26,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+penatia-store.workspace = true
 tokio = { workspace = true, features = ["io-util"] }
 tower.workspace = true
 

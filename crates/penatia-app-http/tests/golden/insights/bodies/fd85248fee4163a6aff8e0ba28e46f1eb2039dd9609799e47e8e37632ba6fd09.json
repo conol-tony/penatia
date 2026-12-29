@@ -1,0 +1,919 @@
+{
+  "as_of": 1798420320000,
+  "daily": {
+    "coverage": {
+      "estimated": [
+        {
+          "name": "AWS",
+          "source": "aws"
+        }
+      ],
+      "excludes": [],
+      "partial": true,
+      "pending": [
+        {
+          "day": "2026-12-28",
+          "name": "OpenRouter",
+          "source": "openrouter"
+        }
+      ],
+      "provisional": [
+        {
+          "day": "2026-12-28",
+          "name": "Anthropic",
+          "reason": "settling",
+          "source": "anthropic"
+        },
+        {
+          "day": "2026-12-28",
+          "name": "OpenAI",
+          "reason": "open",
+          "source": "openai"
+        },
+        {
+          "day": "2026-12-28",
+          "name": "AWS",
+          "reason": "open",
+          "source": "aws"
+        }
+      ]
+    },
+    "days": [
+      "2026-12-01",
+      "2026-12-02",
+      "2026-12-03",
+      "2026-12-04",
+      "2026-12-05",
+      "2026-12-06",
+      "2026-12-07",
+      "2026-12-08",
+      "2026-12-09",
+      "2026-12-10",
+      "2026-12-11",
+      "2026-12-12",
+      "2026-12-13",
+      "2026-12-14",
+      "2026-12-15",
+      "2026-12-16",
+      "2026-12-17",
+      "2026-12-18",
+      "2026-12-19",
+      "2026-12-20",
+      "2026-12-21",
+      "2026-12-22",
+      "2026-12-23",
+      "2026-12-24",
+      "2026-12-25",
+      "2026-12-26",
+      "2026-12-27",
+      "2026-12-28"
+    ],
+    "include_fixed": false,
+    "range": {
+      "from": "2026-12-01",
+      "to": "2026-12-28",
+      "token": "mtd"
+    },
+    "series": [
+      {
+        "name": "Anthropic",
+        "provider": "anthropic",
+        "slot": 1,
+        "states": [
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "settling"
+        ],
+        "values": [
+          "13.00",
+          "12.10",
+          "11.00",
+          "11.50",
+          "5.30",
+          "5.54",
+          "10.00",
+          "10.50",
+          "9.60",
+          "11.85",
+          "12.15",
+          "5.62",
+          "5.87",
+          "10.85",
+          "11.15",
+          "10.25",
+          "9.35",
+          "9.85",
+          "5.95",
+          "6.19",
+          "11.50",
+          "12.00",
+          "10.90",
+          "10.00",
+          "10.50",
+          "4.79",
+          "4.95",
+          "4.24"
+        ]
+      },
+      {
+        "name": "OpenAI",
+        "provider": "openai",
+        "slot": 2,
+        "states": [
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "open"
+        ],
+        "values": [
+          "2.82",
+          "2.41",
+          "2.17",
+          "2.76",
+          "1.17",
+          "1.45",
+          "2.50",
+          "2.29",
+          "2.85",
+          "2.44",
+          "2.23",
+          "1.29",
+          "1.18",
+          "2.97",
+          "2.53",
+          "2.32",
+          "2.71",
+          "2.47",
+          "1.12",
+          "1.32",
+          "2.41",
+          "2.80",
+          "2.59",
+          "2.35",
+          "2.74",
+          "1.26",
+          "1.04",
+          "0.93"
+        ]
+      },
+      {
+        "name": "OpenRouter",
+        "provider": "openrouter",
+        "slot": 3,
+        "states": [
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "complete",
+          "pending"
+        ],
+        "values": [
+          "0.90",
+          "0.84",
+          "0.87",
+          "0.89",
+          "0.49",
+          "0.43",
+          "0.80",
+          "0.97",
+          "0.85",
+          "0.94",
+          "0.88",
+          "0.42",
+          "0.46",
+          "0.87",
+          "0.90",
+          "0.92",
+          "0.86",
+          "0.89",
+          "0.41",
+          "0.50",
+          "0.88",
+          "0.82",
+          "0.91",
+          "0.87",
+          "0.96",
+          "0.45",
+          "0.39",
+          null
+        ]
+      },
+      {
+        "name": "AWS",
+        "provider": "aws",
+        "slot": 4,
+        "states": [
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "estimated",
+          "open"
+        ],
+        "values": [
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.01",
+          "1.02",
+          "1.02"
+        ]
+      }
+    ],
+    "total": "364.29"
+  },
+  "errors": {},
+  "month": {
+    "budget": "700.00",
+    "ccy": "USD",
+    "cost_per_merged_pr": {
+      "amount": "69.76",
+      "merged_prs": 7,
+      "reason": "ok"
+    },
+    "coverage": {
+      "estimated": [
+        {
+          "name": "AWS",
+          "source": "aws"
+        }
+      ],
+      "excludes": [],
+      "partial": true,
+      "pending": [
+        {
+          "day": "2026-12-28",
+          "name": "OpenRouter",
+          "source": "openrouter"
+        }
+      ],
+      "provisional": [
+        {
+          "day": "2026-12-28",
+          "name": "Anthropic",
+          "reason": "settling",
+          "source": "anthropic"
+        },
+        {
+          "day": "2026-12-28",
+          "name": "OpenAI",
+          "reason": "open",
+          "source": "openai"
+        },
+        {
+          "day": "2026-12-28",
+          "name": "AWS",
+          "reason": "open",
+          "source": "aws"
+        }
+      ]
+    },
+    "days_in_month": 31,
+    "from": "2026-12-01",
+    "fx": {
+      "converted": "634.90",
+      "day": "2026-12-24",
+      "indicative": true,
+      "pair": "USD/SGD",
+      "rate": "1.30025"
+    },
+    "id": "2026-12",
+    "left": "211.71",
+    "percent": 70,
+    "previous": {
+      "amount": null,
+      "from": "2026-11-01",
+      "to": "2026-11-28"
+    },
+    "projection": {
+      "amount": "535.15",
+      "partial": false,
+      "percent": 76
+    },
+    "spent": "488.29",
+    "through": "2026-12-28"
+  },
+  "providers": [
+    {
+      "budget": "350.00",
+      "budget_state": "on_track",
+      "change_percent": -2,
+      "error": null,
+      "flags": [
+        "settling"
+      ],
+      "id": "anthropic",
+      "last_success_at": 1798419720000,
+      "name": "Anthropic",
+      "next_attempt_at": 1798423320000,
+      "note": "Settles in about 4 h, up to 24 h",
+      "part_label": "model",
+      "parts": [
+        {
+          "change_percent": -2,
+          "charged_on": null,
+          "due": null,
+          "id": "claude-opus",
+          "name": "claude-opus",
+          "previous": "157.34",
+          "share": "60.1",
+          "spent": "154.23",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "41642100"
+          }
+        },
+        {
+          "change_percent": -3,
+          "charged_on": null,
+          "due": null,
+          "id": "claude-sonnet",
+          "name": "claude-sonnet",
+          "previous": "88.80",
+          "share": "33.7",
+          "spent": "86.52",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "95172000"
+          }
+        },
+        {
+          "change_percent": -3,
+          "charged_on": null,
+          "due": null,
+          "id": "claude-haiku",
+          "name": "claude-haiku",
+          "previous": "16.18",
+          "share": "6.2",
+          "spent": "15.75",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "88200000"
+          }
+        }
+      ],
+      "percent": 73,
+      "previous": {
+        "amount": "262.32",
+        "from": "2026-11-01",
+        "to": "2026-11-28"
+      },
+      "projection": "289.63",
+      "settled_days": 27,
+      "slot": 1,
+      "spent": "256.50",
+      "status": "partial",
+      "through": "2026-12-28",
+      "usage_label": "tokens"
+    },
+    {
+      "budget": "120.00",
+      "budget_state": "on_track",
+      "change_percent": -3,
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "openai",
+      "last_success_at": 1798419720000,
+      "name": "OpenAI",
+      "next_attempt_at": 1798423320000,
+      "note": "Daily cost buckets, UTC",
+      "part_label": "model",
+      "parts": [
+        {
+          "change_percent": -2,
+          "charged_on": null,
+          "due": null,
+          "id": "gpt-5",
+          "name": "gpt-5",
+          "previous": "44.40",
+          "share": "73.2",
+          "spent": "43.30",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "12557000"
+          }
+        },
+        {
+          "change_percent": -3,
+          "charged_on": null,
+          "due": null,
+          "id": "gpt-5-mini",
+          "name": "gpt-5-mini",
+          "previous": "12.66",
+          "share": "20.9",
+          "spent": "12.33",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "30825000"
+          }
+        },
+        {
+          "change_percent": -3,
+          "charged_on": null,
+          "due": null,
+          "id": "text-embedding-3",
+          "name": "text-embedding-3",
+          "previous": "3.58",
+          "share": "5.9",
+          "spent": "3.49",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "202420000"
+          }
+        }
+      ],
+      "percent": 49,
+      "previous": {
+        "amount": "60.64",
+        "from": "2026-11-01",
+        "to": "2026-11-28"
+      },
+      "projection": "66.81",
+      "settled_days": 27,
+      "slot": 2,
+      "spent": "59.12",
+      "status": "current",
+      "through": "2026-12-28",
+      "usage_label": "tokens"
+    },
+    {
+      "budget": "40.00",
+      "budget_state": "on_track",
+      "change_percent": null,
+      "error": null,
+      "flags": [
+        "pending"
+      ],
+      "id": "openrouter",
+      "last_success_at": 1798419600000,
+      "name": "OpenRouter",
+      "next_attempt_at": 1798506000000,
+      "note": "Today is pending until the UTC day closes",
+      "part_label": "model",
+      "parts": [
+        {
+          "change_percent": null,
+          "charged_on": null,
+          "due": null,
+          "id": "deepseek-chat",
+          "name": "deepseek-chat",
+          "previous": null,
+          "share": "47.1",
+          "spent": "9.59",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "38360000"
+          }
+        },
+        {
+          "change_percent": null,
+          "charged_on": null,
+          "due": null,
+          "id": "qwen-coder",
+          "name": "qwen-coder",
+          "previous": null,
+          "share": "32.6",
+          "spent": "6.64",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "22576000"
+          }
+        },
+        {
+          "change_percent": null,
+          "charged_on": null,
+          "due": null,
+          "id": "gemini-flash",
+          "name": "gemini-flash",
+          "previous": null,
+          "share": "20.3",
+          "spent": "4.14",
+          "usage": {
+            "kind": "sum",
+            "unit": "tokens",
+            "value": "30222000"
+          }
+        }
+      ],
+      "percent": 51,
+      "previous": {
+        "amount": null,
+        "from": "2026-11-01",
+        "to": "2026-11-28"
+      },
+      "projection": "23.39",
+      "settled_days": 27,
+      "slot": 3,
+      "spent": "20.37",
+      "status": "partial",
+      "through": "2026-12-28",
+      "usage_label": "tokens"
+    },
+    {
+      "budget": "25.00",
+      "budget_state": "over",
+      "change_percent": 1,
+      "error": null,
+      "flags": [
+        "estimated",
+        "open"
+      ],
+      "id": "aws",
+      "last_success_at": 1798419600000,
+      "name": "AWS",
+      "next_attempt_at": 1798506000000,
+      "note": "Estimated until the month is invoiced",
+      "part_label": "service",
+      "parts": [
+        {
+          "change_percent": 0,
+          "charged_on": null,
+          "due": null,
+          "id": "Lightsail",
+          "name": "Lightsail",
+          "previous": "14.84",
+          "share": "52.4",
+          "spent": "14.84",
+          "usage": {
+            "kind": "sum",
+            "unit": "hours",
+            "value": "672"
+          }
+        },
+        {
+          "change_percent": 3,
+          "charged_on": null,
+          "due": null,
+          "id": "S3",
+          "name": "S3",
+          "previous": "9.54",
+          "share": "34.7",
+          "spent": "9.82",
+          "usage": {
+            "kind": "level",
+            "unit": "gb",
+            "value": "412"
+          }
+        },
+        {
+          "change_percent": 0,
+          "charged_on": null,
+          "due": null,
+          "id": "Route 53",
+          "name": "Route 53",
+          "previous": "3.64",
+          "share": "12.9",
+          "spent": "3.64",
+          "usage": {
+            "kind": "level",
+            "unit": "zones",
+            "value": "3"
+          }
+        }
+      ],
+      "percent": 113,
+      "previous": {
+        "amount": "28.02",
+        "from": "2026-11-01",
+        "to": "2026-11-28"
+      },
+      "projection": "31.32",
+      "settled_days": 27,
+      "slot": 4,
+      "spent": "28.30",
+      "status": "current",
+      "through": "2026-12-28",
+      "usage_label": "usage"
+    },
+    {
+      "budget": "165.00",
+      "budget_state": "on_track",
+      "change_percent": 0,
+      "error": null,
+      "flags": [
+        "manual"
+      ],
+      "id": "fixed",
+      "last_success_at": 1798416000000,
+      "name": "Fixed bills",
+      "next_attempt_at": 1798502400000,
+      "note": "Posted on the charge date, from config",
+      "part_label": "bill",
+      "parts": [
+        {
+          "change_percent": 0,
+          "charged_on": "2026-12-05",
+          "due": null,
+          "id": "claude-max",
+          "name": "Claude Max",
+          "previous": "100.00",
+          "share": "80.7",
+          "spent": "100.00",
+          "usage": null
+        },
+        {
+          "change_percent": 0,
+          "charged_on": "2026-12-12",
+          "due": null,
+          "id": "chatgpt-plus",
+          "name": "ChatGPT Plus",
+          "previous": "20.00",
+          "share": "16.1",
+          "spent": "20.00",
+          "usage": null
+        },
+        {
+          "change_percent": 0,
+          "charged_on": "2026-12-01",
+          "due": null,
+          "id": "github",
+          "name": "GitHub",
+          "previous": "4.00",
+          "share": "3.2",
+          "spent": "4.00",
+          "usage": null
+        }
+      ],
+      "percent": 75,
+      "previous": {
+        "amount": "124.00",
+        "from": "2026-11-01",
+        "to": "2026-11-28"
+      },
+      "projection": "124.00",
+      "settled_days": 27,
+      "slot": 5,
+      "spent": "124.00",
+      "status": "current",
+      "through": "2026-12-28",
+      "usage_label": "charged"
+    }
+  ],
+  "sources": [
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "github",
+      "kind": "activity",
+      "last_attempt_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419900000,
+      "name": "GitHub",
+      "next_attempt_at": 1798423500000,
+      "note": null,
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798405200000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "settling"
+      ],
+      "id": "anthropic",
+      "kind": "work",
+      "last_attempt_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419720000,
+      "name": "Anthropic",
+      "next_attempt_at": 1798423320000,
+      "note": "Settles in about 4 h, up to 24 h",
+      "status": "partial"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419720000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "openai",
+      "kind": "work",
+      "last_attempt_at": 1798419720000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419720000,
+      "name": "OpenAI",
+      "next_attempt_at": 1798423320000,
+      "note": "Daily cost buckets, UTC",
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798415999000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "pending"
+      ],
+      "id": "openrouter",
+      "kind": "work",
+      "last_attempt_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419600000,
+      "name": "OpenRouter",
+      "next_attempt_at": 1798506000000,
+      "note": "Today is pending until the UTC day closes",
+      "status": "partial"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419600000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "estimated",
+        "open"
+      ],
+      "id": "aws",
+      "kind": "work",
+      "last_attempt_at": 1798419600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419600000,
+      "name": "AWS",
+      "next_attempt_at": 1798506000000,
+      "note": "Estimated until the month is invoiced",
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798416000000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "manual"
+      ],
+      "id": "fixed",
+      "kind": "work",
+      "last_attempt_at": 1798416000000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798416000000,
+      "name": "Fixed bills",
+      "next_attempt_at": 1798502400000,
+      "note": "Posted on the charge date, from config",
+      "status": "current"
+    },
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798127999000,
+      "day_basis": "local",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "fx",
+      "kind": "fx",
+      "last_attempt_at": 1798410600000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798410600000,
+      "name": "USD / SGD",
+      "next_attempt_at": 1798497000000,
+      "note": null,
+      "status": "current"
+    }
+  ],
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  }
+}
