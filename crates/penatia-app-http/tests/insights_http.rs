@@ -548,6 +548,7 @@ const MONEY_FIELDS: &[(&str, &[&str])] = &[
             "providers[].parts[].due.amount",
             "providers[].parts[].previous",
             "providers[].parts[].spent",
+            "providers[].parts[].usage.value",
             "providers[].previous.amount",
             "providers[].projection",
             "providers[].spent",
@@ -587,6 +588,7 @@ const MONEY_FIELDS: &[(&str, &[&str])] = &[
             "accounts[].holdings[].last_good.unit_price",
             "accounts[].holdings[].native_value",
             "accounts[].holdings[].pl.amount",
+            "accounts[].holdings[].quantity",
             "accounts[].holdings[].unit_price",
             "accounts[].holdings[].value",
             "accounts[].value",
@@ -4172,9 +4174,11 @@ async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
     )
     .await
     .unwrap();
-    let refused = add(3).await.0;
+    let refused = add(3).await;
     tx.rollback().await.unwrap();
-    assert!(!refused.is_success(), "got {refused}");
+    let fallback = h.send(h.owner_req(Method::POST, "/api/v1/nope")).await;
+    assert_eq!(fallback.0, StatusCode::NOT_FOUND);
+    assert_eq_fallback(&refused, &fallback, "a write that waits too long");
     let stored: i64 = owner
         .query_one(
             "SELECT count(*) FROM ledger.transaction WHERE merchant = 'Endless'",
@@ -4187,6 +4191,82 @@ async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
     assert_eq!(asset().await.0, StatusCode::OK, "the ticket still works");
 
     drop(owner);
+    h.teardown().await;
+    lock.release().await;
+}
+
+// ============================================================================
+// 6. Days outside the calendar are refused by name; its last month is answered
+// ============================================================================
+
+#[tokio::test]
+async fn review_round3_dates_at_the_ends_of_the_calendar() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let h = Harness::build("r3_dates", true, None, None, None)
+        .await
+        .unwrap();
+    let api = "/api/v1/insights";
+    let message = "year must be 1900 or later";
+    let entry = |day: &str| {
+        json!({
+            "client_id": "00000000-0000-4000-8000-000000000099",
+            "merchant": "Ancient", "amount": "1.00", "day": day,
+            "flow": "spend", "category": null, "note": "", "account": "dbs-savings"
+        })
+    };
+    let preview = |from: &str, to: &str| {
+        h.owner_csv(
+            &format!(
+                "{api}/ledger/imports/preview?account=dbs-savings&name=a.csv&period_from={from}&period_to={to}"
+            ),
+            b"Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n".to_vec(),
+        )
+    };
+    let mut requests = Vec::new();
+    for year in ["0000", "0001", "1899"] {
+        requests.push((
+            400,
+            h.owner_req(
+                Method::GET,
+                &format!("{api}/spending/personal?month={year}-12"),
+            ),
+        ));
+        requests.push((400, preview(&format!("{year}-12-01"), "2026-12-28")));
+        requests.push((
+            422,
+            h.owner_json(
+                Method::POST,
+                &format!("{api}/ledger/transactions"),
+                &entry(&format!("{year}-12-31")),
+            ),
+        ));
+    }
+    for (status, request) in requests {
+        let label = format!("{} {}", request.method(), request.uri());
+        let (got, _, body) = h.send(request).await;
+        let text = String::from_utf8_lossy(&body);
+        assert_eq!(got.as_u16(), status, "{label}: {text}");
+        assert!(text.contains(message), "{label}: {text}");
+    }
+
+    let last = h.owner_req(
+        Method::GET,
+        &format!("{api}/spending/personal?month=9999-12"),
+    );
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(20), h.send(last))
+        .await
+        .expect("the last supported month must be answered");
+    let body: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["month"], "9999-12");
+
     h.teardown().await;
     lock.release().await;
 }

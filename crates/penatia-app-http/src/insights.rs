@@ -346,6 +346,15 @@ impl VerifiedOwner {
             .checked_sub(FINALIZE_RESERVE)
             .unwrap_or(self.deadline)
     }
+
+    /// Deadline for the wait on the owner's rows before a commit. It ends before
+    /// the work around it does, so that a wait that is too long is refused by the
+    /// gate with the fallback, and the write can still be rolled back.
+    fn hold_deadline(&self) -> Instant {
+        self.work_deadline()
+            .checked_sub(FINALIZE_RESERVE)
+            .unwrap_or(self.deadline)
+    }
 }
 
 /// Self-contained state for the Insights router (A5).
@@ -451,7 +460,7 @@ impl InsightsState {
 
     /// Build a `CommitGate` closure for writes (§2.1 step 3, Findings 1 & 4):
     /// acquires `FOR SHARE` on `app.principals` and `app.grants` within the
-    /// request's absolute deadline, samples the clock *after* locks return,
+    /// request's deadline for that wait, samples the clock *after* locks return,
     /// checks (d) and (e) against the locked rows, and holds the lock through
     /// the Insights commit. Any identity check or hold failure fails closed as
     /// [`InsightsError::GateRejected`].
@@ -459,7 +468,7 @@ impl InsightsState {
         let state = self.clone();
         let owner_id = owner.owner_id;
         let token_sha256 = owner.token_sha256;
-        let deadline = owner.deadline;
+        let deadline = owner.hold_deadline();
         Box::new(move || {
             Box::pin(async move {
                 let clock = state.clock.clone();
