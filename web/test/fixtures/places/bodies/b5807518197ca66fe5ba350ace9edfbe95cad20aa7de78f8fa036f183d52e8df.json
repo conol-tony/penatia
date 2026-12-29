@@ -1,26 +1,4 @@
 {
-  "events": [
-    {
-      "seq": 1,
-      "at": 1798254300000,
-      "principal": "owner",
-      "outcome": "changed",
-      "op": "create_site",
-      "revision": 1,
-      "target": {
-        "kind": "site",
-        "id": 1
-      },
-      "before": null,
-      "after": {
-        "site": {
-          "id": 1,
-          "name": "Home"
-        },
-        "room": null
-      },
-      "reason": null
-    }
-  ],
+  "events": [],
   "next_before": null
 }

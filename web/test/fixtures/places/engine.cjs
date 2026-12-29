@@ -672,7 +672,8 @@ function createWorld(overlay = "base", role = "admin") {
       const minAt = Math.min(...instants);
       const maxAt = Math.max(...instants);
 
-      // Determine eligible devices: currently in place OR had a visit containing any instant
+      // Determine eligible devices per Contract §4.2: currently in place, OR had a visit covering any
+      // requested instant, OR had an unknown interval covering an instant alongside a visit in [minAt, maxAt].
       const eligible = [];
       for (let id = 1; id <= 7; id++) {
         const cur = currentPlacement(id);
@@ -683,7 +684,8 @@ function createWorld(overlay = "base", role = "admin") {
         const { visits, unknown } = mergedVisitsForPlace(id, sel, Math.min(minAt, KNOWN_SINCE), maxAt + 1, reqRole);
         const anyAtInside = instants.some((at) => visits.some((v) => at >= v.from && (v.to === null || at < v.to)));
         const anyAtUnknown = instants.some((at) => unknown.some((u) => at >= u.from && at < u.to));
-        if (isCurrent || anyAtInside || (anyAtUnknown && visits.length > 0)) {
+        const anyVisitInQueryRange = visits.some((v) => v.from <= maxAt && (v.to === null || v.to > minAt));
+        if (isCurrent || anyAtInside || (anyAtUnknown && anyVisitInQueryRange)) {
           eligible.push({ id, visits, unknown });
         }
       }
@@ -940,6 +942,8 @@ function createWorld(overlay = "base", role = "admin") {
       };
       filtered = filtered.filter((ev) => {
         if (ev.outcome !== "changed") return false;
+        // Per Contract §4.2, `<site>/direct` and `unassigned` match placement events ONLY (never site CRUD).
+        if ((sel.kind === "direct" || sel.kind === "unassigned") && ev.target?.kind !== "device") return false;
         if (ev.target?.kind === "site" && sel.kind === "site" && ev.target.id === sel.siteId) return true;
         if (ev.target?.kind === "room" && sel.kind === "room" && ev.target.id === sel.roomId) return true;
         return snapMatches(ev.before) || snapMatches(ev.after);

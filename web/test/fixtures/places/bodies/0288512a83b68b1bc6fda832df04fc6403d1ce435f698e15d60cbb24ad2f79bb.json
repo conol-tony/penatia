@@ -1,0 +1,24 @@
+{
+  "mode": "buckets",
+  "format": "compact-v1",
+  "place": "1/3",
+  "from": 1798416900000,
+  "to": 1798420500000,
+  "bucket_ms": 300000,
+  "devices": [
+    {
+      "device": 7,
+      "current": true,
+      "retired": false,
+      "visits": [
+        {
+          "from": 1798416900000,
+          "to": null
+        }
+      ],
+      "unknown": [],
+      "series": []
+    }
+  ],
+  "next_after_device": null
+}

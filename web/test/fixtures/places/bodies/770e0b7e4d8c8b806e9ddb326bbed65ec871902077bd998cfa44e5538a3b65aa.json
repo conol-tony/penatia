@@ -1,0 +1,31 @@
+{
+  "device": 7,
+  "from": 1798333920000,
+  "to": 1798420320000,
+  "measurements": [
+    {
+      "endpoint": 1,
+      "capability": "0x0402/0x0000",
+      "label": "Temperature",
+      "unit": "°C",
+      "type": "float",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    },
+    {
+      "endpoint": 1,
+      "capability": "0x0405/0x0000",
+      "label": "Humidity",
+      "unit": "%",
+      "type": "float",
+      "fidelity": "reported",
+      "reported_at": 1798420320000,
+      "first_at": 1798333920000,
+      "last_at": 1798420320000,
+      "samples": 288
+    }
+  ]
+}

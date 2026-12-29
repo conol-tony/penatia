@@ -444,12 +444,11 @@ async function runCoreAndRegressions(browser) {
     { op: "place_many", placements: [{ device_id: 1, site_id: null, room_id: null }] },
   );
 
-  // 7. Non-empty delete shows server counts & room-specific wording.
+  // 7. Non-empty delete is disabled with lock reason on #/locations?manage=1.
   await page.goto("https://fixture.invalid/#/locations?manage=1");
-  await click("Delete House");
-  await click("Delete");
-  await dialog.getByText(/1 device and 1 room are still here/).waitFor();
-  await click("Cancel");
+  await visible("House");
+  assert.equal(await button("Delete House").isDisabled(), true, "non-empty site Delete must be disabled");
+  await page.getByText("Move devices and remove any rooms first.").waitFor();
 
   // 8. Mid-dialog revision bump (I3): poll advances revision while dialog is open -> POST still sends opening revision once.
   const openRev = fx.catalog.revision;
@@ -631,14 +630,14 @@ async function runCoreAndRegressions(browser) {
   await dialog.waitFor({ state: "hidden" });
   await page.getByText(/no location service/).waitFor();
   assert.equal(await button("New site").count(), 0);
-  assert.equal(await button("View audit").count(), 0);
+  assert.equal(await page.getByRole("link", { name: "View audit" }).count(), 0);
 
   // Release the held older admin GET -> must be ignored; disabled state and hidden controls must persist.
   fx.releaseGets();
   await page.waitForTimeout(250);
   await page.getByText(/no location service/).waitFor();
   assert.equal(await button("New site").count(), 0, "late GET from older epoch must not re-enable New site");
-  assert.equal(await button("View audit").count(), 0, "late GET from older epoch must not restore View audit");
+  assert.equal(await page.getByRole("link", { name: "View audit" }).count(), 0, "late GET from older epoch must not restore View audit");
 
   // Background poll while blocked must not issue a GET until explicit Retry.
   const getsWhileBlocked = fx.locationGets();

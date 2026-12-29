@@ -21,6 +21,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/devices/1/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "6b7b4f3d415d83ce21d820534df7560edd792518dbf251fa0b1b40a15bed682f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/1/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -30,6 +45,21 @@
       },
       "status": 200,
       "file": "f59a217913d973ab685f061a2dc7baea313977e9752839f1dee6b51f3faf617f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/2/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5668c954522f1ed2af4d3ca2208cef63074cf0a83e75b2a6ab22e391c9b65a3f.json"
     },
     {
       "overlay": "base",
@@ -51,6 +81,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/devices/3/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9335f79dadee6403b811f6337bda6cb574045b4fc4f24f17359234e0d8576992.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/3/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -60,6 +105,21 @@
       },
       "status": 200,
       "file": "c84561ad84a6bcbc7b28a1e2fabffdc4d611b3af82268839cb4851f01351cc02.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/4/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2911e7f7c6e0fd41e13cfe628370cb004110b2c0b9a2cfb529bdac56773abc50.json"
     },
     {
       "overlay": "base",
@@ -81,6 +141,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/devices/5/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "ec70b0def0bf63f1dac6c643c416d193f036b418fc768faf2bee6c4b866333ee.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/5/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -96,6 +171,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/devices/6/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5a55ae4ab8a765a12b3797e6f9a8b481b7c803d9d7d6490be685f67cb19850a7.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/6/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -105,6 +195,21 @@
       },
       "status": 200,
       "file": "d0464d6919e1a0333d20718d65e8e538f4d42c359fe4475576bcf141707a7e5e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/devices/7/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8fa56c5afffdccb8bc527bc41a424877bf543ba60d33d8ce8c3f76d3d543d434.json"
     },
     {
       "overlay": "base",
@@ -261,6 +366,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=1",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "97b7007a461ff220e08c04179ba12107c6c469e8906bb57ee9f129cf6a6a9b35.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=1&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -270,6 +390,21 @@
       },
       "status": 200,
       "file": "b66b34f2d8455b3cdc7712dad5e0b020a2d4eba630a2c7d123086ded394f9e94.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=2",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d13c351e389880f34138986f5c57100f206a7a1e3bbe2dcc8b4d602715a1f287.json"
     },
     {
       "overlay": "base",
@@ -291,6 +426,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=3",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "dd54a68a900948cb8483010ae4deaf5e0ffcdd2d286add33ac9594c24698e96b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=3&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -300,6 +450,21 @@
       },
       "status": 200,
       "file": "b4799c88cc65215cd789fc8c8ab99c6d9efd4715539a3e5e78cf0f8ad9d2195e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=4",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "72e6ed226f4df28e033c38ebdd1bc00958c5a9a01f90e94a25473fcb0060dfb0.json"
     },
     {
       "overlay": "base",
@@ -336,6 +501,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=5",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "842ac872e88f8800059dc5f127ec948f75358509b35f79f6ac5ebd2acadc8b36.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=5&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -351,6 +531,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=6",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "cbd37c8cdf9d6f1600218307f68d038567717a5ba82cbaaf8fbdc558d449e15b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=6&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -360,6 +555,21 @@
       },
       "status": 200,
       "file": "fbca6b4b40f1f289da47ddebd6c15824580555c27ebbda6abe0958def64d1e16.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=7",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "1514d3fcefb408c86fe959e8ab7c024cb4e2debcbd39a7f76c4627df410f8d13.json"
     },
     {
       "overlay": "base",
@@ -485,6 +695,111 @@
       "overlay": "base",
       "role": "admin",
       "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7d64668ab2b7520110ccb6bf80813264037ab0e22e984aa4ff6732266349d172.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "61d844374079ffceff233088ca037bd27f0a0cc061a15988b50d31c236fe5e3e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "093d66977179389e52b0b2640b9f1cd841911838c09a42282ea22d12cd8095d8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F4&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2025310e9afb5cc8c01366683c7766e85da17bbf2c4eff98b397436f12682922.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2Fdirect&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "91cdc1ccaff476a2b55789059f5ae8f825670a1aacf1726af495450460431c3d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "260661c1474cb80876cc1adb350907ca61a49fdffd4c5c11bff1daf26929fba4.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "64d3e346b7eab2ff44a73a216ec328da26c871bbf5314a3bbe07072a0fce6cbf.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
       "path": "/api/v1/locations/telemetry",
       "query": "at=1798333920000%2C1798337520000%2C1798341120000%2C1798344720000%2C1798348320000%2C1798351920000%2C1798355520000%2C1798359120000%2C1798362720000%2C1798366320000%2C1798369920000%2C1798373520000%2C1798377120000%2C1798380720000%2C1798384320000%2C1798387920000%2C1798391520000%2C1798395120000%2C1798398720000%2C1798402320000%2C1798405920000%2C1798409520000%2C1798413120000%2C1798416720000%2C1798420320000&capabilities=x.host.cpu-percent%2Cx.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&max_age_ms=900000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total",
       "step": "",
@@ -585,6 +900,21 @@
       },
       "status": 200,
       "file": "2e4fe85166c9ce3d41960b47ae687e729ce3068dc82f340a6bd9e8fe6d428652.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "at=1798359120000&capabilities=x.host.cpu-percent%2Cx.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&max_age_ms=900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "58ba98f3d7055ade706419c3eadf6746b706cbfd7914d1800b1eedad458124ee.json"
     },
     {
       "overlay": "base",
@@ -741,6 +1071,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0e8cb780ceb2d608f53567156787adb6cfe8115b60cf2a86d05ca3af39abb5f6.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -750,6 +1095,21 @@
       },
       "status": 200,
       "file": "97c198b827c8f41f33aa43fe219dc43c7cbb65aebaa02080ccbc29a398f4646a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "82ac614c03a73e5c759309d4bec71a664c839f47662e83a41a61b964457e2408.json"
     },
     {
       "overlay": "base",
@@ -771,6 +1131,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a5ca5bc60a4bc113570aa842f76f4e047b535d2b7037b4ddbead9db5bdd3bc29.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F4&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -780,6 +1155,21 @@
       },
       "status": 200,
       "file": "5eb11f4da8b0bbc4bb63310fa255b87bba7c58aa26ea12751d53f6e15d071dfa.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F4&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "cdeb1ca95dded16b300dd1242a45b186e571b212076300fafa4b0a8067b3807c.json"
     },
     {
       "overlay": "base",
@@ -801,6 +1191,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2Fdirect&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "e1cd6f3ddb2241463a86bdffa7ccc005672147ac7c8feaea5fd391fadff20812.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -816,6 +1221,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "54f0b33be9a6f8e3f74736baa0137a260a3a0ecb16d6460644010807af0dc95e.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -825,6 +1245,21 @@
       },
       "status": 200,
       "file": "2f9a99f86d764615dbddd7cbb9c64b9b1a728acb90894b4f83f4ec46648fe629.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "e6efdb107bb989f904a168caf957f83466c809bd9dcb0c3f6791a9c7588d4ed7.json"
     },
     {
       "overlay": "base",
@@ -936,6 +1371,111 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0ac6a404b4a4cbc94444a278fdc8b63af19f0752705b56a57171a7cfe51aa691.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7f4714965eccb118b69422f371920bdf2eb435d65341c16e05de7a061583f1b4.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "962ac07d61fba4bae9108f98f61cb91e9ff301cb0b82539b146493558654d785.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F4&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "eb88090f289393ed19d0114fa12a41c15321f2b2f8f77dfc88811792f64d9b87.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2Fdirect&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4724d7c808c61094f226b91b2c79ac03827aa053761a11058278a5e57309badc.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "805815a83dff47b4b12774ceefc5e12195fe8c04d1132255b186b3b3bb22cafb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5d698e2254127a12f9e6b864b0cade427155ec734c91580535c7c5a96512afe7.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=x.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F1&to=1798420500000",
       "step": "",
       "request": {
@@ -1041,6 +1581,216 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "25b3917dc16e1f84083d873230e4dbee24c33b12f61263a2b2abff6983d1a886.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "552d5d1125698d1cc3174bdec961e13593350afb0067446ebfe1e6001cdf4968.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "bd3e1b6bb51ea61306b45845b8d9c1d52bae17e53f75523826fef76017adf2ab.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F4&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "12cd89c63199acba9eaf7fa8b30f647b966e8c1dd8fee77c3c3e776c691c501a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2Fdirect&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7eb8c1cc0934b0861dbc024b1a753fffb2fe656293186021e18f0f66e86cfffe.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4303844263ca6cb4cdf06d7a8d08417629e3a58fffb6480f9a16ed28c64307ea.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a6c7db1cf71fd02a7c9af41d9d8d67e058e936e463dcf07f13ba2dd02fc54758.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2dc45be7e7d2d1898b580b954110e3564823f94100fd3686863af7b1b4cc4e12.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "982272251e5dff2b45a837395a88c98a059f611f410d9c18be4ff72622db2ffe.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "dcce4f8d3788d738a9f82e7074a98b2cf3f8463d3e5fe7c342a67bd8b77b6790.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F4&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c1c10805d5ec51b79e62e6f127c0a75aef43fd451cd34fcbcd27985596d852af.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2Fdirect&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "72006c086ae072478cf69459e23a624b8d0cb35ad76b1337d3a040f85da31620.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a65fd550a088063c298c28d67eb5224b607cd4c5bed552f0702ba1df8639944d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "85fdc88820393635dfdbb193079b9d167b15f2c28011b703352560c43ed34351.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -1050,6 +1800,21 @@
       },
       "status": 200,
       "file": "e67edc1a67ed52b1bda0ed94d8cd53cc70f929d65674a12ebc113eee8e8a694c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "cfa9377c551b5f37462276dcfbdce10eed13a211ccaa0c052dbebca76425aeae.json"
     },
     {
       "overlay": "base",
@@ -1071,6 +1836,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "99c83a42de017e34cfc8cd0498155e23503b232adb7f056af8bd5e3d2652c781.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -1080,6 +1860,21 @@
       },
       "status": 200,
       "file": "606c352560d2de675293535216035468149b14f23755ee2ae341de33fdaba5ee.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "22e4422c03b33563d2d707999357be70bf9445a0e84717425759d772af67e625.json"
     },
     {
       "overlay": "base",
@@ -1101,6 +1896,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F4&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b1f5d8141f459982086e1d2245e2d9a3dbbf0d627c8141a8e893bbc206d665bd.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2Fdirect&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -1110,6 +1920,21 @@
       },
       "status": 200,
       "file": "00ac41e574280f4cba6c67991db613c8d6effeb44cc0eecb2e7b966e3f48a4f8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2Fdirect&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "88a704be2fe3e03cf668f24c81c3ff15470494969930e883e568b1698b29f0b9.json"
     },
     {
       "overlay": "base",
@@ -1131,6 +1956,21 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a89bb09b400f794ab88660c2f8aa004f58329c92bc988081e0c77a71931e4431.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -1140,6 +1980,21 @@
       },
       "status": 200,
       "file": "2e2ccbba386a4ebc25fc05a9701975888df40f694f42554d2defb0c1989b7fe8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "ed80a4c97631c7ef322875eabad8ebd6454ae1a88924bf630e03d128728f04a1.json"
     },
     {
       "overlay": "base",
@@ -1251,6 +2106,111 @@
       "role": "admin",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8705af640e4a937ec60ebb1733932f9792b65d44707be2f80f86ae5535d22ad3.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f4efe5c887230f659d29887349ea6ec60dd1cdc034d562035a2eec627aa3c3ad.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a535b5b4caad7d8d0e39103f11ccbaf7ffac5f7df815fd676fb33fe61e43fa25.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F4&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "ad90a467478d74e73d22f9546170968f2cb7b2bf8882d279fd221b01bb47cfa7.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2Fdirect&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7be70d035f8d4d291a6bed86a3a86115554b9977d3855dfcea90fa8840b3b4f3.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "681b0204599622892e4b4eb5474c6a7aef27c0c6068ce463b93e486c06948b98.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "70ee6c384c3223e14f170bcf61747d7886178e5c2fbbb8ca666415d41ebca1f5.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=x.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&to=1798423200000",
       "step": "",
       "request": {
@@ -1353,6 +2313,216 @@
     },
     {
       "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d98c0243b4fac2b96b0c44de863b708249d36bfba63cec006c22102c5265c323.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "94bf0c6b629bfbb300b4ed0623329fe8f66afa8d8157a8580279e5c79c96e21c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2ed6d7175ca088a165be724c134f2f1e4ed591200d5e7249dad78690c666ff91.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F4&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "5c665dc3cfc71804dbd317ba84a236f2114623982a327410f32ba4c9e3f5f36a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2Fdirect&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0cab6566d0ac999c583b13543920de2d26b17277eceeaaf2290cef0e8c44a184.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "e80ae9db5590d9c679ae77cbcd414aa31ab788dad71d54dd6b21b811fce966f8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a911087bdb0bd48e2fe580f72a2f08a22a7df5f33b0c9a74966ba3cbe1b82946.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "39f17c4bbbcd872fb86e61f0f37f2689680f3a2262cdfc8886d5d9b169e9a338.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4811beff45db55d41d02d9e680ae0031cacd0e9705bef58e14c310b032b9f132.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2fdfb39a503b11acb2488e237f1a4136044c8d8ddda509261781921b57e7ea75.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F4&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8f79e79981e7b5542022cbb977162b25a521ce668b7a9170f71e3b46b9f1a152.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2Fdirect&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c1e432373d775d3c512967e7a50ae70a23a821a799e4a0c31254a27db975a459.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "1fc07e2f0676ab63020b8606acc744f8d5fa75720d78e68de330f9c358d74af6.json"
+    },
+    {
+      "overlay": "base",
+      "role": "admin",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2891953c64db41f5aa2d134c1fd5197e282ea23fa26d12b48a007c1c0947b823.json"
+    },
+    {
+      "overlay": "base",
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/devices",
@@ -1365,6 +2535,21 @@
       },
       "status": 200,
       "file": "ecd682f45f93441b4a139d08e74701cf3d79ede3515561afafe1e107204947f0.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/1/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "40d9c14fc48aa6768f19c81e5107b95bf06bbf42740c412ebe9ee0cd4bea14de.json"
     },
     {
       "overlay": "base",
@@ -1386,6 +2571,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/devices/2/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "305689be9faadb983df75895c072af14c653d235182b40f83e6e7afdb505a912.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/2/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -1395,6 +2595,21 @@
       },
       "status": 200,
       "file": "dad1a2fe0e8c1ceadf1612ffa7e0e4e2ba1cbf53202534124b13f28afb870174.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/3/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "01294c7b9055d9679bc6c6c0f1853ea0ab510cb3cda578f492675f8338184cb9.json"
     },
     {
       "overlay": "base",
@@ -1416,6 +2631,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/devices/4/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "fdf11648ccf7895ac07be2658c24322e5429cda021a78eb0f8a8c5d1b4245d9c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/4/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -1425,6 +2655,21 @@
       },
       "status": 200,
       "file": "b3b05491cf00cb9a9d8d8ecf7e36db617d31977c6eb55eba02c6a6642c751389.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/5/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c8d062aa488e647e341f8859f4743f807bd997aadfc94dfb9eeb00c73214536d.json"
     },
     {
       "overlay": "base",
@@ -1446,6 +2691,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/devices/6/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9a80dcc108637f60be805f181c853be1040bbb0a3fbd8dfc4a8bac5a8b0956c4.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/6/measurements",
       "query": "from=1798333920000&to=1798420320000",
       "step": "",
       "request": {
@@ -1455,6 +2715,21 @@
       },
       "status": 200,
       "file": "35246d6f6688b2853150e4e64d15e93598cdf8041c4e903baf5f67c4855ed710.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/devices/7/measurements",
+      "query": "",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "770e0b7e4d8c8b806e9ddb326bbed65ec871902077bd998cfa44e5538a3b65aa.json"
     },
     {
       "overlay": "base",
@@ -1491,6 +2766,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=1",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0fa3f3a2ccd14db67f8934dccdfdd62b141741a9fa1d406f416c8b44aef3fb54.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=1&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -1500,6 +2790,21 @@
       },
       "status": 200,
       "file": "ec68c7d0af4cc03109b34bbc460f269331a3cc36db25983da669027ecbf2644d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=2",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a9ce27ed6bdee74b69dcf13b1d1e4fcae033af32d445ccb351104d9cd81de323.json"
     },
     {
       "overlay": "base",
@@ -1521,6 +2826,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=3",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d80365d9ea70113b614c285b8ebef8925fd9ca2621cfa59ebd339abb086c65a1.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=3&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -1530,6 +2850,21 @@
       },
       "status": 200,
       "file": "0d49ac3a0af124a1f399db49cb6f3f9715ceebeec1c26c0d0b89a7d5e5359184.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=4",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "fdd8f5302105d92ad3af5645204fb3a0bf2bbe8ca8a68dff9ef3316636af9599.json"
     },
     {
       "overlay": "base",
@@ -1566,6 +2901,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=5",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "74c11c5110028de0cbad39de0cac635a17a0385439f8bc54a443e7f27f9f7e1f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=5&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -1581,6 +2931,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/placements",
+      "query": "device_id=6",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c2ae1fc5525e73d4d268b19039fef0c165e895d2f7f166ede3420c09995e22b8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
       "query": "device_id=6&from=1798254000000&to=1798420320000",
       "step": "",
       "request": {
@@ -1590,6 +2955,21 @@
       },
       "status": 200,
       "file": "64c9e6b5a3f34d6cceeb7a41c8330034485141cb0dc42be63fe657c887c1396a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "device_id=7",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "53618faa6d820c4214d683290768e6f220787b1bbc077f4b381a62563313a355.json"
     },
     {
       "overlay": "base",
@@ -1685,6 +3065,81 @@
       "overlay": "base",
       "role": "reader",
       "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "e42b714bbd9520f21bed7fa9b59575c7e33838e202365a60191a2d4e219f7fe4.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "fa67e7515a19a32c676dbd5d7573b7bef8f8c6a50f91fc26d8788ab47cd13342.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "6dd4dbc9781f65bfc988a4e9e6840155a467c2ae6074489908a7ea3e7bff580d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f951a86658285f8637b790fa7264a60213cc6f94da5a6b21ab80a62658c7b177.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/placements",
+      "query": "from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "2deb55dc6aec59cdb5ec1a36b8691114e6686b3fa65ac57d0fb9d18cfdb9c302.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
       "path": "/api/v1/locations/telemetry",
       "query": "at=1798333920000%2C1798337520000%2C1798341120000%2C1798344720000%2C1798348320000%2C1798351920000%2C1798355520000%2C1798359120000%2C1798362720000%2C1798366320000%2C1798369920000%2C1798373520000%2C1798377120000%2C1798380720000%2C1798384320000%2C1798387920000%2C1798391520000%2C1798395120000%2C1798398720000%2C1798402320000%2C1798405920000%2C1798409520000%2C1798413120000%2C1798416720000%2C1798420320000&capabilities=x.host.cpu-percent%2Cx.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&max_age_ms=900000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total",
       "step": "",
@@ -1755,6 +3210,21 @@
       },
       "status": 200,
       "file": "a7defbcae60529cece399b36dc9f9ffba50e6f0f6b661c3142aa6d25db7940bc.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "at=1798359120000&capabilities=x.host.cpu-percent%2Cx.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&max_age_ms=900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "dec9367c04ef7377466e402cb3a3e783ee68ad6aeebed16b3056dbb1611e0522.json"
     },
     {
       "overlay": "base",
@@ -1881,6 +3351,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "9ea2f958700c7e51a31a99fb78743ac850bb5e405773e8554bcd4e27b0b6ec2f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -1890,6 +3375,21 @@
       },
       "status": 200,
       "file": "fa11ad799bc2bd787e42ab7f27238110077e91e3f2c477e337ff3dd569a3b04f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8e45414c5be21518cd5834752d9dbe529ad9503dc74ffae52111bc5be0a73764.json"
     },
     {
       "overlay": "base",
@@ -1911,6 +3411,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f45d71b7cf100fd7fbd10519952535b1b7f4f541be6260e6890cdc2388c449f8.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -1926,6 +3441,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "df930f0ca524539c72887d3694c16b7a603a23c25c02943e48df30aa0138d1fc.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
       "step": "",
       "request": {
@@ -1935,6 +3465,21 @@
       },
       "status": 200,
       "file": "fb9eef4f49d6508ef9b854c26e0c6b921945fb5fa1b5c15b0e69c43a79534275.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4e42ddc995f52ee1a28c8265895298c232a7ee6c9afb0850cc1b74ccac137109.json"
     },
     {
       "overlay": "base",
@@ -2016,6 +3561,81 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "30edb116229c8c1be47477d4177f188f91c65f61af2a5a9b78eeee739e4919ee.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f131ec82463a1882355be0599c848179027553b3c85215af672e9ea3505acd83.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "efa28689f8577f50c430349209e8e593fd08f211f3661ae8f4de1dfe5ceeacc2.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "de1700eeafb1d9f2a07a617d08287f1228a43568cc91d7a07f745fc0da69887f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.cpu-percent&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "053f679dcf407527c26d7e976983bd47a73188321aaaad852a701c3e08c4ec3f.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=12&capabilities=x.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798416900000&place=1%2F1&to=1798420500000",
       "step": "",
       "request": {
@@ -2091,6 +3711,156 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "56ac607089a0e9281e07c63264b99e65234fdf20663aadaf8dc2b8b95a113c7d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F2&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "36dbb489c303056e7407a9ec0aaf53f5d1d2fcc6c095e90ce79542408425ca7d.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1%2F3&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "0288512a83b68b1bc6fda832df04fc6403d1ce435f698e15d60cbb24ad2f79bb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=1&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "523a3cd4a7a10ad27fc638eb01d1817e1af2b3fe0af4fd2fed7b6347eac39d96.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&capabilities=x.host.memory-percent&from=1798416900000&place=unassigned&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d028503234acc15644cb23583f574a352723f0fde7ea45d43e84d4e60d894060.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "6137d103fa4f0f9a7c6b9e67830cc7ff402f5a5e8c27c8136894cfc1b04ccf7c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d723f6479e903045b7b0509ff3f7f05da8af64f7f1d9342a92f0d47f9585cf67.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "8682734b8bf9075e89f3de079be31b544a6ec78e34807db4116d534b8f3c8923.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b1c10792b9d02d3cae6c260883e7cf83097c8622b652457871466a91a0d7aef0.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=12&from=1798416900000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798420500000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "39028b005f9e25046ae9c3c78413f7034b6fa6d5f3dadd9b9d99aba913feb62a.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -2100,6 +3870,21 @@
       },
       "status": 200,
       "file": "84c2a363e74b8a0308ea6ce4c5b12abfbea789e8e8e21553e70e6190b90121fb.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "afde9531db1be226c9935747660d8f792cdd4ed70d7d9b8ebf2b54d29205a71b.json"
     },
     {
       "overlay": "base",
@@ -2121,6 +3906,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "7febfb91db0e41236c19628644aabd03e55ae8cae685936a3633e30e3c228cad.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -2130,6 +3930,21 @@
       },
       "status": 200,
       "file": "232ce4e98276832cb691563c073060a043fe2cea500c1d2c91a7f980ebde64ee.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "ff0634c0cce1e82282c37fd1446452c2adc2c32d1f171c1050f32025b91f5d68.json"
     },
     {
       "overlay": "base",
@@ -2151,6 +3966,21 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "4534d42119210dbda7b1f0c07a0b10c72892a2770897cc7a1cf74c70886c9f3b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
       "step": "",
       "request": {
@@ -2160,6 +3990,21 @@
       },
       "status": 200,
       "file": "fce979257bd830f664e91635a8fad50dcee241aa6ce2b4718882483d5b2e51ce.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "04463aab2f8bd84d39f7ef4116c0ca711f5c3c01ba687504c15be9c548a1751c.json"
     },
     {
       "overlay": "base",
@@ -2241,6 +4086,81 @@
       "role": "reader",
       "method": "GET",
       "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "fab864f3bb3c5ab3ceaaac9aee1e6e61e7cdaddcebe4be8b02bdb31e37dbb242.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "6cac85c3be486f632c0b3903ad8c1c0238d5dafeaaee807182c364af56103012.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "43a19ae42082990095f4edbca43ee1a38100a313a5533e03d177f9334d54bdf1.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "c31e1de3a6695af8d7323fe7e6c5c21f0ae7cf390b7531db61de0b2ca68b0192.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.cpu-percent&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "f6b72cc5b03b4ced4f53332840b2bc053f3ff36dcd163314c57416290301705c.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
       "query": "buckets=24&capabilities=x.host.memory-percent%2C0x0402%2F0x0000%2C0x0405%2F0x0000&from=1798336800000&place=1%2F1&to=1798423200000",
       "step": "",
       "request": {
@@ -2310,6 +4230,156 @@
       },
       "status": 200,
       "file": "77ce86e8da28c43e30ef69e84301e4c3b4da118d56dd5a2e42034bb741b16c44.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "446194d121df02753bb132e2ea486b2a298455e7e1ae1ce2aa4cd56ac0bae399.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F2&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "202725a189e0b1460c23bf4f10b7eb0f2a21b3dece18a48ad5edc1113b78ce06.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1%2F3&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b11ce5d51c6e4ed5dd3895147251b4acb0d22a798a5a89b5d5d2de46f11bc671.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=1&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "78ad56882e0d039a1bcb3a5aafbaedfb8d5f5861d4d96883ffdb1f540929cba9.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&capabilities=x.host.memory-percent&from=1798336800000&place=unassigned&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "44d98ba38940d14fe31b7c94e35297de5ac05315796b25cb5aadc67d96295e3b.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "a4678c8579f7ac4b56345f443ea497828198531af32f64fc36639f76cb1a9698.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F2&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "329fe73c404910411d3446ba6f7391fffa7ce3bb92385ec48d6b118b51ff97be.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1%2F3&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "b6a776473b0edc847cbecc4de02739e4456df6c2c503543871993199c04aea48.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=1&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "25441182a9d9f6a6f840dc839916924e498ccfa82280a76752d8bf0cc75fb697.json"
+    },
+    {
+      "overlay": "base",
+      "role": "reader",
+      "method": "GET",
+      "path": "/api/v1/locations/telemetry",
+      "query": "buckets=24&from=1798336800000&place=unassigned&ratios=x.host.disk-used%3Ax.host.disk-total&to=1798423200000",
+      "step": "",
+      "request": {
+        "content_type": null,
+        "body": null,
+        "body_file": null
+      },
+      "status": 200,
+      "file": "cbaca6698f0246baa0afec5b26b2a692347c8597a05e87d66291948aec13c89a.json"
     },
     {
       "overlay": "catalog-fail",
@@ -2430,6 +4500,81 @@
       },
       "status": 200,
       "file": "bd03a2f0e5db82edcbacc84ca3e9d9733d99ed2a0726c7c55387012aef3f7503.json"
+    },
+    {
+      "overlay": "move-nas",
+      "role": "admin",
+      "method": "POST",
+      "path": "/api/v1/locations",
+      "query": "",
+      "step": "conflict/001",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "op": "place_many",
+          "revision": 11,
+          "placements": [
+            {
+              "device_id": 5,
+              "site_id": 1,
+              "room_id": 1
+            }
+          ]
+        },
+        "body_file": null
+      },
+      "status": 409,
+      "file": "639e82aa93580c712237bd0f8d64785f924a195639d5fb36c6a17218ac2db237.json"
+    },
+    {
+      "overlay": "move-nas",
+      "role": "admin",
+      "method": "POST",
+      "path": "/api/v1/locations",
+      "query": "",
+      "step": "conflict/002",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "op": "place_many",
+          "revision": 12,
+          "placements": [
+            {
+              "device_id": 5,
+              "site_id": 1,
+              "room_id": 4
+            }
+          ]
+        },
+        "body_file": null
+      },
+      "status": 200,
+      "file": "d46c43c60b05bf95e62c5c99cc80c77eb45db1c11e422cfe4aa2ac3d2a55fd2e.json"
+    },
+    {
+      "overlay": "move-nas",
+      "role": "admin",
+      "method": "POST",
+      "path": "/api/v1/locations",
+      "query": "",
+      "step": "conflict/003",
+      "request": {
+        "content_type": "application/json",
+        "body": {
+          "op": "place_many",
+          "revision": 12,
+          "placements": [
+            {
+              "device_id": 5,
+              "site_id": 1,
+              "room_id": 4
+            }
+          ]
+        },
+        "body_file": null
+      },
+      "status": 409,
+      "file": "30101ef8c9649971302d6da3bd85257a13929c7d73116b78e0ad9208980b0b3f.json"
     },
     {
       "overlay": "move-nas",

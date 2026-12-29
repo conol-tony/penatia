@@ -63,16 +63,26 @@ for (const role of ["admin", "reader"]) {
     ? ["1", "1/1", "1/2", "1/3", "1/4", "1/direct", "unassigned"]
     : ["1", "1/1", "1/2", "1/3", "unassigned"]; // reader projection hides empty Bedroom (1/4)
 
-  // C1 placements by place & by device
+  // C1 placements by place (24h and 1h windows) & by device
   for (const place of places) {
-    const q = { place, from: W24_FROM, to: W24_TO };
-    const res = w.handlePlacements(q, role);
-    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, status: res.status, json: res.json });
+    for (const [from, to] of [
+      [W24_FROM, W24_TO],
+      [W1_FROM, W1_TO],
+    ]) {
+      const q = { place, from, to };
+      const res = w.handlePlacements(q, role);
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, status: res.status, json: res.json });
+    }
   }
   for (let id = 1; id <= 7; id++) {
     const q = { device_id: id, from: KNOWN_SINCE, to: T };
     const res = w.handlePlacements(q, role);
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, status: res.status, json: res.json });
+
+    // Also record no-window C1 device_id query (used directly by DeviceLocation).
+    const qDefault = { device_id: id };
+    const resDefault = w.handlePlacements(qDefault, role);
+    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: qDefault, status: resDefault.status, json: resDefault.json });
   }
   // Window starting 25 Dec (before history began) -> unknown span!
   const dec25 = SGT(25, 0, 0);
@@ -80,7 +90,7 @@ for (const role of ["admin", "reader"]) {
   const preHistRes = w.handlePlacements(preHistQ, role);
   record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: preHistQ, status: preHistRes.status, json: preHistRes.json });
 
-  // C2 bucket mode (24h and 1h, CPU / RAM / Disk / Climate)
+  // C2 bucket mode (24h and 1h, CPU / RAM / Disk / Host-only / Climate-only tile calls)
   for (const place of places) {
     for (const [from, to, buckets] of [
       [W24_FROM, W24_TO, 24],
@@ -89,11 +99,23 @@ for (const role of ["admin", "reader"]) {
       const qCpu = { place, capabilities: "x.host.cpu-percent,0x0402/0x0000,0x0405/0x0000", from, to, buckets };
       record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpu, ...w.handleTelemetry(qCpu, role) });
 
+      const qCpuOnly = { place, capabilities: "x.host.cpu-percent", from, to, buckets };
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpuOnly, ...w.handleTelemetry(qCpuOnly, role) });
+
+      const qClimOnly = { place, capabilities: "0x0402/0x0000,0x0405/0x0000", from, to, buckets };
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qClimOnly, ...w.handleTelemetry(qClimOnly, role) });
+
       const qRam = { place, capabilities: "x.host.memory-percent,0x0402/0x0000,0x0405/0x0000", from, to, buckets };
       record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qRam, ...w.handleTelemetry(qRam, role) });
 
+      const qRamOnly = { place, capabilities: "x.host.memory-percent", from, to, buckets };
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qRamOnly, ...w.handleTelemetry(qRamOnly, role) });
+
       const qDisk = { place, capabilities: "0x0402/0x0000,0x0405/0x0000", ratios: ALL_POINT_RATIOS, from, to, buckets };
       record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qDisk, ...w.handleTelemetry(qDisk, role) });
+
+      const qDiskOnly = { place, ratios: ALL_POINT_RATIOS, from, to, buckets };
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qDiskOnly, ...w.handleTelemetry(qDiskOnly, role) });
     }
 
     // C2 point mode: 25 moments (24h) and 13 moments (1h)
@@ -104,16 +126,21 @@ for (const role of ["admin", "reader"]) {
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: p1, ...w.handleTelemetry(p1, role) });
   }
 
-  // Exact peak point requests for Home (00:12 and 16:12)
-  for (const peakAt of [T - 540 * 60_000, T - 1020 * 60_000]) {
-    const pq = { place: "1", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: String(peakAt), max_age_ms: 900_000 };
+  // Exact peak point requests for Home (00:12 and 16:12) and Studio (16:12)
+  for (const [place, peakAt] of [
+    ["1", T - 540 * 60_000],
+    ["1", T - 1020 * 60_000],
+    ["1/2", T - 1020 * 60_000],
+  ]) {
+    const pq = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: String(peakAt), max_age_ms: 900_000 };
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: pq, ...w.handleTelemetry(pq, role) });
   }
 
-  // C3 device measurements
+  // C3 device measurements (both windowed and default no-query form)
   for (let id = 1; id <= 7; id++) {
     const q = { from: T - 24 * 3_600_000, to: T };
     record({ overlay: "base", role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: q, ...w.handleMeasurements(id, q) });
+    record({ overlay: "base", role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: {}, ...w.handleMeasurements(id, {}) });
   }
 
   // C5 audit (admin only for standalone base GETs)
@@ -122,7 +149,11 @@ for (const role of ["admin", "reader"]) {
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/audit", queryObj: qAll, ...w.handleAudit(qAll, role) });
     for (const place of places) {
       const qp = { limit: 4, place };
-      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/audit", queryObj: qp, ...w.handleAudit(qp, role) });
+      const auditRes = w.handleAudit(qp, role);
+      if (place === "1/direct") {
+        assert.equal(auditRes.json.events.some((ev) => ev.op === "create_site"), false, "1/direct audit must not contain create_site");
+      }
+      record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/audit", queryObj: qp, ...auditRes });
     }
   }
 }
@@ -193,6 +224,23 @@ for (const role of ["admin", "reader"]) {
   // After Undo, the 09:12 reading stays in Study!
   const studyBucketsAfterUndo = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", from: W24_FROM, to: W24_TO, buckets: 24 }).json;
   assert.equal(studyBucketsAfterUndo.devices.find((d) => d.device === 5).series[0].samples, 1);
+
+  // Also record 409 stale_revision conflict + changed-body retry and repeat-POST with different status (§8.1 / A15).
+  const wConflict = createWorld("base", "admin");
+  const staleReq = { op: "place_many", revision: 11, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
+  const staleRes = wConflict.handleCatalogWrite(staleReq, "admin");
+  assert.equal(staleRes.status, 409);
+  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/001", requestBody: staleReq, ...staleRes });
+
+  const retryReq = { op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: 4 }] };
+  const retryRes = wConflict.handleCatalogWrite(retryReq, "admin");
+  assert.equal(retryRes.status, 200);
+  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/002", requestBody: retryReq, ...retryRes });
+
+  // Repeat same POST body after revision advanced -> 409 (different status for same request body).
+  const repeatRes = wConflict.handleCatalogWrite(retryReq, "admin");
+  assert.equal(repeatRes.status, 409);
+  record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/003", requestBody: retryReq, ...repeatRes });
 }
 
 // 3. Overlays from §8.8 and §8.9

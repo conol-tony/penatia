@@ -1,0 +1,19 @@
+{
+  "known_since": 1798254000000,
+  "from": 1798254000000,
+  "to": 1798420320000,
+  "spans": [
+    {
+      "device_id": 3,
+      "retired": false,
+      "kind": "unassigned",
+      "site_id": null,
+      "room_id": null,
+      "from": 1798254000000,
+      "to": null,
+      "since_at_least": false
+    }
+  ],
+  "place": null,
+  "truncated": false
+}

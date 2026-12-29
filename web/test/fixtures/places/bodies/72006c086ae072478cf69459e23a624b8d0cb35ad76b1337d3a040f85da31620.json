@@ -1,0 +1,10 @@
+{
+  "mode": "buckets",
+  "format": "compact-v1",
+  "place": "1/direct",
+  "from": 1798416900000,
+  "to": 1798420500000,
+  "bucket_ms": 300000,
+  "devices": [],
+  "next_after_device": null
+}
