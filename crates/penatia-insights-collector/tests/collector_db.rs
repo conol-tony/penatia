@@ -17,6 +17,12 @@
 mod common {
     pub mod fixture_gen;
 }
+/// Cases for gaps, retries, races and shutdown.
+#[path = "db/recovery.rs"]
+mod recovery;
+/// Regression cases of the first version of this suite.
+#[path = "db/regressions.rs"]
+mod regressions;
 
 use std::collections::HashMap;
 use std::fs;
@@ -41,7 +47,8 @@ use url::Url;
 
 use penatia_insights_collector::adapters::ProviderEndpoints;
 use penatia_insights_collector::clock::{
-    FixedClock, format_date, parse_date, parse_rfc3339, start_of_utc_day,
+    FixedClock, date_range_inclusive, format_date, format_rfc3339, parse_date, parse_rfc3339,
+    start_of_utc_day, sub_days,
 };
 use penatia_insights_collector::config::InsightsConfig;
 use penatia_insights_collector::http::{RetryPolicy, build_offline_client};
@@ -181,6 +188,13 @@ where
         .batch_execute(&format!("CREATE DATABASE \"{db_name}\""))
         .await
         .unwrap();
+    // Disposable data: do not wait for the disk on every commit.
+    lock_client
+        .batch_execute(&format!(
+            "ALTER DATABASE \"{db_name}\" SET synchronous_commit = off"
+        ))
+        .await
+        .unwrap();
     let owner_url = replace_db_name(&base_url, &db_name);
 
     let owner = pg_connect(&owner_url).await;
@@ -226,6 +240,10 @@ where
     }
 
     if let Err(join_err) = join_res {
+        // A failed test must not hide that the roles or the database were left behind.
+        for err in &cleanup_errs {
+            eprintln!("cleanup after a failed test also failed: {err}");
+        }
         if join_err.is_panic() {
             std::panic::resume_unwind(join_err.into_panic());
         } else {
@@ -252,6 +270,7 @@ fn test_runner_opts() -> RunnerOptions {
         max_jitter_s: 0,
         poll_interval: Duration::from_secs(60),
         retry: RetryPolicy::fast_for_tests(),
+        backfill_yield: Duration::ZERO,
     }
 }
 
@@ -268,6 +287,69 @@ fn write_secret(dir: &TempDir, name: &str, val: &str) -> String {
     let p = dir.path().join(name);
     fs::write(&p, val).unwrap();
     p.to_string_lossy().into_owned()
+}
+
+/// Body of an OpenAI report page: one bucket per requested day, except where `results` is `None`.
+fn openai_page(
+    q: &HashMap<String, String>,
+    results: impl Fn(time::Date) -> Option<serde_json::Value>,
+) -> String {
+    let day = |key: &str| {
+        let ts: i64 = q[key].parse().unwrap();
+        time::OffsetDateTime::from_unix_timestamp(ts)
+            .unwrap()
+            .date()
+    };
+    let data: Vec<serde_json::Value> =
+        date_range_inclusive(day("start_time"), sub_days(day("end_time"), 1))
+            .into_iter()
+            .filter_map(|d| {
+                results(d).map(|r| {
+                    serde_json::json!({
+                        "start_time": start_of_utc_day(d).unix_timestamp(),
+                        "results": r,
+                    })
+                })
+            })
+            .collect();
+    serde_json::json!({"data": data, "has_more": false}).to_string()
+}
+
+/// A usage report that verifiably has no usage. `{"data":[]}` would leave every day open: it does
+/// not say whether the days were empty or missing.
+async fn openai_empty_usage(Query(q): Query<HashMap<String, String>>) -> String {
+    openai_page(&q, |_| Some(serde_json::json!([])))
+}
+
+/// Everything a run may change for `source`, without the columns that report a failed attempt.
+async fn stored_state(owner: &Client, source: &str) -> Vec<String> {
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT o::text FROM activity.observation o WHERE source = $1 ORDER BY 1",
+        "SELECT c::text FROM activity.coverage c WHERE source = $1 ORDER BY 1",
+        "SELECT e::text FROM activity.event e WHERE source = $1 ORDER BY 1",
+        "SELECT (to_jsonb(s) - '{last_attempt_at,last_failure_at,next_attempt_at,last_error_kind,last_error_status,last_error}'::text[])::text \
+         FROM activity.source s WHERE id = $1",
+    ] {
+        rows.extend(
+            owner
+                .query(sql, &[&source])
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<_, String>(0)),
+        );
+    }
+    rows
+}
+
+/// One text value, or `None` for SQL NULL or no row.
+async fn text(owner: &Client, sql: &str) -> Option<String> {
+    owner
+        .query_opt(sql, &[])
+        .await
+        .unwrap()
+        .and_then(|r| r.get(0))
 }
 
 /// Capturing tracing writer for asserting no secrets or DB URLs ever reach logs.
@@ -592,6 +674,8 @@ async fn privilege_matrix_schema_checks_and_canonical_event_links() {
             ("SELECT has_function_privilege('insights_config', 'wealth.set_manual_balance(text,date,numeric,date,timestamptz)', 'EXECUTE')", false),
             ("SELECT has_function_privilege('insights_config', 'wealth.set_manual_price(text,date,numeric,date,timestamptz)', 'EXECUTE')", false),
             ("SELECT has_function_privilege('insights_config', 'activity.bill_schedule(date,date)', 'EXECUTE')", false),
+            ("SELECT has_function_privilege('insights_config', 'activity.bill_due_dates(date,date,text,int,int,date,date)', 'EXECUTE')", false),
+            ("SELECT has_function_privilege('insights_config', 'activity.event_link(text,text,text,text,jsonb)', 'EXECUTE')", false),
             ("SELECT has_function_privilege('insights_collector', 'wealth.put_price(text,date,text,numeric,text,timestamptz)', 'EXECUTE')", true),
             ("SELECT has_function_privilege('insights_collector', 'wealth.rebuild_snapshots(date,date)', 'EXECUTE')", true),
             ("SELECT has_function_privilege('insights_collector', 'activity.bill_schedule(date,date)', 'EXECUTE')", true),
@@ -624,6 +708,27 @@ async fn privilege_matrix_schema_checks_and_canonical_event_links() {
             )
             .await
             .unwrap();
+
+        // The two pure helper functions belong to the web and collector roles only (§3.2).
+        for (sql, label) in [
+            ("SELECT * FROM activity.bill_due_dates('2026-01-01', NULL, 'monthly', 1, NULL, '2026-01-01', '2026-02-01')", "config->bill_due_dates"),
+            ("SELECT activity.event_link('github', 'fixture/penatia', 'pull_request', 'pr:F101', '{\"number\":101}')", "config->event_link"),
+        ] {
+            assert_sqlstate(&cfg_client, sql, "42501", label).await;
+            col_client.batch_execute(sql).await.unwrap();
+        }
+        // The collector reads positions and may not write them.
+        col_client
+            .batch_execute("SELECT * FROM wealth.position; SELECT * FROM wealth.holding;")
+            .await
+            .unwrap();
+        assert_sqlstate(
+            &col_client,
+            "INSERT INTO wealth.position (holding_id, as_of, quantity) VALUES ('qqq', '2026-12-28', 1)",
+            "42501",
+            "collector->INSERT position",
+        )
+        .await;
 
         for (sql, label) in [
             ("SELECT * FROM ledger.transaction", "collector->ledger"),
@@ -1143,7 +1248,7 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
                             let st: i64 = q.get("start_time").unwrap().parse().unwrap();
                             let en: i64 = q.get("end_time").unwrap().parse().unwrap();
                             let start = time::OffsetDateTime::from_unix_timestamp(st).unwrap().date();
-                            let end = penatia_insights_collector::clock::sub_days(
+                            let end = sub_days(
                                 time::OffsetDateTime::from_unix_timestamp(en).unwrap().date(),
                                 1,
                             );
@@ -1151,7 +1256,7 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
                                 // Mode 0: valid complete window with 27 Dec = 5.00, 28 Dec = empty (open 0.00).
                                 0 => {
                                     let mut data = Vec::new();
-                                    for d in penatia_insights_collector::clock::date_range_inclusive(start, end) {
+                                    for d in date_range_inclusive(start, end) {
                                         let res = if format_date(d) == "2026-12-27" {
                                             serde_json::json!([{"amount":{"value":5.00,"currency":"usd"},"line_item":"gpt-5, input"}])
                                         } else {
@@ -1180,8 +1285,8 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
                         }
                     }),
                 )
-                .route("/v1/organization/usage/completions", get(|| async { r#"{"data":[],"has_more":false}"# }))
-                .route("/v1/organization/usage/embeddings", get(|| async { r#"{"data":[],"has_more":false}"# })),
+                .route("/v1/organization/usage/completions", get(openai_empty_usage))
+                .route("/v1/organization/usage/embeddings", get(openai_empty_usage)),
         )
         .await;
         ep.set_loopback_override(SourceId::OpenAi, &oai_stub).unwrap();
@@ -1227,6 +1332,9 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
             .get(0);
         assert_eq!(gap_cov, 0);
 
+        let good_state = stored_state(&owner, "openai").await;
+        assert!(good_state.len() > 5);
+
         // (a) Page-2 failure preserves cursor, data_as_of, covered_through, and 27 Dec = 5.00.
         oai_mode.store(1, Ordering::SeqCst);
         let t_p2 = parse_rfc3339("2026-12-28T02:02:00Z").unwrap();
@@ -1240,6 +1348,7 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
         assert_eq!(after_p2.cursor, good_row.cursor);
         assert_eq!(after_p2.data_as_of, good_row.data_as_of);
         assert_eq!(after_p2.covered_through, good_row.covered_through);
+        assert_eq!(stored_state(&owner, "openai").await, good_state);
 
         // (b) has_more without next_page -> Parse failure, 27 Dec = 5.00 and cursor untouched!
         oai_mode.store(2, Ordering::SeqCst);
@@ -1277,12 +1386,14 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
             .get(0);
         assert_eq!(val_27_still, "5.00");
 
+        let before_write_failure = stored_state(&owner, "openai").await;
+
         // (d) Write failure after successful fetch records failure + next_attempt_at so next tick sends 0 reqs! (Fable #3)
         oai_mode.store(0, Ordering::SeqCst);
         owner
             .batch_execute(
                 "CREATE OR REPLACE FUNCTION activity.fail_openai_write() RETURNS trigger LANGUAGE plpgsql AS $$
-                 BEGIN IF NEW.source = 'openai' THEN RAISE EXCEPTION 'simulated constraint violation' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$;
+                 BEGIN IF NEW.source = 'openai' AND NEW.day = '2026-12-28' THEN RAISE EXCEPTION 'simulated constraint violation' USING ERRCODE = '23514'; END IF; RETURN NEW; END; $$;
                  CREATE TRIGGER trg_fail_oai BEFORE INSERT ON activity.observation FOR EACH ROW EXECUTE FUNCTION activity.fail_openai_write();",
             )
             .await
@@ -1294,6 +1405,8 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
                 .unwrap(),
             RunOutcome::Failed
         );
+        // The earlier days of the batch were already replaced inside the transaction: all undone.
+        assert_eq!(stored_state(&owner, "openai").await, before_write_failure);
         let after_wfail = col_store.load_source(SourceId::OpenAi).await.unwrap();
         assert_eq!(after_wfail.last_failure_at, Some(t_wfail));
         assert!(after_wfail.next_attempt_at.unwrap() > t_wfail + time::Duration::seconds(60));
@@ -1439,7 +1552,8 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
         .await;
         assert!(matches!(stale_err, Err(StoreError::StaleConfig(_))));
 
-        // Re-adding a previously hidden repo updates its added_at (Fable #17).
+        // `added_at` is written on insert only (§6.2 step 4): showing a hidden repository again
+        // keeps it, and the hidden interval is repaired with an explicit backfill.
         cfg_store
             .sync_config(&cfg_v1, parse_rfc3339("2026-12-28T02:00:00Z").unwrap())
             .await
@@ -1462,7 +1576,13 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
             .await
             .unwrap()
             .get(0);
-        assert_eq!(readded_at, "2026-12-28T05:00:00Z");
+        assert_eq!(readded_at, "2026-12-28T01:04:00Z");
+        assert_eq!(
+            text(&owner, "SELECT hidden::text FROM activity.repo WHERE id = 'fixture/newrepo'")
+                .await
+                .as_deref(),
+            Some("false")
+        );
     })
     .await;
 }
@@ -2210,8 +2330,16 @@ async fn fresh_install_depths_and_testbed_binary_section8_replay() {
                 "testbed collect {src} failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            // Age at the evaluation clock T, as §8.2 states it.
             let stdout = String::from_utf8_lossy(&out.stdout);
-            assert!(stdout.contains("evaluate_at=2026-12-28T01:12:00Z"));
+            let age = (parse_rfc3339("2026-12-28T01:12:00Z").unwrap() - parse_rfc3339(at).unwrap())
+                .whole_seconds();
+            assert!(
+                stdout.contains(&format!(
+                    "evaluate_at=2026-12-28T01:12:00Z outcome=Succeeded age_s=Some({age})"
+                )),
+                "{stdout}"
+            );
         }
 
         // Verify ALL 9 exact §8.2 last_success_at timestamps!
@@ -2242,6 +2370,101 @@ async fn fresh_install_depths_and_testbed_binary_section8_replay() {
             assert_eq!(cov, "2026-12-28", "covered_through mismatch for {src}");
         }
 
+        // §8.2: freshness and the coverage of 27 and 28 Dec for every source.
+        for (src, data_as_of, dec27, dec28) in [
+            ("github", "2026-12-28T01:05:00Z", "complete", "open"),
+            ("anthropic", "2026-12-27T21:00:00Z", "complete", "settling"),
+            ("openai", "2026-12-28T01:02:00Z", "complete", "open"),
+            ("openrouter", "2026-12-28T01:00:00Z", "complete", "pending"),
+            ("aws", "2026-12-28T01:00:00Z", "complete", "open"),
+            ("fixed", "2026-12-28T00:00:00Z", "complete", "complete"),
+            ("fx", "2026-12-24T15:59:59Z", "complete", "open"),
+            ("yahoo", "2026-12-24T15:59:59Z", "complete", "open"),
+            ("coingecko", "2026-12-27T23:00:00Z", "", "open"),
+        ] {
+            assert_eq!(
+                text(&owner, &format!("SELECT to_char(data_as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM activity.source WHERE id = '{src}'"))
+                    .await
+                    .as_deref(),
+                Some(data_as_of),
+                "data_as_of of {src}"
+            );
+            for (day, state) in [("2026-12-27", dec27), ("2026-12-28", dec28)] {
+                assert_eq!(
+                    text(&owner, &format!("SELECT COALESCE(reason, state) FROM activity.coverage WHERE source = '{src}' AND day = '{day}'"))
+                        .await
+                        .unwrap_or_default(),
+                    state,
+                    "coverage of {src} on {day}"
+                );
+            }
+        }
+
+        // §8.2/§8.4 flags: only AWS is estimated.
+        assert_eq!(
+            text(&owner, "SELECT string_agg(DISTINCT source, ',') FROM activity.observation WHERE estimated").await.as_deref(),
+            Some("aws")
+        );
+        assert_eq!(
+            text(&owner, "SELECT count(*)::text FROM activity.observation WHERE source = 'aws' AND NOT estimated").await.as_deref(),
+            Some("0")
+        );
+
+        // §8.4 usage: 2,700 tokens per opus cent, for every stored December day.
+        let opus = owner
+            .query(
+                "SELECT day::text, value::text FROM activity.observation
+                 WHERE source = 'anthropic' AND metric = 'usage' AND entity = 'claude-opus' AND day >= '2026-12-01'",
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(opus.len(), 28);
+        for row in opus {
+            let day: String = row.get(0);
+            let cents = common::fixture_gen::anthropic_cents(parse_date(&day).unwrap())[0];
+            assert_eq!(row.get::<_, String>(1), (cents * 2700).to_string(), "{day}");
+        }
+
+        // §8.3 events: identity, title, time, link and state of every pull request and CI run.
+        let mut expected = std::collections::BTreeSet::new();
+        for (repo, prs) in &ds.prs_by_repo {
+            for pr in prs {
+                let state = if pr.merged_at.is_some() { "merged" } else { &pr.state };
+                expected.insert(format!(
+                    "pr:{}|pull_request|fixture/{repo}|{}|{}|https://github.com/fixture/{repo}/pull/{}|{state}|{}",
+                    pr.node_id, format_rfc3339(pr.created_at), pr.title, pr.number, pr.reviewed
+                ));
+            }
+        }
+        for (repo, runs) in &ds.runs_by_repo {
+            for run in runs {
+                expected.insert(format!(
+                    "run:{}|ci_run|fixture/{repo}|{}|{}|https://github.com/fixture/{repo}/actions/runs/{}|{}|{}",
+                    run.run_id, format_rfc3339(run.finished_at), run.workflow, run.run_id, run.conclusion,
+                    (run.finished_at - run.started_at).whole_seconds()
+                ));
+            }
+        }
+        let stored: std::collections::BTreeSet<String> = owner
+            .query(
+                "SELECT concat_ws('|', external_id, kind, entity,
+                                  to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), title, url,
+                                  COALESCE(attrs->>'state', attrs->>'conclusion'),
+                                  COALESCE(attrs->>'reviewed', attrs->>'duration_s'))
+                 FROM activity.event WHERE source = 'github'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.get(0))
+            .collect();
+        // Runs that finished on 28 Dec 2025, the day before the first collected day, stay out.
+        let missing: Vec<_> = expected.difference(&stored).collect();
+        let extra: Vec<_> = stored.difference(&expected).collect();
+        assert!(missing.is_empty() && extra.is_empty(), "missing {missing:?}, extra {extra:?}");
+
         // Verify §8.3 GitHub 28 Dec commits = [4, 1, 0, 0, 0, 0] and 15 Dec true zero!
         let dec28_expected = [
             ("fixture/penatia", "4"),
@@ -2271,6 +2494,11 @@ async fn fresh_install_depths_and_testbed_binary_section8_replay() {
             .unwrap()
             .get(0);
         assert_eq!(dec15_commits, 0, "15 Dec must be a true zero (0 commit rows)");
+        // It is a zero because the day was verified, not because it is missing.
+        assert_eq!(
+            text(&owner, "SELECT state FROM activity.coverage WHERE source = 'github' AND day = '2026-12-15'").await.as_deref(),
+            Some("complete")
+        );
 
         // Verify §8.3 daily commit sums 22–28 Dec = [6, 3, 5, 6, 1, 1, 5]!
         let daily_sums: Vec<i64> = owner
@@ -2317,6 +2545,33 @@ async fn fresh_install_depths_and_testbed_binary_section8_replay() {
             .unwrap()
             .get(0);
         assert_eq!(fixed_ts, "2026-12-05T00:00:00Z");
+
+        // 12 months x 3 bills; every source activated and none failed; no invented balance.
+        assert_eq!(
+            text(&owner, "SELECT count(*)::text FROM activity.observation WHERE source = 'fixed'").await.as_deref(),
+            Some("36")
+        );
+        assert_eq!(
+            text(&owner, "SELECT count(*)::text FROM activity.source WHERE configured AND last_failure_at IS NULL").await.as_deref(),
+            Some("9")
+        );
+        assert_eq!(
+            text(&owner, "SELECT state FROM wealth.snapshot WHERE day = '2026-12-28' AND holding_id = 'sgd'").await.as_deref(),
+            Some("no_balance")
+        );
+
+        // `check-config` works offline, prints the bills and never a token.
+        let check = run_cmd(
+            bin.into(),
+            vec!["check-config".to_owned(), "--config".to_owned(), cfg_path.to_string_lossy().into_owned()],
+            Vec::new(),
+        )
+        .await;
+        assert!(check.status.success(), "{check:?}");
+        let check_stdout = String::from_utf8_lossy(&check.stdout);
+        assert!(check_stdout.contains("Configuration OK"));
+        assert!(check_stdout.contains("claude-max"));
+        assert!(!check_stdout.contains("opaque_gh_fixture_secret_771"));
 
         // Verify §8.6 wealth snapshots on 2026-12-28!
         for (hid, exp_native) in [("dbs", "18252.00"), ("qqq", "8804.38"), ("eth", "20254.84")] {
@@ -2373,6 +2628,8 @@ token_file = "{oai_tok}"
         let heal_gap = Arc::new(AtomicBool::new(false));
         let hg_c = heal_gap.clone();
         let march_hits = Arc::new(AtomicUsize::new(0));
+        let ranges = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+        let rg_c = ranges.clone();
         let mh_c = march_hits.clone();
         let stub = spawn_stub(
             Router::new()
@@ -2381,25 +2638,27 @@ token_file = "{oai_tok}"
                     get(move |Query(q): Query<HashMap<String, String>>| {
                         let heal = hg_c.load(Ordering::SeqCst);
                         let mh = mh_c.clone();
+                        let rg = rg_c.clone();
                         async move {
                             let st: i64 = q.get("start_time").unwrap().parse().unwrap();
                             let en: i64 = q.get("end_time").unwrap().parse().unwrap();
                             let start = time::OffsetDateTime::from_unix_timestamp(st)
                                 .unwrap()
                                 .date();
-                            let end = penatia_insights_collector::clock::sub_days(
+                            let end = sub_days(
                                 time::OffsetDateTime::from_unix_timestamp(en)
                                     .unwrap()
                                     .date(),
                                 1,
                             );
+                            rg.lock().unwrap().push((format_date(start), format_date(end)));
                             let bad_day = parse_date("2026-03-10").unwrap();
                             if start <= bad_day && bad_day <= end {
                                 mh.fetch_add(1, Ordering::SeqCst);
                             }
                             let mut data = Vec::new();
                             for d in
-                                penatia_insights_collector::clock::date_range_inclusive(start, end)
+                                date_range_inclusive(start, end)
                             {
                                 if d == bad_day && !heal {
                                     // Deliberately omit 2026-03-10 bucket!
@@ -2422,11 +2681,11 @@ token_file = "{oai_tok}"
                 )
                 .route(
                     "/v1/organization/usage/completions",
-                    get(|| async { r#"{"data":[],"has_more":false}"# }),
+                    get(openai_empty_usage),
                 )
                 .route(
                     "/v1/organization/usage/embeddings",
-                    get(|| async { r#"{"data":[],"has_more":false}"# }),
+                    get(openai_empty_usage),
                 ),
         )
         .await;
@@ -2447,6 +2706,7 @@ token_file = "{oai_tok}"
 
         for (idx, (at_str, today_str, yesterday_str)) in run_instants.iter().enumerate() {
             let at = parse_rfc3339(at_str).unwrap();
+            ranges.lock().unwrap().clear();
             let outcome = run_once(
                 &mut col_store,
                 &http,
@@ -2464,6 +2724,30 @@ token_file = "{oai_tok}"
                 RunOutcome::Incomplete,
                 "run {idx} at {at_str} must report Incomplete while 2026-03-10 is uncertified"
             );
+
+            // Months behind the gap are collected in the first run, and later runs ask only for the
+            // gap and its neighbours, never for the certified months again.
+            for day in ["2026-06-15", "2026-12-10"] {
+                assert_eq!(
+                    text(&owner, &format!("SELECT state FROM activity.coverage WHERE source = 'openai' AND day = '{day}'"))
+                        .await
+                        .as_deref(),
+                    Some("complete"),
+                    "{day} lies behind the gap"
+                );
+            }
+            if idx > 0 {
+                let seen = ranges.lock().unwrap().clone();
+                assert!(
+                    seen.contains(&("2026-03-09".to_owned(), "2026-03-11".to_owned())),
+                    "{seen:?}"
+                );
+                assert!(
+                    seen.iter().all(|(from, to)| to.as_str() <= "2026-03-11"
+                        || from.as_str() >= "2026-12-26"),
+                    "{seen:?}"
+                );
+            }
 
             // Today's coverage row and yesterday's complete cost MUST be stored!
             let today_state: String = owner
@@ -2502,6 +2786,7 @@ token_file = "{oai_tok}"
             // Source status: last_incomplete_at updated, last_error explains gap, last_success_at stays NULL!
             let src = col_store.load_source(SourceId::OpenAi).await.unwrap();
             assert_eq!(src.last_incomplete_at, Some(at));
+            assert_eq!(src.data_as_of, Some(at), "older days never move freshness back");
             assert_eq!(
                 src.last_success_at, None,
                 "last_success_at must NOT advance when overall run ends incomplete"
@@ -2648,9 +2933,9 @@ region = "us-east-1"
                         .unwrap();
                     }
                     // 7-day fallback returns clean unpaged buckets!
-                    let end_incl = penatia_insights_collector::clock::sub_days(end_excl, 1);
+                    let end_incl = sub_days(end_excl, 1);
                     let results: Vec<serde_json::Value> =
-                        penatia_insights_collector::clock::date_range_inclusive(start, end_incl)
+                        date_range_inclusive(start, end_incl)
                             .into_iter()
                             .map(|d| {
                                 let next_d = d.next_day().unwrap();
@@ -2674,41 +2959,59 @@ region = "us-east-1"
         ep.set_loopback_override(SourceId::Aws, &aws_stub).unwrap();
         let http = build_offline_client(Duration::from_secs(5)).unwrap();
         let (_tx, cancel) = watch::channel(false);
-        let at = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
-
-        let outcome = run_once(
-            &mut col_store,
-            &http,
-            &cfg,
-            &ep,
-            &FixedClock(at),
-            test_runner_opts(),
-            SourceId::Aws,
-            &cancel,
-        )
-        .await
-        .unwrap();
-        assert_eq!(outcome, RunOutcome::Incomplete);
-        assert_eq!(
-            aws_hits.load(Ordering::SeqCst),
-            2,
-            "fresh AWS must issue 1 90-day probe + 1 7-day live fallback (never follow NextPageToken)"
-        );
-
-        let cov_cnt: i64 = owner
-            .query_one(
-                "SELECT count(*) FROM activity.coverage WHERE source = 'aws' AND day BETWEEN '2026-12-22' AND '2026-12-28'",
-                &[],
+        // Every run sends exactly one billed request (§6.2). The paged 90-day answer stores nothing
+        // and schedules the 7-day live window five minutes later; older weeks follow one by one.
+        // (An earlier version of this test expected two requests in the first run.)
+        let mut at = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
+        let mut outcomes = Vec::new();
+        for run in 1..=14 {
+            let outcome = run_once(
+                &mut col_store,
+                &http,
+                &cfg,
+                &ep,
+                &FixedClock(at),
+                test_runner_opts(),
+                SourceId::Aws,
+                &cancel,
             )
             .await
-            .unwrap()
-            .get(0);
-        assert_eq!(cov_cnt, 7, "all 7 recent live days must be stored immediately");
-
+            .unwrap();
+            outcomes.push(outcome);
+            assert_eq!(aws_hits.load(Ordering::SeqCst), run, "one request per run");
+            let src = col_store.load_source(SourceId::Aws).await.unwrap();
+            let recent: i64 = owner
+                .query_one(
+                    "SELECT count(*) FROM activity.coverage WHERE source = 'aws' AND day BETWEEN '2026-12-22' AND '2026-12-28'",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(recent, if run == 1 { 0 } else { 7 }, "recent days come first");
+            if outcome == RunOutcome::Succeeded {
+                assert_eq!(src.last_success_at, Some(at));
+                break;
+            }
+            assert_eq!(outcome, RunOutcome::Incomplete);
+            assert_eq!(src.last_incomplete_at, Some(at));
+            assert_eq!(src.last_success_at, None);
+            let next = at + time::Duration::minutes(5);
+            assert_eq!(src.next_attempt_at, Some(next));
+            at = next;
+        }
+        assert_eq!(outcomes.last(), Some(&RunOutcome::Succeeded));
+        assert_eq!(
+            text(&owner, "SELECT count(*)::text FROM activity.coverage WHERE source = 'aws'")
+                .await
+                .as_deref(),
+            Some("90")
+        );
         let src = col_store.load_source(SourceId::Aws).await.unwrap();
-        assert_eq!(src.covered_through.map(format_date).as_deref(), Some("2026-12-28"));
-        assert_eq!(src.last_incomplete_at, Some(at));
-        assert_eq!(src.last_success_at, None);
+        assert_eq!(
+            src.covered_through.map(format_date).as_deref(),
+            Some("2026-12-28")
+        );
     })
     .await;
 }
@@ -3005,18 +3308,26 @@ token_file = "{or_tok}"
                 .stderr(std::process::Stdio::piped())
                 .spawn()
                 .unwrap();
-            std::thread::sleep(Duration::from_millis(600));
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "collector run should stay alive until SIGTERM"
-            );
+            // Wait for the log line of the established connection. A deadline stops the program, so
+            // a missing line fails the test instead of blocking it.
+            let mut stderr = std::io::BufReader::new(child.stderr.take().unwrap());
+            let (line_tx, line_rx) = std::sync::mpsc::channel();
+            let reader = std::thread::spawn(move || {
+                let mut text = String::new();
+                while std::io::BufRead::read_line(&mut stderr, &mut text).unwrap() > 0 {
+                    let _ = line_tx.send(text.contains("connected to Insights database"));
+                }
+                text
+            });
+            let connected = std::iter::from_fn(|| line_rx.recv_timeout(Duration::from_secs(30)).ok())
+                .any(|seen| seen);
+            let alive = child.try_wait().unwrap().is_none();
             let pid = child.id().to_string();
             let _ = Command::new("kill").args(["-TERM", &pid]).status();
             let output = child.wait_with_output().unwrap();
-            (
-                output.status.success(),
-                String::from_utf8_lossy(&output.stderr).into_owned(),
-            )
+            let log = reader.join().unwrap();
+            assert!(connected && alive, "collector must stay connected until SIGTERM: {log}");
+            (output.status.success(), log)
         })
         .await
         .unwrap();
@@ -3050,6 +3361,8 @@ token_file = "{or_tok}"
                 !c_out.status.success(),
                 "collector container must fail immediately on empty password"
             );
+        } else {
+            eprintln!("skipped: container start-up check, PENATIA_TEST_COLLECTOR_IMAGE is not set");
         }
     })
     .await;
