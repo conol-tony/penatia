@@ -42,7 +42,7 @@ async fn open_day(rig: &Rig, source: SourceId, day: &str) {
         .unwrap();
 }
 
-fn aws_toml(dir: &TempDir) -> String {
+pub(crate) fn aws_toml(dir: &TempDir) -> String {
     let credentials = write_secret(
         dir,
         "aws",
@@ -403,7 +403,9 @@ async fn a_repeated_ci_run_does_not_stand_for_a_hidden_one() {
         let good = "2026-12-28T01:05:00Z";
         assert_eq!(rig.run(Github, good).await.unwrap(), RunOutcome::Succeeded);
         assert_eq!(rig.count("activity.event").await, 2);
-        let before = rows_before(&rig, Github, "2026-12-28").await;
+        let events = "SELECT string_agg(e::text, ';' ORDER BY external_id) FROM activity.event e";
+        let before = text(&rig.owner, events).await;
+        assert!(before.as_deref().is_some_and(|rows| rows.contains("run:9") && rows.contains("run:10")));
 
         hiding.store(true, Ordering::SeqCst);
         assert_eq!(rig.run(Github, "2026-12-28T02:05:00Z").await.unwrap(), RunOutcome::Incomplete);
@@ -412,8 +414,7 @@ async fn a_repeated_ci_run_does_not_stand_for_a_hidden_one() {
             Some("01:05"),
             "the verified day is not stamped by the doubtful answer"
         );
-        assert_eq!(rig.count("activity.event").await, 2);
-        assert!(before.unwrap().contains("run:10"));
+        assert_eq!(text(&rig.owner, events).await, before, "both runs, with every field");
         assert_eq!(rig.time(Github, "last_success_at").await.as_deref(), Some(good));
     })
     .await;
@@ -518,7 +519,13 @@ async fn the_error_that_stops_a_run_decides_the_next_attempt() {
                 "2026-12-28T03:02:00Z",
                 "2025-12-28",
             ),
-            (false, "2026-12-29T01:02:00Z", "auth", "2026-12-29T02:02:00Z", "2025-12-29"),
+            (
+                false,
+                "2026-12-29T01:02:00Z",
+                "auth",
+                "2026-12-29T02:02:00Z",
+                "2025-12-29",
+            ),
         ] {
             limited.store(is_limited, Ordering::SeqCst);
             assert_eq!(rig.run(OpenAi, at).await.unwrap(), RunOutcome::Failed);
@@ -531,17 +538,23 @@ async fn the_error_that_stops_a_run_decides_the_next_attempt() {
                 "{:?}",
                 rig.time(OpenAi, "next_attempt_at").await
             );
-            assert_eq!(rig.time(OpenAi, "last_failure_at").await.as_deref(), Some(at));
+            assert_eq!(
+                rig.time(OpenAi, "last_failure_at").await.as_deref(),
+                Some(at)
+            );
             // The unusable range is still the first open day (the history is 365 days long).
             assert_eq!(
                 rig.status(OpenAi, "cursor->>'last_day'").await.as_deref(),
                 Some(before_gap)
             );
-            // Start over with the unusable range on the next day.
-            rig.owner
-                .batch_execute("UPDATE activity.source SET cursor = cursor - 'resume_from' - 'retry_day' WHERE id = 'openai'")
-                .await
-                .unwrap();
+            // Nothing older was stored: the cursor is the one of the current days, also when the
+            // unusable range was passed before the error.
+            assert_eq!(
+                rig.status(OpenAi, "cursor->>'resume_from'")
+                    .await
+                    .as_deref(),
+                Some("2025-12-29")
+            );
         }
     })
     .await;

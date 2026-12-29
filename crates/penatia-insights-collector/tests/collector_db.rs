@@ -17,6 +17,9 @@
 mod common {
     pub mod fixture_gen;
 }
+/// Cursor, accepted gaps and price sources without holdings.
+#[path = "db/gaps.rs"]
+mod gaps;
 /// Cases for gaps, retries, races and shutdown.
 #[path = "db/outcomes.rs"]
 mod outcomes;
