@@ -236,7 +236,8 @@ export function TableDisclosure({
 }
 
 const FOCUSABLE_SELECTOR =
-  'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), summary, [tabindex]:not([tabindex="-1"])';
+  // :enabled, not [disabled]: a control can also be disabled by the fieldset around it.
+  'a[href], button:enabled, input:enabled:not([type="hidden"]), select:enabled, textarea:enabled, summary, [tabindex]:not([tabindex="-1"])';
 
 /**
  * Accessible modal dialog with focus trap (Tab / Shift+Tab wrap), Escape close,
@@ -255,7 +256,10 @@ export function Dialog({
   title: string;
   wide?: boolean;
   drawer?: boolean;
-  /** A write is in flight: the dialog stays until it is answered, so its result is always shown. */
+  /**
+   * A write is in flight: the dialog stays until it is answered, so its result is always shown, and every control in it
+   * is disabled, so nothing can be typed that the write does not contain.
+   */
   saving?: boolean;
   onClose: () => void;
   children: ReactNode;
@@ -286,7 +290,7 @@ export function Dialog({
 
     const focusFirst = () => {
       const auto = el.querySelector<HTMLElement>("[data-autofocus]");
-      if (auto && !auto.hasAttribute("disabled")) {
+      if (auto && !auto.matches(":disabled")) {
         auto.focus({ preventScroll: true });
         return;
       }
@@ -318,7 +322,10 @@ export function Dialog({
       const stops = [...el.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)].filter(
         (node) => node.tabIndex >= 0 && node.getClientRects().length > 0,
       );
-      if (stops.length === 0) return;
+      if (stops.length === 0) {
+        e.preventDefault();
+        return;
+      }
       const first = stops[0]!;
       const last = stops[stops.length - 1]!;
       if (e.shiftKey && document.activeElement === first) {
@@ -346,15 +353,17 @@ export function Dialog({
     };
   }, [open]);
 
-  // The submit button is disabled while saving: hold keyboard focus on the dialog, and give it back after a failure.
+  // Every control is disabled while saving: hold keyboard focus on the dialog, and give it back after a failure.
+  // The browser drops the focus together with the disabled control, before any effect runs, so it is noted beforehand.
+  const lastFocusRef = useRef<HTMLElement | null>(null);
   const savingFocusRef = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const el = dialogRef.current;
     if (!open || !el) return;
     const active = document.activeElement;
     if (saving) {
-      savingFocusRef.current = active instanceof HTMLElement && el.contains(active) ? active : null;
-      if (!savingFocusRef.current || active?.matches(":disabled")) el.focus({ preventScroll: true });
+      savingFocusRef.current = lastFocusRef.current;
+      if (!active || !el.contains(active) || active.matches(":disabled")) el.focus({ preventScroll: true });
       return;
     }
     const before = savingFocusRef.current;
@@ -372,6 +381,9 @@ export function Dialog({
       aria-labelledby={titleId}
       aria-busy={saving || undefined}
       tabIndex={-1}
+      onFocus={(e) => {
+        if (e.target !== e.currentTarget) lastFocusRef.current = e.target as HTMLElement;
+      }}
       onClick={(e) => {
         if (saving || e.target !== dialogRef.current) return;
         const rect = dialogRef.current.getBoundingClientRect();
@@ -397,7 +409,9 @@ export function Dialog({
           <Icon name="close" size={17} />
         </button>
       </div>
-      <div className="ins-dialog-body">{children}</div>
+      <fieldset className="ins-dialog-body" role="presentation" disabled={saving}>
+        {children}
+      </fieldset>
     </dialog>,
     document.body,
   );
