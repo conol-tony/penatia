@@ -570,7 +570,10 @@ pub(crate) async fn patch_transaction(
     .map_err(map_pg_err)?;
 
     // Reconsider the row where it is now, and whatever it left behind where it was.
-    if is_manual {
+    // An edit of anything else is no reason to part a pair.
+    let same_purchase = (existing.booked_on, existing.amount) == (new_day, new_amount)
+        && merchant_key(&existing.merchant) == merchant_key(&new_merchant);
+    if is_manual && !same_purchase {
         reconcile_duplicates(
             &tx,
             &existing.account,

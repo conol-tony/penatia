@@ -506,6 +506,7 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
     let mut last_commit = HashMap::new();
     last_commit.insert("fixture/a".to_owned(), today);
     let facts = GithubFacts {
+        as_of: T_MS,
         source: gh_src.clone(),
         lag_s: 0,
         repos: vec![RepoRow {
@@ -1726,6 +1727,7 @@ fn coverage_precedence_overlaps_ties_lag_and_estimated_aws() {
         },
     );
     let gh_facts = GithubFacts {
+        as_of: T_MS,
         source: gh_src,
         lag_s: 0,
         repos: vec![RepoRow {
@@ -1919,6 +1921,7 @@ fn numeric_parsing_overflow_and_malformed_events_propagate_errors() {
 
     // Malformed GitHub event attrs returns Err from GithubIndex::try_new
     let gh_facts = GithubFacts {
+        as_of: T_MS,
         source: derive_source_status(
             &base_source_row("github", SourceKind::Activity),
             None,
@@ -2383,8 +2386,8 @@ fn duplicate_planner_changes_only_pairs_a_change_reaches() {
         []
     );
 
-    // A closer manual row takes the bank row, and the displaced one moves on to
-    // the next free bank row instead of losing its pair.
+    // A closer manual row does not take the bank row of a pair, and a closer bank
+    // row does not take the manual row: a report made before must not change.
     let manuals = [
         dup_manual(1, "2026-12-06", Some(100)),
         dup_manual(2, "2026-12-07", None),
@@ -2392,6 +2395,24 @@ fn duplicate_planner_changes_only_pairs_a_change_reaches() {
     let banks = [dup_bank(100, "2026-12-07"), dup_bank(101, "2026-12-04")];
     assert_eq!(
         plan_duplicate_changes(&manuals, &banks, &none, &HashSet::from([2]), &no_banks),
+        []
+    );
+    let closer = [dup_bank(100, "2026-12-07"), dup_bank(102, "2026-12-06")];
+    let added = HashSet::from([DupBankKey::Existing(102)]);
+    assert_eq!(
+        plan_duplicate_changes(&manuals[..1], &closer, &none, &HashSet::new(), &added),
+        []
+    );
+    assert_eq!(
+        plan_duplicate_changes(&manuals, &closer, &none, &HashSet::new(), &added),
+        [to(2, Some(102))]
+    );
+
+    // The owner edits manual 1 itself: now it is reconsidered, and gives its bank
+    // row to the closer one and takes the next free one.
+    let touched = HashSet::from([1]);
+    assert_eq!(
+        plan_duplicate_changes(&manuals, &banks, &none, &touched, &no_banks),
         [to(1, Some(101)), to(2, Some(100))]
     );
 
@@ -2901,6 +2922,7 @@ fn arithmetic_overflow_is_an_error_and_not_a_missing_value() {
     let mut row = base_source_row("github", SourceKind::Activity);
     row.covered_through = Some(today);
     let mut github = GithubFacts {
+        as_of: T_MS,
         source: derive_source_status(&row, None, today_t(), T_MS),
         lag_s: 0,
         repos: vec![repo("fixture/a", 1), repo("fixture/b", 2)],
@@ -3399,6 +3421,16 @@ fn exhaustive_duplicate_plan(
         }
     }
     open_b.extend((0..banks.len()).filter(|&bi| touched_banks.contains(&banks[bi].key)));
+    // The pairs of rows that the owner did not touch stand.
+    let stands = |m: &DupManual| {
+        m.current_duplicate_of
+            .filter(|_| !touched_manuals.contains(&m.id))
+    };
+    let kept_banks: HashSet<DupBankKey> = manuals
+        .iter()
+        .filter_map(stands)
+        .map(DupBankKey::Existing)
+        .collect();
     loop {
         let current = |mi: usize, bi: usize| {
             weight(&manuals[mi], &banks[bi]).unwrap_or((u64::MAX, banks[bi].key, manuals[mi].id))
@@ -3408,6 +3440,9 @@ fn exhaustive_duplicate_plan(
         for (mi, m) in manuals.iter().enumerate() {
             for (bi, b) in banks.iter().enumerate() {
                 let Some(w) = weight(m, b) else { continue };
+                if stands(m).is_some() || kept_banks.contains(&b.key) {
+                    continue;
+                }
                 let holder = held.iter().position(|h| *h == Some(bi));
                 let wanted = held[mi].is_none_or(|x| w < current(mi, x))
                     && holder.is_none_or(|x| w < current(x, bi));
@@ -3560,4 +3595,66 @@ fn duplicate_planner_handles_a_dense_single_day() {
                 .all(|t| t.bank == Some(DupBankKey::Existing(10_000 + t.manual_id)))
         );
     }
+}
+
+/// A pull request merged or closed after the instant of a report was still open.
+#[test]
+fn pull_requests_are_seen_as_they_were_at_the_instant_of_the_report() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let opened = T_MS - 86_400_000;
+    let event = |number: i64, state: &str, field: &str, at: &str| GithubEventRow {
+        external_id: format!("pr:{number}"),
+        kind: "pull_request".to_owned(),
+        entity: "fixture/a".to_owned(),
+        occurred_at: opened,
+        title: String::new(),
+        url: None,
+        attrs: serde_json::json!({ "number": number, "state": state, field: at }),
+    };
+    let facts = GithubFacts {
+        as_of: T_MS,
+        source: derive_source_status(
+            &base_source_row("github", SourceKind::Activity),
+            None,
+            today_t(),
+            T_MS,
+        ),
+        lag_s: 0,
+        repos: Vec::new(),
+        coverage: HashMap::new(),
+        observations: Vec::new(),
+        events: vec![
+            event(1, "merged", "merged_at", "2026-12-28T01:12:00Z"),
+            event(2, "merged", "merged_at", "2026-12-28T01:12:00.001Z"),
+            event(3, "closed", "closed_at", "2026-12-28T09:12:00+08:00"),
+            event(4, "closed", "closed_at", "2026-12-28T09:12:01+08:00"),
+        ],
+        last_commit_by_repo: HashMap::new(),
+    };
+    let index = GithubIndex::try_new(&facts, today).unwrap();
+    let mut seen: Vec<_> = index
+        .prs
+        .iter()
+        .map(|p| (p.pr.number, p.pr.state, p.pr.merged_on, p.pr.closed_on))
+        .collect();
+    seen.sort_by_key(|p| p.0);
+    assert_eq!(
+        seen,
+        [
+            (
+                1,
+                penatia_insights::types::PrState::Merged,
+                Some(today),
+                None
+            ),
+            (2, penatia_insights::types::PrState::Open, None, None),
+            (
+                3,
+                penatia_insights::types::PrState::Closed,
+                None,
+                Some(today)
+            ),
+            (4, penatia_insights::types::PrState::Open, None, None),
+        ]
+    );
 }

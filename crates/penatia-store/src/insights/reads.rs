@@ -502,6 +502,7 @@ async fn load_github_facts_bounded<C: GenericClient>(
 
     if gh_source.status == Status::NotConfigured {
         return Ok(GithubFacts {
+            as_of: now_ms,
             source: gh_source,
             lag_s: gh_lag_s,
             repos,
@@ -702,6 +703,7 @@ async fn load_github_facts_bounded<C: GenericClient>(
     }
 
     Ok(GithubFacts {
+        as_of: now_ms,
         source: gh_source,
         lag_s: gh_lag_s,
         repos,
@@ -2045,9 +2047,6 @@ pub(crate) struct ImportPlan {
     pub file_sha256_bytes: [u8; 32],
 }
 
-/// Banks list some charges ahead of their day, but not by more than a year.
-const MAX_ROW_DAYS_AHEAD: i64 = 366;
-
 pub(crate) async fn build_import_plan<C: GenericClient>(
     client: &C,
     params: &ImportPreviewParams,
@@ -2118,15 +2117,7 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     let mut n_dup = 0_i64;
     let mut n_rej = 0_i64;
 
-    let last_day = today_local.add_days(MAX_ROW_DAYS_AHEAD);
     for row in parsed {
-        let row = match row {
-            ParsedRow::Valid { line, day, .. } if day > last_day => ParsedRow::Rejected {
-                line,
-                reason: "date is more than a year ahead".to_owned(),
-            },
-            row => row,
-        };
         match row {
             ParsedRow::Rejected { line, reason } => {
                 n_rej += 1;

@@ -4848,8 +4848,42 @@ impl Ledger<'_> {
             .await
     }
 
+    async fn manual_at(
+        &self,
+        now_ms: i64,
+        merchant: &str,
+        amount: &str,
+        day: &str,
+    ) -> TransactionMutationResponse {
+        self.create(
+            now_ms,
+            merchant,
+            amount,
+            day,
+            TxFlow::Spend,
+            Some("Dining"),
+            "",
+        )
+        .await
+    }
+
     async fn manual_as(
         &self,
+        merchant: &str,
+        amount: &str,
+        day: &str,
+        flow: TxFlow,
+        category: Option<&str>,
+        note: &str,
+    ) -> TransactionMutationResponse {
+        self.create(T_MS, merchant, amount, day, flow, category, note)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create(
+        &self,
+        now_ms: i64,
         merchant: &str,
         amount: &str,
         day: &str,
@@ -4860,7 +4894,7 @@ impl Ledger<'_> {
         let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
         self.idb
             .create_transaction(
-                T_MS,
+                now_ms,
                 CreateTransactionRequest {
                     client_id: format!("22222222-0000-4000-8000-{seq:012}"),
                     merchant: merchant.to_owned(),
@@ -4939,9 +4973,15 @@ impl Ledger<'_> {
     }
 
     async fn bank_id(&self, merchant: &str, day: &str) -> String {
+        self.bank_id_at(T_MS, merchant, day).await
+    }
+
+    async fn bank_id_at(&self, now_ms: i64, merchant: &str, day: &str) -> String {
         let day = Day::parse(day).unwrap();
-        let found = self.december().await.transactions;
-        found
+        let december = Some(Month::parse("2026-12").unwrap());
+        let view = self.idb.get_spending_personal(now_ms, december).await;
+        view.unwrap()
+            .transactions
             .into_iter()
             .find(|t| t.merchant == merchant && t.day == day && !t.provisional)
             .unwrap()
@@ -5515,6 +5555,12 @@ async fn review_round2_reads_compare_instants_and_ignore_later_records() {
         // GitHub's clock may run ahead of the collector's: only the time the pull
         // request occurred is compared with the time it was fetched.
         ("2026-12-28T01:06:00Z", 1, 1),
+        // At the instant of the report, and after it on the same day.
+        ("2026-12-28T01:12:00Z", 1, 1),
+        ("2026-12-27T20:12:00-05:00", 1, 1),
+        ("2026-12-28T01:12:00.001Z", 0, 0),
+        ("2026-12-28T01:13:00Z", 0, 0),
+        ("2026-12-28T09:30:00+08:00", 0, 0),
         // A merge on a later day belongs to that day's report.
         ("2026-12-29T00:00:10Z", 0, 0),
     ]
@@ -6174,6 +6220,165 @@ async fn review_round3_later_imports_leave_earlier_reports_alone() {
     db.drop_db().await;
 }
 
+/// The fixture holds a pair: an entry of 24 December and the bank row of the 25th.
+/// Neither a closer bank row nor a closer entry, recorded later, may part them.
+#[tokio::test]
+async fn review_round4_later_rows_leave_an_existing_pair_alone() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r4_pair").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+    let (entry, bank) = ("116".to_owned(), "117".to_owned());
+    let pair = (entry.clone(), bank.clone());
+    assert!(ledger.pairs().await.contains(&pair));
+
+    let at_t = reports_at(&idb, T_MS).await;
+    assert_eq!(at_t[0]["summary"]["spent"], "2066.25");
+    let unchanged = |what: &'static str| {
+        let (idb, at_t) = (&idb, &at_t);
+        async move {
+            let now = reports_at(idb, T_MS).await;
+            let views = ["Personal", "Today", "Sources"];
+            for (view, (now, then)) in views.iter().zip(now.iter().zip(at_t)) {
+                assert_eq!(
+                    now["summary"]["spent"], then["summary"]["spent"],
+                    "{view}: spent at T after {what}"
+                );
+                assert_eq!(now, then, "{view} at T changed after {what}");
+            }
+        }
+    };
+    let december = || Some(Month::parse("2026-12").unwrap());
+    let later = || async {
+        idb.get_spending_personal(LATER_MS, december())
+            .await
+            .unwrap()
+    };
+    let partner = |view: &PersonalResponse, id: &str| {
+        let row = view.transactions.iter().find(|t| t.id == id).unwrap();
+        row.duplicate_of.clone()
+    };
+    let spent = later().await.summary.spent.unwrap().cents();
+
+    // A bank row on the very day of the entry: another purchase of its own.
+    let preview = import_at(
+        &idb,
+        LATER_MS,
+        "dbs-savings",
+        None,
+        &[("24 Dec 2026", "Burnt Ends", "186.20")],
+    )
+    .await;
+    unchanged("the import of a closer bank row").await;
+    assert_eq!(preview.items[0].result, ImportItemResult::New);
+    let view = later().await;
+    assert_eq!(partner(&view, &entry).as_ref(), Some(&bank));
+    assert_eq!(view.summary.spent.unwrap().cents(), spent + 18_620);
+
+    // An entry on the day of the paired bank row takes the bank row that is free.
+    let new_bank = ledger
+        .bank_id_at(LATER_MS, "Burnt Ends", "2026-12-24")
+        .await;
+    let second = ledger
+        .manual_at(LATER_MS, "Burnt Ends", "186.20", "2026-12-25")
+        .await
+        .tx;
+    unchanged("a closer entry").await;
+    let view = later().await;
+    assert_eq!(partner(&view, &entry).as_ref(), Some(&bank));
+    assert_eq!(partner(&view, &second.id).as_ref(), Some(&new_bank));
+    // A third one finds none, and waits for its own bank row.
+    let third = ledger
+        .manual_at(LATER_MS, "Burnt Ends", "186.20", "2026-12-25")
+        .await
+        .tx;
+    unchanged("an entry without a bank row").await;
+    assert_eq!(partner(&later().await, &third.id), None);
+
+    let row = |view: &PersonalResponse, id: &str| {
+        let found = view.transactions.iter().find(|t| t.id == id);
+        found.cloned().unwrap()
+    };
+    let resolve = |id: String, resolution: DuplicateResolution| {
+        let (idb, later, row) = (&idb, &later, &row);
+        async move {
+            let view = later().await;
+            let entry = row(&view, &id);
+            let bank = row(&view, entry.duplicate_of.as_ref().unwrap());
+            idb.resolve_duplicate(
+                LATER_MS,
+                id.parse().unwrap(),
+                ResolveDuplicateRequest {
+                    resolution,
+                    expected_version: entry.version,
+                    original_expected_version: bank.version,
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    // The owner's decisions about the later rows stay out of the earlier report.
+    resolve(second.id.clone(), DuplicateResolution::Both).await;
+    unchanged("a later pair kept apart").await;
+    let view = later().await;
+    assert_eq!(partner(&view, &entry).as_ref(), Some(&bank));
+    assert_eq!(partner(&view, &second.id), None);
+
+    // The second of two equal purchases in a file goes to the older entry of the
+    // two that wait, which was kept apart only from the first.
+    import_at(
+        &idb,
+        LATER_MS,
+        "dbs-savings",
+        None,
+        &[
+            ("24 Dec 2026", "Burnt Ends", "186.20"),
+            ("24 Dec 2026", "Burnt Ends", "186.20"),
+        ],
+    )
+    .await;
+    unchanged("the import of a second closer bank row").await;
+    let view = later().await;
+    assert_eq!(partner(&view, &entry).as_ref(), Some(&bank));
+    assert!(partner(&view, &second.id).is_some_and(|b| b != new_bank));
+    assert_eq!(partner(&view, &third.id), None);
+    resolve(second.id.clone(), DuplicateResolution::Same).await;
+    unchanged("a later pair merged").await;
+
+    // A note is no reason to look for another partner, though a closer one is free.
+    let version = row(&later().await, &entry).version;
+    let patched = idb
+        .patch_transaction(
+            LATER_MS,
+            entry.parse().unwrap(),
+            PatchTransactionRequest {
+                note: Some("with friends".to_owned()),
+                ..no_patch(version)
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(patched.tx.duplicate_of.as_ref(), Some(&bank));
+    let spent_at_t = &reports_at(&idb, T_MS).await[0]["summary"]["spent"];
+    assert_eq!(spent_at_t, "2066.25", "spent at T after a note");
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
 /// Rows, index entries and index searches of the ledger schema that `work` makes
 /// the web role read, as PostgreSQL counts them. Independent of time and load.
 async fn ledger_rows_read<T, F: Future<Output = T>>(
@@ -6194,10 +6399,25 @@ async fn ledger_rows_read<T, F: Future<Output = T>>(
                 .unwrap()
                 .get(0);
             if open == 0 {
-                break;
+                return read(owner).await;
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        let left = owner
+            .query_one(
+                "SELECT string_agg(pid || ' ' || coalesce(state, '?') || ': ' || query, '; ')
+                 FROM pg_stat_activity
+                 WHERE usename = 'insights_web' AND datname = current_database()",
+                &[],
+            )
+            .await
+            .unwrap();
+        panic!(
+            "sessions of insights_web did not end, so the counts are not complete: {:?}",
+            left.get::<_, Option<String>>(0)
+        );
+    }
+    async fn read(owner: &tokio_postgres::Client) -> i64 {
         owner
             .query_one(
                 "SELECT ((SELECT sum(seq_tup_read) FROM pg_stat_user_tables WHERE schemaname = 'ledger')
@@ -6347,6 +6567,31 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
         )
         .await
         .unwrap();
+    // Merchants that can never be listed or offered: charged once in the category
+    // Subscriptions, or in months apart; charged every month but dismissed, in that
+    // category or not; and dismissed without any charge.
+    owner
+        .batch_execute(
+            "INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, category, category_by, origin, fingerprint, created_at, updated_at)
+             SELECT 'dbs-savings', DATE '2024-03-01' + (n % 28), -9.90, 'x', 'Trial ' || n,
+                    'Subscriptions', 'manual', 'csv', 'trial-' || n, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(1, 3000) n
+             UNION ALL
+             SELECT 'dbs-savings', (DATE '2024-01-05' + make_interval(months => 3 * m))::date, -9.90, 'x', 'Quarterly ' || n,
+                    'Subscriptions', 'manual', 'csv', 'quarterly-' || m || '-' || n, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 3) m, generate_series(1, 500) n
+             UNION ALL
+             SELECT 'dbs-savings', (DATE '2024-05-10' + make_interval(months => m))::date, -19.90, 'x', 'A Dismissed ' || n,
+                    CASE WHEN n % 2 = 0 THEN 'Subscriptions' ELSE 'Shopping' END, 'manual', 'csv', 'dismissed-' || m || '-' || n,
+                    TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 3) m, generate_series(1, 1000) n;
+             INSERT INTO ledger.subscription_decision (merchant_key, decision, decided_at)
+             SELECT kind || n, 'dismissed', TIMESTAMPTZ '2026-01-01T00:00:00Z' + make_interval(mins => n)
+             FROM generate_series(1, 1000) n, unnest(ARRAY['A DISMISSED ', 'GONE ']) kind;",
+        )
+        .await
+        .unwrap();
     settle(2).await;
     let (large, large_view) = measure().await;
 
@@ -6359,6 +6604,10 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
         large_view.subscriptions.items,
         small_view.subscriptions.items
     );
+    let decided = large_view.subscriptions.decided.as_ref().unwrap();
+    assert_eq!(decided.merchant_key, "GONE 1000");
+    let candidate = large_view.subscriptions.candidate.as_ref().unwrap();
+    assert_eq!(candidate.merchant_key, "DAILY COFFEE");
     println!("ledger rows read, small ledger: {small:?}");
     println!("ledger rows read, large ledger: {large:?}");
     let grown: Vec<String> = small
@@ -6606,7 +6855,8 @@ async fn review_round3_dates_outside_the_calendar_are_refused() {
         );
     }
 
-    // In a file such a row is rejected by itself, and so is one far ahead.
+    // In a file such a row is rejected by itself. A row far ahead is an ordinary
+    // row of a day that has not come yet.
     let params = ImportPreviewParams {
         account: "dbs-savings".to_owned(),
         name: "absurd.csv".to_owned(),
@@ -6636,14 +6886,8 @@ async fn review_round3_dates_outside_the_calendar_are_refused() {
                 ImportItemResult::Rejected,
                 Some("year must be 1900 or later")
             ),
-            (
-                ImportItemResult::Rejected,
-                Some("date is more than a year ahead")
-            ),
-            (
-                ImportItemResult::Rejected,
-                Some("date is more than a year ahead")
-            ),
+            (ImportItemResult::New, None),
+            (ImportItemResult::New, None),
             (ImportItemResult::New, None),
         ]
     );
@@ -6652,7 +6896,50 @@ async fn review_round3_dates_outside_the_calendar_are_refused() {
         .iter()
         .map(|c| c.month.to_string())
         .collect();
-    assert_eq!(months, ["2026-12"]);
+    assert_eq!(months, ["2026-12", "2028-01", "9999-12"]);
+
+    // Stored, such a row changes no report until its day has come. Only the time of
+    // the import and the evidence of the account are new.
+    let content = |view: PersonalResponse| {
+        let view = serde_json::to_value(view).unwrap();
+        [
+            "summary",
+            "transactions",
+            "review",
+            "months",
+            "subscriptions",
+        ]
+        .map(|k| view[k].clone())
+    };
+    let december = Some(Month::parse("2026-12").unwrap());
+    let before = content(idb.get_spending_personal(T_MS, december).await.unwrap());
+    assert!(before.iter().all(|block| !block.is_null()));
+    let empty = ["2028-01", "9999-12"].map(|m| Some(Month::parse(m).unwrap()));
+    import_at(
+        &idb,
+        T_MS,
+        "dbs-savings",
+        None,
+        &[("01 Jan 2028", "D", "1.00"), ("31 Dec 9999", "C", "1.00")],
+    )
+    .await;
+    let after = content(idb.get_spending_personal(T_MS, december).await.unwrap());
+    assert_eq!(after, before, "a row of a later day is shown");
+    for month in empty {
+        let view = idb.get_spending_personal(T_MS, month).await.unwrap();
+        assert!(view.transactions.is_empty(), "{month:?}");
+    }
+    const JAN_2028_MS: i64 = T_MS + 370 * 86_400_000;
+    let view = idb
+        .get_spending_personal(JAN_2028_MS, empty[0])
+        .await
+        .unwrap();
+    let shown: Vec<&str> = view
+        .transactions
+        .iter()
+        .map(|t| t.merchant.as_str())
+        .collect();
+    assert_eq!(shown, ["D"]);
 
     drop(idb);
     lock.release().await;

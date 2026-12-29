@@ -129,6 +129,9 @@ pub struct GithubEventRow {
 /// Shipped, and Work cost-per-PR.
 #[derive(Clone, Debug)]
 pub struct GithubFacts {
+    /// The instant of the report. A pull request merged or closed after it was
+    /// still open.
+    pub as_of: i64,
     pub source: Source,
     pub lag_s: i32,
     pub repos: Vec<RepoRow>,
@@ -254,7 +257,7 @@ impl<'a> GithubIndex<'a> {
                         .ok_or_else(|| {
                             format!("malformed PR number on event {}", ev.external_id)
                         })?;
-                    let state = match ev.attrs.get("state").and_then(Value::as_str) {
+                    let recorded_state = match ev.attrs.get("state").and_then(Value::as_str) {
                         Some("open") => PrState::Open,
                         Some("merged") => PrState::Merged,
                         Some("closed") => PrState::Closed,
@@ -282,6 +285,18 @@ impl<'a> GithubIndex<'a> {
                                 || format!("malformed PR closed_at on event {}", ev.external_id),
                             )?),
                         };
+                    let known = |ms: &i64| *ms <= facts.as_of;
+                    let ended_at_ms = match recorded_state {
+                        PrState::Open => None,
+                        PrState::Merged => merged_at_ms,
+                        PrState::Closed => closed_at_ms,
+                    };
+                    let state = match ended_at_ms {
+                        Some(ms) if !known(&ms) => PrState::Open,
+                        _ => recorded_state,
+                    };
+                    let merged_at_ms = merged_at_ms.filter(known);
+                    let closed_at_ms = closed_at_ms.filter(known);
                     let reviewed = match ev.attrs.get("reviewed") {
                         Some(v) => v.as_bool().ok_or_else(|| {
                             format!("malformed PR reviewed flag on event {}", ev.external_id)

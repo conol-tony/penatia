@@ -73,11 +73,13 @@ pub const DUPLICATE_MAX_DAYS: i64 = 2;
 /// [`DUPLICATE_MAX_DAYS`] apart, and are not in `excluded_pairs`
 /// (`ledger.duplicate_pair`, resolved as `both`). The rows' flows are ignored.
 ///
-/// The pairs recorded in `current_duplicate_of` stand unless a change reaches
-/// them. Only the rows in `touched_manuals` and `touched_banks` (added, edited,
-/// or released by an edit) are reconsidered; a row that loses its partner to a
-/// better pair is reconsidered in turn, until nothing changes. Every other pair
-/// is left alone, and a bank row is never given to two manual rows.
+/// A pair recorded in `current_duplicate_of` stands until its manual row is in
+/// `touched_manuals`: no added row and no other pair can part it, however much
+/// closer. An earlier report counts the two rows as one, and must go on doing so.
+/// Among the other rows, those in `touched_manuals` and `touched_banks` (added,
+/// edited, or released by an edit) are reconsidered, and a row that loses its
+/// partner to a better pair in turn, until nothing changes. A bank row is never
+/// given to two manual rows.
 ///
 /// The best pair is the closest in days, then the lowest bank row, then the
 /// lowest manual row.
@@ -129,8 +131,8 @@ pub fn plan_duplicates(
         let group = groups.entry((&b.account, &b.merchant_key, b.amount));
         group.or_default().1.push(b);
     }
-    // A pair whose rows no longer share a group was broken by an edit. Its bank
-    // row is free for others, unless the edited row was not named as touched.
+    // An untouched pair keeps both its rows. A pair whose rows no longer share a
+    // group was broken by an edit: its bank row is free for others.
     let group_of_bank: HashMap<DupBankKey, (&str, &str, Money)> = banks
         .iter()
         .map(|b| {
@@ -147,12 +149,10 @@ pub fn plan_duplicates(
             continue;
         };
         let group = (m.account.as_str(), m.merchant_key.as_str(), m.amount);
-        if group_of_bank.get(&key).is_some_and(|g| *g != group) {
-            if touched_manuals.contains(&m.id) {
-                freed_banks.insert(key);
-            } else {
-                frozen_banks.insert(key);
-            }
+        if !touched_manuals.contains(&m.id) {
+            frozen_banks.insert(key);
+        } else if group_of_bank.get(&key).is_some_and(|g| *g != group) {
+            freed_banks.insert(key);
         }
     }
     let mut excluded_by_manual: HashMap<i64, Vec<i64>> = HashMap::new();
@@ -192,10 +192,7 @@ pub fn plan_duplicates(
                 day: m.booked_on,
                 held,
                 excluded,
-                // Without its bank row an untouched pair cannot be judged, so it
-                // stays as it is.
-                closed: !touched_manuals.contains(&m.id)
-                    && recorded.is_some_and(|key| !bank_rank.contains_key(&key)),
+                closed: recorded.is_some() && !touched_manuals.contains(&m.id),
             });
         }
         let closed: Vec<bool> = manual_rows.iter().map(|r| r.closed).collect();
