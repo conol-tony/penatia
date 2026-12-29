@@ -5,14 +5,10 @@ export type ClimateMetricKey = "temperature" | "humidity";
 export type PlaceHours = 1 | 24;
 
 export interface MetricSpec {
-  key: string;
   label: string;
-  shortLabel: string;
   kind: "capability" | "ratio";
   capability: string;
   defaultUnit: string;
-  scale: number;
-  decimals: number;
   color?: string;
 }
 
@@ -20,60 +16,38 @@ export const HOST_METRICS: readonly HostMetricKey[] = ["CPU", "RAM", "Disk"] as 
 
 export const HOST_METRIC_SPECS: Record<HostMetricKey, MetricSpec> = {
   CPU: {
-    key: "CPU",
     label: "CPU",
-    shortLabel: "CPU",
     kind: "capability",
     capability: "x.host.cpu-percent",
     defaultUnit: "%",
-    scale: 1,
-    decimals: 1,
   },
   RAM: {
-    key: "RAM",
     label: "RAM",
-    shortLabel: "RAM",
     kind: "capability",
     capability: "x.host.memory-percent",
     defaultUnit: "%",
-    scale: 1,
-    decimals: 1,
   },
   Disk: {
-    key: "Disk",
     label: "Disk",
-    shortLabel: "Disk",
     kind: "ratio",
     capability: "x.host.disk-used:x.host.disk-total",
     defaultUnit: "%",
-    scale: 100,
-    decimals: 1,
   },
 };
 
-export const CLIMATE_METRICS: readonly ClimateMetricKey[] = ["temperature", "humidity"] as const;
-
 export const CLIMATE_METRIC_SPECS: Record<ClimateMetricKey, MetricSpec> = {
   temperature: {
-    key: "temperature",
     label: "Temperature",
-    shortLabel: "Temp",
     kind: "capability",
     capability: "0x0402/0x0000",
     defaultUnit: "°C",
-    scale: 1,
-    decimals: 1,
     color: "var(--temperature)",
   },
   humidity: {
-    key: "humidity",
     label: "Humidity",
-    shortLabel: "Humidity",
     kind: "capability",
     capability: "0x0405/0x0000",
     defaultUnit: "%",
-    scale: 1,
-    decimals: 1,
     color: "var(--humidity)",
   },
 };
@@ -107,9 +81,14 @@ export function seriesColorForDevice(deviceId: number, fallbackIndex = 0): strin
   return SERIES_PALETTE[idx] ?? "var(--s1)";
 }
 
-export function displayUnitOf(kind: "capability" | "ratio", unit: string | null | undefined, fallback = ""): string {
+export function seriesColorForIndex(index: number): string {
+  const idx = ((index % SERIES_PALETTE.length) + SERIES_PALETTE.length) % SERIES_PALETTE.length;
+  return SERIES_PALETTE[idx] ?? "var(--s1)";
+}
+
+export function displayUnitOf(kind: "capability" | "ratio", unit: string | null | undefined): string | null {
   if (kind === "ratio") return "%";
-  return unit ?? fallback;
+  return unit ?? null;
 }
 
 export function scaleMetricValue(value: number, kind: "capability" | "ratio"): number {
@@ -125,11 +104,6 @@ export function formatMetricNumber(value: number, unit: string | null | undefine
   return u === "%" ? `${text}%` : `${text}\u00a0${u}`;
 }
 
-export function formatWholePercent(value: number, kind: "capability" | "ratio" = "capability"): string {
-  const scaled = scaleMetricValue(value, kind);
-  return `${Math.round(scaled)}%`;
-}
-
 export function formatAgeDuration(ageMs: number): string {
   const clamped = Math.max(0, Math.round(ageMs));
   if (clamped < 1000) return "0 min";
@@ -140,12 +114,4 @@ export function formatAgeDuration(ageMs: number): string {
   const hours = Math.floor(totalMin / 60);
   const mins = totalMin % 60;
   return mins === 0 ? `${hours} h` : `${hours} h ${mins} min`;
-}
-
-export function metricSpecForHost(metric: HostMetricKey): MetricSpec {
-  return HOST_METRIC_SPECS[metric];
-}
-
-export function metricSpecForClimate(climate: ClimateMetricKey): MetricSpec {
-  return CLIMATE_METRIC_SPECS[climate];
 }

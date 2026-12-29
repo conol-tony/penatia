@@ -250,9 +250,6 @@ export const api = {
       body: JSON.stringify({ revision, ...change }),
     }),
 
-  locationAudit: (token: string, signal: AbortSignal) =>
-    request<{ events: LocationEvent[] }>(token, "/api/v1/locations/audit?limit=100", { signal }),
-
   locationAuditPage: (
     token: string,
     opts: { limit?: number; place?: string; before?: number; after?: number } = {},

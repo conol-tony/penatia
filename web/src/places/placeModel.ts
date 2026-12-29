@@ -190,6 +190,28 @@ export function matchMomentsByTimestamp(
   return requestedInstants.map((at) => byAt.get(at));
 }
 
+/**
+ * Step from an arbitrary timestamp (on-grid or off-grid) to the closest strictly earlier (-1)
+ * or strictly later (+1) instant in an ascending `moments` array.
+ */
+export function stepMomentIndex(
+  moments: readonly number[],
+  currentAt: number,
+  delta: -1 | 1,
+): number {
+  if (moments.length === 0) return 0;
+  if (delta < 0) {
+    for (let i = moments.length - 1; i >= 0; i--) {
+      if (moments[i]! < currentAt) return i;
+    }
+    return 0;
+  }
+  for (let i = 0; i < moments.length; i++) {
+    if (moments[i]! > currentAt) return i;
+  }
+  return moments.length - 1;
+}
+
 export interface AlignedBucketWindow {
   from: number;
   to: number;
@@ -255,14 +277,14 @@ export interface BucketSpanDescription {
 
 export type TimeFormatter = (ms: number) => string;
 
-const defaultClock = new Intl.DateTimeFormat("en-GB", {
+const clockFmt = new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit",
   minute: "2-digit",
   hour12: false,
 });
 
-export function defaultFormatClock(ms: number): string {
-  return defaultClock.format(ms);
+export function formatClock(ms: number): string {
+  return clockFmt.format(ms);
 }
 
 /**
@@ -274,7 +296,7 @@ export function describeBucketSpan(
   bucketEnd: number,
   now: number,
   visits: readonly TimeSpan[],
-  fmtTime: TimeFormatter = defaultFormatClock,
+  fmtTime: TimeFormatter = formatClock,
 ): BucketSpanDescription {
   const overlapping = visits.filter((v) => visitOverlapsBucket(v, bucketStart, bucketEnd));
   const cappedEnd = now > bucketStart && now < bucketEnd ? now : bucketEnd;
@@ -328,66 +350,78 @@ export function formatBucketAverageLabel(
 
 export function formatBucketMaximumLabel(
   span: BucketSpanDescription,
-  peakAt: number,
-  fmtTime: TimeFormatter = defaultFormatClock,
+  peakAt: number | null,
+  fmtTime: TimeFormatter = formatClock,
 ): string {
-  return `Maximum during ${span.spanLabel} at ${fmtTime(peakAt)}`;
+  return peakAt !== null
+    ? `Maximum during ${span.spanLabel} at ${fmtTime(peakAt)}`
+    : `Maximum during ${span.spanLabel}`;
 }
 
-/** Group items by unit; largest distinct-device group wins, tie-breaking by lowest deviceId. */
+/** Group items by unit (preserving null as its own unit key); largest distinct-device group wins, tie-breaking by lowest deviceId. */
 export interface UnitGroupItem {
   deviceId: number;
-  unit: string;
+  unit: string | null;
 }
 
 export interface UnitGroupResult<T extends UnitGroupItem> {
   primaryUnit: string | null;
+  hasPrimary: boolean;
   comparable: T[];
   incomparable: T[];
   groups: Map<string, T[]>;
 }
 
+const NULL_UNIT_KEY = "\0null";
+function unitGroupKey(u: string | null): string {
+  return u === null ? NULL_UNIT_KEY : u;
+}
+
 export function groupByComparableUnit<T extends UnitGroupItem>(items: readonly T[]): UnitGroupResult<T> {
   const groups = new Map<string, T[]>();
+  const rawUnits = new Map<string, string | null>();
   const deviceSets = new Map<string, Set<number>>();
   const minDeviceId = new Map<string, number>();
 
   for (const item of items) {
-    const u = item.unit;
-    let list = groups.get(u);
+    const k = unitGroupKey(item.unit);
+    let list = groups.get(k);
     if (!list) {
       list = [];
-      groups.set(u, list);
-      deviceSets.set(u, new Set());
-      minDeviceId.set(u, item.deviceId);
+      groups.set(k, list);
+      rawUnits.set(k, item.unit);
+      deviceSets.set(k, new Set());
+      minDeviceId.set(k, item.deviceId);
     }
     list.push(item);
-    deviceSets.get(u)!.add(item.deviceId);
-    if (item.deviceId < minDeviceId.get(u)!) {
-      minDeviceId.set(u, item.deviceId);
+    deviceSets.get(k)!.add(item.deviceId);
+    if (item.deviceId < minDeviceId.get(k)!) {
+      minDeviceId.set(k, item.deviceId);
     }
   }
 
-  let primaryUnit: string | null = null;
+  let primaryKey: string | null = null;
   let bestCount = -1;
   let bestMinId = Infinity;
-  for (const [u, set] of deviceSets.entries()) {
+  for (const [k, set] of deviceSets.entries()) {
     const count = set.size;
-    const lowId = minDeviceId.get(u) ?? Infinity;
+    const lowId = minDeviceId.get(k) ?? Infinity;
     if (count > bestCount || (count === bestCount && lowId < bestMinId)) {
-      primaryUnit = u;
+      primaryKey = k;
       bestCount = count;
       bestMinId = lowId;
     }
   }
 
+  const hasPrimary = primaryKey !== null;
+  const primaryUnit = primaryKey !== null ? (rawUnits.get(primaryKey) ?? null) : null;
   const comparable: T[] = [];
   const incomparable: T[] = [];
   for (const item of items) {
-    if (primaryUnit !== null && item.unit === primaryUnit) comparable.push(item);
+    if (hasPrimary && unitGroupKey(item.unit) === primaryKey) comparable.push(item);
     else incomparable.push(item);
   }
-  return { primaryUnit, comparable, incomparable, groups };
+  return { primaryUnit, hasPrimary, comparable, incomparable, groups };
 }
 
 export const POINT_NON_READING_LABELS: Record<Exclude<PointReadingReason, "ok">, string> = {
@@ -404,7 +438,7 @@ export interface MomentReadingSummary {
   endpoint: number | null;
   kind: "capability" | "ratio";
   capability: string;
-  unit: string;
+  unit: string | null;
   value: number | null;
   scaledValue: number | null;
   sampleAt: number | null;
@@ -421,16 +455,14 @@ export interface MomentMetricSummary {
   insideCount: number;
   freshCount: number;
   unknownCount: number;
-  outsideCount: number;
   primaryUnit: string | null;
   rows: MomentReadingSummary[];
-  ranked: MomentReadingSummary[];
   leaders: MomentReadingSummary[];
 }
 
 export function formatReadingWithAge(
   reading: Pick<PlacePointReading, "kind" | "unit" | "value" | "sample_at" | "age_ms" | "fresh" | "reason">,
-  fmtTime: TimeFormatter = defaultFormatClock,
+  fmtTime: TimeFormatter = formatClock,
 ): string {
   if (reading.reason !== "ok" || reading.value === null) {
     return POINT_NON_READING_LABELS[reading.reason === "ok" ? "missing" : reading.reason];
@@ -458,19 +490,17 @@ export function formatReadingWithAge(
 export function summarizeMomentMetric(
   moment: PlacePointMoment,
   capability: string,
-  fmtTime: TimeFormatter = defaultFormatClock,
+  fmtTime: TimeFormatter = formatClock,
 ): MomentMetricSummary {
   const insideSet = new Set<number>();
   const freshSet = new Set<number>();
   const unknownSet = new Set<number>();
-  const outsideSet = new Set<number>();
 
   const rawRows: Omit<MomentReadingSummary, "comparable" | "note">[] = [];
 
   for (const dev of moment.devices) {
     if (dev.inside === true) insideSet.add(dev.device);
     else if (dev.inside === null) unknownSet.add(dev.device);
-    else outsideSet.add(dev.device);
 
     const matching = dev.readings.filter((r) => r.capability === capability);
     for (const r of matching) {
@@ -505,7 +535,7 @@ export function summarizeMomentMetric(
 
   const rows: MomentReadingSummary[] = rawRows.map((r) => {
     const isOk = r.inside === true && r.reason === "ok" && r.scaledValue !== null;
-    const comparable = !hasMixedUnits || !isOk || !r.fresh || primaryUnit === null || r.unit === primaryUnit;
+    const comparable = !hasMixedUnits || !isOk || !r.fresh || !unitGroup.hasPrimary || r.unit === primaryUnit;
     let note = "";
     if (r.reason !== "ok") {
       note = POINT_NON_READING_LABELS[r.reason];
@@ -531,12 +561,90 @@ export function summarizeMomentMetric(
     insideCount: insideSet.size,
     freshCount: freshSet.size,
     unknownCount: unknownSet.size,
-    outsideCount: outsideSet.size,
     primaryUnit,
     rows,
-    ranked,
     leaders,
   };
+}
+
+export interface BucketPointEntry {
+  avg: number;
+  min: number;
+  max: number;
+  n: number;
+  peakAt: number | null;
+}
+
+export interface BuiltBucketSeries {
+  key: string;
+  deviceId: number;
+  endpoint: number;
+  deviceName: string;
+  label: string;
+  current: boolean;
+  retired: boolean;
+  kind: "capability" | "ratio";
+  unit: string | null;
+  comparable: boolean;
+  dev: PlaceBucketDevice;
+  byBucket: Map<number, BucketPointEntry>;
+}
+
+/**
+ * Extract bucket series for one capability/ratio across all devices in a C2 bucket response.
+ * Preserves null units without inventing a default unit, and never invents a timestamp
+ * when `peak_at[i]` is absent (keeps `peakAt: null`).
+ */
+export function buildBucketSeries(
+  response: PlaceTelemetryBucketsResponse | null,
+  capability: string,
+  deviceById: ReadonlyMap<number, Device>,
+): { primaryUnit: string | null; hasPrimary: boolean; series: BuiltBucketSeries[] } {
+  if (!response) return { primaryUnit: null, hasPrimary: false, series: [] };
+  const raw: Omit<BuiltBucketSeries, "comparable">[] = [];
+  for (const dev of response.devices) {
+    const info = deviceById.get(dev.device);
+    const deviceName = info?.name ?? `Device #${dev.device}`;
+    const matching = dev.series.filter((s) => s.capability === capability);
+    const multiEp = matching.length > 1;
+    for (const s of matching) {
+      const epLabel = info?.endpoints.find((e) => e.number === s.endpoint)?.label;
+      const label = multiEp ? `${deviceName} · ${epLabel ?? `EP ${s.endpoint}`}` : deviceName;
+      const byBucket = new Map<number, BucketPointEntry>();
+      for (let i = 0; i < s.points.length; i++) {
+        const [idx, avg, min, max, n] = s.points[i]!;
+        const rawPeakAt = s.peak_at[i];
+        const peakAt = typeof rawPeakAt === "number" && Number.isFinite(rawPeakAt) ? rawPeakAt : null;
+        byBucket.set(idx, {
+          avg: scaleMetricValue(avg, s.kind),
+          min: scaleMetricValue(min, s.kind),
+          max: scaleMetricValue(max, s.kind),
+          n,
+          peakAt,
+        });
+      }
+      raw.push({
+        key: `${dev.device}:${s.endpoint}`,
+        deviceId: dev.device,
+        endpoint: s.endpoint,
+        deviceName,
+        label,
+        current: dev.current,
+        retired: dev.retired,
+        kind: s.kind,
+        unit: displayUnitOf(s.kind, s.unit),
+        dev,
+        byBucket,
+      });
+    }
+  }
+  const unitGroup = groupByComparableUnit(raw);
+  const hasMixed = unitGroup.groups.size > 1;
+  const series: BuiltBucketSeries[] = raw.map((s) => ({
+    ...s,
+    comparable: !hasMixed || !unitGroup.hasPrimary || s.unit === unitGroup.primaryUnit,
+  }));
+  return { primaryUnit: unitGroup.primaryUnit, hasPrimary: unitGroup.hasPrimary, series };
 }
 
 export interface PeakEntry {
@@ -546,13 +654,15 @@ export interface PeakEntry {
   retired: boolean;
   kind: "capability" | "ratio";
   capability: string;
-  unit: string;
+  unit: string | null;
   rawValue: number;
   scaledValue: number;
-  peakAt: number;
+  peakAt: number | null;
   bucketIndex: number;
   bucketStart: number;
   bucketEnd: number;
+  bucketSamples: number;
+  visits: readonly TimeSpan[];
   comparable: boolean;
   note: string;
 }
@@ -560,6 +670,7 @@ export interface PeakEntry {
 /**
  * Compute ranked peaks from C2 bucket mode for a capability or ratio.
  * Tie within one series: the latest maximum wins (`>=` across ascending points).
+ * Never invents a timestamp when `peak_at[i]` is missing (`peakAt: null`).
  * Mixed units across devices: largest unit group ranks; others are flagged "different unit, not compared".
  */
 export function computePeaks(
@@ -573,17 +684,23 @@ export function computePeaks(
       if (s.capability !== capability || s.points.length === 0) continue;
       let bestIdx = -1;
       let bestMax = -Infinity;
-      let bestPeakAt = 0;
-      let bestBucketIdx = 0;
+      let bestPeakAt: number | null = null;
+      let bestBucketIdx = -1;
+      let bestSamples = 0;
       for (let i = 0; i < s.points.length; i++) {
         const pt = s.points[i]!;
         const maxVal = pt[3];
-        const peakAt = s.peak_at[i] ?? (response.from + Math.round((pt[0] + 0.5) * response.bucket_ms));
-        if (bestIdx === -1 || maxVal > bestMax || (maxVal === bestMax && peakAt >= bestPeakAt)) {
+        const rawPeakAt = s.peak_at[i];
+        const peakAt = typeof rawPeakAt === "number" && Number.isFinite(rawPeakAt) ? rawPeakAt : null;
+        const isLaterTie =
+          maxVal === bestMax &&
+          (peakAt !== null && bestPeakAt !== null ? peakAt >= bestPeakAt : pt[0] >= bestBucketIdx);
+        if (bestIdx === -1 || maxVal > bestMax || isLaterTie) {
           bestIdx = i;
           bestMax = maxVal;
           bestPeakAt = peakAt;
           bestBucketIdx = pt[0];
+          bestSamples = pt[4];
         }
       }
       if (bestIdx >= 0) {
@@ -603,6 +720,8 @@ export function computePeaks(
           bucketIndex: bestBucketIdx,
           bucketStart,
           bucketEnd: bucketStart + response.bucket_ms,
+          bucketSamples: bestSamples,
+          visits: dev.visits,
         });
       }
     }
@@ -611,13 +730,18 @@ export function computePeaks(
   const unitGroup = groupByComparableUnit(candidates);
   const hasMixed = unitGroup.groups.size > 1;
   const all: PeakEntry[] = candidates.map((c) => {
-    const comparable = !hasMixed || unitGroup.primaryUnit === null || c.unit === unitGroup.primaryUnit;
+    const comparable = !hasMixed || !unitGroup.hasPrimary || c.unit === unitGroup.primaryUnit;
     return { ...c, comparable, note: comparable ? "" : "different unit, not compared" };
   });
 
   const ranked = all
     .filter((p) => p.comparable)
-    .sort((a, b) => (b.scaledValue - a.scaledValue) || (b.peakAt - a.peakAt) || (a.deviceId - b.deviceId));
+    .sort(
+      (a, b) =>
+        b.scaledValue - a.scaledValue ||
+        (b.peakAt ?? b.bucketEnd) - (a.peakAt ?? a.bucketEnd) ||
+        a.deviceId - b.deviceId,
+    );
   const incomparable = all.filter((p) => !p.comparable);
 
   return { primaryUnit: unitGroup.primaryUnit, ranked, incomparable, all };
@@ -627,12 +751,12 @@ export interface ExtremeLeader {
   deviceId: number;
   name: string;
   value: number;
-  unit: string;
+  unit: string | null;
 }
 
 export interface ExtremeSummary {
   value: number | null;
-  unit: string;
+  unit: string | null;
   leaders: ExtremeLeader[];
   incomparable: ExtremeLeader[];
 }
@@ -645,58 +769,85 @@ export interface CurrentPlaceExtremes {
   fullestDisk: ExtremeSummary;
 }
 
-function readCurrentHostMetric(device: Device, metric: HostMetricKey): { value: number; unit: string } | null {
-  if (device.availability !== "available") return null;
-  const caps = device.endpoints.flatMap((e) => e.capabilities);
-  if (metric === "CPU") {
-    const c = caps.find((x) => x.id === HOST_METRIC_SPECS.CPU.capability);
-    if (!c || typeof c.value !== "number" || !Number.isFinite(c.value) || c.reported_at === null) return null;
-    return { value: c.value, unit: c.unit ?? "%" };
+export interface CurrentMetricOptions {
+  now: number;
+  connected?: boolean;
+  maxAgeMs?: number;
+}
+
+/**
+ * Single current-reading model for host metrics (CPU, RAM, Disk).
+ * Requires connected gateway, confirmed `available` device, `reported` fidelity,
+ * finite numeric value, and per-reading freshness (<= maxAgeMs).
+ * Disk requires `x.host.disk-used` and `x.host.disk-total` on the SAME endpoint,
+ * at the SAME `reported_at`, with the SAME unit and positive total (never substitutes disk-free).
+ * Preserves `null` units without inventing "%".
+ */
+export function readCurrentHostMetric(
+  device: Device,
+  metric: HostMetricKey,
+  opts: CurrentMetricOptions,
+): { value: number; unit: string | null; reportedAt: number } | null {
+  const connected = opts.connected ?? true;
+  const maxAgeMs = opts.maxAgeMs ?? DEFAULT_MAX_AGE_MS;
+  if (!connected || device.availability !== "available") return null;
+
+  const isFreshReported = (c: { fidelity?: string; value: unknown; reported_at: number | null }) =>
+    c.fidelity === "reported" &&
+    typeof c.value === "number" &&
+    Number.isFinite(c.value) &&
+    c.reported_at !== null &&
+    opts.now - c.reported_at <= maxAgeMs;
+
+  if (metric === "CPU" || metric === "RAM") {
+    const capId = HOST_METRIC_SPECS[metric].capability;
+    for (const ep of device.endpoints) {
+      const c = ep.capabilities.find((x) => x.id === capId);
+      if (c && isFreshReported(c)) {
+        return { value: c.value as number, unit: c.unit ?? null, reportedAt: c.reported_at! };
+      }
+    }
+    return null;
   }
-  if (metric === "RAM") {
-    const c = caps.find((x) => x.id === HOST_METRIC_SPECS.RAM.capability);
-    if (!c || typeof c.value !== "number" || !Number.isFinite(c.value) || c.reported_at === null) return null;
-    return { value: c.value, unit: c.unit ?? "%" };
-  }
-  // Disk: prefer disk-used / disk-total; fall back to (total - free) / total.
-  const total = caps.find((x) => x.id === "x.host.disk-total");
-  const used = caps.find((x) => x.id === "x.host.disk-used");
-  const free = caps.find((x) => x.id === "x.host.disk-free");
-  if (!total || typeof total.value !== "number" || total.value <= 0 || total.reported_at === null) return null;
-  if (used && typeof used.value === "number" && used.reported_at !== null) {
-    if (used.unit !== total.unit) return null;
-    return { value: (used.value / total.value) * 100, unit: "%" };
-  }
-  if (free && typeof free.value === "number" && free.reported_at !== null) {
-    if (free.unit !== total.unit) return null;
-    return { value: ((total.value - free.value) / total.value) * 100, unit: "%" };
+
+  // Disk: strict same-endpoint, same-timestamp, same-unit pair with positive total.
+  for (const ep of device.endpoints) {
+    const used = ep.capabilities.find((x) => x.id === "x.host.disk-used");
+    const total = ep.capabilities.find((x) => x.id === "x.host.disk-total");
+    if (!used || !total) continue;
+    if (!isFreshReported(used) || !isFreshReported(total)) continue;
+    const totalVal = total.value as number;
+    const usedVal = used.value as number;
+    if (totalVal <= 0 || usedVal < 0) continue;
+    if (used.reported_at !== total.reported_at) continue;
+    if (used.unit !== total.unit) continue;
+    return { value: (usedVal / totalVal) * 100, unit: "%", reportedAt: used.reported_at! };
   }
   return null;
 }
 
-export function readCurrentDeviceMetric(device: Device, metric: HostMetricKey): { value: number; unit: string } | null {
-  return readCurrentHostMetric(device, metric);
-}
-
 /**
  * Compute "Highest CPU now", "Fullest disk", and coverage counts for a place's current devices.
- * Ties name EVERY leader. Offline or unreporting devices never compete and lower the reporting count.
+ * Ties name EVERY leader. Stale, offline, unconfirmed or unreporting devices never compete and lower coverage.
  */
-export function computeCurrentExtremes(devices: readonly Device[]): CurrentPlaceExtremes {
+export function computeCurrentExtremes(
+  devices: readonly Device[],
+  opts: CurrentMetricOptions,
+): CurrentPlaceExtremes {
   const cpuReadings: ExtremeLeader[] = [];
   const diskReadings: ExtremeLeader[] = [];
 
   for (const d of devices) {
-    const cpu = readCurrentHostMetric(d, "CPU");
+    const cpu = readCurrentHostMetric(d, "CPU", opts);
     if (cpu) cpuReadings.push({ deviceId: d.id, name: d.name, value: cpu.value, unit: cpu.unit });
-    const disk = readCurrentHostMetric(d, "Disk");
+    const disk = readCurrentHostMetric(d, "Disk", opts);
     if (disk) diskReadings.push({ deviceId: d.id, name: d.name, value: disk.value, unit: disk.unit });
   }
 
   const buildExtreme = (list: ExtremeLeader[]): ExtremeSummary => {
     const grouped = groupByComparableUnit(list);
     if (grouped.comparable.length === 0) {
-      return { value: null, unit: grouped.primaryUnit ?? "%", leaders: [], incomparable: grouped.incomparable };
+      return { value: null, unit: grouped.primaryUnit, leaders: [], incomparable: grouped.incomparable };
     }
     const maxVal = Math.max(...grouped.comparable.map((x) => x.value));
     const leaders = grouped.comparable
@@ -704,7 +855,7 @@ export function computeCurrentExtremes(devices: readonly Device[]): CurrentPlace
       .sort((a, b) => a.deviceId - b.deviceId);
     return {
       value: maxVal,
-      unit: grouped.primaryUnit ?? "%",
+      unit: grouped.primaryUnit,
       leaders,
       incomparable: grouped.incomparable,
     };
@@ -719,34 +870,76 @@ export function computeCurrentExtremes(devices: readonly Device[]): CurrentPlace
   };
 }
 
-/** Check if a climate device has a fresh current temperature or humidity reading at `now`. */
+export interface ClimateReadingValue {
+  value: number;
+  unit: string | null;
+  reportedAt: number | null;
+  fresh: boolean;
+}
+
+export interface ClimateEndpointState {
+  endpoint: number;
+  label: string;
+  temp: ClimateReadingValue | null;
+  humidity: ClimateReadingValue | null;
+  latestAt: number | null;
+  fresh: boolean;
+}
+
+/**
+ * Per-endpoint, per-capability climate sensor state.
+ * A reading is fresh ONLY when gateway is connected, device is `available`, fidelity is `reported`,
+ * value is a finite number (never null), and `now - reported_at <= maxAgeMs`.
+ */
 export function climateSensorState(
   device: Device,
   now: number,
   maxAgeMs = DEFAULT_MAX_AGE_MS,
-): { hasClimate: boolean; fresh: boolean; latestAt: number | null; endpoints: { endpoint: number; label: string; temp: { value: number; unit: string; reportedAt: number | null } | null; humidity: { value: number; unit: string; reportedAt: number | null } | null }[] } {
-  const endpoints: {
-    endpoint: number;
-    label: string;
-    temp: { value: number; unit: string; reportedAt: number | null } | null;
-    humidity: { value: number; unit: string; reportedAt: number | null } | null;
-  }[] = [];
+  connected = true,
+): {
+  hasClimate: boolean;
+  fresh: boolean;
+  latestAt: number | null;
+  endpoints: ClimateEndpointState[];
+} {
+  const endpoints: ClimateEndpointState[] = [];
   let latestAt: number | null = null;
   let hasClimate = false;
   let anyFresh = false;
+  const deviceLive = connected && device.availability === "available";
+
+  const readCap = (cap: { fidelity?: string; value: unknown; unit: string | null; reported_at: number | null } | undefined): ClimateReadingValue | null => {
+    if (!cap) return null;
+    if (typeof cap.value !== "number" || !Number.isFinite(cap.value)) return null;
+    const isReported = cap.fidelity === undefined || cap.fidelity === "reported";
+    const isFresh =
+      deviceLive &&
+      isReported &&
+      cap.reported_at !== null &&
+      now - cap.reported_at <= maxAgeMs;
+    return {
+      value: cap.value,
+      unit: cap.unit ?? null,
+      reportedAt: cap.reported_at,
+      fresh: isFresh,
+    };
+  };
 
   for (const ep of device.endpoints) {
     const tCap = ep.capabilities.find((c) => c.id === "0x0402/0x0000");
     const hCap = ep.capabilities.find((c) => c.id === "0x0405/0x0000");
     if (!tCap && !hCap) continue;
     hasClimate = true;
-    const tVal = tCap && typeof tCap.value === "number" && Number.isFinite(tCap.value) ? { value: tCap.value, unit: tCap.unit ?? "°C", reportedAt: tCap.reported_at } : null;
-    const hVal = hCap && typeof hCap.value === "number" && Number.isFinite(hCap.value) ? { value: hCap.value, unit: hCap.unit ?? "%", reportedAt: hCap.reported_at } : null;
-    for (const r of [tCap?.reported_at ?? null, hCap?.reported_at ?? null]) {
+    const temp = readCap(tCap);
+    const humidity = readCap(hCap);
+    let epLatest: number | null = null;
+    for (const r of [temp?.reportedAt ?? null, humidity?.reportedAt ?? null]) {
+      if (r !== null && (epLatest === null || r > epLatest)) epLatest = r;
       if (r !== null && (latestAt === null || r > latestAt)) latestAt = r;
-      if (r !== null && now - r <= maxAgeMs && device.availability === "available") anyFresh = true;
     }
-    endpoints.push({ endpoint: ep.number, label: ep.label, temp: tVal, humidity: hVal });
+    const epFresh = Boolean(temp?.fresh || humidity?.fresh);
+    if (epFresh) anyFresh = true;
+    endpoints.push({ endpoint: ep.number, label: ep.label, temp, humidity, latestAt: epLatest, fresh: epFresh });
   }
 
   return { hasClimate, fresh: hasClimate && anyFresh, latestAt, endpoints };
@@ -764,9 +957,42 @@ export interface ResolvedPlace {
   deviceIds: number[];
 }
 
-export function placementPathOf(p: Placement | undefined): string {
-  if (!p || p.site_id === null) return "unassigned";
+/**
+ * Returns the canonical place path for a placement row, or `null` when placement is pending
+ * (device has no row in `catalog.placements` yet). Never misclassifies pending as `"unassigned"`.
+ */
+export function placementPathOf(p: Placement | undefined): string | null {
+  if (!p) return null;
+  if (p.site_id === null) return "unassigned";
   return p.room_id === null ? `${p.site_id}/direct` : `${p.site_id}/${p.room_id}`;
+}
+
+/** Stable version signature for both admin (revision) and reader (placements/structure) catalogs. */
+export function catalogVersionKey(catalog: Catalog | undefined): string {
+  if (!catalog) return "";
+  if (catalog.can_manage) return `a:${catalog.revision}`;
+  const places = catalog.placements
+    .map((p) => `${p.device_id}=${p.site_id ?? ""}/${p.room_id ?? ""}`)
+    .sort()
+    .join(",");
+  const rooms = catalog.rooms.map((r) => `${r.id}:${r.name}`).join(",");
+  return `r:${catalog.sites.map((s) => `${s.id}:${s.name}`).join(",")}|${rooms}|${places}`;
+}
+
+/** Shared delete-eligibility lock reason used by both ManageDialog and #/locations?manage=1. */
+export function placeDeleteLockReason(
+  target: { siteId: number; roomId: number | null },
+  catalog: Catalog,
+): string {
+  const isRoom = target.roomId !== null;
+  const deviceCount = isRoom
+    ? catalog.placements.filter((p) => p.room_id === target.roomId).length
+    : catalog.placements.filter((p) => p.site_id === target.siteId).length;
+  const roomCount = isRoom ? 0 : catalog.rooms.filter((r) => r.site_id === target.siteId).length;
+  if (deviceCount > 0 && roomCount > 0) return "Move devices and remove any rooms first.";
+  if (deviceCount > 0) return "Move assigned devices first.";
+  if (roomCount > 0) return "Remove the rooms first.";
+  return "";
 }
 
 export function resolvePlace(catalog: Catalog, placePath: string, visibleDeviceIds?: ReadonlySet<number>): ResolvedPlace | null {
@@ -848,10 +1074,17 @@ export function allCatalogPlaces(catalog: Catalog, visibleDeviceIds?: ReadonlySe
 }
 
 /**
- * Find ranking: direct vs indirect matches, with exact device names and device prefixes
- * ranking first for Enter action (matching mockup D7).
+ * Find ranking: direct matches first (exact device, exact place, device prefix, place prefix,
+ * direct substring), then indirect matches (places via matched device, devices via matched place).
+ * `enterHref` ALWAYS equals the first displayed item's href.
  */
+export type FindEntry =
+  | { kind: "place"; place: ResolvedPlace; href: string; direct: boolean; rank: number }
+  | { kind: "device"; device: Device; placeLabel: string; href: string; direct: boolean; rank: number };
+
 export interface FindResult {
+  direct: FindEntry[];
+  indirect: FindEntry[];
   places: ResolvedPlace[];
   devices: { device: Device; placeLabel: string; direct: boolean }[];
   enterHref: string | null;
@@ -870,52 +1103,109 @@ export function searchPlacesAndDevices(
   const placementByDevice = new Map(catalog.placements.map((p) => [p.device_id, p]));
   const placeByPath = new Map(placesAll.map((p) => [p.path, p]));
 
-  const labelForDevice = (d: Device): { path: string; label: string } => {
+  const labelForDevice = (d: Device): { path: string | null; label: string } => {
     const p = placementByDevice.get(d.id);
     const path = placementPathOf(p);
+    if (path === null) return { path: null, label: "Location pending" };
     const resolved = placeByPath.get(path) ?? resolvePlace(catalog, path, visibleIds);
     return { path, label: resolved?.label ?? "Unassigned" };
   };
 
   const matchStr = (s: string) => !query || s.toLowerCase().includes(query);
 
-  const matchedDevices = devices
-    .map((d) => {
-      const loc = labelForDevice(d);
-      const nameHit = matchStr(d.name);
-      const placeHit = matchStr(loc.label);
-      if (!nameHit && !placeHit) return null;
-      return { device: d, placeLabel: loc.label, placePath: loc.path, direct: nameHit };
-    })
-    .filter((x): x is NonNullable<typeof x> => x !== null)
-    .sort((a, b) => Number(b.direct) - Number(a.direct) || a.device.name.localeCompare(b.device.name));
+  const directEntries: FindEntry[] = [];
+  const indirectEntries: FindEntry[] = [];
+  const matchedDevicePaths = new Set<string>();
 
-  const matchedDevicePaths = new Set(matchedDevices.map((d) => d.placePath));
-  const matchedPlaces = placesAll.filter((p) => {
-    const selfHit = p.unassigned ? (!query || "unassigned".startsWith(query)) : matchStr(p.label);
-    return selfHit || matchedDevicePaths.has(p.path);
-  });
+  for (const d of devices) {
+    const loc = labelForDevice(d);
+    const lowerName = d.name.toLowerCase();
+    const nameHit = matchStr(d.name);
+    const placeHit = loc.path !== null && matchStr(loc.label);
+    if (!nameHit && !placeHit) continue;
+    if (nameHit && loc.path !== null) matchedDevicePaths.add(loc.path);
 
-  // Enter priority: exact device name -> device prefix (unless exact place name matches) -> first place -> first device
-  let enterHref: string | null = null;
-  if (query) {
-    const exactDevice = matchedDevices.find((d) => d.device.name.toLowerCase() === query);
-    const exactPlace = matchedPlaces.find((p) => p.name.toLowerCase() === query || p.label.toLowerCase() === query);
-    const prefixDevice = !exactPlace
-      ? matchedDevices.find((d) => d.device.name.toLowerCase().startsWith(query))
-      : undefined;
-    if (exactDevice) enterHref = deviceHref(exactDevice.device.id);
-    else if (prefixDevice) enterHref = deviceHref(prefixDevice.device.id);
-    else if (matchedPlaces[0]) enterHref = placeHref(matchedPlaces[0].path);
-    else if (matchedDevices[0]) enterHref = deviceHref(matchedDevices[0].device.id);
-  } else {
-    if (matchedPlaces[0]) enterHref = placeHref(matchedPlaces[0].path);
-    else if (matchedDevices[0]) enterHref = deviceHref(matchedDevices[0].device.id);
+    if (nameHit) {
+      let rank = 4;
+      if (query) {
+        if (lowerName === query) rank = 0;
+        else if (lowerName.startsWith(query)) rank = 2;
+        else rank = 4;
+      } else {
+        rank = 5;
+      }
+      directEntries.push({
+        kind: "device",
+        device: d,
+        placeLabel: loc.label,
+        href: deviceHref(d.id),
+        direct: true,
+        rank,
+      });
+    } else if (placeHit) {
+      indirectEntries.push({
+        kind: "device",
+        device: d,
+        placeLabel: loc.label,
+        href: deviceHref(d.id),
+        direct: false,
+        rank: 11,
+      });
+    }
   }
 
+  for (const p of placesAll) {
+    const lowerName = p.name.toLowerCase();
+    const lowerLabel = p.label.toLowerCase();
+    const selfHit = p.unassigned ? (!query || "unassigned".includes(query)) : matchStr(p.label);
+    const indirectHit = !selfHit && matchedDevicePaths.has(p.path);
+    if (!selfHit && !indirectHit) continue;
+
+    if (selfHit) {
+      let rank = 5;
+      if (query) {
+        if (lowerName === query || lowerLabel === query) rank = 1;
+        else if (lowerName.startsWith(query) || lowerLabel.startsWith(query)) rank = 3;
+        else rank = 5;
+      } else {
+        rank = 1;
+      }
+      directEntries.push({
+        kind: "place",
+        place: p,
+        href: placeHref(p.path),
+        direct: true,
+        rank,
+      });
+    } else {
+      indirectEntries.push({
+        kind: "place",
+        place: p,
+        href: placeHref(p.path),
+        direct: false,
+        rank: 10,
+      });
+    }
+  }
+
+  const labelOf = (e: FindEntry) => (e.kind === "place" ? e.place.label : e.device.name);
+  const sortEntries = (a: FindEntry, b: FindEntry) =>
+    a.rank - b.rank || labelOf(a).localeCompare(labelOf(b));
+
+  directEntries.sort(sortEntries);
+  indirectEntries.sort(sortEntries);
+
+  const ordered = [...directEntries, ...indirectEntries];
+  const places = ordered.filter((e): e is Extract<FindEntry, { kind: "place" }> => e.kind === "place").map((e) => e.place);
+  const devicesOut = ordered
+    .filter((e): e is Extract<FindEntry, { kind: "device" }> => e.kind === "device")
+    .map((e) => ({ device: e.device, placeLabel: e.placeLabel, direct: e.direct }));
+
   return {
-    places: matchedPlaces,
-    devices: matchedDevices.map(({ device, placeLabel, direct }) => ({ device, placeLabel, direct })),
-    enterHref,
+    direct: directEntries,
+    indirect: indirectEntries,
+    places,
+    devices: devicesOut,
+    enterHref: ordered[0]?.href ?? null,
   };
 }

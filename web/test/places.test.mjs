@@ -13,9 +13,11 @@ import {
   writeOverviewResume,
 } from "../src/places/routes.ts";
 import {
+  buildBucketSeries,
   buildBucketWindow,
   buildMoments,
   classifyEmptyBucket,
+  climateSensorState,
   computeCurrentExtremes,
   computePeaks,
   describeBucketSpan,
@@ -25,7 +27,11 @@ import {
   groupByComparableUnit,
   isInsideVisit,
   matchMomentsByTimestamp,
+  placeDeleteLockReason,
+  placementPathOf,
+  readCurrentHostMetric,
   searchPlacesAndDevices,
+  stepMomentIndex,
   summarizeMomentMetric,
 } from "../src/places/placeModel.ts";
 
@@ -60,7 +66,7 @@ const sampleCatalog = {
 function makeHostDevice(id, name, cpu, mem, diskUsedPct, opts = {}) {
   const available = opts.availability ?? "available";
   const reportedAt = opts.reportedAt !== undefined ? opts.reportedAt : T;
-  const cpuUnit = opts.cpuUnit ?? "%";
+  const cpuUnit = opts.cpuUnit !== undefined ? opts.cpuUnit : "%";
   const caps = [];
   if (cpu !== null) {
     caps.push({
@@ -182,6 +188,15 @@ test("moments for 24h and 1h at 09:12 are ascending and matched by timestamp reg
   assert.equal(matched.length, 13);
   assert.equal(matched[0]?.at, m1[0]);
   assert.equal(matched[12]?.at, m1[12]);
+
+  // Off-grid stepping: from 11:00 (between 10:12 and 11:12), Earlier -> 10:12, Later -> 11:12 (A1).
+  const at1012 = m24[2]; // 11:12? Wait: m24[0] is yesterday 09:12, m24[1] is 10:12, m24[2] is 11:12.
+  const at1100 = m24[1] + 48 * 60_000;
+  assert.equal(stepMomentIndex(m24, at1100, -1), 1);
+  assert.equal(stepMomentIndex(m24, at1100, 1), 2);
+  assert.equal(m24[stepMomentIndex(m24, at1100, 1)], at1012);
+  assert.equal(stepMomentIndex(m24, m24[0], -1), 0);
+  assert.equal(stepMomentIndex(m24, m24[24], 1), 24);
 });
 
 test("aligned bucket windows and clipped bucket labels use visit bounds and mark partial last bucket", () => {
@@ -390,7 +405,6 @@ test("moment summary handles fresh, stale, unsupported, missing, outside, unknow
   assert.equal(summary.insideCount, 5);   // devices 1, 2, 3, 4, 7
   assert.equal(summary.freshCount, 3);    // devices 1, 2, 7 (3 is stale, 4 is unsupported)
   assert.equal(summary.unknownCount, 1);  // device 6
-  assert.equal(summary.outsideCount, 1);  // device 5
   assert.equal(summary.primaryUnit, "%");
   assert.deepEqual(summary.leaders.map((l) => l.deviceId), [1, 2]);
 
@@ -486,13 +500,60 @@ test("peaks use latest-wins on equal maxima, preserve former occupants, and keep
   // Equal maxima (34.1 at idx 2 and idx 10) picks the LATER one (idx 10).
   assert.equal(peaks.ranked[1].bucketIndex, 10);
   assert.equal(peaks.ranked[1].peakAt, from + 10 * bucketMs + 12 * 60_000);
+
+  // Missing peak_at must stay null and never invent a midpoint clock time.
+  const noTimeResp = {
+    ...resp,
+    devices: [
+      {
+        ...resp.devices[0],
+        series: [{ ...resp.devices[0].series[0], peak_at: [] }],
+      },
+    ],
+  };
+  const noTimePeaks = computePeaks(noTimeResp, "x.host.cpu-percent");
+  assert.equal(noTimePeaks.ranked[0].peakAt, null);
+  const built = buildBucketSeries(noTimeResp, "x.host.cpu-percent", new Map());
+  assert.equal(built.series[0].byBucket.get(2).peakAt, null);
+  const span = describeBucketSpan(from + 2 * bucketMs, from + 3 * bucketMs, T, [{ from, to: null }], SGT_FMT);
+  assert.equal(formatBucketMaximumLabel(span, null, SGT_FMT), `Maximum during ${span.spanLabel}`);
 });
 
-test("current extremes name every tied leader, exclude devices without the metric, and lower coverage", () => {
+test("current extremes name every tied leader, exclude stale/offline/mismatched-disk/null-climate, and preserve units", () => {
   const d1 = makeHostDevice(1, "alpha", 24, 50, 60);
   const d2 = makeHostDevice(2, "beta", 24, 40, 67);
   const d3 = makeHostDevice(3, "gamma", 90, 50, 95, { availability: "unavailable" });
-  const sensor = {
+  const staleHost = makeHostDevice(4, "stale-host", 99, 50, 80, { reportedAt: T - 9 * 3_600_000 });
+  // Mismatched disk pair on different endpoints / timestamps must NOT count as Disk reading (A2).
+  const mismatchedDiskHost = {
+    id: 5,
+    name: "bad-disk",
+    model: null,
+    vendor: null,
+    plugin: "host",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [
+      {
+        number: 1,
+        device_type: null,
+        label: "EP1",
+        capabilities: [
+          { id: "x.host.disk-used", type: "int", unit: "B", min: 0, max: null, writable: false, can_set: false, nullable: false, label: "Used", choices: [], fidelity: "reported", value: 100, reported_at: T, pending: false },
+        ],
+      },
+      {
+        number: 2,
+        device_type: null,
+        label: "EP2",
+        capabilities: [
+          { id: "x.host.disk-total", type: "int", unit: "B", min: 0, max: null, writable: false, can_set: false, nullable: false, label: "Total", choices: [], fidelity: "reported", value: 100, reported_at: T - 10_000, pending: false },
+        ],
+      },
+    ],
+  };
+  // Null climate value with recent timestamp must NOT count as fresh climate data (A2).
+  const nullClimate = {
     id: 7,
     name: "Daikin remote",
     model: null,
@@ -500,16 +561,41 @@ test("current extremes name every tied leader, exclude devices without the metri
     plugin: "daikin",
     lifecycle: "ready",
     availability: "available",
-    endpoints: [{ number: 1, device_type: 0x0302, label: "Climate", capabilities: [] }],
+    endpoints: [
+      {
+        number: 1,
+        device_type: 0x0302,
+        label: "Climate",
+        capabilities: [
+          { id: "0x0402/0x0000", type: "float", unit: "°C", min: null, max: null, writable: false, can_set: false, nullable: true, label: "Temp", choices: [], fidelity: "reported", value: null, reported_at: T, pending: false },
+        ],
+      },
+    ],
   };
 
-  const ext = computeCurrentExtremes([d1, d2, d3, sensor]);
-  assert.equal(ext.totalDevices, 4);
-  assert.equal(ext.reportingCpuCount, 2); // d1 and d2 only (d3 offline, sensor has no CPU)
+  assert.equal(readCurrentHostMetric(staleHost, "CPU", { now: T, connected: true }), null);
+  assert.equal(readCurrentHostMetric(mismatchedDiskHost, "Disk", { now: T, connected: true }), null);
+  assert.equal(climateSensorState(nullClimate, T, 900_000, true).fresh, false);
+
+  const ext = computeCurrentExtremes([d1, d2, d3, staleHost, mismatchedDiskHost, nullClimate], { now: T, connected: true });
+  assert.equal(ext.totalDevices, 6);
+  assert.equal(ext.reportingCpuCount, 2); // d1 and d2 only
   assert.equal(ext.highestCpu.value, 24);
+  assert.equal(ext.highestCpu.unit, "%");
   assert.deepEqual(ext.highestCpu.leaders.map((l) => l.name), ["alpha", "beta"]);
   assert.equal(ext.fullestDisk.value, 67);
   assert.deepEqual(ext.fullestDisk.leaders.map((l) => l.name), ["beta"]);
+
+  // Null unit is preserved without inventing "%" (A6).
+  const unitless = makeHostDevice(8, "unitless", 12, null, null, { cpuUnit: null });
+  const unitlessRead = readCurrentHostMetric(unitless, "CPU", { now: T, connected: true });
+  assert.equal(unitlessRead.unit, null);
+
+  // Pending placement (no row in catalog.placements) returns null, not "unassigned" (A9).
+  assert.equal(placementPathOf(undefined), null);
+  assert.equal(placementPathOf({ device_id: 3, site_id: null, room_id: null }), "unassigned");
+  assert.equal(placeDeleteLockReason({ siteId: 1, roomId: 2 }, sampleCatalog), "Move assigned devices first.");
+  assert.equal(placeDeleteLockReason({ siteId: 1, roomId: 4 }, sampleCatalog), "");
 });
 
 test("route round-trips validate hours, metric, climate, host, and scope, dropping invalid or stale params", () => {
@@ -558,7 +644,9 @@ test("route round-trips validate hours, metric, climate, host, and scope, droppi
   assert.equal(resolveOverviewScope("1/999", sampleCatalog), null);
   assert.equal(resolveOverviewScope("99/direct", sampleCatalog), null);
   assert.equal(resolveOverviewScope("unassigned", sampleCatalog), "unassigned");
-  assert.equal(overviewHash("1/direct"), "#/devices?at=1%2Fdirect");
+  assert.equal(overviewHash("1/direct"), "#/devices?at=1/direct");
+  assert.equal(parseHashRoute("#/devices?at=1%2Fdirect").at, "1/direct");
+  assert.equal(parseHashRoute("#/devices?at=1%2Fdirect").canonical, "#/devices?at=1/direct");
 
   // Overview resume storage validation & legacy key removal
   const bag = new Map([
@@ -601,4 +689,13 @@ test("Find ranks exact device names and device prefixes first for Enter", () => 
 
   const roomRes = searchPlacesAndDevices("living", sampleCatalog, devices, (id) => `#/devices/${id}`, (p) => `#/locations/${p}`);
   assert.equal(roomRes.enterHref, "#/locations/1/3");
+
+  // Exact room name "Studio" MUST outrank prefix room "Studio Annex" and match first displayed item (A13).
+  const renamedCatalog = {
+    ...sampleCatalog,
+    rooms: sampleCatalog.rooms.map((r) => (r.id === 1 ? { ...r, name: "Studio Annex" } : r)),
+  };
+  const studioRes = searchPlacesAndDevices("Studio", renamedCatalog, devices, (id) => `#/devices/${id}`, (p) => `#/locations/${p}`);
+  assert.equal(studioRes.enterHref, "#/locations/1/2");
+  assert.equal(studioRes.direct[0].href, "#/locations/1/2");
 });

@@ -33,7 +33,15 @@ export interface ParsedPlacePath {
 
 export type AppRoute =
   | { kind: "overview"; at: string | null; canonical: string; needsReplace: boolean }
-  | { kind: "device"; deviceId: number; view: PlaceViewQuery; hasExplicitHours: boolean; canonical: string; needsReplace: boolean }
+  | {
+      kind: "device";
+      deviceId: number;
+      view: PlaceViewQuery;
+      hasExplicitHours: boolean;
+      hasPlaceQuery: boolean;
+      canonical: string;
+      needsReplace: boolean;
+    }
   | { kind: "locations_index"; view: PlaceViewQuery; canonical: string; needsReplace: boolean }
   | { kind: "locations_manage"; canonical: string; needsReplace: boolean }
   | { kind: "locations_audit"; canonical: string; needsReplace: boolean }
@@ -76,10 +84,15 @@ export function catalogHasPlace(catalog: Catalog | undefined, placePath: string)
   return catalog.rooms.some((r) => r.id === parsed.roomId && r.site_id === site.id);
 }
 
-export function formatViewSearchParams(view: Partial<PlaceViewQuery>, hostId?: number | null): URLSearchParams {
+export function formatViewSearchParams(
+  view: Partial<PlaceViewQuery>,
+  hostId?: number | null,
+  explicitDefaultMetric = false,
+): URLSearchParams {
   const q = new URLSearchParams();
   if (view.hours === 1) q.set("hours", "1");
   if (view.metric === "RAM" || view.metric === "Disk") q.set("metric", view.metric);
+  else if (explicitDefaultMetric && view.hours !== 1 && view.climate !== "humidity") q.set("metric", "CPU");
   if (view.climate === "humidity") q.set("climate", "humidity");
   if (hostId != null && Number.isSafeInteger(hostId) && hostId >= 0) q.set("host", String(hostId));
   return q;
@@ -92,15 +105,17 @@ function appendQuery(base: string, q: URLSearchParams): string {
 
 export function overviewHash(at?: string | null): string {
   if (at && isValidPlacePath(at)) {
-    const q = new URLSearchParams();
-    q.set("at", at);
-    return `#/devices?${q.toString()}`;
+    return `#/devices?at=${at}`;
   }
   return "#/devices";
 }
 
-export function deviceHash(deviceId: number, view?: Partial<PlaceViewQuery>): string {
-  const q = view ? formatViewSearchParams(view) : new URLSearchParams();
+export function deviceHash(
+  deviceId: number,
+  view?: Partial<PlaceViewQuery>,
+  fromPlaceView = false,
+): string {
+  const q = view ? formatViewSearchParams(view, null, fromPlaceView) : new URLSearchParams();
   return appendQuery(`#/devices/${deviceId}`, q);
 }
 
@@ -126,9 +141,19 @@ export function auditLocationsHash(): string {
 function parseViewQuery(
   params: URLSearchParams,
   allowHost: boolean,
-): { view: PlaceViewQuery; hasExplicitHours: boolean; hostId: number | null; hadInvalidOrExtra: boolean } {
+  allowExplicitCpu = false,
+): {
+  view: PlaceViewQuery;
+  hasExplicitHours: boolean;
+  hasExplicitCpu: boolean;
+  hasPlaceQuery: boolean;
+  hostId: number | null;
+  hadInvalidOrExtra: boolean;
+} {
   let hours: PlaceHours = 24;
   let hasExplicitHours = false;
+  let hasExplicitCpu = false;
+  let hasPlaceQuery = false;
   let metric: HostMetricKey = "CPU";
   let climate: ClimateMetricKey = "temperature";
   let hostId: number | null = null;
@@ -145,18 +170,25 @@ function parseViewQuery(
       if (v === "1") {
         hours = 1;
         hasExplicitHours = true;
+        hasPlaceQuery = true;
       } else {
         hadInvalidOrExtra = true;
       }
     } else if (k === "metric") {
       if (v === "RAM" || v === "Disk") {
         metric = v;
+        hasPlaceQuery = true;
+      } else if (allowExplicitCpu && v === "CPU") {
+        metric = "CPU";
+        hasExplicitCpu = true;
+        hasPlaceQuery = true;
       } else {
         hadInvalidOrExtra = true;
       }
     } else if (k === "climate") {
       if (v === "humidity") {
         climate = "humidity";
+        hasPlaceQuery = true;
       } else {
         hadInvalidOrExtra = true;
       }
@@ -176,7 +208,7 @@ function parseViewQuery(
     }
   }
 
-  return { view: { hours, metric, climate }, hasExplicitHours, hostId, hadInvalidOrExtra };
+  return { view: { hours, metric, climate }, hasExplicitHours, hasExplicitCpu, hasPlaceQuery, hostId, hadInvalidOrExtra };
 }
 
 export function parseHashRoute(rawHash: string): AppRoute {
@@ -196,10 +228,14 @@ export function parseHashRoute(rawHash: string): AppRoute {
   const devMatch = /^#\/devices\/(\d+)$/.exec(rawPath);
   if (devMatch) {
     const deviceId = Number(devMatch[1]);
-    const { view, hasExplicitHours, hadInvalidOrExtra } = parseViewQuery(params, false);
-    const canonical = deviceHash(deviceId, view);
+    const { view, hasExplicitHours, hasExplicitCpu, hasPlaceQuery, hadInvalidOrExtra } = parseViewQuery(
+      params,
+      false,
+      true,
+    );
+    const canonical = deviceHash(deviceId, view, hasExplicitCpu);
     const needsReplace = hadInvalidOrExtra || (hash !== canonical && rawQuery.length > 0);
-    return { kind: "device", deviceId, view, hasExplicitHours, canonical, needsReplace };
+    return { kind: "device", deviceId, view, hasExplicitHours, hasPlaceQuery, canonical, needsReplace };
   }
 
   // Locations index / manage / audit
@@ -245,8 +281,14 @@ export function parseHashRoute(rawHash: string): AppRoute {
     return { kind: "overview", at: validAt, canonical, needsReplace };
   }
 
-  // Any other unknown hash renders Overview without rewriting bare/foreign hashes unless invalid query.
-  return { kind: "overview", at: null, canonical: "#/devices", needsReplace: false };
+  // Any other unknown hash renders Overview; strip stray `host=` or invalid query params if present.
+  const hasStrayHost = params.has("host");
+  return {
+    kind: "overview",
+    at: null,
+    canonical: hasStrayHost ? "#/devices" : rawPath || "#/devices",
+    needsReplace: hasStrayHost,
+  };
 }
 
 /** Validate an Overview scope against a loaded catalog; returns null when unknown/stale. */
