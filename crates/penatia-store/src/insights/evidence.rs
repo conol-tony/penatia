@@ -1,0 +1,863 @@
+//! Prepared evidence about merchants and verified months.
+//!
+//! Whether a merchant is a subscription, and which day was verified last, are
+//! questions about the whole ledger. The answers per merchant and month are kept
+//! in `ledger.merchant_run` and `ledger.month_coverage`, so that a report looks
+//! up what it shows. Triggers queue what a change of the ledger touches.
+//! [`settle`] judges the queue at the end of every write; a read judges what is
+//! queued, or not yet known at its instant, by the same functions.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use deadpool_postgres::GenericClient;
+use penatia_insights::dates::{Day, Month};
+use penatia_insights::money::Money;
+use penatia_insights::personal::{SubscriptionDecisionRow, TxRow, latest_verified_day};
+use penatia_insights::ports::InsightsError;
+use penatia_insights::rules::merchant_key;
+use penatia_insights::subscriptions::{
+    Charge, SUBSCRIPTIONS_CATEGORY, SubscriptionFacts, SubscriptionHistory, SubscriptionRun,
+    find_subscription_run,
+};
+use penatia_insights::types::{SubscriptionCandidate, SubscriptionDecisionKind};
+
+use super::ledger::{AsOf, Hidden, corrupt, load_coverage_inputs, month_ranges, parse_day};
+use super::map_pg_err;
+
+/// Merchant keys looked at together while searching for the candidate.
+const CANDIDATE_CHUNK: i32 = 16;
+const RECENT_MERCHANTS: usize = 14;
+
+/// One merchant key whose evidence must be judged anew in some months.
+#[derive(Default)]
+struct Unjudged {
+    spellings: BTreeSet<String>,
+    /// Months in which a row changed.
+    months: BTreeSet<Month>,
+}
+
+impl Unjudged {
+    /// The months whose run a changed row can belong to.
+    fn affected(&self) -> BTreeSet<Month> {
+        self.months
+            .iter()
+            .flat_map(|m| [*m, m.next(), m.next().next()])
+            .collect()
+    }
+}
+
+type UnjudgedKeys = BTreeMap<String, Unjudged>;
+
+/// A month charged like the month before; `Some` when a run ends in it.
+type RunMonth = Option<SubscriptionRun>;
+
+fn is_charge(t: &TxRow) -> bool {
+    t.is_counted_spend() && t.amount.is_negative()
+}
+
+fn charge_of(t: &TxRow) -> Charge {
+    Charge {
+        id: t.id,
+        merchant: t.merchant.clone(),
+        booked_on: t.booked_on,
+        amount: t.amount,
+        category: t.category.clone(),
+    }
+}
+
+fn decode_charge(r: &tokio_postgres::Row) -> Result<Charge, InsightsError> {
+    Ok(Charge {
+        merchant: r.get(0),
+        id: r.get(1),
+        booked_on: parse_day(&r.get::<_, String>(2), "charge date")?,
+        amount: Money::parse_sql(&r.get::<_, String>(3)).map_err(|_| corrupt("charge amount"))?,
+        category: r.get(4),
+    })
+}
+
+/// Add every known spelling of these keys.
+async fn add_spellings<C: GenericClient>(
+    client: &C,
+    keys: &mut BTreeMap<String, BTreeSet<String>>,
+) -> Result<(), InsightsError> {
+    let wanted: Vec<&String> = keys.keys().collect();
+    let rows = client
+        .query(
+            "SELECT merchant_key, merchant FROM ledger.merchant WHERE merchant_key = ANY($1)",
+            &[&wanted],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    for r in rows {
+        if let Some(spellings) = keys.get_mut(r.get::<_, &str>(0)) {
+            spellings.insert(r.get(1));
+        }
+    }
+    Ok(())
+}
+
+fn collect_unjudged(rows: Vec<(String, Month)>) -> UnjudgedKeys {
+    let mut keys = UnjudgedKeys::new();
+    for (merchant, month) in rows {
+        let entry = keys.entry(merchant_key(&merchant)).or_default();
+        entry.spellings.insert(merchant);
+        entry.months.insert(month);
+    }
+    keys
+}
+
+async fn complete_spellings<C: GenericClient>(
+    client: &C,
+    keys: &mut UnjudgedKeys,
+) -> Result<(), InsightsError> {
+    let mut spellings: BTreeMap<String, BTreeSet<String>> = keys
+        .iter_mut()
+        .map(|(key, u)| (key.clone(), std::mem::take(&mut u.spellings)))
+        .collect();
+    add_spellings(client, &mut spellings).await?;
+    for (key, all) in spellings {
+        keys.entry(key).or_default().spellings = all;
+    }
+    Ok(())
+}
+
+/// What the stored evidence does not say yet, or says too early for `as_of`:
+/// queued rows, and the rows a report at `as_of` must not or must additionally see.
+async fn load_unjudged<C: GenericClient>(
+    client: &C,
+    as_of: &AsOf,
+    hidden: &Hidden,
+) -> Result<UnjudgedKeys, InsightsError> {
+    let rows = client
+        .query(
+            "SELECT merchant, month::text FROM ledger.merchant_queue
+             UNION
+             SELECT merchant, date_trunc('month', booked_on::timestamp)::date::text
+             FROM ledger.transaction
+             WHERE created_at > ($1::text)::timestamptz
+             UNION
+             SELECT merchant, date_trunc('month', booked_on::timestamp)::date::text
+             FROM ledger.transaction
+             WHERE origin = 'csv' AND booked_on > ($2::text)::date",
+            &[&as_of.at, &as_of.today],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut touched = rows
+        .iter()
+        .map(|r| {
+            let month = parse_day(&r.get::<_, String>(1), "ledger month")?.month();
+            Ok((r.get(0), month))
+        })
+        .collect::<Result<Vec<_>, InsightsError>>()?;
+    touched.extend(
+        hidden
+            .restored
+            .iter()
+            .map(|t| (t.merchant.clone(), t.booked_on.month())),
+    );
+    let mut keys = collect_unjudged(touched);
+    if !keys.is_empty() {
+        complete_spellings(client, &mut keys).await?;
+    }
+    Ok(keys)
+}
+
+/// Judge the affected months of these merchant keys. Months that are missing in
+/// the result were not charged, or not in the month before.
+async fn judge_runs<C: GenericClient>(
+    client: &C,
+    keys: &UnjudgedKeys,
+    as_of: &AsOf,
+    restored: &[TxRow],
+) -> Result<BTreeMap<String, BTreeMap<Month, RunMonth>>, InsightsError> {
+    let (mut merchants, mut from, mut to) = (Vec::new(), Vec::new(), Vec::new());
+    let mut needed: HashSet<(&str, Month)> = HashSet::new();
+    for (key, unjudged) in keys {
+        let months: BTreeSet<Month> = unjudged
+            .affected()
+            .iter()
+            .flat_map(|m| [m.prev().prev(), m.prev(), *m])
+            .collect();
+        for (first, last) in month_ranges(&months) {
+            for spelling in &unjudged.spellings {
+                merchants.push(spelling);
+                from.push(first.first_day().to_string());
+                to.push(last.last_day().to_string());
+            }
+        }
+        needed.extend(months.into_iter().map(|m| (key.as_str(), m)));
+    }
+    if merchants.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = client
+        .query(
+            "SELECT t.merchant, t.id, t.booked_on::text, t.amount::text, t.category
+             FROM unnest($1::text[], $2::text[], $3::text[]) AS q(merchant, lo, hi)
+             CROSS JOIN LATERAL (
+                 SELECT t.*
+                 FROM ledger.transaction t
+                 WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                   AND t.duplicate_of IS NULL AND t.amount < 0
+                   AND t.merchant = q.merchant
+                   AND t.booked_on BETWEEN q.lo::date AND q.hi::date
+                   AND t.created_at <= ($4::text)::timestamptz
+                   AND NOT (t.origin = 'csv' AND t.booked_on > ($5::text)::date)
+             ) t",
+            &[&merchants, &from, &to, &as_of.at, &as_of.today],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut charges = rows
+        .iter()
+        .map(decode_charge)
+        .collect::<Result<Vec<_>, _>>()?;
+    charges.extend(restored.iter().filter(|t| is_charge(t)).map(charge_of));
+
+    let mut by_month: HashMap<(String, Month), Vec<&Charge>> = HashMap::new();
+    for charge in &charges {
+        let at = (merchant_key(&charge.merchant), charge.booked_on.month());
+        if needed.contains(&(at.0.as_str(), at.1)) {
+            by_month.entry(at).or_default().push(charge);
+        }
+    }
+    let mut judged: BTreeMap<String, BTreeMap<Month, RunMonth>> = BTreeMap::new();
+    for (key, unjudged) in keys {
+        let of = |m: Month| by_month.get(&(key.clone(), m)).map(Vec::as_slice);
+        for m in unjudged.affected() {
+            // After the last supported month there is no next one.
+            let (Some(last), Some(middle)) = (of(m), of(m.prev())) else {
+                continue;
+            };
+            let run = match of(m.prev().prev()) {
+                Some(first) => find_subscription_run(first, middle, last)
+                    .map_err(InsightsError::Unavailable)?,
+                None => None,
+            };
+            judged.entry(key.clone()).or_default().insert(m, run);
+        }
+    }
+    Ok(judged)
+}
+
+/// Judge everything that is queued and store the result. Every ledger write
+/// calls this before it commits, holding the ledger lock.
+pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsError> {
+    let latest = AsOf::latest();
+    let queued = client
+        .query(
+            "DELETE FROM ledger.merchant_queue RETURNING merchant, month::text",
+            &[],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    if !queued.is_empty() {
+        let rows = queued
+            .iter()
+            .map(|r| {
+                let month = parse_day(&r.get::<_, String>(1), "queued month")?.month();
+                Ok((r.get(0), month))
+            })
+            .collect::<Result<Vec<_>, InsightsError>>()?;
+        let mut keys = collect_unjudged(rows);
+        store_merchants(client, &keys).await?;
+        complete_spellings(client, &mut keys).await?;
+        let judged = judge_runs(client, &keys, &latest, &[]).await?;
+        store_runs(client, &keys, &judged).await?;
+    }
+
+    let queued = client
+        .query("DELETE FROM ledger.month_queue RETURNING month::text", &[])
+        .await
+        .map_err(map_pg_err)?;
+    if !queued.is_empty() {
+        let months = queued
+            .iter()
+            .map(|r| Ok(parse_day(&r.get::<_, String>(0), "queued month")?.month()))
+            .collect::<Result<BTreeSet<_>, InsightsError>>()?;
+        let verified = judge_coverage(client, &months, &latest).await?;
+        let all: Vec<String> = months.iter().map(|m| m.first_day().to_string()).collect();
+        client
+            .execute(
+                "DELETE FROM ledger.month_coverage WHERE month = ANY($1::text[]::date[])",
+                &[&all],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let (months, days): (Vec<String>, Vec<String>) = verified
+            .iter()
+            .map(|(m, d)| (m.first_day().to_string(), d.to_string()))
+            .unzip();
+        client
+            .execute(
+                "INSERT INTO ledger.month_coverage (month, verified_to)
+                 SELECT m::date, d::date FROM unnest($1::text[], $2::text[]) AS q(m, d)",
+                &[&months, &days],
+            )
+            .await
+            .map_err(map_pg_err)?;
+    }
+    Ok(())
+}
+
+/// Store the key and the newest spend row of the queued spellings.
+async fn store_merchants<C: GenericClient>(
+    client: &C,
+    keys: &UnjudgedKeys,
+) -> Result<(), InsightsError> {
+    let (spellings, keys): (Vec<&String>, Vec<&String>) = keys
+        .iter()
+        .flat_map(|(key, u)| u.spellings.iter().map(move |s| (s, key)))
+        .unzip();
+    client
+        .execute(
+            "INSERT INTO ledger.merchant (merchant, merchant_key, last_spend_on, last_spend_id)
+             SELECT q.merchant, q.merchant_key, latest.booked_on, latest.id
+             FROM unnest($1::text[], $2::text[]) AS q(merchant, merchant_key)
+             LEFT JOIN LATERAL (
+                 SELECT t.booked_on, t.id
+                 FROM ledger.transaction t
+                 WHERE t.status <> 'superseded' AND t.flow = 'spend' AND t.merchant = q.merchant
+                 ORDER BY t.booked_on DESC, t.id DESC
+                 LIMIT 1
+             ) latest ON true
+             ON CONFLICT (merchant) DO UPDATE
+                 SET merchant_key = EXCLUDED.merchant_key,
+                     last_spend_on = EXCLUDED.last_spend_on,
+                     last_spend_id = EXCLUDED.last_spend_id",
+            &[&spellings, &keys],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
+
+async fn store_runs<C: GenericClient>(
+    client: &C,
+    keys: &UnjudgedKeys,
+    judged: &BTreeMap<String, BTreeMap<Month, RunMonth>>,
+) -> Result<(), InsightsError> {
+    let (of_key, months): (Vec<&String>, Vec<String>) = keys
+        .iter()
+        .flat_map(|(key, u)| {
+            u.affected()
+                .into_iter()
+                .map(move |m| (key, m.first_day().to_string()))
+        })
+        .unzip();
+    client
+        .execute(
+            "DELETE FROM ledger.merchant_run r
+             USING unnest($1::text[], $2::text[]) AS q(merchant_key, month)
+             WHERE r.merchant_key = q.merchant_key AND r.month = q.month::date",
+            &[&of_key, &months],
+        )
+        .await
+        .map_err(map_pg_err)?;
+
+    let mut key_col = Vec::new();
+    let mut month_col = Vec::new();
+    let mut merchant_col = Vec::new();
+    let mut amount_col = Vec::new();
+    let mut day_cols: [Vec<Option<String>>; 3] = Default::default();
+    for (key, months) in judged {
+        for (month, run) in months {
+            key_col.push(key);
+            month_col.push(month.first_day().to_string());
+            merchant_col.push(run.as_ref().map(|r| r.merchant.clone()));
+            amount_col.push(run.as_ref().map(|r| r.amount.to_wire()));
+            for (n, days) in day_cols.iter_mut().enumerate() {
+                days.push(run.as_ref().map(|r| r.charges[n].to_string()));
+            }
+        }
+    }
+    if key_col.is_empty() {
+        return Ok(());
+    }
+    let [first, second, third] = &day_cols;
+    client
+        .execute(
+            "INSERT INTO ledger.merchant_run
+                 (merchant_key, month, merchant, amount, first_on, second_on, third_on)
+             SELECT k, m::date, s, a::numeric, d1::date, d2::date, d3::date
+             FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[])
+                 AS q(k, m, s, a, d1, d2, d3)",
+            &[
+                &key_col,
+                &month_col,
+                &merchant_col,
+                &amount_col,
+                first,
+                second,
+                third,
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(())
+}
+
+/// The last verified day of each of these months that has one.
+async fn judge_coverage<C: GenericClient>(
+    client: &C,
+    months: &BTreeSet<Month>,
+    as_of: &AsOf,
+) -> Result<BTreeMap<Month, Day>, InsightsError> {
+    let (batches, bank_months) = load_coverage_inputs(client, months, as_of).await?;
+    Ok(months
+        .iter()
+        .filter_map(|&m| Some((m, latest_verified_day(&batches, &bank_months, m, m)?)))
+        .collect())
+}
+
+/// The last verified day of the ledger as it was known at `as_of`.
+pub(crate) async fn load_last_verified_day<C: GenericClient>(
+    client: &C,
+    as_of: &AsOf,
+) -> Result<Option<Day>, InsightsError> {
+    let rows = client
+        .query(
+            "SELECT month::text FROM ledger.month_queue
+             UNION
+             SELECT m::date::text
+             FROM ledger.import_batch b
+             CROSS JOIN LATERAL generate_series(
+                 date_trunc('month', b.period_from::timestamp),
+                 date_trunc('month', b.period_to::timestamp) + INTERVAL '1 month',
+                 INTERVAL '1 month'
+             ) m
+             WHERE b.imported_at > ($1::text)::timestamptz
+             UNION
+             SELECT date_trunc('month', booked_on::timestamp)::date::text
+             FROM ledger.transaction
+             WHERE origin = 'csv' AND created_at > ($1::text)::timestamptz
+             UNION
+             SELECT date_trunc('month', booked_on::timestamp)::date::text
+             FROM ledger.transaction
+             WHERE origin = 'csv' AND booked_on > ($2::text)::date",
+            &[&as_of.at, &as_of.today],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let unjudged = rows
+        .iter()
+        .map(|r| Ok(parse_day(&r.get::<_, String>(0), "ledger month")?.month()))
+        .collect::<Result<BTreeSet<_>, InsightsError>>()?;
+    let skipped: Vec<String> = unjudged.iter().map(|m| m.first_day().to_string()).collect();
+    let stored = client
+        .query_opt(
+            "SELECT verified_to::text FROM ledger.month_coverage
+             WHERE month <> ALL($1::text[]::date[])
+             ORDER BY month DESC
+             LIMIT 1",
+            &[&skipped],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .map(|r| parse_day(&r.get::<_, String>(0), "verified day"))
+        .transpose()?;
+    if unjudged.is_empty() {
+        return Ok(stored);
+    }
+    let judged = judge_coverage(client, &unjudged, as_of).await?;
+    Ok(stored.max(judged.into_values().max()))
+}
+
+/// The two newest charges of each key up to the end of `month`.
+async fn load_newest_charges<C: GenericClient>(
+    client: &C,
+    keys: &BTreeMap<String, BTreeSet<String>>,
+    month: Month,
+    as_of: &AsOf,
+    restored: &[TxRow],
+) -> Result<BTreeMap<String, Vec<Charge>>, InsightsError> {
+    let spellings: Vec<&String> = keys.values().flatten().collect();
+    let rows = client
+        .query(
+            "SELECT s.merchant, c.id, c.booked_on::text, c.amount::text, c.category
+             FROM unnest($1::text[]) AS s(merchant)
+             CROSS JOIN LATERAL (
+                 SELECT t.id, t.booked_on, t.amount, t.category
+                 FROM ledger.transaction t
+                 WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                   AND t.duplicate_of IS NULL AND t.amount < 0
+                   AND t.merchant = s.merchant
+                   AND t.booked_on <= ($2::text)::date
+                   AND t.created_at <= ($3::text)::timestamptz
+                   AND NOT (t.origin = 'csv' AND t.booked_on > ($4::text)::date)
+                 ORDER BY t.booked_on DESC, t.id DESC
+                 LIMIT 2
+             ) c",
+            &[
+                &spellings,
+                &month.last_day().to_string(),
+                &as_of.at,
+                &as_of.today,
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut charges = rows
+        .iter()
+        .map(decode_charge)
+        .collect::<Result<Vec<_>, _>>()?;
+    let known = |t: &&TxRow| is_charge(t) && t.booked_on <= month.last_day();
+    charges.extend(restored.iter().filter(known).map(charge_of));
+    let mut newest: BTreeMap<String, Vec<Charge>> = BTreeMap::new();
+    for charge in charges {
+        let key = merchant_key(&charge.merchant);
+        if keys.contains_key(&key) {
+            newest.entry(key).or_default().push(charge);
+        }
+    }
+    for list in newest.values_mut() {
+        list.sort_by_key(|c| std::cmp::Reverse((c.booked_on, c.id)));
+        list.truncate(2);
+    }
+    Ok(newest)
+}
+
+fn decode_run(r: &tokio_postgres::Row, at: usize) -> Result<RunMonth, InsightsError> {
+    let Some(merchant) = r.get::<_, Option<String>>(at) else {
+        return Ok(None);
+    };
+    let day = |n: usize| parse_day(&r.get::<_, String>(at + n), "run date");
+    Ok(Some(SubscriptionRun {
+        merchant,
+        amount: Money::parse_sql(&r.get::<_, String>(at + 1)).map_err(|_| corrupt("run amount"))?,
+        charges: [day(2)?, day(3)?, day(4)?],
+    }))
+}
+
+/// What the `subscriptions` block of `month` shows: the merchants that are listed
+/// and the first candidate in key order.
+pub(crate) async fn load_subscription_evidence<C: GenericClient>(
+    client: &C,
+    decisions: &[SubscriptionDecisionRow],
+    month: Month,
+    as_of: &AsOf,
+    hidden: &Hidden,
+) -> Result<SubscriptionFacts, InsightsError> {
+    let unjudged = load_unjudged(client, as_of, hidden).await?;
+    let month_first = month.first_day().to_string();
+
+    // Listed are the confirmed merchants and those in the category
+    // "Subscriptions". The last decision is shown by name.
+    let rows = client
+        .query(
+            "WITH RECURSIVE merchants(merchant) AS (
+                 (SELECT merchant FROM ledger.transaction
+                  WHERE status <> 'superseded' AND flow = 'spend' AND duplicate_of IS NULL
+                    AND amount < 0 AND category = 'Subscriptions'
+                  ORDER BY merchant LIMIT 1)
+                 UNION ALL
+                 SELECT (SELECT t.merchant FROM ledger.transaction t
+                         WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                           AND t.duplicate_of IS NULL AND t.amount < 0
+                           AND t.category = 'Subscriptions' AND t.merchant > m.merchant
+                         ORDER BY t.merchant LIMIT 1)
+                 FROM merchants m
+                 WHERE m.merchant IS NOT NULL
+             )
+             SELECT merchant FROM merchants WHERE merchant IS NOT NULL",
+            &[],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let in_category = rows.iter().map(|r| r.get::<_, String>(0));
+    let restored = hidden
+        .restored
+        .iter()
+        .filter(|t| t.category.as_deref() == Some(SUBSCRIPTIONS_CATEGORY))
+        .map(|t| t.merchant.clone());
+    let last_decided = decisions
+        .iter()
+        .max_by_key(|d| (d.decided_at, &d.merchant_key));
+    let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for spelling in in_category.chain(restored) {
+        let key = merchant_key(&spelling);
+        wanted.entry(key).or_default().insert(spelling);
+    }
+    for d in decisions
+        .iter()
+        .filter(|d| d.decision == SubscriptionDecisionKind::Confirmed)
+        .chain(last_decided)
+    {
+        wanted.entry(d.merchant_key.clone()).or_default();
+    }
+    for (key, u) in &unjudged {
+        let spellings = wanted.entry(key.clone()).or_default();
+        spellings.extend(u.spellings.iter().cloned());
+    }
+    add_spellings(client, &mut wanted).await?;
+    let mut newest = load_newest_charges(client, &wanted, month, as_of, &hidden.restored).await?;
+
+    // Runs of the listed merchants up to this month; those of the merchants that
+    // are not judged yet, all of them.
+    let listed: Vec<&String> = newest
+        .keys()
+        .filter(|k| !unjudged.contains_key(*k))
+        .collect();
+    let rows = client
+        .query(
+            "SELECT k FROM unnest($1::text[]) AS k
+             WHERE EXISTS (
+                 SELECT 1 FROM ledger.merchant_run r
+                 WHERE r.merchant_key = k AND r.month <= ($2::text)::date)",
+            &[&listed, &month_first],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut consecutive: HashSet<String> = rows.iter().map(|r| r.get(0)).collect();
+
+    let decided: HashSet<&str> = decisions.iter().map(|d| d.merchant_key.as_str()).collect();
+    let mut candidate: Option<SubscriptionCandidate> = None;
+    if !unjudged.is_empty() {
+        let keys: Vec<&String> = unjudged.keys().collect();
+        let rows = client
+            .query(
+                "SELECT merchant_key, month::text, merchant, amount::text,
+                        first_on::text, second_on::text, third_on::text
+                 FROM ledger.merchant_run
+                 WHERE merchant_key = ANY($1) AND month <= ($2::text)::date",
+                &[&keys, &month_first],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let mut runs: BTreeMap<String, BTreeMap<Month, RunMonth>> = BTreeMap::new();
+        for r in &rows {
+            let (key, m) = (
+                r.get::<_, String>(0),
+                parse_day(&r.get::<_, String>(1), "run month")?.month(),
+            );
+            if unjudged
+                .get(&key)
+                .is_some_and(|u| !u.affected().contains(&m))
+            {
+                runs.entry(key).or_default().insert(m, decode_run(r, 2)?);
+            }
+        }
+        for (key, judged) in judge_runs(client, &unjudged, as_of, &hidden.restored).await? {
+            let known = judged.into_iter().filter(|(m, _)| *m <= month);
+            runs.entry(key).or_default().extend(known);
+        }
+        for (key, months) in runs {
+            let shown = newest.get(&key).and_then(|c| c.first());
+            let in_category =
+                shown.is_some_and(|c| c.category.as_deref() == Some(SUBSCRIPTIONS_CATEGORY));
+            if months.is_empty() {
+                continue;
+            }
+            consecutive.insert(key.clone());
+            let newest_run = months.into_values().rev().flatten().next();
+            if candidate.is_none()
+                && !in_category
+                && !decided.contains(key.as_str())
+                && let Some(run) = newest_run
+            {
+                candidate = Some(run.into_candidate(&key));
+            }
+        }
+    }
+    let stored = find_stored_candidate(client, month, as_of, &decided, &unjudged).await?;
+    if let Some(stored) = stored
+        && candidate
+            .as_ref()
+            .is_none_or(|c| stored.merchant_key < c.merchant_key)
+    {
+        candidate = Some(stored);
+    }
+
+    let histories = wanted
+        .into_keys()
+        .filter_map(|key| {
+            let mut charges = newest.remove(&key)?.into_iter();
+            Some(SubscriptionHistory {
+                latest: charges.next()?,
+                previous: charges.next(),
+                consecutive: consecutive.contains(&key),
+                key,
+            })
+        })
+        .collect();
+    Ok(SubscriptionFacts {
+        histories,
+        candidate,
+    })
+}
+
+/// The first undecided merchant key with a stored run up to `month` whose newest
+/// charge is not in the category "Subscriptions". Steps over the merchants that
+/// are decided or listed, which the report shows anyway, and over those that
+/// became regular after `month`.
+async fn find_stored_candidate<C: GenericClient>(
+    client: &C,
+    month: Month,
+    as_of: &AsOf,
+    decided: &HashSet<&str>,
+    unjudged: &UnjudgedKeys,
+) -> Result<Option<SubscriptionCandidate>, InsightsError> {
+    let mut after = String::new();
+    loop {
+        // The first run of each of the next merchant keys.
+        let rows = client
+            .query(
+                "WITH RECURSIVE keys(n, merchant_key, month) AS (
+                     (SELECT 1, merchant_key, month
+                      FROM ledger.merchant_run
+                      WHERE amount IS NOT NULL AND merchant_key > $1
+                      ORDER BY merchant_key, month LIMIT 1)
+                     UNION ALL
+                     SELECT k.n + 1, next.merchant_key, next.month
+                     FROM keys k
+                     CROSS JOIN LATERAL (
+                         SELECT r.merchant_key, r.month
+                         FROM ledger.merchant_run r
+                         WHERE r.amount IS NOT NULL AND r.merchant_key > k.merchant_key
+                         ORDER BY r.merchant_key, r.month LIMIT 1
+                     ) next
+                     WHERE k.n < $2
+                 )
+                 SELECT merchant_key, month::text FROM keys ORDER BY n",
+                &[&after, &CANDIDATE_CHUNK],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        let Some(last) = rows.last() else {
+            return Ok(None);
+        };
+        after = last.get(0);
+        let mut eligible: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for r in &rows {
+            let key: String = r.get(0);
+            let first_run = parse_day(&r.get::<_, String>(1), "run month")?.month();
+            if first_run <= month && !decided.contains(key.as_str()) && !unjudged.contains_key(&key)
+            {
+                eligible.insert(key, BTreeSet::new());
+            }
+        }
+        if eligible.is_empty() {
+            continue;
+        }
+        add_spellings(client, &mut eligible).await?;
+        let newest = load_newest_charges(client, &eligible, month, as_of, &[]).await?;
+        let found = newest.into_iter().find(|(_, charges)| {
+            charges
+                .first()
+                .is_some_and(|c| c.category.as_deref() != Some(SUBSCRIPTIONS_CATEGORY))
+        });
+        if let Some((key, _)) = found {
+            let row = client
+                .query_opt(
+                    "SELECT merchant, amount::text, first_on::text, second_on::text, third_on::text
+                     FROM ledger.merchant_run
+                     WHERE merchant_key = $1 AND amount IS NOT NULL AND month <= ($2::text)::date
+                     ORDER BY month DESC
+                     LIMIT 1",
+                    &[&key, &month.first_day().to_string()],
+                )
+                .await
+                .map_err(map_pg_err)?;
+            let run = row.map(|r| decode_run(&r, 0)).transpose()?.flatten();
+            return Ok(run.map(|run| run.into_candidate(&key)));
+        }
+    }
+}
+
+/// The merchants with the newest spend rows, newest first.
+pub(crate) async fn load_recent_merchants<C: GenericClient>(
+    client: &C,
+    as_of: &AsOf,
+    hidden: &Hidden,
+) -> Result<Vec<String>, InsightsError> {
+    let unjudged = load_unjudged(client, as_of, hidden).await?;
+    let spellings: Vec<&String> = unjudged.values().flat_map(|u| &u.spellings).collect();
+    let rows = client
+        .query(
+            "(SELECT merchant, last_spend_on::text, last_spend_id
+              FROM ledger.merchant
+              WHERE last_spend_on IS NOT NULL AND merchant <> ALL($1)
+              ORDER BY last_spend_on DESC, last_spend_id DESC
+              LIMIT $4)
+             UNION ALL
+             SELECT s.merchant, latest.booked_on::text, latest.id
+             FROM unnest($1::text[]) AS s(merchant)
+             CROSS JOIN LATERAL (
+                 SELECT t.booked_on, t.id
+                 FROM ledger.transaction t
+                 WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                   AND t.merchant = s.merchant
+                   AND t.created_at <= ($2::text)::timestamptz
+                   AND NOT (t.origin = 'csv' AND t.booked_on > ($3::text)::date)
+                 ORDER BY t.booked_on DESC, t.id DESC
+                 LIMIT 1
+             ) latest",
+            &[
+                &spellings,
+                &as_of.at,
+                &as_of.today,
+                &(RECENT_MERCHANTS as i64),
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut newest = rows
+        .iter()
+        .map(|r| {
+            let day = parse_day(&r.get::<_, String>(1), "booked_on")?;
+            Ok((day, r.get::<_, i64>(2), r.get::<_, String>(0)))
+        })
+        .collect::<Result<Vec<_>, InsightsError>>()?;
+    newest.extend(
+        hidden
+            .restored
+            .iter()
+            .filter(|t| t.flow == "spend")
+            .map(|t| (t.booked_on, t.id, t.merchant.clone())),
+    );
+    newest.sort_unstable_by(|a, b| b.cmp(a));
+    let mut seen = HashSet::new();
+    Ok(newest
+        .into_iter()
+        .map(|(_, _, merchant)| merchant)
+        .filter(|m| seen.insert(m.clone()))
+        .take(RECENT_MERCHANTS)
+        .collect())
+}
+
+/// The newest spelling of the merchant with key `key`, if a live row has it.
+pub(crate) async fn find_merchant_by_key<C: GenericClient>(
+    client: &C,
+    key: &str,
+) -> Result<Option<String>, InsightsError> {
+    let rows = client
+        .query("SELECT DISTINCT merchant FROM ledger.merchant_queue", &[])
+        .await
+        .map_err(map_pg_err)?;
+    let queued = rows.iter().map(|r| r.get::<_, String>(0));
+    let mut keys = BTreeMap::from([(
+        key.to_owned(),
+        queued.filter(|m| merchant_key(m) == key).collect(),
+    )]);
+    add_spellings(client, &mut keys).await?;
+    let spellings: Vec<&String> = keys.values().flatten().collect();
+    let row = client
+        .query_opt(
+            "SELECT latest.merchant
+             FROM unnest($1::text[]) AS s(merchant)
+             CROSS JOIN LATERAL (
+                 SELECT t.merchant, t.booked_on, t.id
+                 FROM ledger.transaction t
+                 WHERE t.status <> 'superseded' AND t.merchant = s.merchant
+                 ORDER BY t.booked_on DESC, t.id DESC
+                 LIMIT 1
+             ) latest
+             ORDER BY latest.booked_on DESC, latest.id DESC
+             LIMIT 1",
+            &[&spellings],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    Ok(row.map(|r| r.get(0)))
+}

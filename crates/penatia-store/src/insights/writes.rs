@@ -6,7 +6,7 @@
 //! freshly sampled clock), commits the `insights_web` transaction while the
 //! share lock is held, and then releases the share lock (§2.1 step 3).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use deadpool_postgres::GenericClient;
 use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
@@ -29,9 +29,9 @@ use penatia_insights::types::{
 use penatia_insights::wealth::compute_wealth;
 
 use super::duplicates::{DupSeed, reconcile_duplicates};
+use super::evidence::{find_merchant_by_key, settle};
 use super::ledger::{
-    UNBOUNDED, decode_tx_row, find_merchant_by_key, load_accounts, load_coverage_inputs,
-    load_subscription_facts,
+    AsOf, decode_tx_row, load_accounts, load_coverage_inputs, load_subscription_facts,
 };
 use super::reads::{
     WealthLoad, build_import_plan, load_rules, load_today_clock, load_wealth_facts,
@@ -62,13 +62,13 @@ async fn load_tx_row<C: GenericClient>(tx: &C, id: i64) -> Result<Option<TxRow>,
     row.as_ref().map(decode_tx_row).transpose()
 }
 
-async fn review_total_in_tx<C: GenericClient>(tx: &C) -> Result<i64, InsightsError> {
+/// Prepare the evidence for what this write changed (see [`super::evidence`])
+/// and count what waits for review.
+async fn settle_and_count_review<C: GenericClient>(tx: &C) -> Result<i64, InsightsError> {
+    settle(tx).await?;
     let row = tx
         .query_one(
-            "SELECT count(*)
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))",
+            "SELECT coalesce(sum(uncategorised::bigint + duplicates), 0)::bigint FROM ledger.month_review",
             &[],
         )
         .await
@@ -246,7 +246,7 @@ pub(crate) async fn create_transaction(
         let row = load_tx_row(&tx, target_id)
             .await?
             .ok_or_else(|| InsightsError::Unavailable("missing existing row".to_owned()))?;
-        let review_total = review_total_in_tx(&tx).await?;
+        let review_total = settle_and_count_review(&tx).await?;
         let _hold = commit_gate().await?;
         tx.commit().await.map_err(map_pg_err)?;
         let possible_duplicate = row.duplicate_of.is_some();
@@ -264,7 +264,7 @@ pub(crate) async fn create_transaction(
     let account = match req.account {
         Some(a) => a,
         None => {
-            let mut known = load_accounts(&tx).await?;
+            let mut known = load_accounts(&tx, &AsOf::latest()).await?;
             known.sort_unstable();
             known.dedup();
             if let [only] = known.as_slice() {
@@ -335,7 +335,6 @@ pub(crate) async fn create_transaction(
             booked_on: day,
             amount: signed_amount,
             merchant_key: merchant_key(&merchant),
-            is_bank: false,
         }],
         &HashSet::from([new_id]),
         &HashSet::new(),
@@ -347,7 +346,7 @@ pub(crate) async fn create_transaction(
     let row = load_tx_row(&tx, new_id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("inserted row missing".to_owned()))?;
-    let review_total = review_total_in_tx(&tx).await?;
+    let review_total = settle_and_count_review(&tx).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -580,13 +579,11 @@ pub(crate) async fn patch_transaction(
                     booked_on: existing.booked_on,
                     amount: existing.amount,
                     merchant_key: merchant_key(&existing.merchant),
-                    is_bank: false,
                 },
                 DupSeed {
                     booked_on: new_day,
                     amount: new_amount,
                     merchant_key: merchant_key(&new_merchant),
-                    is_bank: false,
                 },
             ],
             &HashSet::from([id]),
@@ -600,7 +597,7 @@ pub(crate) async fn patch_transaction(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = review_total_in_tx(&tx).await?;
+    let review_total = settle_and_count_review(&tx).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -743,7 +740,7 @@ pub(crate) async fn set_transaction_category(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = review_total_in_tx(&tx).await?;
+    let review_total = settle_and_count_review(&tx).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -891,7 +888,7 @@ pub(crate) async fn resolve_duplicate(
         }
     };
 
-    let review_total = review_total_in_tx(&tx).await?;
+    let review_total = settle_and_count_review(&tx).await?;
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
 
@@ -975,12 +972,13 @@ pub(crate) async fn put_subscription(
         }
     };
 
+    // The answer below is built from the evidence, so it must be up to date.
+    let review_total = settle_and_count_review(&tx).await?;
     let (evidence, decisions, enough_history) =
-        load_subscription_facts(&tx, today.local, month).await?;
+        load_subscription_facts(&tx, month, &AsOf::recorded(today.local)).await?;
     let subscriptions =
         compute_subscriptions(&evidence, &decisions, enough_history, explicit_decided)
             .map_err(InsightsError::Unavailable)?;
-    let review_total = review_total_in_tx(&tx).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -1149,7 +1147,6 @@ pub(crate) async fn commit_import(
             booked_on: day,
             amount,
             merchant_key: merchant_key(merch),
-            is_bank: true,
         });
     }
 
@@ -1171,13 +1168,14 @@ pub(crate) async fn commit_import(
         .or_else(|| plan.preview.rows_to.map(Day::month));
 
     let coverage = if let Some(m) = cov_month {
-        let (batches, bank_months) = load_coverage_inputs(&tx, m, m, UNBOUNDED, UNBOUNDED).await?;
+        let (batches, bank_months) =
+            load_coverage_inputs(&tx, &BTreeSet::from([m]), &AsOf::latest()).await?;
         Some(compute_month_coverage(&batches, &bank_months, m))
     } else {
         None
     };
 
-    let review_total = review_total_in_tx(&tx).await?;
+    let review_total = settle_and_count_review(&tx).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;

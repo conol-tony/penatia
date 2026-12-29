@@ -14,7 +14,7 @@ use penatia_insights::activity::{
     ActivityError, GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow,
 };
 use penatia_insights::csv_dbs::{CsvParseError, PARSER_ID, ParsedRow, parse_dbs_csv};
-use penatia_insights::dates::{Day, Month, format_utc_rfc3339, parse_rfc3339_millis};
+use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
 use penatia_insights::digest::{
     ImportDigestRow, import_preview_digest, rule_preview_digest, sha256_hex,
 };
@@ -23,7 +23,7 @@ use penatia_insights::personal::{compute_coverage_after, compute_personal};
 use penatia_insights::ports::{ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
     DupBank, DupBankKey, RuleMatchType, StoredRule, find_matching_rule, merchant_key,
-    pattern_from_merchant, plan_duplicate_changes,
+    pattern_from_merchant,
 };
 use penatia_insights::status::{
     CoverageReason, CoverageRow, CoverageState, SourceRow, derive_issues, derive_manual_source,
@@ -43,10 +43,10 @@ use penatia_insights::wealth::{
 use penatia_insights::work::{FxRate, ScheduledBill, WorkFacts, WorkObsRow, compute_work};
 use tokio_postgres::NoTls;
 
-use super::duplicates::{DupSeed, load_duplicate_neighbourhood};
+use super::duplicates::{DupSeed, plan_for_seeds};
 use super::ledger::{
-    UNBOUNDED, decode_tx_row, load_coverage_inputs, load_dbs_csv_source, load_personal_facts,
-    load_review_summary,
+    AsOf, PersonalScope, decode_tx_row, load_coverage_inputs, load_dbs_csv_source, load_hidden,
+    load_personal_facts, load_review_summary,
 };
 use super::{InsightsDb, map_pg_err, map_pool_err};
 
@@ -659,8 +659,7 @@ async fn load_github_facts_bounded<C: GenericClient>(
         .query(
             "SELECT external_id, kind, entity,
                     round(extract(epoch FROM occurred_at) * 1000)::bigint,
-                    coalesce(title, ''), url, attrs::text,
-                    round(extract(epoch FROM fetched_at) * 1000)::bigint
+                    coalesce(title, ''), url, attrs::text
              FROM activity.event
              WHERE source = 'github'
                AND kind = 'pull_request'
@@ -691,18 +690,6 @@ async fn load_github_facts_bounded<C: GenericClient>(
         let attrs_txt: String = r.get(6);
         let attrs: serde_json::Value = serde_json::from_str(&attrs_txt)
             .map_err(|_| InsightsError::Unavailable("invalid event attrs JSON".to_owned()))?;
-        // Like `occurred_at`, no instant can be later than the fetch that saw it.
-        let fetched_ms: i64 = r.get(7);
-        let after_fetch = ["opened_at", "merged_at", "closed_at"].iter().any(|key| {
-            attrs
-                .get(key)
-                .and_then(serde_json::Value::as_str)
-                .and_then(parse_rfc3339_millis)
-                .is_some_and(|at| at > fetched_ms)
-        });
-        if after_fetch {
-            continue;
-        }
         events.push(GithubEventRow {
             external_id: r.get(0),
             kind: r.get(1),
@@ -1292,17 +1279,15 @@ pub(crate) async fn get_sources(
 
     // The catalogue is required, `dbs_csv` included: without it the issues and the
     // worst level would be derived from an incomplete list.
-    let as_of = format_utc_rfc3339(now_ms);
+    let as_of = AsOf::report(now_ms, today.local);
     let dbs_csv = load_dbs_csv_source(&tx, today.local, &as_of).await?;
 
     // The review counts are optional (§2.3).
-    let review = match run_block(
-        &tx,
-        block_limit,
-        load_review_summary(&tx, today.local, None),
-    )
-    .await?
-    {
+    let block = async {
+        let hidden = load_hidden(&tx, &as_of).await?;
+        load_review_summary(&tx, &hidden, None).await
+    };
+    let review = match run_block(&tx, block_limit, block).await? {
         Ok((summary, _)) => Some(summary),
         Err(e) => {
             errors.insert("review".to_owned(), block_error_kind(&e));
@@ -1448,10 +1433,10 @@ pub(crate) async fn get_today(
 
     // 3. Personal and review
     let block = async {
-        let as_of = format_utc_rfc3339(now_ms);
+        let as_of = AsOf::report(now_ms, today.local);
         let month = today.local.month();
         let source = load_dbs_csv_source(&tx, today.local, &as_of).await?;
-        let facts = load_personal_facts(&tx, today.local, month, &as_of).await?;
+        let facts = load_personal_facts(&tx, month, &as_of, PersonalScope::Summary).await?;
         compute_personal(&facts, block_envelope(), today.local, month)
             .map(|personal| (personal, source))
             .map_err(|_| InsightsError::Unavailable("personal computation failed".to_owned()))
@@ -1921,9 +1906,9 @@ pub(crate) async fn get_spending_personal(
     let tx = begin_read_snapshot(&mut client).await?;
     let today = load_today_clock(&tx, now_ms).await?;
     let req_month = month.unwrap_or_else(|| today.local.month());
-    let as_of = format_utc_rfc3339(now_ms);
+    let as_of = AsOf::report(now_ms, today.local);
     let dbs_csv = load_dbs_csv_source(&tx, today.local, &as_of).await?;
-    let lf = load_personal_facts(&tx, today.local, req_month, &as_of).await?;
+    let lf = load_personal_facts(&tx, req_month, &as_of, PersonalScope::Page).await?;
     let envelope = Envelope {
         as_of: now_ms,
         today,
@@ -2060,6 +2045,9 @@ pub(crate) struct ImportPlan {
     pub file_sha256_bytes: [u8; 32],
 }
 
+/// Banks list some charges ahead of their day, but not by more than a year.
+const MAX_ROW_DAYS_AHEAD: i64 = 366;
+
 pub(crate) async fn build_import_plan<C: GenericClient>(
     client: &C,
     params: &ImportPreviewParams,
@@ -2130,7 +2118,15 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     let mut n_dup = 0_i64;
     let mut n_rej = 0_i64;
 
+    let last_day = today_local.add_days(MAX_ROW_DAYS_AHEAD);
     for row in parsed {
+        let row = match row {
+            ParsedRow::Valid { line, day, .. } if day > last_day => ParsedRow::Rejected {
+                line,
+                reason: "date is more than a year ahead".to_owned(),
+            },
+            row => row,
+        };
         match row {
             ParsedRow::Rejected { line, reason } => {
                 n_rej += 1;
@@ -2274,7 +2270,6 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
                     booked_on: day,
                     amount,
                     merchant_key: merchant_key(merch),
-                    is_bank: true,
                 });
                 pending.push(DupBank {
                     key: DupBankKey::PendingLine(row.line),
@@ -2285,16 +2280,16 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
                 });
             }
         }
-        let mut near = load_duplicate_neighbourhood(client, &params.account, &seeds).await?;
         let touched_banks: HashSet<DupBankKey> = pending.iter().map(|b| b.key).collect();
-        near.banks.extend(pending);
-        let changes = plan_duplicate_changes(
-            &near.manuals,
-            &near.banks,
-            &near.excluded_pairs,
+        let (changes, manual_versions) = plan_for_seeds(
+            client,
+            &params.account,
+            &seeds,
+            pending,
             &HashSet::new(),
             &touched_banks,
-        );
+        )
+        .await?;
         let match_by_line: HashMap<usize, i64> = changes
             .iter()
             .filter_map(|c| match c.bank {
@@ -2306,7 +2301,7 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
             if let Some(&manual_id) = match_by_line.get(&planned[idx].line) {
                 planned[idx].result = ImportItemResult::NewManualMatch;
                 planned[idx].manual_match_id = Some(manual_id);
-                planned[idx].manual_match_version = near.manual_versions.get(&manual_id).copied();
+                planned[idx].manual_match_version = manual_versions.get(&manual_id).copied();
             }
         }
     }
@@ -2314,19 +2309,15 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     let period_certified = params.period.is_some() && n_rej == 0;
     let warning = (n_rej > 0).then_some(ImportWarning::RejectedRows);
 
-    // Coverage after the import, for the months the period or the rows touch.
-    let touched = params
+    // Coverage after the import, for the months the period or the rows touch and
+    // no month between them.
+    let touched: BTreeSet<Month> = params
         .period
         .iter()
-        .flat_map(|&(from, to)| [from, to])
-        .chain(valid_days.iter().copied())
-        .map(Day::month);
-    let (batches, bank_months) = match (touched.clone().min(), touched.max()) {
-        (Some(from), Some(to)) => {
-            load_coverage_inputs(client, from, to, UNBOUNDED, UNBOUNDED).await?
-        }
-        _ => (Vec::new(), Vec::new()),
-    };
+        .flat_map(|&(from, to)| Month::range_inclusive(from.month(), to.month()))
+        .chain(valid_days.iter().map(|d| d.month()))
+        .collect();
+    let (batches, bank_months) = load_coverage_inputs(client, &touched, &AsOf::latest()).await?;
 
     let coverage_after = compute_coverage_after(
         &batches,

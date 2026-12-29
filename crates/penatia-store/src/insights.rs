@@ -7,6 +7,7 @@
 //!   commit serialization (`OwnerLivePort`).
 
 mod duplicates;
+mod evidence;
 mod ledger;
 mod reads;
 mod writes;
