@@ -72,8 +72,9 @@ effective_from = "2026-01-01"
 amount = "1000.00"
 ccy = "SGD"
 
-# Older days that a provider never answers. They are not requested or reported as an
-# open gap any more; their coverage stays incomplete.
+# Past days that a provider never answers ("to" must be before today). They are not
+# collected or reported as an open gap any more; the source note names them as accepted
+# and their coverage stays incomplete. Removing the entry opens the days again.
 # [[accepted_gap]]
 # source = "openai"
 # from = "2026-01-01"

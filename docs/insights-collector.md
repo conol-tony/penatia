@@ -73,9 +73,9 @@ Every scheduled run works in this order:
 
 1. **Current data first.** The re-fetch window that ends today is fetched and stored first. Nothing older can prevent this.
 2. **Older open days.** Every day of the source's history without `complete` coverage follows, oldest first: the whole history on a new installation, days missed during a downtime, and days a provider left out. A range that cannot be verified stays open and the run continues behind it. Such a range is requested again once per day, not on every hourly run.
-3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run. Each day asks only for the repositories it lacks; days that were complete keep their rows until the new answer is whole.
+3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run. Accepted gaps are left out. Each day asks only for the repositories it lacks; days that were complete keep their rows until the new answer is whole.
 
-Every request range is one transaction that holds its data, its coverage, the cursor and the outcome of the run so far. While an older day is open the outcome is *incomplete*, also when the run is interrupted at that moment. `last_success_at` and `data_as_of` move only in the transaction that closes the last open day. **As long as an old gap is open, `data_as_of` therefore stays at the last complete run although newer days are collected**; `covered_through` and `activity.coverage` show how far the current data reaches. `last_error` names the first open day or the date range that failed.
+Every request range is one transaction that holds its data, its coverage, the cursor and the outcome of the run so far. A range that fails stores nothing and does not move the cursor; the next run finds the days again. While an older day is open the outcome is *incomplete*, also when the run is interrupted at that moment. `last_success_at` and `data_as_of` move only in the transaction that closes the last open day. **As long as an old gap is open, `data_as_of` therefore stays at the last complete run although newer days are collected**; `covered_through` and `activity.coverage` show how far the current data reaches. `last_error` names the first open day or the date range that failed.
 
 **Accepting a gap.** A provider may never answer for some days, for example days before the organisation existed. Such a gap keeps the source incomplete and is requested once a day until it is older than the source's history. To accept it, add
 
@@ -86,7 +86,12 @@ from = "2026-01-01"
 to = "2026-01-31"
 ```
 
-The running collector reads this before its next run. It no longer requests these days or counts them as open. Their coverage does not change: a day without a whole answer stays `partial`/`incomplete` or missing, and totals keep naming it. The entry does not apply to the re-fetch window. `backfill` still fetches the days when asked to.
+and run `sync-config`. An entry names one source and an inclusive range of days that are over: when `to` is not before the current day of the source, the configuration is refused (a running collector then collects nothing until the entry is corrected).
+
+- **Collection.** The running collector reads the entry before its next run. It stores nothing for these days any more and does not count them as open, also when a request for neighbouring days spans them. The entry does not apply to the re-fetch window, and `backfill` still fetches the days when asked to.
+- **An accepted gap is not data.** The coverage of its days does not change: a day without a whole answer stays `partial`/`incomplete` or missing, never `complete`, and totals keep naming it.
+- **Status.** The source can be current again; its note says `accepted gap 2026-01-01 to 2026-01-31` (written by `sync-config`). `cursor.accepted_gaps` in `activity.source` lists the days that are really skipped, `cursor.last_day` stays before the first of them, and every run logs their number and ranges.
+- **Removal.** Delete the entry and run `sync-config`. The days are open again with the next run: it requests them, the source is *incomplete* and `last_error` names the first of them until all are stored.
 
 | Source | Day basis | Default slot | Re-fetch window | Initial history / max backfill | Notes |
 |---|---|---|---|---|---|
@@ -97,12 +102,14 @@ The running collector reads this before its next run. It no longer requests thes
 | `aws` | UTC | Daily `01:00Z` | 7 days | 90 days | Uses each period's `Estimated` flag; hand-rolled SigV4; at most one billable request per run; mixed-unit / `N/A` usage omitted |
 | `fixed` | UTC | Daily `00:00Z` | Earliest bill start (≤ 400d) | 400 days | Insert-only posting on charge dates; never rewrites posted history |
 | `fx` | Local | Daily `06:30` local (`22:30Z` at `+08:00`) | 7 days | 365 days | Stores only real published rates; never carries forward on closed market days |
-| `yahoo` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 7 days | 365 days | Off unless `yahoo.enabled = true`; writes via `wealth.put_price` |
-| `coingecko` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 1 day + open earlier days | From first run | Spot price via `simple/price`; earlier days close via `market_chart/range`; `backfill` reaches back to the first collected day |
+| `yahoo` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 7 days | 365 days | Off unless `yahoo.enabled = true`; writes via `wealth.put_price`. Without a holding nothing is requested or recorded (see below) |
+| `coingecko` | Local | Daily `07:00` local (`23:00Z` at `+08:00`) | 1 day + open earlier days | From first run | Spot price via `simple/price`; earlier days close via `market_chart/range`; `backfill` reaches back to the first collected day. Without a holding nothing is requested or recorded |
 
 Production runs add up to 60 s of random jitter to scheduled slots and enforce HTTPS-only transport with HTTP redirects disabled.
 
 **AWS requests:** a new installation asks for 90 days in one request. When AWS pages that answer, nothing of it is stored and the collector changes to 7-day requests: the newest 7 days five minutes later, then one older week per run, five minutes apart. These extra runs are billed ($0.01 each, about 13 in total) and happen once. When the long answer is unusable, the run fails and the next daily run starts with the newest 7 days instead of repeating it. A failed AWS run is never repeated before the next daily slot unless AWS sends `Retry-After`.
+
+**Price sources without a holding:** while no holding uses `yahoo` or `coingecko`, an enabled source sends no request and its status does not change (a new source keeps *waiting for the first run*; one that has run before becomes *stale*). The first holding is noticed within a minute after `sync-config` and gets the whole initial history of the table above.
 
 **GitHub run lists:** the completed CI runs of the last 42 days are checked every hour, because a finished run can be started again for 30 days. The collector sends the `ETag` of each list; GitHub answers `304 Not Modified` for a list that did not change, which does not count against the hourly limit.
 
@@ -139,12 +146,12 @@ Re-run `sync-config` after **every** edit to `insights.toml` (and before restart
 
 ## Failure states and operator actions
 
-A failed request stores nothing: no observation, no coverage, no zero. When the request for current data fails, the stored state does not change except for the failure columns. When a request for older days fails, the current data of the same run is already stored. `last_error` starts with the date range that failed, for example `days 2025-12-29 to 2026-01-28: ...`, and `last_success_at` does not move. When several ranges fail, the error that ended the run comes first and decides the next attempt.
+A failed request stores nothing: no observation, no coverage, no zero. When the request for current data fails, the stored state does not change except for the failure columns. When a request for older days fails, the current data of the same run is already stored. `last_error` starts with the date range that failed, for example `days 2025-12-29 to 2026-01-28: ...`, and `last_success_at` does not move. When several ranges fail, the error that ended the run comes first and decides the next attempt. The cursor stays where the last stored range put it.
 
 | `last_error_kind` | Cause | Behaviour | Owner action |
 |---|---|---|---|
 | `auth` | HTTP 401, non-rate-limited 403, or missing/unreadable credential file after activation | No automatic retries until the next scheduled slot | Check or rotate the mounted secret file, verify token scopes, and re-run `once --source <id>`. |
-| `rate_limited` | HTTP 429 or HTTP 403 with `Retry-After` / `X-RateLimit-Remaining: 0` | Honours full `Retry-After` / `X-RateLimit-Reset` deadline; defers durably when longer than inline retry cap. A 403 is never repeated before the next scheduled slot | Wait for quota reset; avoid overlapping backfills. |
+| `rate_limited` | HTTP 429 or HTTP 403 with `Retry-After` / `X-RateLimit-Remaining: 0` | Honours the full `Retry-After` / `X-RateLimit-Reset` deadline, with an exhausted quota the later of the two; defers durably when longer than inline retry cap. A 403 is never repeated before the next scheduled slot | Wait for quota reset; avoid overlapping backfills. |
 | `network` | Connection timeout, DNS, TLS, body-read timeout, or transport failure | Retries with exponential backoff + jitter | Check outbound network/DNS and system CA certificates (`ca-certificates`). |
 | `upstream` | HTTP 5xx, rejected 3xx redirect, unexpected 4xx, or database write failure | Retries on 5xx with backoff + jitter; records failure so broken writes never loop every 60 s. Two older ranges in a row that fail with 5xx end the pass; it continues there after 5 minutes, once | Wait for provider recovery or inspect collector logs. |
 | `parse` | Unexpected response shape, invalid pagination cursor, future date, credential echo, or non-USD currency | Fails honestly without writing guessed values | Check whether the provider changed its payload; update the adapter. |
