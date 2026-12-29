@@ -104,8 +104,11 @@ All transitions respect `prefers-reduced-motion: reduce`. A chart readout never 
 3. **Host-shim private build (`web/vite.insights.config.ts` & `web/src/insights/host/`):** Vite resolves `react`, `react/jsx-runtime`, and `react-dom` to thin shims that read from the single host symbol published by the public shell immediately before dynamic `import()`. This guarantees `web/dist-private/module.js` bundles zero copies of React and contains zero `import` statements.
 4. **Explicit timezone handling (`web/src/insights/dates.ts`):** All date/time labels derive exclusively from `today.utc_offset_minutes` in the API envelope (or UTC for GitHub/Work UTC buckets), never from the browser's local timezone.
 5. **Scoped `.switcher-row` hiding (`web/src/insights/insights.css`):** Uses `.workspace:has(.ins-page) .switcher-row { display: none; }` inside the private stylesheet so `.switcher-row` is untouched for non-owners, untouched when the private module fails to load, and immediately restored on Overview/Locations/Updates routes.
+6. **Brand name hidden on narrow phones while the gateway is offline (`web/src/insights/insights.css`):** At 400 px and below, `.top:has(.ins-top-tools):has(.link-offline) .brand-name` hides the word "Penatia" beside the logo. This is intended: with "Gateway offline" spelled out, the top bar has no room for the word next to the 44 px source and Hide amounts controls. The logo stays, and the word stays readable to assistive technology, so the home link keeps its name. The rule applies on every route while the module's top-bar tools are mounted; it never reaches a browser without the module.
 
 ## For integration
+
+The private stylesheet styles two elements of the public shell and relies on these shell class names: `.workspace` and `.switcher-row` (decision 5), and `.top`, `.link-offline` and `.brand-name` (decision 6). If the shell renames one of them, the matching rule in `web/src/insights/insights.css` must follow; otherwise the rule silently stops applying.
 
 Suggested dashboard paragraph for the repository `README.md`:
 
