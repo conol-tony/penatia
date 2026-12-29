@@ -11,13 +11,11 @@ import {
 import {
   buildBucketSeries,
   climateSensorState,
-  type PlacePlacementsResponse,
   type PlaceTelemetryBucketsResponse,
 } from "./placeModel";
 import { deviceHash, type PlaceViewQuery } from "./routes";
 import { BucketChart, type BucketLoadState, type ChartSeriesItem } from "./BucketChart";
 import {
-  buildC1VisitNotes,
   formatClock,
   PlaceIcon,
   SegmentedControl,
@@ -32,7 +30,7 @@ export function ClimateHistory({
   requestedFrom,
   bucketsAsOf,
   onRetryBuckets,
-  placementsResponse,
+  visitNotes,
   placementsError,
   onRetryPlacements,
   connected,
@@ -50,7 +48,8 @@ export function ClimateHistory({
   requestedFrom: number;
   bucketsAsOf: number | null;
   onRetryBuckets: () => void;
-  placementsResponse: PlacePlacementsResponse | null;
+  /** Placement notes for the devices this panel covers, stated only beside loaded readings. */
+  visitNotes: readonly string[];
   placementsError: boolean;
   onRetryPlacements: () => void;
   connected: boolean;
@@ -62,7 +61,6 @@ export function ClimateHistory({
 }) {
   const spec = CLIMATE_METRIC_SPECS[view.climate];
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
-  const currentIds = useMemo(() => new Set(currentDevices.map((d) => d.id)), [currentDevices]);
 
   const currentClimateEntries = useMemo(
     () =>
@@ -139,24 +137,6 @@ export function ClimateHistory({
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
   const windowFrom = bucketsResponse?.from ?? requestedFrom;
 
-  // Only state arrivals beside loaded readings, measured against C1's own clipped window (see HostHistory).
-  const notesResponse = bucketsState === "loaded" ? placementsResponse : null;
-  const notesWindowFrom = notesResponse?.from ?? requestedFrom;
-  const visitNotes = useMemo(
-    () =>
-      buildC1VisitNotes(
-        notesResponse,
-        currentIds,
-        (id) => deviceById.get(id)?.name ?? `Device #${id}`,
-        notesWindowFrom,
-        (id) => {
-          const d = deviceById.get(id);
-          return !d || climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate;
-        },
-      ),
-    [notesResponse, currentIds, deviceById, notesWindowFrom, now, connected],
-  );
-
   const [yMin, yMax] = useMemo(() => {
     const vals: number[] = [];
     for (const s of comparableSeries) {
@@ -185,15 +165,13 @@ export function ClimateHistory({
   };
 
   const anyStale = currentClimateEntries.some((x) => x.state.anyStale);
-  const firstStaleAt =
-    currentClimateEntries.find((x) => x.state.anyStale)?.state.staleAt ??
-    currentClimateEntries.find((x) => x.state.anyStale)?.state.latestAt ??
-    null;
+  const showsMissing = (x: (typeof currentClimateEntries)[number]) =>
+    connected && x.device.availability === "available" && x.state.missingText !== null;
   const hasAnyPoints = comparableSeries.some((s) => s.byBucket.size > 0);
 
   const footNote = !hasAnyPoints
     ? "No readings in this window · Use the table to inspect sample times."
-    : anyStale
+    : anyStale || currentClimateEntries.some(showsMissing)
       ? `Gaps indicate missing readings${bucketsAsOf ? ` · as of ${formatClock(bucketsAsOf)}` : ""}.`
       : `Bucket averages (${view.hours === 1 ? "5-min buckets" : "1-hour buckets"}${bucketsAsOf ? ` · as of ${formatClock(bucketsAsOf)}` : ""}) · Select a point to compare readings.`;
 
@@ -209,18 +187,31 @@ export function ClimateHistory({
           <p className="quiet">
             {currentClimateEntries.length === 0 ? (
               "Former climate sensor"
-            ) : anyStale && firstStaleAt ? (
-              <StatusBadge tone="warn" label={`Stale · ${formatClock(firstStaleAt)}`} />
             ) : (
               <>
                 {currentClimateEntries.length}{" "}
                 {currentClimateEntries.length === 1 ? "sensor" : "sensors"} ·{" "}
-                {currentClimateEntries.map(({ device }, idx) => (
-                  <span key={device.id}>
+                {currentClimateEntries.map((entry, idx) => (
+                  <span key={entry.device.id}>
                     {idx > 0 && ", "}
-                    <a className="plc-link" href={deviceHash(device.id, view, true)}>
-                      {device.name}
+                    <a className="plc-link" href={deviceHash(entry.device.id, view, true)}>
+                      {entry.device.name}
                     </a>
+                    {entry.state.anyStale && (
+                      <>
+                        {" "}
+                        <StatusBadge
+                          tone="warn"
+                          label={entry.state.staleAt !== null ? `Stale · ${formatClock(entry.state.staleAt)}` : "Stale"}
+                        />
+                      </>
+                    )}
+                    {showsMissing(entry) && (
+                      <>
+                        {" "}
+                        <StatusBadge tone="warn" label={entry.state.missingText!} />
+                      </>
+                    )}
                   </span>
                 ))}
               </>
@@ -312,7 +303,7 @@ export function ClimateHistory({
               const capMeta = (r: typeof ep.temp) => {
                 if (!connected) return "Unknown";
                 if (epOffline) return r?.reportedAt ? `Offline · ${formatClock(r.reportedAt)}` : "Offline";
-                if (!r) return "No reading";
+                if (!r) return "Not reported";
                 if (!r.fresh) return r.reportedAt ? `Stale · ${formatClock(r.reportedAt)}` : "Stale";
                 return r.reportedAt ? `Latest · ${formatClock(r.reportedAt)}` : "Latest";
               };

@@ -425,11 +425,23 @@ export function PlacePage({
     [place, view, validHostId, onReplaceHash],
   );
 
+  // When the open place disappears, whatever had focus in it is gone: continue at the heading that explains it.
+  const unavailableRef = useRef<HTMLHeadingElement>(null);
+  const hadPlaceRef = useRef(false);
+  const hasPlace = place !== null;
+  useEffect(() => {
+    if (hadPlaceRef.current && !hasPlace) {
+      const active = document.activeElement;
+      if (!active || active === document.body) unavailableRef.current?.focus({ preventScroll: true });
+    }
+    hadPlaceRef.current = hasPlace;
+  }, [hasPlace]);
+
   if (!place) {
     return (
       <section className="panel empty">
-        <h1 tabIndex={-1}>Place unavailable</h1>
-        <p className="quiet">
+        <h1 ref={unavailableRef} tabIndex={-1}>Place unavailable</h1>
+        <p className="quiet" role="status">
           This place no longer exists or is no longer visible to you.
         </p>
         <a className="plc-link" href={locationsIndexHash(view)}>
@@ -492,15 +504,32 @@ export function PlacePage({
   // Promise "Past readings remain available below." ONLY when actual telemetry samples exist (A8).
   const hasActualPastReadings = hasHistoricalHostSeries || hasHistoricalClimateSeries;
   const currentDeviceIdsSet = new Set(currentDevices.map((d) => d.id));
-  const standaloneVisitNotes =
-    !showHostHistory && !showClimateHistory && bucketsState === "loaded"
+  // Every C1 occupant is noted exactly once: beside the chart of its kind when that chart exists, otherwise on its own.
+  // Notes compare C1 spans with C1's own clipped window and wait for the readings, because they speak about them.
+  const noteOwner = (id: number): "host" | "climate" | "none" => {
+    const d = deviceById.get(id);
+    if (showHostHistory && (!d || isHost(d))) return "host";
+    if (showClimateHistory && (!d || climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate)) return "climate";
+    return "none";
+  };
+  const windowNoteOwner = showHostHistory ? "host" : showClimateHistory ? "climate" : "none";
+  const idsWithReadings = new Set(
+    (bucketsResp?.devices ?? []).filter((d) => d.series.some((x) => x.samples > 0)).map((d) => d.device),
+  );
+  const visitNotesFor = (owner: "host" | "climate" | "none") =>
+    bucketsState === "loaded"
       ? buildC1VisitNotes(
           placementsResp,
           currentDeviceIdsSet,
           (id) => deviceById.get(id)?.name ?? `Device #${id}`,
           placementsResp?.from ?? bucketWindow.from,
+          idsWithReadings,
+          (id) => noteOwner(id) === owner,
+          windowNoteOwner === owner,
         )
       : [];
+  const standaloneVisitNotes = visitNotesFor("none");
+  const standalonePlacementError = windowNoteOwner === "none" && activePlacements.state === "error";
 
   // Only a boolean counts: an absent flag is "not known" and keeps Delete locked with Retry (A11).
   const occupancyFlag: unknown = activePlacements.state === "loaded" ? placementsResp?.place?.ever_occupied : null;
@@ -688,9 +717,9 @@ export function PlacePage({
       )}
 
       <div ref={readingsRef} className="plc-stack">
-        {!showHostHistory && !showClimateHistory && (standaloneVisitNotes.length > 0 || activePlacements.state === "error") && (
+        {(standaloneVisitNotes.length > 0 || standalonePlacementError) && (
           <section className="panel" aria-label="Placement history notes">
-            {activePlacements.state === "error" ? (
+            {standalonePlacementError ? (
               <div className="plc-box plc-between" role="alert">
                 <span className="plc-err">Placement history could not be loaded.</span>
                 <button type="button" className="plc-link-btn" onClick={() => setPlacementsRetry((n) => n + 1)}>
@@ -718,7 +747,7 @@ export function PlacePage({
             requestedFrom={bucketWindow.from}
             bucketsAsOf={activeBuckets.asOf}
             onRetryBuckets={() => setBucketsRetry((n) => n + 1)}
-            placementsResponse={placementsResp}
+            visitNotes={visitNotesFor("host")}
             placementsError={activePlacements.state === "error"}
             onRetryPlacements={() => setPlacementsRetry((n) => n + 1)}
             now={now}
@@ -744,7 +773,7 @@ export function PlacePage({
             requestedFrom={bucketWindow.from}
             bucketsAsOf={activeBuckets.asOf}
             onRetryBuckets={() => setBucketsRetry((n) => n + 1)}
-            placementsResponse={placementsResp}
+            visitNotes={visitNotesFor("climate")}
             placementsError={activePlacements.state === "error"}
             onRetryPlacements={() => setPlacementsRetry((n) => n + 1)}
             connected={connected}

@@ -898,6 +898,10 @@ export function computeCurrentExtremes(
   };
 }
 
+function sentenceStart(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
+}
+
 export interface ClimateReadingValue {
   value: number;
   unit: string | null;
@@ -914,14 +918,18 @@ export interface ClimateEndpointState {
   humidity: ClimateReadingValue | null;
   latestAt: number | null;
   fresh: boolean;
+  /** A declared measurement has a value, but that value is not current. */
   anyStale: boolean;
+  /** Declared measurements without any value. They have no time of their own, so none is ever shown for them. */
+  missing: ("temperature" | "humidity")[];
 }
 
 /**
  * Per-endpoint, per-capability climate sensor state.
  * A reading is fresh ONLY when gateway is connected, device is `available`, fidelity is `reported`,
  * value is a finite number (never null), and `now - reported_at <= maxAgeMs`.
- * `anyStale` is true if any declared temperature or humidity capability is missing a fresh reading.
+ * Stale and missing are separate: `anyStale` / `staleAt` come only from a measurement that has an old value,
+ * `missing` / `missingText` name the measurements the device declares but does not report.
  */
 export function climateSensorState(
   device: Device,
@@ -934,6 +942,7 @@ export function climateSensorState(
   anyStale: boolean;
   latestAt: number | null;
   staleAt: number | null;
+  missingText: string | null;
   endpoints: ClimateEndpointState[];
 } {
   const endpoints: ClimateEndpointState[] = [];
@@ -975,15 +984,14 @@ export function climateSensorState(
       if (r !== null && (epLatest === null || r > epLatest)) epLatest = r;
       if (r !== null && (latestAt === null || r > latestAt)) latestAt = r;
     }
-    const tempStale = Boolean(tCap && !temp?.fresh);
-    const humStale = Boolean(hCap && !humidity?.fresh);
-    const epAnyStale = tempStale || humStale;
-    if (tempStale && temp?.reportedAt !== null && temp?.reportedAt !== undefined) {
-      if (staleAt === null || temp.reportedAt < staleAt) staleAt = temp.reportedAt;
+    const stale = [temp, humidity].filter((r): r is ClimateReadingValue => r !== null && !r.fresh);
+    const epAnyStale = stale.length > 0;
+    for (const r of stale) {
+      if (r.reportedAt !== null && (staleAt === null || r.reportedAt < staleAt)) staleAt = r.reportedAt;
     }
-    if (humStale && humidity?.reportedAt !== null && humidity?.reportedAt !== undefined) {
-      if (staleAt === null || humidity.reportedAt < staleAt) staleAt = humidity.reportedAt;
-    }
+    const missing: ClimateEndpointState["missing"] = [];
+    if (tCap && !temp) missing.push("temperature");
+    if (hCap && !humidity) missing.push("humidity");
     const epFresh = Boolean(temp?.fresh || humidity?.fresh);
     if (epFresh) anyFresh = true;
     if (epAnyStale) anyStale = true;
@@ -997,10 +1005,24 @@ export function climateSensorState(
       latestAt: epLatest,
       fresh: epFresh,
       anyStale: epAnyStale,
+      missing,
     });
   }
 
-  return { hasClimate, fresh: hasClimate && anyFresh, anyStale: hasClimate && anyStale, latestAt, staleAt, endpoints };
+  const missingParts = endpoints
+    .filter((ep) => ep.missing.length > 0)
+    .map((ep) => `${endpoints.length > 1 ? `${ep.label} ` : ""}${ep.missing.join(" and ")}`);
+  const missingText = missingParts.length > 0 ? sentenceStart(`${missingParts.join(", ")} not reported`) : null;
+
+  return {
+    hasClimate,
+    fresh: hasClimate && anyFresh,
+    anyStale: hasClimate && anyStale,
+    latestAt,
+    staleAt,
+    missingText,
+    endpoints,
+  };
 }
 
 /** Placement lookup helpers for catalog places. */

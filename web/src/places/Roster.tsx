@@ -20,6 +20,7 @@ import {
 } from "./placeModel";
 import { deviceHash, placeHash, type PlaceViewQuery } from "./routes";
 import {
+  climateGapText,
   formatClock,
   PlaceIcon,
   plural,
@@ -96,6 +97,7 @@ export function Roster({
       else if (s?.unknown) notes.push(`${d.name} availability unknown`);
       else if (s?.noData) notes.push(`${d.name} connected, telemetry unavailable`);
       else if (s?.staleClimate) notes.push(`${d.name} climate stale${s.reportAt ? ` since ${formatClock(s.reportAt)}` : ""}`);
+      if (s?.missingClimate) notes.push(`${d.name}: ${s.missingClimate}`);
     }
     return notes;
   }, [devices, statusList]);
@@ -260,29 +262,19 @@ export function Roster({
                         <span>{ep.label}:</span>
                         {st.offline ? (
                           <span>Offline</span>
-                        ) : !ep.temp && !ep.humidity ? (
-                          <span>No current climate readings</span>
                         ) : (
                           <>
-                            {ep.temp &&
-                              (ep.temp.fresh ? (
+                            {ep.hasTempCap &&
+                              (ep.temp?.fresh ? (
                                 <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
                               ) : (
-                                <span>
-                                  {ep.temp.reportedAt !== null
-                                    ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
-                                    : "Temp stale"}
-                                </span>
+                                <span>{climateGapText("Temp", ep.temp)}</span>
                               ))}
-                            {ep.humidity &&
-                              (ep.humidity.fresh ? (
+                            {ep.hasHumidityCap &&
+                              (ep.humidity?.fresh ? (
                                 <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
                               ) : (
-                                <span>
-                                  {ep.humidity.reportedAt !== null
-                                    ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
-                                    : "Humidity stale"}
-                                </span>
+                                <span>{climateGapText("Humidity", ep.humidity)}</span>
                               ))}
                           </>
                         )}
@@ -348,7 +340,7 @@ export function Roster({
                     ) : st.noData ? (
                       "No data · connected, telemetry unavailable"
                     ) : climate.hasClimate ? (
-                      !climate.fresh ? (
+                      !climate.fresh && climate.missingText === null ? (
                         climate.latestAt
                           ? `No current climate readings · last report ${formatClock(climate.latestAt)}`
                           : "No current climate readings"
@@ -356,38 +348,24 @@ export function Roster({
                         climate.endpoints.map((ep) => (
                           <span key={ep.endpoint} className="plc-inline">
                             {climate.endpoints.length > 1 && <span>{ep.label}</span>}
-                            {!ep.temp && !ep.humidity ? (
-                              <span className="quiet">No current readings</span>
-                            ) : (
-                              <>
-                                {ep.temp &&
-                                  (ep.temp.fresh ? (
-                                    <span>
-                                      Temperature{" "}
-                                      <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
-                                    </span>
-                                  ) : (
-                                    <span className="quiet">
-                                      {ep.temp.reportedAt !== null
-                                        ? `Temperature stale · ${formatClock(ep.temp.reportedAt)}`
-                                        : "Temperature stale"}
-                                    </span>
-                                  ))}
-                                {ep.humidity &&
-                                  (ep.humidity.fresh ? (
-                                    <span>
-                                      Humidity{" "}
-                                      <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
-                                    </span>
-                                  ) : (
-                                    <span className="quiet">
-                                      {ep.humidity.reportedAt !== null
-                                        ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
-                                        : "Humidity stale"}
-                                    </span>
-                                  ))}
-                              </>
-                            )}
+                            {ep.hasTempCap &&
+                              (ep.temp?.fresh ? (
+                                <span>
+                                  Temperature{" "}
+                                  <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
+                                </span>
+                              ) : (
+                                <span className="quiet">{climateGapText("Temperature", ep.temp)}</span>
+                              ))}
+                            {ep.hasHumidityCap &&
+                              (ep.humidity?.fresh ? (
+                                <span>
+                                  Humidity{" "}
+                                  <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
+                                </span>
+                              ) : (
+                                <span className="quiet">{climateGapText("Humidity", ep.humidity)}</span>
+                              ))}
                           </span>
                         ))
                       )

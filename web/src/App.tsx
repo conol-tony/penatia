@@ -808,6 +808,7 @@ function Overview(props: {
       const why = [...baseWhy];
       if (st.noData && !why.length) why.push("No data · connected, telemetry unavailable");
       if (st.staleClimate && !why.some((w) => /stale/i.test(w))) why.push(st.label);
+      if (st.missingClimate && !why.includes(st.missingClimate)) why.push(st.missingClimate);
       const sev: "crit" | "warn" =
         d.availability === "unavailable" ||
         st.noData ||

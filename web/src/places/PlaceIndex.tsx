@@ -37,6 +37,7 @@ import { BulkMoveDialog } from "./BulkMove";
 import { FindDialog } from "./Find";
 import { MoveDialog } from "./MoveDialog";
 import {
+  climateGapText,
   formatClock,
   formatClockWithTz,
   MiniSpark,
@@ -323,10 +324,9 @@ export function PlaceIndex({
   const climateDevices = devices.filter(
     (d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate,
   );
-  const anyStaleClimate = climateDevices.some((d) => {
-    const c = climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected);
-    return !c.fresh || c.anyStale;
-  });
+  const climateStates = climateDevices.map((d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected));
+  const anyStaleClimate = climateStates.some((c) => c.anyStale);
+  const anyMissingClimate = climateStates.some((c) => c.missingText !== null);
 
   const hostSpec = HOST_METRIC_SPECS[view.metric];
 
@@ -348,7 +348,7 @@ export function PlaceIndex({
     if (st.unknown) {
       return <small className="quiet">Availability unknown</small>;
     }
-    if (st.noData || !climate.fresh) {
+    if (st.noData || (!climate.fresh && climate.missingText === null)) {
       return (
         <small className="quiet">
           {climate.latestAt
@@ -358,7 +358,7 @@ export function PlaceIndex({
       );
     }
     return climate.endpoints.map((ep) => {
-      if (!ep.fresh) {
+      if (!ep.fresh && ep.missing.length === 0) {
         return (
           <div key={ep.endpoint} className="quiet small">
             {climate.endpoints.length > 1 ? `${ep.label} · ` : ""}
@@ -368,8 +368,8 @@ export function PlaceIndex({
       }
       return (
         <div key={ep.endpoint}>
-          {ep.temp &&
-            (ep.temp.fresh ? (
+          {ep.hasTempCap &&
+            (ep.temp?.fresh ? (
               <div className="plc-sensors-row">
                 <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
                 {tileStatus === "loaded" ? (
@@ -392,14 +392,17 @@ export function PlaceIndex({
             ) : (
               <div className="plc-sensors-row">
                 <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
-                <span className="quiet small">
-                  {ep.temp.reportedAt !== null ? `Stale · ${formatClock(ep.temp.reportedAt)}` : "Stale"}
+                <span className="quiet small plc-sensors-gap">
+                  {!ep.temp
+                    ? "Not reported"
+                    : ep.temp.reportedAt !== null
+                      ? `Stale · ${formatClock(ep.temp.reportedAt)}`
+                      : "Stale"}
                 </span>
-                <b className="num">—</b>
               </div>
             ))}
-          {ep.humidity &&
-            (ep.humidity.fresh ? (
+          {ep.hasHumidityCap &&
+            (ep.humidity?.fresh ? (
               <div className="plc-sensors-row">
                 <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
                 {tileStatus === "loaded" ? (
@@ -422,10 +425,13 @@ export function PlaceIndex({
             ) : (
               <div className="plc-sensors-row">
                 <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
-                <span className="quiet small">
-                  {ep.humidity.reportedAt !== null ? `Stale · ${formatClock(ep.humidity.reportedAt)}` : "Stale"}
+                <span className="quiet small plc-sensors-gap">
+                  {!ep.humidity
+                    ? "Not reported"
+                    : ep.humidity.reportedAt !== null
+                      ? `Stale · ${formatClock(ep.humidity.reportedAt)}`
+                      : "Stale"}
                 </span>
-                <b className="num">—</b>
               </div>
             ))}
         </div>
@@ -471,23 +477,17 @@ export function PlaceIndex({
                   {ep.label}:{" "}
                   {st.offline ? (
                     "Offline"
-                  ) : !ep.temp && !ep.humidity ? (
-                    "No current climate"
                   ) : (
                     <>
-                      {ep.temp &&
-                        (ep.temp.fresh
+                      {ep.hasTempCap &&
+                        (ep.temp?.fresh
                           ? formatMetricNumber(ep.temp.value, ep.temp.unit)
-                          : ep.temp.reportedAt !== null
-                            ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
-                            : "Temp stale")}
-                      {ep.temp && ep.humidity ? " · " : ""}
-                      {ep.humidity &&
-                        (ep.humidity.fresh
+                          : climateGapText("Temp", ep.temp))}
+                      {ep.hasTempCap && ep.hasHumidityCap ? " · " : ""}
+                      {ep.hasHumidityCap &&
+                        (ep.humidity?.fresh
                           ? formatMetricNumber(ep.humidity.value, ep.humidity.unit)
-                          : ep.humidity.reportedAt !== null
-                            ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
-                            : "Humidity stale")}
+                          : climateGapText("Humidity", ep.humidity))}
                     </>
                   )}
                 </span>
@@ -677,6 +677,7 @@ export function PlaceIndex({
                   : anyStaleClimate
                     ? "Climate stale"
                     : plural(climateDevices.length, "climate sensor")}
+                {anyMissingClimate && " · some climate readings not reported"}
               </p>
             </div>
             <div className="plc-actions">
@@ -821,29 +822,21 @@ export function PlaceIndex({
                       <b className="num">{formatMetricNumber(curVal.value, curVal.unit)}</b>
                     </>
                   ) : climate.hasClimate ? (
-                    climate.fresh ? (
+                    climate.fresh || climate.missingText !== null ? (
                       climate.endpoints.map((ep) => (
                         <span key={ep.endpoint} className="plc-inline">
                           {climate.endpoints.length > 1 && <span>{ep.label}</span>}
-                          {ep.temp &&
-                            (ep.temp.fresh ? (
+                          {ep.hasTempCap &&
+                            (ep.temp?.fresh ? (
                               <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
                             ) : (
-                              <span className="quiet small">
-                                {ep.temp.reportedAt !== null
-                                  ? `Temp stale · ${formatClock(ep.temp.reportedAt)}`
-                                  : "Temp stale"}
-                              </span>
+                              <span className="quiet small">{climateGapText("Temp", ep.temp)}</span>
                             ))}
-                          {ep.humidity &&
-                            (ep.humidity.fresh ? (
+                          {ep.hasHumidityCap &&
+                            (ep.humidity?.fresh ? (
                               <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
                             ) : (
-                              <span className="quiet small">
-                                {ep.humidity.reportedAt !== null
-                                  ? `Humidity stale · ${formatClock(ep.humidity.reportedAt)}`
-                                  : "Humidity stale"}
-                              </span>
+                              <span className="quiet small">{climateGapText("Humidity", ep.humidity)}</span>
                             ))}
                         </span>
                       ))

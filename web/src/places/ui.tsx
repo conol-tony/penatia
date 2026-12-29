@@ -10,6 +10,7 @@ import type { Catalog } from "../locations";
 import { capabilities, warnings } from "../model";
 import {
   climateSensorState,
+  type ClimateReadingValue,
   formatClock,
   readCurrentHostMetric,
   type PlacePlacementsResponse,
@@ -497,7 +498,10 @@ export interface DevicePlaceStatus {
   offline: boolean;
   unknown: boolean;
   noData: boolean;
+  /** Some climate value is old. */
   staleClimate: boolean;
+  /** Names the climate measurements the device declares but does not report, or null. */
+  missingClimate: string | null;
   hasIssue: boolean;
   detail: string;
   reportAt: number | null;
@@ -520,6 +524,7 @@ export function summarizeDevicePlaceStatus(
       unknown: true,
       noData: false,
       staleClimate: false,
+      missingClimate: null,
       hasIssue: false,
       detail: "Gateway unreachable",
       reportAt,
@@ -533,6 +538,7 @@ export function summarizeDevicePlaceStatus(
       unknown: false,
       noData: false,
       staleClimate: false,
+      missingClimate: null,
       hasIssue: true,
       detail: reportAt ? `Offline · last report ${formatClock(reportAt)}` : "Offline",
       reportAt,
@@ -546,6 +552,7 @@ export function summarizeDevicePlaceStatus(
       unknown: true,
       noData: false,
       staleClimate: false,
+      missingClimate: null,
       hasIssue: false,
       detail: "Waiting for first report",
       reportAt,
@@ -554,6 +561,23 @@ export function summarizeDevicePlaceStatus(
 
   const host = isHost(device);
   const climate = climateSensorState(device, now, maxAgeMs, connected);
+  // A stale time belongs to the measurement that is stale. A missing measurement has no time to show.
+  const staleLabel = climate.staleAt !== null ? `Stale · ${formatClock(climate.staleAt)}` : "Stale";
+  const climateIssue: DevicePlaceStatus | null =
+    climate.anyStale || climate.missingText !== null
+      ? {
+          tone: "warn",
+          label: climate.anyStale ? staleLabel : climate.missingText!,
+          offline: false,
+          unknown: false,
+          noData: false,
+          staleClimate: climate.anyStale,
+          missingClimate: climate.missingText,
+          hasIssue: true,
+          detail: [climate.anyStale ? staleLabel : null, climate.missingText].filter(Boolean).join(" · "),
+          reportAt: climate.anyStale ? climate.staleAt : reportAt,
+        }
+      : null;
 
   if (host) {
     // Live host eligibility uses HOST_LIVE_MAX_AGE_MS (90 s, matching host.ts:CPU_SAMPLE_TTL_MS, A2).
@@ -570,6 +594,7 @@ export function summarizeDevicePlaceStatus(
         unknown: false,
         noData: true,
         staleClimate: false,
+      missingClimate: null,
         hasIssue: true,
         detail: "connected, telemetry unavailable",
         reportAt,
@@ -584,27 +609,14 @@ export function summarizeDevicePlaceStatus(
         offline: false,
         unknown: false,
         noData: false,
-        staleClimate: climate.hasClimate && climate.anyStale,
+        staleClimate: climate.anyStale,
+        missingClimate: climate.missingText,
         hasIssue: true,
         detail: bad.map((s) => s.phrase).join(" · "),
         reportAt,
       };
     }
-    if (climate.hasClimate && climate.anyStale) {
-      const staleTime = climate.staleAt ?? climate.latestAt;
-      const lastStr = staleTime ? `Stale · ${formatClock(staleTime)}` : "Stale";
-      return {
-        tone: "warn",
-        label: lastStr,
-        offline: false,
-        unknown: false,
-        noData: false,
-        staleClimate: true,
-        hasIssue: true,
-        detail: staleTime ? `Climate last report ${formatClock(staleTime)}` : "No current climate readings",
-        reportAt: staleTime,
-      };
-    }
+    if (climateIssue) return climateIssue;
     return {
       tone: "ok",
       label: "Online",
@@ -612,27 +624,14 @@ export function summarizeDevicePlaceStatus(
       unknown: false,
       noData: false,
       staleClimate: false,
+      missingClimate: null,
       hasIssue: false,
       detail: health?.canClaimHealthy ? "Online · Healthy" : "Online",
       reportAt,
     };
   }
 
-  if (climate.hasClimate && climate.anyStale) {
-    const staleTime = climate.staleAt ?? climate.latestAt;
-    const lastStr = staleTime ? `Stale · ${formatClock(staleTime)}` : "Stale";
-    return {
-      tone: "warn",
-      label: lastStr,
-      offline: false,
-      unknown: false,
-      noData: false,
-      staleClimate: true,
-      hasIssue: true,
-      detail: staleTime ? `Last report ${formatClock(staleTime)}` : "No current climate readings",
-      reportAt: staleTime,
-    };
-  }
+  if (climateIssue) return climateIssue;
 
   const w = warnings(device, health);
   if (w.length > 0) {
@@ -643,6 +642,7 @@ export function summarizeDevicePlaceStatus(
       unknown: false,
       noData: false,
       staleClimate: false,
+      missingClimate: null,
       hasIssue: true,
       detail: w.join(" · "),
       reportAt,
@@ -656,10 +656,17 @@ export function summarizeDevicePlaceStatus(
     unknown: false,
     noData: false,
     staleClimate: false,
+      missingClimate: null,
     hasIssue: false,
     detail: "Online",
     reportAt,
   };
+}
+
+/** Words for a climate measurement without a current value: its own old time, or that it is not reported. */
+export function climateGapText(name: string, reading: ClimateReadingValue | null): string {
+  if (!reading) return `${name} not reported`;
+  return reading.reportedAt !== null ? `${name} stale · ${formatClock(reading.reportedAt)}` : `${name} stale`;
 }
 
 /**
@@ -705,20 +712,24 @@ export function PlaceHealthSummary({
 /**
  * Build honest placement & provenance notes directly from C1 placement spans (never C2 series alone).
  * Handles lower bounds (`since_at_least`), silent former occupants, multiple visits, `known_since`, and `truncated`.
+ * C1 proves the visit; only C2 can prove readings, so "Earlier readings remain here." needs `readingIds`.
  */
 export function buildC1VisitNotes(
   placementsResp: PlacePlacementsResponse | null,
   currentIds: ReadonlySet<number>,
   deviceNameOf: (id: number) => string,
   windowFrom: number,
+  readingIds: ReadonlySet<number>,
   filterDevice?: (deviceId: number) => boolean,
+  includeWindowNotes = true,
 ): string[] {
   if (!placementsResp) return [];
   const notes: string[] = [];
-  if (windowFrom < placementsResp.known_since) {
+  const remain = (id: number) => (readingIds.has(id) ? " Earlier readings remain here." : "");
+  if (includeWindowNotes && windowFrom < placementsResp.known_since) {
     notes.push(`Not known before ${formatPlacedAt(placementsResp.known_since)}.`);
   }
-  if (placementsResp.truncated) {
+  if (includeWindowNotes && placementsResp.truncated) {
     notes.push("Earlier placement history truncated.");
   }
 
@@ -744,7 +755,7 @@ export function buildC1VisitNotes(
       const latestEnd = latest.to !== null ? ` until ${formatPlacedAt(latest.to)}` : "";
       if (!isCurrent) {
         notes.push(
-          `${name} had ${ordered.length} visits here (last from ${formatPlacedAt(latest.from)}${latestEnd}). Earlier readings remain here.`,
+          `${name} had ${ordered.length} visits here (last from ${formatPlacedAt(latest.from)}${latestEnd}).${remain(id)}`,
         );
       } else {
         notes.push(
@@ -756,9 +767,9 @@ export function buildC1VisitNotes(
 
     if (!isCurrent) {
       if (latest.to !== null) {
-        notes.push(`${name} left at ${formatPlacedAt(latest.to)}. Earlier readings remain here.`);
+        notes.push(`${name} left at ${formatPlacedAt(latest.to)}.${remain(id)}`);
       } else {
-        notes.push(`${name} previously placed here. Earlier readings remain here.`);
+        notes.push(`${name} previously placed here.${remain(id)}`);
       }
     } else if (latest.since_at_least) {
       if (latest.from > windowFrom) {

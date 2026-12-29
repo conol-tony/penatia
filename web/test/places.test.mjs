@@ -586,6 +586,21 @@ test("current extremes name every tied leader, exclude stale/offline/mismatched-
   assert.equal(readCurrentHostMetric(mismatchedDiskHost, "Disk", { now: T, connected: true }), null);
   assert.equal(climateSensorState(nullClimate, T, 900_000, true).fresh, false);
 
+  // Missing and stale are different things, and a time always belongs to the measurement it is shown for.
+  const cap = (id, value, reported_at) => ({ ...nullClimate.endpoints[0].capabilities[0], id, value, reported_at });
+  const climate = (...capabilities) =>
+    climateSensorState({ ...nullClimate, endpoints: [{ ...nullClimate.endpoints[0], capabilities }] }, T, 900_000, true);
+  const OLD = T - 120 * 60_000;
+  const TEMP = "0x0402/0x0000";
+  const HUM = "0x0405/0x0000";
+  const pick = ({ fresh, anyStale, staleAt, missingText }) => ({ fresh, anyStale, staleAt, missingText });
+  assert.deepEqual(pick(climate(cap(TEMP, null, null), cap(HUM, 56, T))), { fresh: true, anyStale: false, staleAt: null, missingText: "Temperature not reported" });
+  assert.deepEqual(pick(climate(cap(TEMP, 24.6, T), cap(HUM, null, T))), { fresh: true, anyStale: false, staleAt: null, missingText: "Humidity not reported" });
+  assert.deepEqual(pick(climate(cap(TEMP, null, T), cap(HUM, null, T))), { fresh: false, anyStale: false, staleAt: null, missingText: "Temperature and humidity not reported" });
+  assert.deepEqual(pick(climate(cap(TEMP, null, T), cap(HUM, 56, OLD))), { fresh: false, anyStale: true, staleAt: OLD, missingText: "Temperature not reported" });
+  assert.deepEqual(pick(climate(cap(TEMP, 24.6, null), cap(HUM, 56, T))), { fresh: true, anyStale: true, staleAt: null, missingText: null });
+  assert.deepEqual(pick(climate(cap(HUM, 56, T))), { fresh: true, anyStale: false, staleAt: null, missingText: null }, "An undeclared measurement is not missing");
+
   // Mixed-age Daikin (temp 07:12 stale, humidity 09:12 fresh) tracks per-capability freshness (A7).
   const mixedAgeClimate = {
     id: 9,

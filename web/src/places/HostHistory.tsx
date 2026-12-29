@@ -16,14 +16,12 @@ import {
   describeBucketSpan,
   formatBucketMaximumLabel,
   readCurrentHostMetric,
-  type PlacePlacementsResponse,
   type PlaceTelemetryBucketsResponse,
   type ResolvedPlace,
 } from "./placeModel";
 import { deviceHash, type PlaceViewQuery } from "./routes";
 import { BucketChart, BucketLoadNotice, type BucketLoadState, type ChartSeriesItem } from "./BucketChart";
 import {
-  buildC1VisitNotes,
   formatClock,
   formatDayClock,
   PlaceIcon,
@@ -42,7 +40,7 @@ export function HostHistory({
   requestedFrom,
   bucketsAsOf,
   onRetryBuckets,
-  placementsResponse,
+  visitNotes,
   placementsError,
   onRetryPlacements,
   now,
@@ -66,7 +64,8 @@ export function HostHistory({
   requestedFrom: number;
   bucketsAsOf: number | null;
   onRetryBuckets: () => void;
-  placementsResponse: PlacePlacementsResponse | null;
+  /** Placement notes for the devices this panel covers, stated only beside loaded readings. */
+  visitNotes: readonly string[];
   placementsError: boolean;
   onRetryPlacements: () => void;
   now: number;
@@ -191,25 +190,6 @@ export function HostHistory({
       : 24;
   const bucketMs = bucketsResponse?.bucket_ms ?? (view.hours === 1 ? 300_000 : 3_600_000);
   const windowFrom = bucketsResponse?.from ?? requestedFrom;
-
-  // Placement notes compare C1 spans with C1's own clipped window, and are only stated beside loaded readings:
-  // "Earlier readings are excluded" would be a claim about data nobody has seen yet.
-  const notesResponse = bucketsState === "loaded" ? placementsResponse : null;
-  const notesWindowFrom = notesResponse?.from ?? requestedFrom;
-  const visitNotes = useMemo(
-    () =>
-      buildC1VisitNotes(
-        notesResponse,
-        currentHostIds,
-        (id) => deviceById.get(id)?.name ?? `Device #${id}`,
-        notesWindowFrom,
-        (id) => {
-          const d = deviceById.get(id);
-          return !d || isHost(d);
-        },
-      ),
-    [notesResponse, currentHostIds, deviceById, notesWindowFrom],
-  );
 
   // Use real unit from plotted series (preserving null units; never hard-coding "%").
   const yAxisUnit =
