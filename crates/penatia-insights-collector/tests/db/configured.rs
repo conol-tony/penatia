@@ -1088,3 +1088,319 @@ async fn an_added_repository_is_not_named_alone_when_the_others_are_unknown() {
     })
     .await;
 }
+
+/// An enabled source whose secret cannot be used is switched off, and `sync-config` says so with
+/// the file and the reason, never with the content (verification, defect 2).
+#[tokio::test]
+async fn sync_config_reports_sources_whose_secret_cannot_be_read() {
+    with_test_db("syncsecret", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let toml = format!(
+            "{}{}[anthropic]\nenabled = true\ntoken_file = \"{}/absent\"\n[fx]\nenabled = true\n",
+            openai_toml(&dir),
+            openrouter_toml(&dir),
+            dir.path().display()
+        );
+        let path = dir.path().join("insights.toml");
+        std::fs::write(&path, toml).unwrap();
+        let oai = dir.path().join("oai");
+        let two_lines = "opaque_openai_value_5522\nopaque_second_line_5522\n";
+        std::fs::write(&oai, two_lines).unwrap();
+        let owner = db.connect_owner().await;
+        let sync = || {
+            run_cmd(
+                env!("CARGO_BIN_EXE_penatia-insights-collector").into(),
+                ["sync-config", "--config", path.to_str().unwrap()]
+                    .map(str::to_owned)
+                    .to_vec(),
+                vec![(
+                    "PENATIA_INSIGHTS_CONFIG_DATABASE_URL".to_owned(),
+                    db.config_url(),
+                )],
+            )
+        };
+        let configured = async || {
+            text(
+                &owner,
+                "SELECT string_agg(id, ' ' ORDER BY id) FROM activity.source WHERE configured",
+            )
+            .await
+            .unwrap()
+        };
+        let printed = |out: &std::process::Output| {
+            let all = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!all.contains("opaque_"), "{all}");
+            all
+        };
+
+        let out = sync().await;
+        let said = printed(&out);
+        // The rest of the file is synced: the command did its work.
+        assert!(out.status.success(), "{said}");
+        assert_eq!(configured().await, "fx openrouter");
+        let line = |source: &str| {
+            said.lines()
+                .find(|line| line.trim_start().starts_with(&format!("{source}: ")))
+                .unwrap_or_else(|| panic!("nothing is said about {source}: {said}"))
+                .to_owned()
+        };
+        assert!(line("openai").contains(oai.to_str().unwrap()));
+        assert!(line("anthropic").contains("/absent"));
+        assert!(line("anthropic").contains("does not exist"));
+        assert!(!said.contains("openrouter"), "{said}");
+        assert!(!said.contains("Configuration synced."), "{said}");
+
+        // Not readable for the user of the process. Root may read everything.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&oai, "opaque_openai_value_5522").unwrap();
+            std::fs::set_permissions(&oai, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::read(&oai).is_err() {
+                let said = printed(&sync().await);
+                assert!(said.contains("permission denied"), "{said}");
+                assert_eq!(configured().await, "fx openrouter");
+            }
+            std::fs::set_permissions(&oai, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        write_secret(&dir, "absent", "opaque_anthropic_value_5524");
+        let out = sync().await;
+        assert!(out.status.success());
+        printed(&out);
+        assert_eq!(out.stdout, b"Configuration synced.\n");
+        assert_eq!(configured().await, "anthropic fx openai openrouter");
+    })
+    .await;
+}
+
+/// `insights.toml` becomes invalid while the collector runs: the status says so, and the source
+/// runs as soon as the file is right again, also a daily one (verification, defect 3).
+#[tokio::test]
+async fn an_invalid_file_is_shown_and_the_source_runs_once_it_is_corrected() {
+    with_test_db("invalidfile", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("insights.toml");
+        let good = "[fx]\nenabled = true\n";
+        let mut rig = Rig::new(&db, good).await;
+        rig.serve(
+            Fx,
+            Router::new().route(
+                "/v1/{range}",
+                get(
+                    |axum::extract::Path(range): axum::extract::Path<String>| async move {
+                        fx_body(&range)
+                    },
+                ),
+            ),
+        )
+        .await;
+        // Broken syntax, an unknown field, an accepted gap that is not over, and no file at all.
+        let gap = format!("{good}{}", accept("fx", "2026-12-01", "2026-12-31"));
+        let steps = [
+            (Some("[fx\nopaque_line_5525"), "invalid TOML syntax"),
+            (
+                Some("[fx]\nenabled = true\nopaque_5525 = 1\n"),
+                "insights.toml",
+            ),
+            (Some(gap.as_str()), "accepted_gap for 'fx'"),
+            (None, "failed to read config"),
+        ];
+        let put = |text: Option<&str>| match text {
+            Some(text) => std::fs::write(&path, text).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
+        };
+        put(steps[0].0);
+        let at = "2026-12-27T22:30:00Z";
+        let clock = FixedClock(parse_rfc3339(at).unwrap());
+        let opts = RunnerOptions {
+            poll_interval: Duration::from_millis(50),
+            ..test_runner_opts()
+        };
+        let (stop, cancel) = (rig.stop.clone(), rig.cancel.clone());
+        let owner = &rig.owner;
+        let last = async |column: &str| {
+            text(
+                owner,
+                &format!("SELECT {column}::text FROM activity.source WHERE id = 'fx'"),
+            )
+            .await
+        };
+        let watch = async {
+            let mut seen = Vec::new();
+            for (nth, (_, expected)) in steps.iter().enumerate() {
+                let mut message = None;
+                for _ in 0..40 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    message = last("last_error").await;
+                    if message.as_ref().is_some_and(|text| text.contains(expected)) {
+                        break;
+                    }
+                }
+                seen.push((
+                    message,
+                    last("last_error_kind").await,
+                    last("last_success_at").await,
+                ));
+                put(steps.get(nth + 1).map_or(Some(good), |step| step.0));
+            }
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                if last("last_success_at").await.is_some() {
+                    break;
+                }
+            }
+            stop.send(true).unwrap();
+            seen
+        };
+        let (ran, seen) = tokio::join!(
+            run_loop(
+                &mut rig.col,
+                &rig.http,
+                &path,
+                &rig.ep,
+                &clock,
+                opts,
+                cancel
+            ),
+            watch
+        );
+        ran.unwrap();
+        for ((_, expected), (message, kind, success)) in steps.iter().zip(&seen) {
+            let message = message.as_deref().unwrap_or_default();
+            assert!(message.contains(expected), "{expected}: {seen:#?}");
+            assert!(message.contains("insights.toml"), "{message}");
+            assert!(!message.contains("opaque_line"), "{message}");
+            assert_eq!(kind.as_deref(), Some("upstream"));
+            assert_eq!(*success, None);
+        }
+        assert_eq!(
+            rig.time(Fx, "last_success_at").await.as_deref(),
+            Some(at),
+            "a day later otherwise"
+        );
+        assert_eq!(rig.status(Fx, "last_error").await, None);
+    })
+    .await;
+}
+
+/// 22 December lacks `r1`; 21 December only lacks `r3`, which was added later. A request for the
+/// 22nd fails: the status names the open day and `r1` (verification, defect 5).
+#[tokio::test]
+async fn a_failed_run_names_the_open_day_not_one_that_lacks_an_added_repository() {
+    for (name, is_restarted) in [("openfirst", false), ("openfirstnew", true)] {
+        with_test_db(name, true, move |db, _ctl| async move {
+            let dir = TempDir::new().unwrap();
+            let toml = |repos: &str| {
+                let gap = accept("github", "2025-12-20", "2026-12-20");
+                format!("{}{gap}", github_toml(&dir, repos))
+            };
+            let mut rig = Rig::new(&db, &github_toml(&dir, "\"r1\"")).await;
+            rig.cfg = sync(
+                &mut rig.cfg_store,
+                &toml("\"r1\", \"r2\""),
+                "2026-12-30T02:00:00Z",
+            )
+            .await;
+            // Mode 0: the two days lack line counts. 1: the 22nd fails. 2: all is refused. 3: whole.
+            let mode = Switch::default();
+            let (lists, details) = (mode.clone(), mode.clone());
+            let router = Router::new()
+                .route(
+                    "/repos/fixture/{repo}/commits",
+                    get(
+                        move |axum::extract::Path(repo): axum::extract::Path<String>,
+                              Query(q): Params| {
+                            let day = match repo.as_str() {
+                                "r1" => "2026-12-22",
+                                _ => "2026-12-21",
+                            };
+                            let at = format!("{day}T10:00:00Z");
+                            let asked = q["since"] <= at && at <= q["until"];
+                            let mode = lists.load(Ordering::SeqCst);
+                            async move {
+                                match mode {
+                                    1 if q["since"].starts_with("2026-12-22") => {
+                                        status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    }
+                                    2 => status(StatusCode::UNAUTHORIZED),
+                                    _ if asked && repo != "r2" => format!(
+                                        r#"[{{"sha":"{repo}","commit":{{"committer":{{"date":"{at}"}}}}}}]"#
+                                    )
+                                    .into_response(),
+                                    _ => "[]".into_response(),
+                                }
+                            }
+                        },
+                    ),
+                )
+                .route(
+                    "/repos/fixture/{repo}/commits/{sha}",
+                    get(move || {
+                        let is_whole = details.load(Ordering::SeqCst) == 3;
+                        async move {
+                            if is_whole {
+                                r#"{"sha":"c","stats":{"additions":5,"deletions":1}}"#
+                            } else {
+                                r#"{"sha":"c","stats":{}}"#
+                            }
+                        }
+                    }),
+                )
+                .route("/repos/fixture/{repo}/pulls", get(|| async { "[]" }))
+                .route(
+                    "/repos/fixture/{repo}/actions/runs",
+                    get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+                );
+            rig.serve(Github, router).await;
+            let open = "day 2026-12-22 is uncertified for fixture/r1";
+            assert_eq!(
+                rig.run(Github, "2026-12-30T03:05:00Z").await.unwrap(),
+                RunOutcome::Incomplete
+            );
+            rig.cfg = sync(
+                &mut rig.cfg_store,
+                &toml("\"r1\", \"r2\", \"r3\""),
+                "2026-12-30T03:30:00Z",
+            )
+            .await;
+            assert_eq!(
+                rig.run(Github, "2026-12-30T04:05:00Z").await.unwrap(),
+                RunOutcome::Incomplete
+            );
+            let message = rig.status(Github, "last_error").await.unwrap();
+            assert!(message.starts_with(open), "{message}");
+            if is_restarted {
+                restart(&mut rig, &db).await;
+            }
+            mode.store(1, Ordering::SeqCst);
+            assert_eq!(
+                rig.run(Github, "2026-12-31T05:05:00Z").await.unwrap(),
+                RunOutcome::Failed
+            );
+            let message = rig.status(Github, "last_error").await.unwrap();
+            assert!(message.contains("HTTP 500"), "{message}");
+            assert!(message.ends_with(open), "{message}");
+            // The next process knows the day from this status, and a refused run keeps it.
+            restart(&mut rig, &db).await;
+            mode.store(2, Ordering::SeqCst);
+            assert_eq!(
+                rig.run(Github, "2026-12-31T06:05:00Z").await.unwrap(),
+                RunOutcome::Failed
+            );
+            let message = rig.status(Github, "last_error").await.unwrap();
+            assert!(message.contains("HTTP 401"), "{message}");
+            assert!(message.ends_with(open), "{message}");
+            mode.store(3, Ordering::SeqCst);
+            assert_eq!(
+                rig.run(Github, "2027-01-01T05:05:00Z").await.unwrap(),
+                RunOutcome::Succeeded
+            );
+            assert_eq!(rig.status(Github, "last_error").await, None);
+        })
+        .await;
+    }
+}

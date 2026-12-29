@@ -4,6 +4,7 @@
 //! echoed in any error message (Contract §1 A9, §3.3).
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// AWS credentials loaded from a mounted credentials file.
@@ -27,10 +28,23 @@ impl std::fmt::Debug for AwsCredentials {
     }
 }
 
+/// Read a secret file; the error names the file and the reason.
+fn read_secret_file(path: &Path, what: &str) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|err| {
+        let reason = match err.kind() {
+            ErrorKind::NotFound => "it does not exist",
+            ErrorKind::PermissionDenied => "permission denied",
+            ErrorKind::IsADirectory => "it is a directory",
+            ErrorKind::InvalidData => "it is not UTF-8 text",
+            _ => "read error",
+        };
+        format!("{what} is not readable: {} ({reason})", path.display())
+    })
+}
+
 /// Read a single-token secret file. Never includes file contents in errors.
 pub fn read_token_file(path: &Path) -> Result<String, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|_| format!("secret file is not readable: {}", path.display()))?;
+    let raw = read_secret_file(path, "secret file")?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(format!("secret file is empty: {}", path.display()));
@@ -44,17 +58,11 @@ pub fn read_token_file(path: &Path) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-/// Check whether a token file is readable and non-empty without exposing contents.
-pub fn is_token_file_usable(path: &Path) -> bool {
-    read_token_file(path).is_ok()
-}
-
 /// Read an AWS credentials file (`key = value` lines, with optional `[section]` headers).
 /// Accepts `access_key_id`/`aws_access_key_id`, `secret_access_key`/`aws_secret_access_key`,
 /// and optional `session_token`/`aws_session_token`.
 pub fn read_aws_credentials_file(path: &Path) -> Result<AwsCredentials, String> {
-    let raw = fs::read_to_string(path)
-        .map_err(|_| format!("AWS credentials file is not readable: {}", path.display()))?;
+    let raw = read_secret_file(path, "AWS credentials file")?;
     let mut access_key_id: Option<String> = None;
     let mut secret_access_key: Option<String> = None;
     let mut session_token: Option<String> = None;
@@ -100,9 +108,4 @@ pub fn read_aws_credentials_file(path: &Path) -> Result<AwsCredentials, String> 
             path.display()
         )),
     }
-}
-
-/// Check whether an AWS credentials file is readable and contains required keys.
-pub fn is_aws_credentials_file_usable(path: &Path) -> bool {
-    read_aws_credentials_file(path).is_ok()
 }

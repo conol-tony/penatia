@@ -98,6 +98,34 @@ fn require_config_path(raw: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
+/// What `sync-config` prints. A source that is enabled and was switched off all the same comes
+/// with the reason, so that nobody waits for its data.
+fn sync_report(unusable: &[(SourceId, String)]) -> String {
+    if unusable.is_empty() {
+        return "Configuration synced.".to_owned();
+    }
+    let mut lines = vec![
+        "WARNING: the configuration is synced, but these enabled sources cannot be used and are switched off:"
+            .to_owned(),
+    ];
+    for (source, problem) in unusable {
+        lines.push(format!("  {source}: {problem}"));
+    }
+    let user = process_uid().map_or_else(String::new, |uid| format!(" (user id {uid})"));
+    lines.push(format!(
+        "This process{user} must be able to read each secret file and to enter its directory. Correct this and run sync-config again."
+    ));
+    lines.join("\n")
+}
+
+/// User id of this process; the owner of its `/proc` entry.
+fn process_uid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    return std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").ok()?).into();
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 fn spawn_shutdown_channel() -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
     // Registered before the task starts, so that no signal falls in between.
@@ -171,11 +199,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let mut store = ConfigStore::connect(&db_url, StartupOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            store
+            let unusable = store
                 .sync_config(&cfg, clock.now_utc())
                 .await
                 .map_err(|e| e.to_string())?;
-            println!("Configuration synced.");
+            println!("{}", sync_report(&unusable));
             Ok(())
         }
         Command::Run => {

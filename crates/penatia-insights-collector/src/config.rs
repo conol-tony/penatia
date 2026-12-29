@@ -17,10 +17,7 @@ use crate::redact::looks_like_secret_token;
 use crate::schedule::{
     BillInterval, BillVersionSpec, preview_next_due_dates, validate_version_set,
 };
-use crate::secrets::{
-    is_aws_credentials_file_usable, is_token_file_usable, read_aws_credentials_file,
-    read_token_file,
-};
+use crate::secrets::{read_aws_credentials_file, read_token_file};
 use crate::types::{DayBasis, SourceId};
 
 /// Raw TOML configuration schema for `insights.toml`.
@@ -806,43 +803,50 @@ impl InsightsConfig {
     /// becomes unconfigured (`false`). Checked locally without making any network call
     /// or exposing secret contents.
     pub fn is_source_activatable(&self, id: SourceId) -> bool {
+        self.is_source_enabled(id) && self.source_problem(id).is_none()
+    }
+
+    /// Why an enabled source cannot be used: a secret file, or an entry that is missing. Names
+    /// files, never their contents. `None` for a source that is usable or not enabled.
+    pub fn source_problem(&self, id: SourceId) -> Option<String> {
         if !self.is_source_enabled(id) {
-            return false;
+            return None;
         }
+        let token = |file: Option<&str>| match file {
+            Some(path) => read_token_file(Path::new(path)).err(),
+            None => Some("no token_file is given".to_owned()),
+        };
         match id {
-            SourceId::Github => {
-                !self.github.owners.is_empty()
-                    && self.github.owners.iter().all(|o| {
-                        !o.repos.is_empty() && is_token_file_usable(Path::new(&o.token_file))
-                    })
+            SourceId::Github if self.github.owners.is_empty() => {
+                Some("no [[github.owner]] is given".to_owned())
             }
-            SourceId::Anthropic => self
-                .anthropic
-                .token_file
-                .as_deref()
-                .is_some_and(|p| is_token_file_usable(Path::new(p))),
-            SourceId::OpenAi => self
-                .openai
-                .token_file
-                .as_deref()
-                .is_some_and(|p| is_token_file_usable(Path::new(p))),
-            SourceId::OpenRouter => self
-                .openrouter
-                .token_file
-                .as_deref()
-                .is_some_and(|p| is_token_file_usable(Path::new(p))),
-            SourceId::Aws => self
-                .aws
-                .credentials_file
-                .as_deref()
-                .is_some_and(|p| is_aws_credentials_file_usable(Path::new(p))),
-            SourceId::Fixed => true,
-            SourceId::Fx => true,
-            SourceId::Yahoo => true,
-            SourceId::CoinGecko => match self.coingecko.token_file.as_deref() {
-                Some(p) => is_token_file_usable(Path::new(p)),
-                None => true,
+            SourceId::Github => {
+                let problems: Vec<String> = self
+                    .github
+                    .owners
+                    .iter()
+                    .filter_map(|owner| {
+                        if owner.repos.is_empty() {
+                            return Some(format!("owner '{}' has no repos", owner.login));
+                        }
+                        token(Some(&owner.token_file))
+                    })
+                    .collect();
+                (!problems.is_empty()).then(|| problems.join("; "))
+            }
+            SourceId::Anthropic => token(self.anthropic.token_file.as_deref()),
+            SourceId::OpenAi => token(self.openai.token_file.as_deref()),
+            SourceId::OpenRouter => token(self.openrouter.token_file.as_deref()),
+            SourceId::Aws => match self.aws.credentials_file.as_deref() {
+                Some(path) => read_aws_credentials_file(Path::new(path)).err(),
+                None => Some("no credentials_file is given".to_owned()),
             },
+            SourceId::CoinGecko => self
+                .coingecko
+                .token_file
+                .as_deref()
+                .and_then(|path| token(Some(path))),
+            SourceId::Fixed | SourceId::Fx | SourceId::Yahoo => None,
         }
     }
 

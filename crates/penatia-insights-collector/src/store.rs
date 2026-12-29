@@ -1540,7 +1540,7 @@ impl ConfigStore {
         &mut self,
         cfg: &InsightsConfig,
         at_utc: OffsetDateTime,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Vec<(SourceId, String)>, StoreError> {
         cfg.check_accepted_gaps(at_utc)
             .map_err(StoreError::Config)?;
         let offset_minutes = cfg.local_utc_offset_minutes().map_err(StoreError::Config)?;
@@ -1830,8 +1830,12 @@ impl ConfigStore {
         }
 
         // 7. Source activation flags and metadata.
+        let mut unusable = Vec::new();
         for id in SourceId::ALL {
-            let configured = cfg.is_source_activatable(id);
+            // Read once, so that what is reported is what was stored.
+            let problem = cfg.source_problem(id);
+            let configured = cfg.is_source_enabled(id) && problem.is_none();
+            unusable.extend(problem.map(|problem| (id, problem)));
             let interval_s = id.default_interval_s();
             let lag_s = id.default_lag_s();
             let estimated = id.default_estimated();
@@ -1862,7 +1866,7 @@ impl ConfigStore {
         .map_err(StoreError::from_pg)?;
 
         tx.commit().await.map_err(StoreError::from_pg)?;
-        Ok(())
+        Ok(unusable)
     }
 }
 

@@ -183,7 +183,9 @@ fn backfill_chunk_days(source: SourceId) -> i64 {
     }
 }
 
-/// Reload and validate `insights.toml` from `config_path`, then execute one live run.
+/// Reload and validate `insights.toml` from `config_path`, then execute one live run. A file that
+/// is not valid is a refusal like one that is not synced: it is shown in the status, and the
+/// source is due again at once.
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once_from_path(
     store: &mut CollectorStore,
@@ -195,8 +197,52 @@ pub async fn run_once_from_path(
     source: SourceId,
     cancel: &watch::Receiver<bool>,
 ) -> Result<RunOutcome, StoreError> {
-    let (cfg, _warnings) = InsightsConfig::load_file(config_path).map_err(StoreError::Config)?;
+    let now_utc = clock.now_utc();
+    let loaded = InsightsConfig::load_file(config_path).and_then(|(cfg, _warnings)| {
+        cfg.check_accepted_gaps(now_utc)?;
+        Ok(cfg)
+    });
+    let cfg = match loaded {
+        Ok(cfg) => cfg,
+        Err(problem) => {
+            let msg = format!("insights.toml is not valid: {problem}");
+            // Another process that holds the lock writes the status of its own run.
+            if store.try_lock_source(source).await? {
+                if let Ok(row) = store.load_source(source).await {
+                    let _ = record_refusal(store, &row, now_utc, &msg, &[]).await;
+                }
+                release_lock(store, source).await;
+            }
+            return Err(StoreError::StaleConfig(msg));
+        }
+    };
     run_once(store, http, &cfg, endpoints, clock, opts, source, cancel).await
+}
+
+/// Show in the status that the configuration does not allow a run. The open day and its
+/// repositories stay in the text. It cost no request, so the source is due again at once: the
+/// next pass or start looks again.
+async fn record_refusal(
+    store: &CollectorStore,
+    row: &SourceRow,
+    now_utc: OffsetDateTime,
+    msg: &str,
+    secrets: &[&str],
+) -> Result<(), StoreError> {
+    let mut err = FetchError::upstream(None, msg);
+    if let Some((day, lacking)) = read_lacking(row.last_error.as_deref()) {
+        err.message = append_open_day(&redact_error(&err.message, secrets), day, &lacking);
+    }
+    let status = RunStatus {
+        outcome: LiveOutcome::Failed {
+            error: &err,
+            secrets,
+        },
+        cursor: None,
+        next_attempt_at: now_utc,
+        times: row.outcome_times(now_utc),
+    };
+    store.record_run_status(row.id, now_utc, &status).await
 }
 
 /// Release the source lock. A statement that was cancelled while it waited in PostgreSQL still
@@ -394,7 +440,7 @@ struct Progress {
     /// The same for later runs of this process; only a GitHub run has it.
     known_lacking: Option<OpenDayRepos>,
     /// Open day and repositories as the database has them, without a chunk not stored yet.
-    stored_open: Option<(Date, Lacking)>,
+    stored_open: Option<OpenDay>,
     retry_day: Option<Date>,
     resume_from: Option<Date>,
     stale_retry_day: Option<Date>,
@@ -494,31 +540,55 @@ impl Progress {
         }
     }
 
-    /// First day that is known to be open and whose repositories are known. A day of the live
-    /// window is in `lacking` only while it is open, also before the window is fetched.
-    fn open_with_repos(&self) -> Option<(Date, Lacking)> {
-        self.lacking
+    /// First open day whose repositories are known. A day of the live window is in `lacking` only
+    /// while it is open, also before the window is fetched. A day that only lacks repositories
+    /// added later is taken when no day is open: it is complete for all others.
+    fn open_with_repos(&self) -> Option<OpenDay> {
+        let known = |day: Date| self.lacking.get(&day).filter(|open| !open.is_empty());
+        let mut open = self
+            .lacking
+            .keys()
+            .copied()
+            .filter(|day| *day >= self.live_from || self.open_days.contains(day));
+        if let Some((day, lacking)) = open.find_map(|day| Some((day, known(day)?))) {
+            return Some(OpenDay {
+                lacks_only_added: false,
+                day,
+                lacking: lacking.clone(),
+            });
+        }
+        if !self.open_days.is_empty() || self.live_gap.is_some() {
+            return None;
+        }
+        self.stale
             .iter()
-            .find(|(day, lacking)| {
-                !lacking.is_empty()
-                    && (**day >= self.live_from
-                        || self.open_days.contains(day)
-                        || self.stale.iter().any(|(stale, _)| stale == *day))
+            .find_map(|(day, _)| Some((*day, known(*day)?)))
+            .map(|(day, lacking)| OpenDay {
+                lacks_only_added: true,
+                day,
+                lacking: lacking.clone(),
             })
-            .map(|(day, lacking)| (*day, lacking.clone()))
     }
 
     /// An error of a source with an open day names that day's repositories too. When a chunk could
     /// not be stored, what was open before it still is.
     fn with_open_day(&self, mut err: FetchError, secrets: &[&str]) -> FetchError {
         let open = match (self.stored_open.clone(), self.open_with_repos()) {
-            (Some((day, stored)), Some((same, now))) if day == same => {
-                Some((day, stored.merged(now)))
-            }
-            (stored, now) => stored.into_iter().chain(now).min_by_key(|(day, _)| *day),
+            (Some(stored), Some(now)) if stored.day == now.day => Some(OpenDay {
+                lacking: stored.lacking.merged(now.lacking),
+                ..now
+            }),
+            (stored, now) => stored
+                .into_iter()
+                .chain(now)
+                .min_by_key(|open| (open.lacks_only_added, open.day)),
         };
-        if let Some((day, lacking)) = open {
-            err.message = append_open_day(&redact_error(&err.message, secrets), day, &lacking);
+        if let Some(open) = open {
+            err.message = append_open_day(
+                &redact_error(&err.message, secrets),
+                open.day,
+                &open.lacking,
+            );
         }
         err
     }
@@ -660,6 +730,15 @@ struct Lacking {
     repos: BTreeSet<String>,
     /// Further ones that the status of an earlier process had no room to name.
     unnamed: usize,
+}
+
+/// The day that an error names, with its repositories.
+#[derive(Debug, Clone)]
+struct OpenDay {
+    /// Complete for every repository that was configured when it was collected.
+    lacks_only_added: bool,
+    day: Date,
+    lacking: Lacking,
 }
 
 impl Lacking {
@@ -994,21 +1073,7 @@ async fn run_once_locked(
     let plan = match capture_plan(store, config, source, local_offset, false).await {
         Ok(plan) => plan,
         Err(StoreError::StaleConfig(msg)) => {
-            let mut err = FetchError::upstream(None, msg.clone());
-            if let Some((day, lacking)) = read_lacking(row.last_error.as_deref()) {
-                err.message = append_open_day(&err.message, day, &lacking);
-            }
-            let status = RunStatus {
-                outcome: LiveOutcome::Failed {
-                    error: &err,
-                    secrets: &secret_refs,
-                },
-                cursor: None,
-                // It cost no request, so the next pass looks again.
-                next_attempt_at: now_utc,
-                times: row.outcome_times(now_utc),
-            };
-            let _ = store.record_run_status(source, now_utc, &status).await;
+            let _ = record_refusal(store, &row, now_utc, &msg, &secret_refs).await;
             return Err(StoreError::StaleConfig(msg));
         }
         Err(err) => return Err(err),
@@ -1828,7 +1893,7 @@ pub async fn run_loop(
                             warn!(
                                 source = source.as_str(),
                                 reason = %msg,
-                                "source refused; the next pass looks at its configuration again"
+                                "source refused; the next pass looks at the configuration again"
                             );
                         }
                         Err(err) => {
