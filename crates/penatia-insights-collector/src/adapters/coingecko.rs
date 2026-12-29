@@ -17,12 +17,11 @@ use std::pin::Pin;
 
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::value::RawValue;
 use time::{Date, OffsetDateTime};
 
 use crate::adapters::{Adapter, AdapterContext, percent_encode_component};
-use crate::clock::{date_range_inclusive, format_date, local_date, start_of_utc_day, sub_days};
+use crate::clock::{date_range_inclusive, local_date, start_of_utc_day, sub_days};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
 use crate::secrets::read_token_file;
@@ -325,11 +324,6 @@ impl Adapter for CoinGeckoAdapter {
                 }
             }
 
-            let cursor_day = batch
-                .first_uncertified_day
-                .map(|d| sub_days(d, 1))
-                .unwrap_or(eff_to);
-            batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
             batch.data_as_of = Some(window.now_utc);
             Ok(batch)
         })

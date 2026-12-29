@@ -495,12 +495,21 @@ pub enum DayOutcome {
         observations: Vec<ObservationRow>,
         events: Vec<EventRow>,
     },
-    /// Incomplete stale-day catch-up for newly added entities: upserts certified slices for
-    /// those entities and marks coverage `partial`/`incomplete` with refreshed `fetched_at`.
+    /// Incomplete stale-day catch-up for newly added entities. A `complete` day stays untouched
+    /// and due; otherwise certified slices are upserted and coverage is `partial`/`incomplete`.
     MergeIncompleteEntities {
         certified_observations: Vec<ObservationRow>,
         certified_events: Vec<EventRow>,
     },
+}
+
+impl DayOutcome {
+    fn is_incomplete(&self) -> bool {
+        matches!(
+            self,
+            Self::Incomplete { .. } | Self::MergeIncompleteEntities { .. }
+        )
+    }
 }
 
 /// A complete staged result returned by an adapter before any database write.
@@ -514,8 +523,6 @@ pub struct FetchedBatch {
     pub extra_prices: Vec<PriceRow>,
     /// Observations dated outside the coverage window (never future).
     pub extra_observations: Vec<ObservationRow>,
-    /// Next cursor (dates and page numbers only; never URLs or credentials).
-    pub next_cursor: Option<serde_json::Value>,
     pub data_as_of: Option<OffsetDateTime>,
     pub incomplete: bool,
     pub first_uncertified_day: Option<Date>,
@@ -528,7 +535,6 @@ impl FetchedBatch {
             extra_events: Vec::new(),
             extra_prices: Vec::new(),
             extra_observations: Vec::new(),
-            next_cursor: None,
             data_as_of: None,
             incomplete: false,
             first_uncertified_day: None,
@@ -542,6 +548,29 @@ impl FetchedBatch {
         self.days
             .iter()
             .any(|(_, outcome)| matches!(outcome, DayOutcome::Certified { .. }))
+    }
+
+    /// Days without a whole answer.
+    pub fn uncertified_days(&self) -> impl Iterator<Item = Date> + '_ {
+        self.days
+            .iter()
+            .filter(|(_, outcome)| outcome.is_incomplete())
+            .map(|(day, _)| *day)
+    }
+
+    /// Days with a whole answer.
+    pub fn certified_days(&self) -> impl Iterator<Item = Date> + '_ {
+        self.days
+            .iter()
+            .filter(|(_, outcome)| !outcome.is_incomplete())
+            .map(|(day, _)| *day)
+    }
+
+    /// Drop the other days; only the days that are kept decide whether the batch is incomplete.
+    pub fn keep_days(&mut self, keep: impl Fn(Date) -> bool) {
+        self.days.retain(|(day, _)| keep(*day));
+        self.first_uncertified_day = self.uncertified_days().min();
+        self.incomplete = self.first_uncertified_day.is_some();
     }
 }
 

@@ -2789,7 +2789,9 @@ token_file = "{oai_tok}"
             // Source status: last_incomplete_at updated, last_error explains gap, last_success_at stays NULL!
             let src = col_store.load_source(SourceId::OpenAi).await.unwrap();
             assert_eq!(src.last_incomplete_at, Some(at));
-            assert_eq!(src.data_as_of, Some(at), "older days never move freshness back");
+            // §3.3 #4: a run that ends incomplete does not move `data_as_of`. (An earlier version of
+            // this test expected it to move with the current window, against that rule.)
+            assert_eq!(src.data_as_of, None, "freshness moves only with a complete run");
             assert_eq!(
                 src.last_success_at, None,
                 "last_success_at must NOT advance when overall run ends incomplete"

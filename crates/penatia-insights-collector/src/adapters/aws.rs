@@ -441,11 +441,6 @@ pub fn build_aws_batch(
         ));
     }
 
-    let cursor_day = batch
-        .first_uncertified_day
-        .map(|d| sub_days(d, 1))
-        .unwrap_or(eff_to);
-    batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
     batch.data_as_of = Some(window.now_utc);
     Ok(batch)
 }

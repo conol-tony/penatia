@@ -358,7 +358,7 @@ async fn an_incomplete_new_repository_leaves_a_verified_one_alone() {
         broken.store(false, Ordering::SeqCst);
         assert_eq!(rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(), RunOutcome::Succeeded);
         assert_eq!(
-            text(&rig.owner, "SELECT string_agg(concat_ws(' ', day, entity, trim_scale(value)), ',' ORDER BY day, entity) FROM activity.observation WHERE metric = 'commits'")
+            text(&rig.owner, "SELECT string_agg(concat_ws(' ', day, entity, trim_scale(value)), ',' ORDER BY day, entity) FROM activity.observation WHERE metric = 'commits' AND day < '2026-12-10'")
                 .await
                 .as_deref(),
             Some("2026-12-02 fixture/first 9,2026-12-03 fixture/first 1,2026-12-03 fixture/second 1")
@@ -510,14 +510,15 @@ async fn the_error_that_stops_a_run_decides_the_next_attempt() {
             })),
         )
         .await;
-        for (is_limited, at, kind, not_before) in [
+        for (is_limited, at, kind, not_before, before_gap) in [
             (
                 true,
                 "2026-12-28T01:02:00Z",
                 "rate_limited",
                 "2026-12-28T03:02:00Z",
+                "2025-12-28",
             ),
-            (false, "2026-12-29T01:02:00Z", "auth", "2026-12-29T02:02:00Z"),
+            (false, "2026-12-29T01:02:00Z", "auth", "2026-12-29T02:02:00Z", "2025-12-29"),
         ] {
             limited.store(is_limited, Ordering::SeqCst);
             assert_eq!(rig.run(OpenAi, at).await.unwrap(), RunOutcome::Failed);
@@ -531,10 +532,10 @@ async fn the_error_that_stops_a_run_decides_the_next_attempt() {
                 rig.time(OpenAi, "next_attempt_at").await
             );
             assert_eq!(rig.time(OpenAi, "last_failure_at").await.as_deref(), Some(at));
-            // The unusable range is still the first open day.
+            // The unusable range is still the first open day (the history is 365 days long).
             assert_eq!(
                 rig.status(OpenAi, "cursor->>'last_day'").await.as_deref(),
-                Some("2025-12-28")
+                Some(before_gap)
             );
             // Start over with the unusable range on the next day.
             rig.owner

@@ -12,14 +12,11 @@ use std::pin::Pin;
 
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::value::RawValue;
 use time::{Date, OffsetDateTime, UtcOffset};
 
 use crate::adapters::{Adapter, AdapterContext, percent_encode_component};
-use crate::clock::{
-    date_range_inclusive, end_of_day_utc, format_date, local_date, start_of_utc_day, sub_days,
-};
+use crate::clock::{date_range_inclusive, end_of_day_utc, local_date, start_of_utc_day, sub_days};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
 use crate::types::{
@@ -257,7 +254,6 @@ impl Adapter for YahooAdapter {
                 }
             }
 
-            batch.next_cursor = Some(json!({ "last_day": format_date(eff_to) }));
             batch.data_as_of =
                 latest_market_day.map(|d| end_of_day_utc(d, window.local_offset_minutes));
             Ok(batch)
@@ -268,7 +264,7 @@ impl Adapter for YahooAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::parse_date;
+    use crate::clock::{format_date, parse_date};
 
     #[test]
     fn parses_chart_prices_and_rejects_mismatch_length_or_future_dates() {

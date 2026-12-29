@@ -13,12 +13,11 @@ use std::pin::Pin;
 
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::value::RawValue;
 use time::Date;
 
 use crate::adapters::{Adapter, AdapterContext};
-use crate::clock::{date_range_inclusive, format_date, parse_date, sub_days};
+use crate::clock::{date_range_inclusive, parse_date, sub_days};
 use crate::http::send_with_retry;
 use crate::money::Decimal;
 use crate::redact::reject_credential_echo;
@@ -170,11 +169,6 @@ pub fn parse_activity_response(
         }
     }
 
-    let cursor_day = batch
-        .first_uncertified_day
-        .map(|d| sub_days(d, 1))
-        .unwrap_or(eff_to);
-    batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
     batch.data_as_of = Some(window.now_utc);
     Ok(batch)
 }
@@ -221,7 +215,7 @@ impl Adapter for OpenRouterAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::parse_rfc3339;
+    use crate::clock::{format_date, parse_rfc3339};
 
     #[test]
     fn parses_activity_with_pending_today_credits_and_never_leaks_opaque_token() {

@@ -12,7 +12,6 @@ use std::pin::Pin;
 
 use reqwest::Method;
 use serde::Deserialize;
-use serde_json::json;
 use serde_json::value::RawValue;
 use time::Date;
 
@@ -112,7 +111,6 @@ pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch
         }
     }
 
-    batch.next_cursor = Some(json!({ "last_day": format_date(eff_to) }));
     batch.data_as_of =
         latest_rate_day.map(|d| end_of_day_utc(d, window.local_offset_minutes).min(window.now_utc));
     Ok(batch)
