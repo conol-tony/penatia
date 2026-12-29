@@ -109,7 +109,8 @@ async fn removing_an_accepted_gap_opens_its_days_again() {
         let dir = TempDir::new().unwrap();
         let toml = openai_toml(&dir);
         let accepted = format!("{toml}{}", accept("openai", "2026-03-10", "2026-03-14"));
-        let mut rig = Rig::new(&db, &accepted).await;
+        let mut rig = Rig::new(&db, &toml).await;
+        rig.cfg = sync(&mut rig.cfg_store, &accepted, "2026-12-28T00:30:00Z").await;
         let mode: Switch = Arc::default();
         let m = mode.clone();
         rig.serve(
@@ -127,7 +128,7 @@ async fn removing_an_accepted_gap_opens_its_days_again() {
             })),
         )
         .await;
-        let recorded = "cursor->'accepted_gaps'";
+        let recorded = "(cursor->'accepted_gaps')";
         let interval = Some("[[\"2026-03-10\", \"2026-03-14\"]]");
         let in_gap = "activity.coverage WHERE source = 'openai' AND day BETWEEN '2026-03-10' AND '2026-03-14'";
 
@@ -139,7 +140,23 @@ async fn removing_an_accepted_gap_opens_its_days_again() {
 
         mode.store(3, Ordering::SeqCst);
         let good = "2026-12-29T01:02:00Z";
+        let logs = LogBuffer::default();
+        let guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .finish(),
+        );
         assert_eq!(rig.run(OpenAi, good).await.unwrap(), RunOutcome::Succeeded);
+        drop(guard);
+        let logged = logs.contents();
+        assert!(
+            logged.lines().any(|line| line.contains("accepted gap") && line.contains("days=5")
+                && line.contains("2026-03-10 to 2026-03-14") && line.contains("openai")),
+            "{logged}"
+        );
+        // The position stays before the first day that is not collected.
+        assert_eq!(rig.status(OpenAi, "cursor->>'last_day'").await.as_deref(), Some("2026-03-09"));
         assert_eq!(rig.status(OpenAi, recorded).await.as_deref(), interval);
         assert_eq!(rig.count(in_gap).await, 0);
         assert_eq!(rig.count("activity.coverage").await, 366 - 5);
@@ -174,10 +191,11 @@ async fn removing_an_accepted_gap_opens_its_days_again() {
 async fn an_accepted_day_never_becomes_a_complete_zero() {
     with_test_db("acceptedzero", true, |db, _ctl| async move {
         let dir = TempDir::new().unwrap();
+        let mut rig = Rig::new(&db, &openrouter_toml(&dir)).await;
         let toml = openrouter_toml(&dir)
             + &accept("openrouter", "2026-12-09", "2026-12-09")
             + &accept("openrouter", "2026-12-26", "2026-12-26");
-        let mut rig = Rig::new(&db, &toml).await;
+        rig.cfg = sync(&mut rig.cfg_store, &toml, "2026-12-28T00:30:00Z").await;
         rig.serve(
             OpenRouter,
             Router::new().route("/api/v1/activity", get(|| async { r#"{"data":[]}"# })),
@@ -201,7 +219,7 @@ async fn an_accepted_day_never_becomes_a_complete_zero() {
         }
         assert_eq!(rig.count("activity.coverage").await, 30);
         assert_eq!(
-            rig.status(OpenRouter, "cursor->'accepted_gaps'")
+            rig.status(OpenRouter, "(cursor->'accepted_gaps')")
                 .await
                 .as_deref(),
             Some("[[\"2026-12-09\", \"2026-12-09\"]]")
@@ -224,7 +242,7 @@ async fn an_accepted_day_never_becomes_a_complete_zero() {
             Some("complete")
         );
         assert_eq!(
-            rig.status(OpenRouter, "cursor->'accepted_gaps'").await,
+            rig.status(OpenRouter, "(cursor->'accepted_gaps')").await,
             None
         );
     })
@@ -615,6 +633,65 @@ async fn a_failed_catch_up_leaves_the_cursor_alone_and_goes_on() {
             rig.run(Github, "2026-12-30T02:05:00Z").await.unwrap(),
             RunOutcome::Succeeded
         );
+    })
+    .await;
+}
+
+/// An entry names days that are over. Anything else is refused before a request or a write
+/// (Fable R4-2).
+#[tokio::test]
+async fn an_accepted_gap_must_lie_in_the_past() {
+    with_test_db("pastgap", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let toml = openai_toml(&dir) + "[fx]\nenabled = true\n";
+        let mut rig = Rig::new(&db, &toml).await;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h = hits.clone();
+        rig.serve(
+            OpenAi,
+            openai_router(get(move |Query(q): Params| {
+                h.fetch_add(1, Ordering::SeqCst);
+                async move { openai_costs(&q, "") }
+            })),
+        )
+        .await;
+        let at = "2026-12-28T01:02:00Z";
+        for (source, from, to, allowed) in [
+            ("openai", "2000-01-01", "2999-12-31", false),
+            ("openai", "2027-01-01", "2027-01-02", false),
+            ("openai", "2026-12-28", "2026-12-28", false),
+            ("openai", "2026-12-27", "2026-12-27", true),
+            // The day of fx is local: 28 December begins at 16:00 UTC on the 27th.
+            ("fx", "2026-12-28", "2026-12-28", false),
+            ("fx", "2026-12-27", "2026-12-27", true),
+        ] {
+            let entry = format!("{toml}{}", accept(source, from, to));
+            rig.cfg = InsightsConfig::parse_and_validate(&entry).unwrap().0;
+            let synced = rig
+                .cfg_store
+                .sync_config(&rig.cfg, parse_rfc3339(at).unwrap())
+                .await;
+            let before = hits.load(Ordering::SeqCst);
+            let ran = rig.run(OpenAi, at).await;
+            if allowed {
+                synced.unwrap();
+                assert_eq!(ran.unwrap(), RunOutcome::Succeeded, "{source} {to}");
+                continue;
+            }
+            for message in [
+                synced.unwrap_err().to_string(),
+                ran.unwrap_err().to_string(),
+            ] {
+                assert!(
+                    message.contains("accepted_gap")
+                        && message.contains(source)
+                        && message.contains(to)
+                        && message.contains("before the current day"),
+                    "{message}"
+                );
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), before);
+        }
     })
     .await;
 }
