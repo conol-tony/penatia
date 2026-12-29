@@ -336,6 +336,17 @@ impl SpawnedGateway {
         extra_env: &[(&str, &str)],
         unset_env: &[&str],
     ) -> Self {
+        Self::start_with(owner_url, config_toml, web_files, &[], extra_env, unset_env)
+    }
+
+    fn start_with(
+        owner_url: &str,
+        config_toml: &str,
+        web_files: Option<WebFilePairs<'_>>,
+        extra_args: &[&std::ffi::OsStr],
+        extra_env: &[(&str, &str)],
+        unset_env: &[&str],
+    ) -> Self {
         let dir = TempDir::new().unwrap();
         let port = free_loopback_port();
         let cfg_path = dir.path().join("penatia.toml");
@@ -371,6 +382,7 @@ impl SpawnedGateway {
         if let Some(ref wd) = web_dir {
             cmd.arg("--web-dir").arg(wd);
         }
+        cmd.args(extra_args);
         cmd.env("PENATIA_DATABASE_URL", owner_url)
             .env("PENATIA_APP_DB_PASSWORD", APP_PASSWORD)
             .env("PENATIA_TELEMETRY_DB_PASSWORD", TELEMETRY_PASSWORD)
@@ -551,6 +563,99 @@ async fn snapshot_principals_and_grants(
 }
 
 // ============================================================================
+// The built public web UI
+// ============================================================================
+
+struct BuiltWeb {
+    root: PathBuf,
+    /// Every file of the build by its path below `root`.
+    files: BTreeMap<String, Vec<u8>>,
+    _copy: Option<TempDir>,
+}
+
+/// `web/dist` as it was built, or a build of a copy of `web/` when there is none:
+/// the Rust job of the CI does not build the web UI. There is no substitute, so a
+/// build that fails or lacks an asset its page names fails the test.
+fn built_web() -> BuiltWeb {
+    fn copy(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            if ["node_modules", "dist", "dist-private"].contains(&name.to_str().unwrap()) {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                copy(&entry.path(), &to.join(name));
+            } else {
+                std::fs::copy(entry.path(), to.join(name)).unwrap();
+            }
+        }
+    }
+    fn collect(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect(root, &path, files);
+            } else {
+                let name = path.strip_prefix(root).unwrap().to_str().unwrap();
+                files.insert(name.to_owned(), std::fs::read(&path).unwrap());
+            }
+        }
+    }
+
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+    let mut root = source.join("dist");
+    let mut kept = None;
+    if !root.join("index.html").is_file() {
+        let dir = TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let web = dir.path().join("web");
+        copy(&source, &web);
+        for args in [
+            ["ci", "--no-audit", "--no-fund", "--prefer-offline"].as_slice(),
+            &["run", "build"],
+        ] {
+            let out = Command::new("npm")
+                .args(args)
+                .current_dir(&web)
+                .output()
+                .expect("npm is needed to build the web UI: run `npm run build` in web/ first");
+            assert!(
+                out.status.success(),
+                "npm {args:?} failed:\n{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        root = web.join("dist");
+        kept = Some(dir);
+    }
+    let mut files = BTreeMap::new();
+    collect(&root, &root, &mut files);
+
+    // The page and all it loads must be there: a script, a style sheet, the icon.
+    let page = String::from_utf8(files["index.html"].clone()).unwrap();
+    let assets: Vec<&str> = page
+        .split('"')
+        .filter_map(|part| part.strip_prefix('/'))
+        .collect();
+    for kind in [".js", ".css", ".svg"] {
+        assert!(
+            assets.iter().any(|a| a.ends_with(kind)),
+            "the built page loads no {kind} file: {page}"
+        );
+    }
+    for asset in assets {
+        assert!(files.contains_key(asset), "the build lacks {asset}");
+    }
+    BuiltWeb {
+        root,
+        files,
+        _copy: kept,
+    }
+}
+
+// ============================================================================
 // 1. Disabled mode: indistinguishability, zero pg_roles changes, zero mentions
 // ============================================================================
 
@@ -574,16 +679,10 @@ grant = "admin"
     // (including HEAD and OPTIONS) with unauth + owner + malformed + 2MiB bodies, and
     // verify real web assets + public APIs contain zero "insights" mentions.
     {
-        let repo_web_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
-        let real_index = std::fs::read_to_string(repo_web_dir.join("index.html"))
-            .unwrap_or_else(|_| "<!doctype html><title>Penatia</title>".to_owned());
-        let gw1 = SpawnedGateway::start(
-            &db.owner_url,
-            disabled_toml,
-            Some((&[("index.html", real_index.as_str())], &[])),
-            &[],
-            &[],
-        );
+        let web = built_web();
+        let web_args = [std::ffi::OsStr::new("--web-dir"), web.root.as_os_str()];
+        let gw1 =
+            SpawnedGateway::start_with(&db.owner_url, disabled_toml, None, &web_args, &[], &[]);
         let port = gw1.port;
         let fallback_get = http_request(port, "GET", "/api/v1/nope", &[], &[]);
         assert_eq!(fallback_get.status, 404);
@@ -637,11 +736,16 @@ grant = "admin"
                 assert_eq_fallback(&r_auth, expected, &format!("disabled auth {method} {path}"));
             }
         }
-        // A malformed and a 2 MiB body change nothing on any path, for any method that
-        // carries a body, with and without the owner token.
+        // A malformed and a 2 MiB body change nothing on any path, for any method,
+        // with and without the owner token.
         let big = vec![b'x'; 2 * 1024 * 1024];
         for path in all_20_paths {
-            for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            for method in ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"] {
+                let expected = if method == "HEAD" {
+                    &fallback_head
+                } else {
+                    &fallback_get
+                };
                 for (kind, body) in [("malformed", b"{broken".as_slice()), ("2 MiB", &big)] {
                     for owner in [true, false] {
                         let mut headers = vec![
@@ -653,39 +757,89 @@ grant = "admin"
                         }
                         let r = http_request(port, method, path, &headers, body);
                         let label = format!("disabled {kind} {method} {path} owner={owner}");
-                        assert_eq_fallback(&r, &fallback_get, &label);
+                        assert_eq_fallback(&r, expected, &label);
                     }
                 }
             }
         }
 
-        // No other API route and no public web file mentions "insights".
-        for probe in [
-            "/",
-            "/index.html",
-            "/insights",
-            "/module.js",
-            "/health",
-            "/api/v1",
-            "/api/v1/provisioning",
-            "/api/v1/devices",
-            "/api/v1/devices/none",
-            "/api/v1/devices/none/telemetry",
-            "/api/v1/locations",
-            "/api/v1/locations/audit",
-            "/api/v1/agent-releases",
-            "/api/v1/agent-updates",
-            "/api/v1/agent-updates/audit",
-            "/api/v1/commands",
-            "/api/v1/audit",
+        let silent = |r: &HttpResp, label: &str| {
+            let text = format!("{:?} {}", r.headers, String::from_utf8_lossy(&r.body));
+            assert!(
+                !text.to_ascii_lowercase().contains("insights"),
+                "disabled gateway mentions insights in {label}: {text}"
+            );
+        };
+
+        // Every registered public route, each with its own method. The bodies are
+        // refused by validation, so nothing changes. The exact status and the body
+        // show that the route's handler answered, not the fallback; the provisioning
+        // and agent-update handlers say that no plugin enables them here.
+        let mut wrong = Vec::new();
+        let command = r#"{"device":1,"endpoint":1,"capability":"not a capability","value":1}"#;
+        for (method, path, body, owner, anonymous) in [
+            ("GET", "/health", "", 200, 200),
+            ("GET", "/api/v1/provisioning", "", 404, 401),
+            ("POST", "/api/v1/provisioning", "{}", 422, 422),
+            ("DELETE", "/api/v1/provisioning/none", "", 404, 401),
+            ("GET", "/api/v1/devices", "", 200, 401),
+            ("GET", "/api/v1/devices/1", "", 404, 401),
+            ("GET", "/api/v1/devices/1/telemetry", "", 404, 401),
+            ("GET", "/api/v1/locations", "", 200, 401),
+            ("POST", "/api/v1/locations", "{", 400, 401),
+            ("GET", "/api/v1/locations/audit", "", 200, 401),
+            ("GET", "/api/v1/agent-releases", "", 404, 401),
+            ("POST", "/api/v1/agent-releases", "{", 404, 401),
+            ("PATCH", "/api/v1/agent-releases/0", "{", 404, 401),
+            ("DELETE", "/api/v1/agent-releases/0", "", 404, 401),
+            ("GET", "/api/v1/agent-updates", "", 404, 401),
+            ("GET", "/api/v1/agent-updates/audit", "", 404, 401),
+            ("PUT", "/api/v1/agent-updates/none", "{", 404, 401),
+            ("POST", "/api/v1/commands", command, 400, 401),
+            ("GET", "/api/v1/audit", "", 200, 401),
         ] {
-            for headers in [vec![("Authorization", auth.as_str())], Vec::new()] {
-                let r = http_request(port, "GET", probe, &headers, &[]);
-                let text = String::from_utf8_lossy(&r.body).to_ascii_lowercase();
+            for (who, status) in [("owner", owner), ("anonymous", anonymous)] {
+                let mut headers = vec![("Origin", origin.as_str())];
+                if !body.is_empty() {
+                    headers.push(("Content-Type", "application/json"));
+                }
+                if who == "owner" {
+                    headers.push(("Authorization", auth.as_str()));
+                }
+                let r = http_request(port, method, path, &headers, body.as_bytes());
+                let label = format!("{who} {method} {path}");
+                if r.status != status {
+                    let text = String::from_utf8_lossy(&r.body).into_owned();
+                    wrong.push(format!("{label}: {} {text}", r.status));
+                }
+                assert_ne!(r.body, fallback_get.body, "{label} is not a route");
+                silent(&r, &label);
+            }
+        }
+
+        assert!(wrong.is_empty(), "unexpected statuses: {wrong:#?}");
+
+        // The whole built web UI, file by file, and the pages it answers itself.
+        for headers in [vec![("Authorization", auth.as_str())], Vec::new()] {
+            for (name, bytes) in &web.files {
                 assert!(
-                    !text.contains("insights"),
-                    "disabled gateway response for {probe} must not mention insights: {text}"
+                    !name.to_ascii_lowercase().contains("insights"),
+                    "public file {name}"
                 );
+                let r = http_request(port, "GET", &format!("/{name}"), &headers, &[]);
+                assert_eq!(r.status, 200, "{name}");
+                assert!(r.body == *bytes, "{name} is not served as built");
+                silent(&r, name);
+            }
+            for page in ["/", "/insights", "/devices/1"] {
+                let r = http_request(port, "GET", page, &headers, &[]);
+                assert_eq!(r.status, 200, "{page}");
+                assert!(r.body == web.files["index.html"], "{page}");
+            }
+            for missing in ["/module.js", "/module.css", "/insights.js"] {
+                let r = http_request(port, "GET", missing, &headers, &[]);
+                assert_eq!(r.status, 404, "{missing}");
+                silent(&r, missing);
             }
         }
         let _ = gw1.stop_and_read_logs();
