@@ -17,12 +17,13 @@ use penatia_insights::ports::{
     OwnerHoldGuard,
 };
 use penatia_insights::types::{
-    Attention, BalanceOverdueReason, BudgetState, CiState, ConfigState, CostPerPrReason,
-    CreateTransactionRequest, DayState, DuplicateResolution, Flag, HoldingState, ImportWarning,
-    PatchField, PatchTransactionRequest, PersonalState, PostManualBalanceRequest,
-    PostManualPriceRequest, PriceSource, PutSubscriptionRequest, ResolveDuplicateRequest,
-    RunResult, SeriesPointState, SetCategoryRequest, Status, SubscriptionAction, TxFlow, UsageKind,
-    WealthCcy, WealthScope, WorstLevel,
+    Attention, BalanceOverdueReason, BudgetState, CategorySource, CiState, ConfigState,
+    CostPerPrReason, CreateTransactionRequest, DayState, DuplicateResolution, Flag, HoldingState,
+    ImportItemResult, ImportPreview, ImportWarning, PatchField, PatchTransactionRequest,
+    PersonalResponse, PersonalState, PostManualBalanceRequest, PostManualPriceRequest, PriceSource,
+    PutSubscriptionRequest, ResolveDuplicateRequest, RunResult, SeriesPointState,
+    SetCategoryRequest, Status, SubscriptionAction, TransactionMutationResponse, Tx, TxFlow,
+    UsageKind, WealthCcy, WealthScope, WorstLevel,
 };
 use penatia_store::insights::{InsightsDb, InsightsDbConfig};
 use penatia_store::{DbConfig, MIGRATIONS, Store};
@@ -3405,13 +3406,14 @@ async fn wealth_edge_cases_and_currency_isolation() {
             Some(Money(70000))
         );
 
-        // set_manual_price validation: <= 0, future day, manual holding, or closed holding -> Invalid; unknown -> NotFound (§2.3 & Finding 15)
+        // set_manual_price: a bad price or day on an eligible holding is invalid; a manual,
+        // closed or unknown holding is not found (§§2.3, 3.3)
         for (hid, price, day, expect_not_found) in [
             ("qqq", "0", "2026-12-28", false),
             ("qqq", "-10.00", "2026-12-28", false),
             ("qqq", "100.00", "2026-12-29", false),
-            ("cpf", "100.00", "2026-12-28", false),
-            ("closed_cash", "100.00", "2026-12-28", false),
+            ("cpf", "100.00", "2026-12-28", true),
+            ("closed_cash", "100.00", "2026-12-28", true),
             ("does_not_exist", "100.00", "2026-12-28", true),
         ] {
             let err = idb
@@ -4237,7 +4239,7 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(closed_mkt_err, InsightsError::Invalid { .. }));
+    assert!(matches!(closed_mkt_err, InsightsError::NotFound(_)));
 
     //    - Direct SQL setter boundary checks (over-limit, excess scale, NaN, Infinity, <= 0)
     for bad_sql in [
@@ -4390,6 +4392,631 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
 
     drop(owner);
     drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 11. Review Round 2: duplicate reconciliation at window edges, cross-flow
+//     resolution, rule attribution, and ineligible wealth setters
+// ============================================================================
+
+static CLIENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Short-hand ledger operations on account `dbs-savings`.
+struct Ledger<'a> {
+    idb: &'a InsightsDb,
+}
+
+impl Ledger<'_> {
+    async fn manual(&self, merchant: &str, amount: &str, day: &str) -> TransactionMutationResponse {
+        self.manual_as(merchant, amount, day, TxFlow::Spend, Some("Dining"), "")
+            .await
+    }
+
+    async fn manual_as(
+        &self,
+        merchant: &str,
+        amount: &str,
+        day: &str,
+        flow: TxFlow,
+        category: Option<&str>,
+        note: &str,
+    ) -> TransactionMutationResponse {
+        let seq = CLIENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.idb
+            .create_transaction(
+                T_MS,
+                CreateTransactionRequest {
+                    client_id: format!("22222222-0000-4000-8000-{seq:012}"),
+                    merchant: merchant.to_owned(),
+                    amount: amount.to_owned(),
+                    day: day.to_owned(),
+                    flow,
+                    category: category.map(str::to_owned),
+                    note: note.to_owned(),
+                    account: Some("dbs-savings".to_owned()),
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap()
+            .1
+    }
+
+    /// Preview and confirm debits `(day, merchant, amount)`. Returns the preview.
+    async fn import(&self, rows: &[(&str, &str, &str)]) -> ImportPreview {
+        let mut csv = String::from(
+            "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+        );
+        for (day, merchant, amount) in rows {
+            csv.push_str(&format!("{day},POS,{amount},,{merchant},,\n"));
+        }
+        let name = format!("r2-{}.csv", CLIENT_SEQ.fetch_add(1, Ordering::Relaxed));
+        let preview = self
+            .idb
+            .preview_import(
+                T_MS,
+                ImportPreviewParams {
+                    account: "dbs-savings".to_owned(),
+                    name: name.clone(),
+                    period: None,
+                },
+                csv.clone().into_bytes(),
+            )
+            .await
+            .unwrap();
+        self.idb
+            .commit_import(
+                T_MS,
+                ImportCommitParams {
+                    account: "dbs-savings".to_owned(),
+                    name,
+                    period: None,
+                    sha256: preview.sha256.clone(),
+                    preview: preview.preview.clone(),
+                },
+                csv.into_bytes(),
+                allow_commit(),
+            )
+            .await
+            .unwrap();
+        preview
+    }
+
+    async fn patch(&self, tx: &Tx, req: PatchTransactionRequest) -> Tx {
+        self.idb
+            .patch_transaction(T_MS, tx.id.parse().unwrap(), req, allow_commit())
+            .await
+            .unwrap()
+            .tx
+    }
+
+    async fn december(&self) -> PersonalResponse {
+        self.idb
+            .get_spending_personal(T_MS, Some(Month::parse("2026-12").unwrap()))
+            .await
+            .unwrap()
+    }
+
+    async fn row(&self, id: &str) -> Tx {
+        let found = self.december().await.transactions;
+        found.into_iter().find(|t| t.id == id).unwrap()
+    }
+
+    async fn bank_id(&self, merchant: &str, day: &str) -> String {
+        let day = Day::parse(day).unwrap();
+        let found = self.december().await.transactions;
+        found
+            .into_iter()
+            .find(|t| t.merchant == merchant && t.day == day && !t.provisional)
+            .unwrap()
+            .id
+    }
+
+    /// Every pending pair as `(manual id, bank id)`; panics if a bank row is used twice.
+    async fn pairs(&self) -> Vec<(String, String)> {
+        let mut pairs: Vec<(String, String)> = self
+            .december()
+            .await
+            .transactions
+            .into_iter()
+            .filter_map(|t| t.duplicate_of.map(|bank| (t.id, bank)))
+            .collect();
+        pairs.sort();
+        let banks: std::collections::HashSet<&String> = pairs.iter().map(|(_, b)| b).collect();
+        assert_eq!(
+            banks.len(),
+            pairs.len(),
+            "a bank row is used twice: {pairs:?}"
+        );
+        pairs
+    }
+}
+
+fn no_patch(version: i32) -> PatchTransactionRequest {
+    PatchTransactionRequest {
+        expected_version: version,
+        flow: None,
+        category: PatchField::Missing,
+        note: None,
+        merchant: None,
+        amount: None,
+        day: None,
+    }
+}
+
+#[tokio::test]
+async fn review_round2_duplicate_pairs_survive_unrelated_writes() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_dup").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+
+    // An unrelated write on the 13th looks back as far as the 7th, and one on the
+    // 1st looks forward as far as the 7th. Each case puts one row of a pair on the
+    // 7th and its partner just outside.
+    //   split:   the pair's manual row is on the edge and its bank row is beyond it.
+    //   waiting: the pair's bank row is on the edge, its manual row is beyond it, and
+    //            a second matching manual row waits inside.
+    for (case, unrelated_day, beyond, inside) in [
+        ("later", "2026-12-13", "2026-12-06", "2026-12-08"),
+        ("earlier", "2026-12-01", "2026-12-08", "2026-12-06"),
+    ] {
+        let csv_day = |d: &str| format!("{} Dec 2026", &d[8..]);
+        let edge = "2026-12-07";
+
+        let split = format!("Split {case}");
+        ledger.import(&[(&csv_day(beyond), &split, "15.00")]).await;
+        let split_manual = ledger.manual(&split, "15.00", edge).await.tx;
+
+        let waiting = format!("Waiting {case}");
+        ledger.import(&[(&csv_day(edge), &waiting, "16.00")]).await;
+        let holder = ledger.manual(&waiting, "16.00", beyond).await.tx;
+        let waiter = ledger.manual(&waiting, "16.00", inside).await.tx;
+        assert!(split_manual.duplicate_of.is_some());
+        assert!(holder.duplicate_of.is_some());
+        assert_eq!(waiter.duplicate_of, None, "the only bank row is taken");
+
+        let pairs = ledger.pairs().await;
+        let versions = |rows: &PersonalResponse| -> Vec<(String, i32)> {
+            [&split_manual, &holder, &waiter]
+                .iter()
+                .map(|m| {
+                    let row = rows.transactions.iter().find(|t| t.id == m.id).unwrap();
+                    (row.id.clone(), row.version)
+                })
+                .collect()
+        };
+        let before = ledger.december().await;
+
+        // Create, preview + confirm, and edit, all of an unrelated purchase.
+        let other = ledger.manual("Unrelated Shop", "3.00", unrelated_day).await;
+        assert_eq!(ledger.pairs().await, pairs, "{case}: create changed a pair");
+        let preview = ledger
+            .import(&[(&csv_day(unrelated_day), "Unrelated Bank Shop", "4.00")])
+            .await;
+        assert_eq!(preview.items[0].result, ImportItemResult::New);
+        assert_eq!(ledger.pairs().await, pairs, "{case}: import changed a pair");
+        ledger
+            .patch(
+                &other.tx,
+                PatchTransactionRequest {
+                    amount: Some("5.00".to_owned()),
+                    ..no_patch(other.tx.version)
+                },
+            )
+            .await;
+        assert_eq!(ledger.pairs().await, pairs, "{case}: edit changed a pair");
+
+        let after = ledger.december().await;
+        assert_eq!(versions(&after), versions(&before), "{case}");
+        assert_eq!(
+            after.summary.spent.unwrap().cents() - before.summary.spent.unwrap().cents(),
+            400 + 500,
+            "{case}: only the two unrelated purchases may change the total"
+        );
+
+        // A bank row that does match the waiting row is previewed and stored as its pair.
+        let preview = ledger
+            .import(&[(&csv_day(inside), &waiting, "16.00")])
+            .await;
+        assert_eq!(preview.items[0].result, ImportItemResult::NewManualMatch);
+        assert_eq!(preview.items[0].manual_match.as_ref(), Some(&waiter.id));
+        let new_bank = ledger.bank_id(&waiting, inside).await;
+        assert_eq!(ledger.row(&waiter.id).await.duplicate_of, Some(new_bank));
+        assert_eq!(ledger.row(&holder.id).await.version, holder.version);
+    }
+
+    // An edit far away releases the old bank row to the row that was waiting for it,
+    // without touching the days in between.
+    ledger.import(&[("02 Dec 2026", "Mover", "21.00")]).await;
+    let bank = ledger.bank_id("Mover", "2026-12-02").await;
+    let mover = ledger.manual("Mover", "21.00", "2026-12-02").await.tx;
+    let next = ledger.manual("Mover", "21.00", "2026-12-04").await.tx;
+    assert_eq!(mover.duplicate_of.as_ref(), Some(&bank));
+    assert_eq!(next.duplicate_of, None);
+    let moved = ledger
+        .patch(
+            &mover,
+            PatchTransactionRequest {
+                day: Some("2026-12-27".to_owned()),
+                ..no_patch(mover.version)
+            },
+        )
+        .await;
+    assert_eq!(moved.duplicate_of, None);
+    assert_eq!(moved.version, mover.version + 1);
+    let next_now = ledger.row(&next.id).await;
+    assert_eq!(next_now.duplicate_of.as_ref(), Some(&bank));
+    assert_eq!(next_now.version, next.version + 1);
+    // The version the owner saw before that pairing is refused.
+    let stale = idb
+        .patch_transaction(
+            T_MS,
+            next.id.parse().unwrap(),
+            no_patch(next.version),
+            allow_commit(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(stale, InsightsError::Conflict(_)));
+
+    // A bank row the owner merged with one purchase is not offered to another.
+    idb.resolve_duplicate(
+        T_MS,
+        next.id.parse().unwrap(),
+        ResolveDuplicateRequest {
+            resolution: DuplicateResolution::Same,
+            expected_version: next_now.version,
+            original_expected_version: ledger.row(&bank).await.version,
+        },
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    let another = ledger.manual("Mover", "21.00", "2026-12-02").await;
+    assert!(!another.possible_duplicate);
+
+    // The database itself refuses a second claim on one bank row.
+    let owner = db.connect_owner().await;
+    let claimed = ledger.pairs().await[0].1.parse::<i64>().unwrap();
+    let twice = owner
+        .execute(
+            "UPDATE ledger.transaction SET duplicate_of = $1 WHERE id = $2",
+            &[&claimed, &another.tx.id.parse::<i64>().unwrap()],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(twice.code().unwrap().code(), "23505");
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_cross_flow_resolution_and_rule_attribution() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_flow").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+
+    // A purchase categorised by hand turns out to be a bank transfer or work charge.
+    // "Same" keeps the bank row's flow, so nothing is spent and no category is stored.
+    for (n, (merchant, flow, manual_first)) in [
+        ("Card Repayment", TxFlow::Transfer, true),
+        ("Card Repayment", TxFlow::Transfer, false),
+        ("Anthropic", TxFlow::Work, true),
+        ("Anthropic", TxFlow::Work, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let amount = format!("{}.25", 71 + n);
+        let spent = ledger.december().await.summary.spent.unwrap();
+        let bank_row = [("11 Dec 2026", merchant, amount.as_str())];
+        let make_manual = || {
+            ledger.manual_as(
+                merchant,
+                &amount,
+                "2026-12-10",
+                TxFlow::Spend,
+                Some("Dining"),
+                "typed by hand",
+            )
+        };
+        let manual_id = if manual_first {
+            let id = make_manual().await.tx.id;
+            ledger.import(&bank_row).await;
+            id
+        } else {
+            ledger.import(&bank_row).await;
+            make_manual().await.tx.id
+        };
+        let manual = ledger.row(&manual_id).await;
+        let bank = ledger.row(manual.duplicate_of.as_ref().unwrap()).await;
+        assert_eq!(bank.flow, flow);
+        assert_eq!(ledger.december().await.summary.spent, Some(spent));
+
+        let kept = idb
+            .resolve_duplicate(
+                T_MS,
+                manual_id.parse().unwrap(),
+                ResolveDuplicateRequest {
+                    resolution: DuplicateResolution::Same,
+                    expected_version: manual.version,
+                    original_expected_version: bank.version,
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap()
+            .kept;
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].id, bank.id);
+        assert_eq!(kept[0].flow, flow);
+        assert_eq!(kept[0].category, None);
+        assert_eq!(kept[0].note, "typed by hand");
+        assert_eq!(kept[0].category_source, bank.category_source);
+        let after = ledger.december().await;
+        assert_eq!(after.summary.spent, Some(spent));
+        assert!(after.transactions.iter().all(|t| t.id != manual_id));
+    }
+
+    // A note does not change who decided the flow; overriding the flow does.
+    let csv = concat!(
+        "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
+        "09 Dec 2026,ICT,,901.00,Salary,,\n",
+        "09 Dec 2026,ICT,902.00,,Card Repayment,,\n",
+        "09 Dec 2026,POS,903.00,,Anthropic,,\n",
+    );
+    let params = ImportPreviewParams {
+        account: "dbs-savings".to_owned(),
+        name: "rules.csv".to_owned(),
+        period: None,
+    };
+    let preview = idb
+        .preview_import(T_MS, params, csv.as_bytes().to_vec())
+        .await
+        .unwrap();
+    idb.commit_import(
+        T_MS,
+        ImportCommitParams {
+            account: "dbs-savings".to_owned(),
+            name: "rules.csv".to_owned(),
+            period: None,
+            sha256: preview.sha256,
+            preview: preview.preview,
+        },
+        csv.as_bytes().to_vec(),
+        allow_commit(),
+    )
+    .await
+    .unwrap();
+    for (merchant, override_flow, override_category) in [
+        ("Salary", TxFlow::Refund, None),
+        ("Card Repayment", TxFlow::Spend, Some("Shopping")),
+        ("Anthropic", TxFlow::Spend, None),
+    ] {
+        let id = ledger.bank_id(merchant, "2026-12-09").await;
+        let before = ledger.row(&id).await;
+        assert!(before.category_source.is_some(), "{merchant} has no rule");
+        let noted = ledger
+            .patch(
+                &before,
+                PatchTransactionRequest {
+                    note: Some("checked".to_owned()),
+                    ..no_patch(before.version)
+                },
+            )
+            .await;
+        assert_eq!(noted.note, "checked");
+        assert_eq!(noted.flow, before.flow);
+        assert_eq!(
+            noted.category_source, before.category_source,
+            "{merchant}: note edit lost the rule"
+        );
+        assert_eq!(ledger.row(&id).await, noted);
+
+        let overridden = ledger
+            .patch(
+                &noted,
+                PatchTransactionRequest {
+                    flow: Some(override_flow),
+                    category: override_category.map_or(PatchField::Missing, |c: &str| {
+                        PatchField::Value(c.to_owned())
+                    }),
+                    ..no_patch(noted.version)
+                },
+            )
+            .await;
+        assert_eq!(overridden.flow, override_flow);
+        assert_eq!(
+            overridden.category_source,
+            override_category.map(|_| CategorySource::Manual),
+            "{merchant}: the rule did not decide this"
+        );
+        assert_eq!(overridden.category.as_deref(), override_category);
+        assert_eq!(ledger.row(&id).await, overridden);
+    }
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_ineligible_wealth_setters_are_not_found() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_set").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+    owner
+        .batch_execute(
+            "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, symbol, price_source, sort, opened_on, closed_on)
+             VALUES ('m_closed', 'brokerage', 'C', 'equities', 'USD', true, 'market', 'MC', 'manual', 40, DATE '2025-12-23', DATE '2026-12-01'),
+                    ('m_today',  'brokerage', 'T', 'equities', 'USD', true, 'market', 'MT', 'manual', 41, DATE '2025-12-23', DATE '2026-12-28'),
+                    ('m_future', 'brokerage', 'F', 'equities', 'USD', true, 'market', 'MF', 'manual', 42, DATE '2026-12-29', NULL),
+                    ('m_none',   'brokerage', 'N', 'equities', 'USD', true, 'market', 'MN', 'manual', 43, DATE '2025-12-23', NULL),
+                    ('m_zero',   'brokerage', 'Z', 'equities', 'USD', true, 'market', 'MZ', 'manual', 44, DATE '2025-12-23', NULL),
+                    ('m_late',   'brokerage', 'L', 'equities', 'USD', true, 'market', 'ML', 'manual', 45, DATE '2025-12-23', NULL),
+                    ('b_closed', 'dbs-savings', 'C', 'cash', 'SGD', true, 'manual', NULL, NULL, 46, DATE '2025-12-23', DATE '2026-12-01'),
+                    ('b_today',  'dbs-savings', 'T', 'cash', 'SGD', true, 'manual', NULL, NULL, 47, DATE '2025-12-23', DATE '2026-12-28'),
+                    ('b_future', 'dbs-savings', 'F', 'cash', 'SGD', true, 'manual', NULL, NULL, 48, DATE '2026-12-29', NULL);
+             INSERT INTO wealth.position (holding_id, as_of, quantity)
+             VALUES ('m_closed', DATE '2025-12-23', 5), ('m_today', DATE '2025-12-23', 5),
+                    ('m_zero', DATE '2025-12-23', 5), ('m_zero', DATE '2026-12-20', 0),
+                    ('m_late', DATE '2026-12-20', 5);",
+        )
+        .await
+        .unwrap();
+    let valuations = || async {
+        owner
+            .query_one(
+                "SELECT count(*), md5(string_agg(v::text, '|' ORDER BY v::text)) FROM wealth.valuation v",
+                &[],
+            )
+            .await
+            .map(|r| (r.get::<_, i64>(0), r.get::<_, String>(1)))
+            .unwrap()
+    };
+    let before = valuations().await;
+
+    // An ineligible holding is not found even when the value is bad as well.
+    for (id, day) in [
+        ("unknown", "2026-12-28"),
+        ("cpf", "2026-12-28"),
+        ("m_closed", "2026-11-15"),
+        ("m_today", "2026-12-27"),
+        ("m_future", "2026-12-28"),
+        ("m_none", "2026-12-28"),
+        ("m_zero", "2026-12-28"),
+        ("m_late", "2026-12-19"),
+    ] {
+        for price in ["50.00", "0"] {
+            if (id, price) == ("m_late", "0") {
+                continue; // Held today, so its bad price is the first problem.
+            }
+            let err = idb
+                .set_manual_price(
+                    T_MS,
+                    PostManualPriceRequest {
+                        holding_id: id.to_owned(),
+                        price: price.to_owned(),
+                        day: day.to_owned(),
+                    },
+                    allow_commit(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, InsightsError::NotFound(_)),
+                "price {id} {price}: {err:?}"
+            );
+        }
+    }
+    for id in ["unknown", "qqq", "b_closed", "b_today", "b_future"] {
+        for amount in ["50.00", "-1.00"] {
+            let err = idb
+                .set_manual_balance(
+                    T_MS,
+                    PostManualBalanceRequest {
+                        holding_id: id.to_owned(),
+                        amount: amount.to_owned(),
+                        day: "2026-11-15".to_owned(),
+                    },
+                    allow_commit(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, InsightsError::NotFound(_)),
+                "balance {id} {amount}: {err:?}"
+            );
+        }
+    }
+    // On an eligible holding the same mistakes are invalid input.
+    for (value, day, want) in [
+        ("0", "2026-12-28", "price"),
+        ("1.123456789", "2026-12-28", "price"),
+        ("50.00", "2026-12-29", "day"),
+        ("50.00", "2025-12-22", "day"),
+    ] {
+        let err = idb
+            .set_manual_price(
+                T_MS,
+                PostManualPriceRequest {
+                    holding_id: "qqq".to_owned(),
+                    price: value.to_owned(),
+                    day: day.to_owned(),
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InsightsError::Invalid { field: Some(f), .. } if f == want),
+            "{value} {day}: {err:?}"
+        );
+    }
+    for (value, day, want) in [
+        ("-1.00", "2026-12-28", "amount"),
+        ("1.001", "2026-12-28", "amount"),
+        ("50.00", "2026-12-29", "day"),
+    ] {
+        let err = idb
+            .set_manual_balance(
+                T_MS,
+                PostManualBalanceRequest {
+                    holding_id: "sgd".to_owned(),
+                    amount: value.to_owned(),
+                    day: day.to_owned(),
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, InsightsError::Invalid { field: Some(f), .. } if f == want),
+            "{value} {day}: {err:?}"
+        );
+    }
+    assert_eq!(
+        valuations().await,
+        before,
+        "a refused request stored something"
+    );
+
+    drop(idb);
+    drop(owner);
     lock.release().await;
     db.drop_db().await;
 }

@@ -632,6 +632,17 @@ CREATE INDEX IF NOT EXISTS ledger_transaction_category_booked
 CREATE INDEX IF NOT EXISTS ledger_transaction_acct_status_booked
     ON ledger.transaction (account, status, origin, booked_on);
 
+-- Duplicate matching looks rows up by exact amount within a few days.
+CREATE INDEX IF NOT EXISTS ledger_transaction_duplicate_lookup
+    ON ledger.transaction (account, amount, booked_on);
+
+-- A bank row has at most one pending duplicate (Contract §2.3).
+CREATE UNIQUE INDEX IF NOT EXISTS ledger_transaction_duplicate_of_uniq
+    ON ledger.transaction (duplicate_of) WHERE duplicate_of IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ledger_transaction_superseded_by
+    ON ledger.transaction (superseded_by) WHERE superseded_by IS NOT NULL;
+
 CREATE INDEX IF NOT EXISTS ledger_transaction_review_partial
     ON ledger.transaction (booked_on DESC)
     WHERE status <> 'superseded'

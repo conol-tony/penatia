@@ -2577,8 +2577,8 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
             ),
             (
                 json!({"holding_id": "cpf", "price": "100.00", "day": "2026-12-28"}),
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "invalid",
+                StatusCode::NOT_FOUND,
+                "not_found",
             ),
             (
                 json!({"holding_id": "unknown-h", "price": "100.00", "day": "2026-12-28"}),
@@ -2590,6 +2590,32 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
                 .send(h.owner_json(Method::POST, "/api/v1/insights/wealth/prices", &body))
                 .await;
             assert_eq!(st, expect_status, "wealth/prices {body}");
+            assert_eq!(
+                serde_json::from_slice::<Value>(&raw).unwrap()["code"],
+                expect_code
+            );
+        }
+        for (body, expect_status, expect_code) in [
+            (
+                json!({"holding_id": "sgd", "amount": "-1.00", "day": "2026-12-28"}),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid",
+            ),
+            (
+                json!({"holding_id": "qqq", "amount": "1.00", "day": "2026-12-28"}),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+            (
+                json!({"holding_id": "unknown-h", "amount": "1.00", "day": "2026-12-28"}),
+                StatusCode::NOT_FOUND,
+                "not_found",
+            ),
+        ] {
+            let (st, _, raw) = h
+                .send(h.owner_json(Method::POST, "/api/v1/insights/wealth/balances", &body))
+                .await;
+            assert_eq!(st, expect_status, "wealth/balances {body}");
             assert_eq!(
                 serde_json::from_slice::<Value>(&raw).unwrap()["code"],
                 expect_code

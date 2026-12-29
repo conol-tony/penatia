@@ -14,8 +14,8 @@ use penatia_insights::personal::{
     BatchRow, LedgerFacts, TxRow, compute_personal, dbs_csv_coverage_info,
 };
 use penatia_insights::rules::{
-    DupBank, DupBankKey, DupManual, RuleMatchType, StoredRule, find_matching_rule,
-    pattern_from_merchant, plan_duplicates,
+    DupBank, DupBankKey, DupManual, DupTransition, RuleMatchType, StoredRule, find_matching_rule,
+    pattern_from_merchant, plan_duplicate_changes,
 };
 use penatia_insights::shares::distribute_shares;
 use penatia_insights::status::{
@@ -2167,9 +2167,27 @@ fn deterministic_duplicate_planner_handles_order_ties_and_income() {
             merchant_key: "SALARY".to_owned(),
         },
     ];
-    let plan = plan_duplicates(&[m_spend.clone(), m_income], &banks_rev, &HashSet::new());
-    assert_eq!(plan.get(&10), Some(&Some(DupBankKey::PendingLine(3))));
-    assert_eq!(plan.get(&11), Some(&Some(DupBankKey::PendingLine(4))));
+    let pending = |line| DupBankKey::PendingLine(line);
+    let plan = plan_duplicate_changes(
+        &[m_spend.clone(), m_income],
+        &banks_rev,
+        &HashSet::new(),
+        &HashSet::new(),
+        &HashSet::from([pending(2), pending(3), pending(4)]),
+    );
+    assert_eq!(
+        plan,
+        [
+            DupTransition {
+                manual_id: 10,
+                bank: Some(pending(3))
+            },
+            DupTransition {
+                manual_id: 11,
+                bank: Some(pending(4))
+            },
+        ]
+    );
 
     // Excluded pair skips Existing(100) and matches Existing(101)
     let banks_ex = vec![
@@ -2190,8 +2208,152 @@ fn deterministic_duplicate_planner_handles_order_ties_and_income() {
     ];
     let mut excluded = HashSet::new();
     excluded.insert((10, 100));
-    let plan2 = plan_duplicates(&[m_spend], &banks_ex, &excluded);
-    assert_eq!(plan2.get(&10), Some(&Some(DupBankKey::Existing(101))));
+    let plan2 = plan_duplicate_changes(
+        &[m_spend],
+        &banks_ex,
+        &excluded,
+        &HashSet::from([10]),
+        &HashSet::new(),
+    );
+    assert_eq!(
+        plan2,
+        [DupTransition {
+            manual_id: 10,
+            bank: Some(DupBankKey::Existing(101))
+        }]
+    );
+}
+
+fn dup_manual(id: i64, day: &str, current: Option<i64>) -> DupManual {
+    DupManual {
+        id,
+        account: "dbs-savings".to_owned(),
+        booked_on: Day::parse(day).unwrap(),
+        amount: Money(-1500),
+        merchant_key: "EDGE CAFE".to_owned(),
+        current_duplicate_of: current,
+    }
+}
+
+fn dup_bank(id: i64, day: &str) -> DupBank {
+    DupBank {
+        key: DupBankKey::Existing(id),
+        account: "dbs-savings".to_owned(),
+        booked_on: Day::parse(day).unwrap(),
+        amount: Money(-1500),
+        merchant_key: "EDGE CAFE".to_owned(),
+    }
+}
+
+#[test]
+fn duplicate_planner_changes_only_pairs_a_change_reaches() {
+    let to = |manual_id, bank: Option<i64>| DupTransition {
+        manual_id,
+        bank: bank.map(DupBankKey::Existing),
+    };
+    let none = HashSet::new();
+    let no_banks = HashSet::new();
+
+    // An untouched pair whose bank row was not supplied is never cleared.
+    let lone = [dup_manual(1, "2026-12-07", Some(100))];
+    assert_eq!(
+        plan_duplicate_changes(&lone, &[], &none, &HashSet::new(), &no_banks),
+        []
+    );
+
+    // Manual 2 waits because manual 1 holds the only bank row. Touching manual 2
+    // must not hand it the claimed row: both are one day away, manual 1 is older.
+    let manuals = [
+        dup_manual(1, "2026-12-06", Some(100)),
+        dup_manual(2, "2026-12-08", None),
+    ];
+    let banks = [dup_bank(100, "2026-12-07")];
+    assert_eq!(
+        plan_duplicate_changes(&manuals, &banks, &none, &HashSet::from([2]), &no_banks),
+        []
+    );
+
+    // A closer manual row takes the bank row, and the displaced one moves on to
+    // the next free bank row instead of losing its pair.
+    let manuals = [
+        dup_manual(1, "2026-12-06", Some(100)),
+        dup_manual(2, "2026-12-07", None),
+    ];
+    let banks = [dup_bank(100, "2026-12-07"), dup_bank(101, "2026-12-04")];
+    assert_eq!(
+        plan_duplicate_changes(&manuals, &banks, &none, &HashSet::from([2]), &no_banks),
+        [to(1, Some(101)), to(2, Some(100))]
+    );
+
+    // An edit that moves manual 1 away releases its bank row to the waiting one.
+    let manuals = [
+        dup_manual(1, "2026-12-20", Some(100)),
+        dup_manual(2, "2026-12-08", None),
+    ];
+    let banks = [dup_bank(100, "2026-12-07")];
+    assert_eq!(
+        plan_duplicate_changes(&manuals, &banks, &none, &HashSet::from([1]), &no_banks),
+        [to(1, None), to(2, Some(100))]
+    );
+}
+
+#[test]
+fn duplicate_planner_is_one_to_one_and_stable_on_dense_days() {
+    // Same merchant and amount every day: added one bank row at a time, the
+    // incremental result must equal planning everything at once.
+    let days: Vec<String> = (1..=20).map(|d| format!("2026-12-{d:02}")).collect();
+    let mut manuals: Vec<DupManual> = days
+        .iter()
+        .step_by(2)
+        .enumerate()
+        .map(|(i, d)| dup_manual(i as i64 + 1, d, None))
+        .collect();
+    let all_banks: Vec<DupBank> = days
+        .iter()
+        .rev()
+        .step_by(3)
+        .enumerate()
+        .map(|(i, d)| dup_bank(i as i64 + 100, d))
+        .collect();
+    let keys = |banks: &[DupBank]| banks.iter().map(|b| b.key).collect::<HashSet<_>>();
+    let at_once = plan_duplicate_changes(
+        &manuals,
+        &all_banks,
+        &HashSet::new(),
+        &HashSet::new(),
+        &keys(&all_banks),
+    );
+    for n in 1..=all_banks.len() {
+        let touched = keys(&all_banks[n - 1..n]);
+        for t in plan_duplicate_changes(
+            &manuals,
+            &all_banks[..n],
+            &HashSet::new(),
+            &HashSet::new(),
+            &touched,
+        ) {
+            let m = manuals.iter_mut().find(|m| m.id == t.manual_id).unwrap();
+            m.current_duplicate_of = t.bank.map(|k| match k {
+                DupBankKey::Existing(id) => id,
+                DupBankKey::PendingLine(_) => unreachable!(),
+            });
+        }
+        let held: Vec<i64> = manuals
+            .iter()
+            .filter_map(|m| m.current_duplicate_of)
+            .collect();
+        assert_eq!(held.len(), held.iter().collect::<HashSet<_>>().len());
+    }
+    let step_by_step: Vec<DupTransition> = manuals
+        .iter()
+        .filter(|m| m.current_duplicate_of.is_some())
+        .map(|m| DupTransition {
+            manual_id: m.id,
+            bank: m.current_duplicate_of.map(DupBankKey::Existing),
+        })
+        .collect();
+    assert_eq!(step_by_step, at_once);
+    assert_eq!(at_once.len(), all_banks.len());
 }
 
 #[test]

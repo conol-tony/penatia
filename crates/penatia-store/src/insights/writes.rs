@@ -17,8 +17,7 @@ use penatia_insights::personal::{
 };
 use penatia_insights::ports::{CommitGate, ImportCommitParams, ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
-    DupBank, DupBankKey, DupManual, find_matching_rule, merchant_key, plan_duplicates,
-    validate_account_alias as domain_validate_account_alias,
+    find_matching_rule, merchant_key, validate_account_alias as domain_validate_account_alias,
 };
 use penatia_insights::types::{
     CreateTransactionRequest, DuplicateResolution, ImportCommitResponse, ImportItemResult,
@@ -30,6 +29,7 @@ use penatia_insights::types::{
 };
 use penatia_insights::wealth::compute_wealth;
 
+use super::duplicates::{DupSeed, reconcile_duplicates};
 use super::reads::{
     build_import_plan, decode_tx_row, load_import_batches, load_rules, load_subscription_facts,
     load_today_clock, load_wealth_facts_bounded, preview_rule_in_client,
@@ -111,124 +111,6 @@ fn validate_uuid(s: &str) -> Result<(), InsightsError> {
             message: "client_id must be a UUID".to_owned(),
         });
     }
-    Ok(())
-}
-
-/// Re-evaluate pending duplicate pairings over the bounded neighborhood
-/// `[min(touched_days) - 6, max(touched_days) + 6]` within `account` using
-/// the shared deterministic `plan_duplicates` planner (Findings 2, 3, 6; Fable 2–5).
-///
-/// - Applies each final `duplicate_of` change at most once per row.
-/// - Increments `version = version + 1` and updates `updated_at = now` for every
-///   *existing* row whose pairing changed (skipping `version` bump only for
-///   `skip_version_bump_id`, i.e., a row inserted at version 1 or already bumped
-///   earlier in this same transaction).
-async fn reconcile_duplicates_in_tx<C: GenericClient>(
-    tx: &C,
-    account: &str,
-    touched_days: &[Day],
-    now_ms: i64,
-    skip_version_bump_id: Option<i64>,
-) -> Result<(), InsightsError> {
-    let (Some(&min_d), Some(&max_d)) = (touched_days.iter().min(), touched_days.iter().max())
-    else {
-        return Ok(());
-    };
-    let lo = min_d.sub_days(6).to_string();
-    let hi = max_d.add_days(6).to_string();
-
-    let rows = tx
-        .query(
-            "SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
-                    t.description, t.merchant, t.category, t.category_by, r.pattern,
-                    t.flow, t.origin, t.status, t.duplicate_of, t.note
-             FROM ledger.transaction t
-             LEFT JOIN ledger.rule r ON r.id = t.rule_id
-             WHERE t.account = $1
-               AND t.status <> 'superseded'
-               AND t.booked_on BETWEEN ($2::text)::date AND ($3::text)::date
-             ORDER BY t.id",
-            &[&account, &lo, &hi],
-        )
-        .await
-        .map_err(map_pg_err)?;
-
-    let mut dup_manuals = Vec::new();
-    let mut dup_banks = Vec::new();
-    let mut manual_ids = Vec::new();
-
-    for r in &rows {
-        let t = decode_tx_row(r)?;
-        if t.origin == "manual" && t.status == "provisional" {
-            manual_ids.push(t.id);
-            dup_manuals.push(DupManual {
-                id: t.id,
-                account: t.account,
-                booked_on: t.booked_on,
-                amount: t.amount,
-                merchant_key: merchant_key(&t.merchant),
-                current_duplicate_of: t.duplicate_of,
-            });
-        } else if t.origin == "csv" && t.status == "posted" {
-            dup_banks.push(DupBank {
-                key: DupBankKey::Existing(t.id),
-                account: t.account,
-                booked_on: t.booked_on,
-                amount: t.amount,
-                merchant_key: merchant_key(&t.merchant),
-            });
-        }
-    }
-
-    if dup_manuals.is_empty() {
-        return Ok(());
-    }
-
-    let pair_rows = tx
-        .query(
-            "SELECT manual_id, bank_id FROM ledger.duplicate_pair WHERE manual_id = ANY($1)",
-            &[&manual_ids],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let excluded_pairs: HashSet<(i64, i64)> = pair_rows
-        .into_iter()
-        .map(|r| (r.get(0), r.get(1)))
-        .collect();
-
-    let plan = plan_duplicates(&dup_manuals, &dup_banks, &excluded_pairs);
-    let now_str = format_utc_rfc3339(now_ms);
-
-    for m in &dup_manuals {
-        let planned_bank_id = plan.get(&m.id).copied().flatten().and_then(|k| match k {
-            DupBankKey::Existing(bid) => Some(bid),
-            DupBankKey::PendingLine(_) => None,
-        });
-        if m.current_duplicate_of != planned_bank_id {
-            if Some(m.id) == skip_version_bump_id {
-                tx.execute(
-                    "UPDATE ledger.transaction
-                     SET duplicate_of = $2
-                     WHERE id = $1",
-                    &[&m.id, &planned_bank_id],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            } else {
-                tx.execute(
-                    "UPDATE ledger.transaction
-                     SET duplicate_of = $2,
-                         version = version + 1,
-                         updated_at = ($3::text)::timestamptz
-                     WHERE id = $1",
-                    &[&m.id, &planned_bank_id, &now_str],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -447,7 +329,21 @@ pub(crate) async fn create_transaction(
         .map_err(map_pg_err)?
         .get(0);
 
-    reconcile_duplicates_in_tx(&tx, &account, &[day], now_ms, Some(new_id)).await?;
+    reconcile_duplicates(
+        &tx,
+        &account,
+        &[DupSeed {
+            booked_on: day,
+            amount: signed_amount,
+            merchant_key: merchant_key(&merchant),
+            is_bank: false,
+        }],
+        &HashSet::from([new_id]),
+        &HashSet::new(),
+        Some(new_id),
+        now_ms,
+    )
+    .await?;
 
     let row = load_tx_row(&tx, new_id)
         .await?
@@ -606,114 +502,101 @@ pub(crate) async fn patch_transaction(
 
     let new_stored_flow = new_wire_flow.stored_flow();
 
-    let preserve_rule_id = matches!(req.category, PatchField::Missing)
-        && new_wire_flow.is_spend_like()
-        && existing.category_by.as_deref() == Some("rule");
+    // A rule decided this row's category, or its flow. It keeps the credit until
+    // the owner changes that decision.
+    let category_unchanged = match &req.category {
+        PatchField::Missing => true,
+        PatchField::Null => existing.category.is_none(),
+        PatchField::Value(cat) => existing.category.as_ref() == Some(cat),
+    };
+    let keeps_decision = category_unchanged && new_stored_flow == existing.flow;
 
     // Category handling: non-spend flow clears category; changed category recorded as manual
-    let (new_category, new_cat_by, new_rule_id): (Option<String>, Option<String>, Option<i64>) =
-        if !new_wire_flow.is_spend_like() {
-            (None, None, None)
-        } else {
-            match req.category {
-                PatchField::Missing => (
-                    existing.category.clone(),
-                    existing.category_by.clone(),
-                    None,
-                ),
-                PatchField::Null => (None, None, None),
-                PatchField::Value(cat) => {
-                    let ok = tx
-                        .query_opt("SELECT 1 FROM ledger.category WHERE name = $1", &[&cat])
-                        .await
-                        .map_err(map_pg_err)?
-                        .is_some();
-                    if !ok {
-                        return Err(InsightsError::Invalid {
-                            field: Some("category".to_owned()),
-                            message: "unknown category".to_owned(),
-                        });
-                    }
-                    (Some(cat), Some("manual".to_owned()), None)
+    let (new_category, new_cat_by): (Option<String>, Option<String>) = if keeps_decision {
+        (existing.category.clone(), existing.category_by.clone())
+    } else if !new_wire_flow.is_spend_like() {
+        (None, None)
+    } else {
+        match req.category {
+            PatchField::Missing | PatchField::Null => (None, None),
+            PatchField::Value(cat) => {
+                let ok = tx
+                    .query_opt("SELECT 1 FROM ledger.category WHERE name = $1", &[&cat])
+                    .await
+                    .map_err(map_pg_err)?
+                    .is_some();
+                if !ok {
+                    return Err(InsightsError::Invalid {
+                        field: Some("category".to_owned()),
+                        message: "unknown category".to_owned(),
+                    });
                 }
+                (Some(cat), Some("manual".to_owned()))
             }
-        };
+        }
+    };
 
     let day_str = new_day.to_string();
     let amt_str = new_amount.to_wire();
     let now_str = format_utc_rfc3339(now_ms);
 
-    if preserve_rule_id {
-        tx.execute(
-            "UPDATE ledger.transaction
-             SET version = version + 1,
-                 booked_on = ($2::text)::date,
-                 amount = ($3::text)::numeric,
-                 merchant = $4,
-                 description = $5,
-                 flow = $6,
-                 category = $7,
-                 category_by = $8,
-                 note = $9,
-                 updated_at = ($10::text)::timestamptz
-             WHERE id = $1",
-            &[
-                &id,
-                &day_str,
-                &amt_str,
-                &new_merchant,
-                &new_description,
-                &new_stored_flow,
-                &new_category,
-                &new_cat_by,
-                &new_note,
-                &now_str,
-            ],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    } else {
-        tx.execute(
-            "UPDATE ledger.transaction
-             SET version = version + 1,
-                 booked_on = ($2::text)::date,
-                 amount = ($3::text)::numeric,
-                 merchant = $4,
-                 description = $5,
-                 flow = $6,
-                 category = $7,
-                 category_by = $8,
-                 rule_id = $9,
-                 note = $10,
-                 updated_at = ($11::text)::timestamptz
-             WHERE id = $1",
-            &[
-                &id,
-                &day_str,
-                &amt_str,
-                &new_merchant,
-                &new_description,
-                &new_stored_flow,
-                &new_category,
-                &new_cat_by,
-                &new_rule_id,
-                &new_note,
-                &now_str,
-            ],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    }
-
-    // Reconcile both old and new day neighborhoods; `id` already bumped version once above.
-    reconcile_duplicates_in_tx(
-        &tx,
-        &existing.account,
-        &[existing.booked_on, new_day],
-        now_ms,
-        Some(id),
+    tx.execute(
+        "UPDATE ledger.transaction
+         SET version = version + 1,
+             booked_on = ($2::text)::date,
+             amount = ($3::text)::numeric,
+             merchant = $4,
+             description = $5,
+             flow = $6,
+             category = $7,
+             category_by = $8,
+             rule_id = CASE WHEN $9 THEN rule_id END,
+             note = $10,
+             updated_at = ($11::text)::timestamptz
+         WHERE id = $1",
+        &[
+            &id,
+            &day_str,
+            &amt_str,
+            &new_merchant,
+            &new_description,
+            &new_stored_flow,
+            &new_category,
+            &new_cat_by,
+            &keeps_decision,
+            &new_note,
+            &now_str,
+        ],
     )
-    .await?;
+    .await
+    .map_err(map_pg_err)?;
+
+    // Reconsider the row where it is now, and whatever it left behind where it was.
+    if is_manual {
+        reconcile_duplicates(
+            &tx,
+            &existing.account,
+            &[
+                DupSeed {
+                    booked_on: existing.booked_on,
+                    amount: existing.amount,
+                    merchant_key: merchant_key(&existing.merchant),
+                    is_bank: false,
+                },
+                DupSeed {
+                    booked_on: new_day,
+                    amount: new_amount,
+                    merchant_key: merchant_key(&new_merchant),
+                    is_bank: false,
+                },
+            ],
+            &HashSet::from([id]),
+            &HashSet::new(),
+            Some(id),
+            now_ms,
+        )
+        .await?;
+    }
 
     let updated = load_tx_row(&tx, id)
         .await?
@@ -925,10 +808,13 @@ pub(crate) async fn resolve_duplicate(
                     message: "merged note exceeds 500 characters".to_owned(),
                 });
             }
-            // Manual category moves to bank row as manual ONLY if user chose it (category_by = 'manual') and bank has none
+            // The manual category moves to the bank row only if the user chose it and the
+            // bank row has none. The bank row keeps its own flow, and a transfer, work or
+            // income row cannot carry a category (Contract §3.3).
             let move_cat = manual.category_by.as_deref() == Some("manual")
                 && manual.category.is_some()
-                && bank.category.is_none();
+                && bank.category.is_none()
+                && bank.flow == "spend";
 
             if move_cat {
                 tx.execute(
@@ -1220,7 +1106,8 @@ pub(crate) async fn commit_import(
     // Insert ONLY new rows in ascending file order so duplicates never burn
     // identity sequence ids (§8.5 a15-success) and lowest-ID tie-breaking matches
     // `PendingLine(line)` in `build_import_plan` (Finding 2 / Fable 3).
-    let mut touched_days = Vec::new();
+    let mut seeds = Vec::new();
+    let mut new_ids = HashSet::new();
     for row in &plan.rows {
         if !matches!(
             row.result,
@@ -1229,9 +1116,9 @@ pub(crate) async fn commit_import(
             continue;
         }
         let day = row.day.expect("valid row has day");
-        touched_days.push(day);
         let day_str = day.to_string();
-        let amt_str = row.amount.expect("valid row has amount").to_wire();
+        let amount = row.amount.expect("valid row has amount");
+        let amt_str = amount.to_wire();
         let desc = row.description.as_deref().unwrap_or("");
         let ref_s = row.reference.as_deref().unwrap_or("");
         let merch = row.merchant.as_deref().unwrap_or("");
@@ -1241,35 +1128,54 @@ pub(crate) async fn commit_import(
         // rules as well as category rules.
         let cat_by: Option<&str> = row.rule_id.map(|_| "rule");
 
-        tx.execute(
-            "INSERT INTO ledger.transaction
+        let new_id: i64 = tx
+            .query_one(
+                "INSERT INTO ledger.transaction
                 (account, booked_on, amount, ccy, description, reference, merchant,
                  category, category_by, rule_id, flow, origin, status, fingerprint,
                  batch_id, note, created_at, updated_at)
              VALUES ($1, ($2::text)::date, ($3::text)::numeric, 'SGD', $4, $5, $6,
                      $7, $8, $9, $10, 'csv', 'posted', $11,
-                     $12, '', ($13::text)::timestamptz, ($13::text)::timestamptz)",
-            &[
-                &params.account,
-                &day_str,
-                &amt_str,
-                &desc,
-                &ref_s,
-                &merch,
-                &row.category,
-                &cat_by,
-                &row.rule_id,
-                &stored_flow,
-                &fp,
-                &batch_id,
-                &now_str,
-            ],
-        )
-        .await
-        .map_err(map_pg_err)?;
+                     $12, '', ($13::text)::timestamptz, ($13::text)::timestamptz)
+             RETURNING id",
+                &[
+                    &params.account,
+                    &day_str,
+                    &amt_str,
+                    &desc,
+                    &ref_s,
+                    &merch,
+                    &row.category,
+                    &cat_by,
+                    &row.rule_id,
+                    &stored_flow,
+                    &fp,
+                    &batch_id,
+                    &now_str,
+                ],
+            )
+            .await
+            .map_err(map_pg_err)?
+            .get(0);
+        new_ids.insert(new_id);
+        seeds.push(DupSeed {
+            booked_on: day,
+            amount,
+            merchant_key: merchant_key(merch),
+            is_bank: true,
+        });
     }
 
-    reconcile_duplicates_in_tx(&tx, &params.account, &touched_days, now_ms, None).await?;
+    reconcile_duplicates(
+        &tx,
+        &params.account,
+        &seeds,
+        &HashSet::new(),
+        &new_ids,
+        None,
+        now_ms,
+    )
+    .await?;
 
     // Compute coverage for target month using bounded SQL (§2.3 & Fable 2).
     let cov_month = params
@@ -1373,85 +1279,136 @@ fn map_wealth_setter_err(err: tokio_postgres::Error, default_field: &str) -> Ins
     InsightsError::Unavailable("insights data temporarily unavailable".to_owned())
 }
 
+/// A holding the owner can set a value for today.
+struct ActiveHolding {
+    opened_on: Day,
+}
+
+/// Find `holding_id` if it is of `kind` and active today. An unknown, closed,
+/// not yet opened, or wrong-kind holding is `404 not_found` whatever else the
+/// request says (Contract §§2.3, 3.3). The SQL setters check again under lock.
+async fn load_active_holding<C: GenericClient>(
+    tx: &C,
+    holding_id: &str,
+    kind: &str,
+    today: Day,
+) -> Result<ActiveHolding, InsightsError> {
+    tx.query_opt(
+        "SELECT opened_on::text
+         FROM wealth.holding
+         WHERE id = $1
+           AND kind = $2
+           AND opened_on <= ($3::text)::date
+           AND (closed_on IS NULL OR closed_on > ($3::text)::date)",
+        &[&holding_id, &kind, &today.to_string()],
+    )
+    .await
+    .map_err(map_pg_err)?
+    .map(|r| {
+        Day::parse(r.get(0))
+            .map(|opened_on| ActiveHolding { opened_on })
+            .map_err(|_| InsightsError::Unavailable("invalid holding opened_on".to_owned()))
+    })
+    .transpose()?
+    .ok_or_else(|| InsightsError::NotFound(format!("no active {kind} holding with that id")))
+}
+
+/// A market holding can be priced only for a day on which it was held.
+async fn require_live_position<C: GenericClient>(
+    tx: &C,
+    holding_id: &str,
+    day: Day,
+) -> Result<(), InsightsError> {
+    let live = tx
+        .query_opt(
+            "SELECT quantity > 0
+             FROM wealth.position
+             WHERE holding_id = $1 AND as_of <= ($2::text)::date
+             ORDER BY as_of DESC
+             LIMIT 1",
+            &[&holding_id, &day.to_string()],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .is_some_and(|r| r.get(0));
+    if live {
+        Ok(())
+    } else {
+        Err(InsightsError::NotFound(
+            "holding has no position on that date".to_owned(),
+        ))
+    }
+}
+
+fn parse_setter_day(text: &str, opened_on: Day, today: Day) -> Result<Day, InsightsError> {
+    let invalid = |message: &str| InsightsError::Invalid {
+        field: Some("day".to_owned()),
+        message: message.to_owned(),
+    };
+    let day = Day::parse(text.trim()).map_err(invalid)?;
+    if day > today {
+        return Err(invalid("date cannot be in the future"));
+    }
+    if day < opened_on {
+        return Err(invalid("date is before holding opened_on"));
+    }
+    Ok(day)
+}
+
+fn parse_setter_balance(text: &str) -> Result<Money, InsightsError> {
+    let invalid = |message: &str| InsightsError::Invalid {
+        field: Some("amount".to_owned()),
+        message: message.to_owned(),
+    };
+    let amount = Money::parse_strict(text.trim()).map_err(invalid)?;
+    if amount.is_negative() || amount.cents() > 9_999_999_900 {
+        return Err(invalid("amount must be between 0 and 99,999,999.00"));
+    }
+    Ok(amount)
+}
+
+fn check_setter_price(text: &str) -> Result<(), InsightsError> {
+    let invalid = |message: &str| InsightsError::Invalid {
+        field: Some("price".to_owned()),
+        message: message.to_owned(),
+    };
+    let price = Decimal::parse_strict(text.trim()).map_err(invalid)?;
+    if !price.is_positive() || price.scale > 8 {
+        return Err(invalid(
+            "price must be positive with at most 8 decimal places",
+        ));
+    }
+    let one = penatia_insights::money::pow10(u32::from(price.scale))
+        .map_err(|_| invalid("price scale out of range"))?;
+    if price.mantissa > 99_999_999_i128 * one {
+        return Err(invalid("price must be at most 99,999,999"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn set_manual_balance(
     db: &InsightsDb,
     now_ms: i64,
     req: PostManualBalanceRequest,
     commit_gate: CommitGate,
 ) -> Result<WealthMutationResponse, InsightsError> {
-    let amount = Money::parse_strict(req.amount.trim()).map_err(|msg| InsightsError::Invalid {
-        field: Some("amount".to_owned()),
-        message: msg.to_owned(),
-    })?;
-    if amount.is_negative() || amount.cents() > 9_999_999_900 {
-        return Err(InsightsError::Invalid {
-            field: Some("amount".to_owned()),
-            message: "amount must be between 0 and 99,999,999.00".to_owned(),
-        });
-    }
-    let day = Day::parse(req.day.trim()).map_err(|msg| InsightsError::Invalid {
-        field: Some("day".to_owned()),
-        message: msg.to_owned(),
-    })?;
-
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     let today = load_today_clock(&tx, now_ms).await?;
 
-    // Application-layer holding & lifetime checks (§3.3 & Finding 15) before SQL setter.
-    let h_row = tx
-        .query_opt(
-            "SELECT kind, opened_on::text, closed_on::text
-             FROM wealth.holding
-             WHERE id = $1",
-            &[&req.holding_id],
-        )
-        .await
-        .map_err(map_pg_err)?
-        .ok_or_else(|| InsightsError::NotFound("holding not found".to_owned()))?;
-    let kind: &str = h_row.get(0);
-    if kind != "manual" {
-        return Err(InsightsError::Invalid {
-            field: Some("holding_id".to_owned()),
-            message: "holding is not a manual balance holding".to_owned(),
-        });
-    }
-    let opened_on = Day::parse(&h_row.get::<_, String>(1))
-        .map_err(|_| InsightsError::Unavailable("invalid holding opened_on".to_owned()))?;
-    let closed_on = match h_row.get::<_, Option<String>>(2) {
-        Some(s) => Some(
-            Day::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid holding closed_on".to_owned()))?,
-        ),
-        None => None,
-    };
-    if closed_on.is_some_and(|c| today.local >= c || day >= c) {
-        return Err(InsightsError::Invalid {
-            field: Some("holding_id".to_owned()),
-            message: "holding is closed".to_owned(),
-        });
-    }
-    if day > today.local {
-        return Err(InsightsError::Invalid {
-            field: Some("day".to_owned()),
-            message: "date cannot be in the future".to_owned(),
-        });
-    }
-    if day < opened_on {
-        return Err(InsightsError::Invalid {
-            field: Some("day".to_owned()),
-            message: "date is before holding opened_on".to_owned(),
-        });
-    }
-
-    let day_str = day.to_string();
-    let amt_str = amount.to_wire();
-    let today_str = today.local.to_string();
-    let recorded_at_str = format_utc_rfc3339(now_ms);
+    let holding = load_active_holding(&tx, &req.holding_id, "manual", today.local).await?;
+    let amount = parse_setter_balance(&req.amount)?;
+    let day = parse_setter_day(&req.day, holding.opened_on, today.local)?;
 
     tx.execute(
         "SELECT wealth.set_manual_balance($1, ($2::text)::date, ($3::text)::numeric, ($4::text)::date, ($5::text)::timestamptz)",
-        &[&req.holding_id, &day_str, &amt_str, &today_str, &recorded_at_str],
+        &[
+            &req.holding_id,
+            &day.to_string(),
+            &amount.to_wire(),
+            &today.local.to_string(),
+            &format_utc_rfc3339(now_ms),
+        ],
     )
     .await
     .map_err(|e| map_wealth_setter_err(e, "amount"))?;
@@ -1469,121 +1426,25 @@ pub(crate) async fn set_manual_price(
     req: PostManualPriceRequest,
     commit_gate: CommitGate,
 ) -> Result<WealthMutationResponse, InsightsError> {
-    let dec = Decimal::parse_strict(req.price.trim()).map_err(|msg| InsightsError::Invalid {
-        field: Some("price".to_owned()),
-        message: msg.to_owned(),
-    })?;
-    if !dec.is_positive() || dec.scale > 8 {
-        return Err(InsightsError::Invalid {
-            field: Some("price".to_owned()),
-            message: "price must be positive with at most 8 decimal places".to_owned(),
-        });
-    }
-    let scale_factor = penatia_insights::money::pow10(u32::from(dec.scale)).map_err(|_| {
-        InsightsError::Invalid {
-            field: Some("price".to_owned()),
-            message: "price scale out of range".to_owned(),
-        }
-    })?;
-    if dec.mantissa > 99_999_999_i128 * scale_factor {
-        return Err(InsightsError::Invalid {
-            field: Some("price".to_owned()),
-            message: "price must be at most 99,999,999".to_owned(),
-        });
-    }
-    let day = Day::parse(req.day.trim()).map_err(|msg| InsightsError::Invalid {
-        field: Some("day".to_owned()),
-        message: msg.to_owned(),
-    })?;
-
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     let today = load_today_clock(&tx, now_ms).await?;
 
-    // Application-layer holding, lifetime, and positive-position checks (§3.3 & Finding 15).
-    let h_row = tx
-        .query_opt(
-            "SELECT kind, symbol, opened_on::text, closed_on::text
-             FROM wealth.holding
-             WHERE id = $1",
-            &[&req.holding_id],
-        )
-        .await
-        .map_err(map_pg_err)?
-        .ok_or_else(|| InsightsError::NotFound("holding not found".to_owned()))?;
-    let kind: &str = h_row.get(0);
-    let symbol: Option<String> = h_row.get(1);
-    if kind != "market" || symbol.as_deref().is_none_or(str::is_empty) {
-        return Err(InsightsError::Invalid {
-            field: Some("holding_id".to_owned()),
-            message: "holding is not a market holding".to_owned(),
-        });
-    }
-    let opened_on = Day::parse(&h_row.get::<_, String>(2))
-        .map_err(|_| InsightsError::Unavailable("invalid holding opened_on".to_owned()))?;
-    let closed_on = match h_row.get::<_, Option<String>>(3) {
-        Some(s) => Some(
-            Day::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid holding closed_on".to_owned()))?,
-        ),
-        None => None,
-    };
-    if closed_on.is_some_and(|c| today.local >= c || day >= c) {
-        return Err(InsightsError::Invalid {
-            field: Some("holding_id".to_owned()),
-            message: "holding is closed".to_owned(),
-        });
-    }
-    if day > today.local {
-        return Err(InsightsError::Invalid {
-            field: Some("day".to_owned()),
-            message: "date cannot be in the future".to_owned(),
-        });
-    }
-    if day < opened_on {
-        return Err(InsightsError::Invalid {
-            field: Some("day".to_owned()),
-            message: "date is before holding opened_on".to_owned(),
-        });
-    }
-
-    let day_str = day.to_string();
-    let today_str = today.local.to_string();
-    for check_day_str in [&today_str, &day_str] {
-        let pos_row = tx
-            .query_opt(
-                "SELECT quantity::text
-                 FROM wealth.position
-                 WHERE holding_id = $1 AND as_of <= ($2::text)::date
-                 ORDER BY as_of DESC
-                 LIMIT 1",
-                &[&req.holding_id, check_day_str],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        let positive = match pos_row {
-            Some(r) => {
-                let q = Decimal::parse_sql(r.get::<_, String>(0).trim()).map_err(|_| {
-                    InsightsError::Unavailable("invalid position quantity".to_owned())
-                })?;
-                q.is_positive()
-            }
-            None => false,
-        };
-        if !positive {
-            return Err(InsightsError::Invalid {
-                field: Some("holding_id".to_owned()),
-                message: "holding has no positive position on that date".to_owned(),
-            });
-        }
-    }
-
-    let price_str = req.price.trim().to_owned();
-    let recorded_at_str = format_utc_rfc3339(now_ms);
+    let holding = load_active_holding(&tx, &req.holding_id, "market", today.local).await?;
+    require_live_position(&tx, &req.holding_id, today.local).await?;
+    check_setter_price(&req.price)?;
+    let day = parse_setter_day(&req.day, holding.opened_on, today.local)?;
+    require_live_position(&tx, &req.holding_id, day).await?;
 
     tx.execute(
         "SELECT wealth.set_manual_price($1, ($2::text)::date, ($3::text)::numeric, ($4::text)::date, ($5::text)::timestamptz)",
-        &[&req.holding_id, &day_str, &price_str, &today_str, &recorded_at_str],
+        &[
+            &req.holding_id,
+            &day.to_string(),
+            &req.price.trim(),
+            &today.local.to_string(),
+            &format_utc_rfc3339(now_ms),
+        ],
     )
     .await
     .map_err(|e| map_wealth_setter_err(e, "price"))?;

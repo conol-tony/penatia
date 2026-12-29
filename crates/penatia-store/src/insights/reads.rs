@@ -22,8 +22,8 @@ use penatia_insights::personal::{
 };
 use penatia_insights::ports::{ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
-    DupBank, DupBankKey, DupManual, RuleMatchType, StoredRule, find_matching_rule, merchant_key,
-    pattern_from_merchant, plan_duplicates,
+    DupBank, DupBankKey, RuleMatchType, StoredRule, find_matching_rule, merchant_key,
+    pattern_from_merchant, plan_duplicate_changes,
 };
 use penatia_insights::status::{
     CoverageReason, CoverageRow, CoverageState, SourceRow, derive_dbs_csv_source, derive_issues,
@@ -43,6 +43,7 @@ use penatia_insights::wealth::{
 };
 use penatia_insights::work::{FxRate, ScheduledBill, WorkFacts, WorkObsRow, compute_work};
 
+use super::duplicates::{DupSeed, load_duplicate_neighbourhood};
 use super::{InsightsDb, map_pg_err, map_pool_err};
 
 /// Default per-block statement timeout in milliseconds for aggregate reads
@@ -2619,72 +2620,21 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
         }
     }
 
-    // Pass 2: run the EXACT same deterministic closest-match duplicate planner
-    // (`plan_duplicates`) used by `commit_import` over the affected neighborhood
-    // (Findings 2 & 6; Fable 2, 3, 4).
+    // Pass 2: the same loader and planner that `commit_import` uses, with the
+    // file's new rows standing in for the bank rows they will become.
     if !new_row_indices.is_empty() {
-        let min_day = new_row_indices
-            .iter()
-            .filter_map(|&i| planned[i].day)
-            .min()
-            .expect("non-empty new rows");
-        let max_day = new_row_indices
-            .iter()
-            .filter_map(|&i| planned[i].day)
-            .max()
-            .expect("non-empty new rows");
-        let lo = min_day.sub_days(6).to_string();
-        let hi = max_day.add_days(6).to_string();
-
-        let nbr_rows = client
-            .query(
-                "SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
-                        t.description, t.merchant, t.category, t.category_by, r.pattern,
-                        t.flow, t.origin, t.status, t.duplicate_of, t.note
-                 FROM ledger.transaction t
-                 LEFT JOIN ledger.rule r ON r.id = t.rule_id
-                 WHERE t.account = $1
-                   AND t.status <> 'superseded'
-                   AND t.booked_on BETWEEN ($2::text)::date AND ($3::text)::date
-                 ORDER BY t.id",
-                &[&params.account, &lo, &hi],
-            )
-            .await
-            .map_err(map_pg_err)?;
-
-        let mut dup_manuals = Vec::new();
-        let mut dup_banks = Vec::new();
-        let mut manual_versions: HashMap<i64, i32> = HashMap::new();
-        let mut manual_ids: Vec<i64> = Vec::new();
-
-        for r in &nbr_rows {
-            let t = decode_tx_row(r)?;
-            if t.origin == "manual" && t.status == "provisional" {
-                manual_versions.insert(t.id, t.version);
-                manual_ids.push(t.id);
-                dup_manuals.push(DupManual {
-                    id: t.id,
-                    account: t.account,
-                    booked_on: t.booked_on,
-                    amount: t.amount,
-                    merchant_key: merchant_key(&t.merchant),
-                    current_duplicate_of: t.duplicate_of,
-                });
-            } else if t.origin == "csv" && t.status == "posted" {
-                dup_banks.push(DupBank {
-                    key: DupBankKey::Existing(t.id),
-                    account: t.account,
-                    booked_on: t.booked_on,
-                    amount: t.amount,
-                    merchant_key: merchant_key(&t.merchant),
-                });
-            }
-        }
-
+        let mut seeds = Vec::with_capacity(new_row_indices.len());
+        let mut pending = Vec::with_capacity(new_row_indices.len());
         for &idx in &new_row_indices {
             let row = &planned[idx];
             if let (Some(day), Some(amount), Some(merch)) = (row.day, row.amount, &row.merchant) {
-                dup_banks.push(DupBank {
+                seeds.push(DupSeed {
+                    booked_on: day,
+                    amount,
+                    merchant_key: merchant_key(merch),
+                    is_bank: true,
+                });
+                pending.push(DupBank {
                     key: DupBankKey::PendingLine(row.line),
                     account: params.account.clone(),
                     booked_on: day,
@@ -2693,38 +2643,28 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
                 });
             }
         }
-
-        let excluded_pairs: HashSet<(i64, i64)> = if manual_ids.is_empty() {
-            HashSet::new()
-        } else {
-            let pair_rows = client
-                .query(
-                    "SELECT manual_id, bank_id FROM ledger.duplicate_pair WHERE manual_id = ANY($1)",
-                    &[&manual_ids],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            pair_rows
-                .into_iter()
-                .map(|r| (r.get(0), r.get(1)))
-                .collect()
-        };
-
-        let assignment = plan_duplicates(&dup_manuals, &dup_banks, &excluded_pairs);
-        let mut match_by_line: HashMap<usize, (i64, i32)> = HashMap::new();
-        for (mid, assigned_bank) in assignment {
-            if let Some(DupBankKey::PendingLine(line)) = assigned_bank
-                && let Some(&ver) = manual_versions.get(&mid)
-            {
-                match_by_line.insert(line, (mid, ver));
-            }
-        }
+        let mut near = load_duplicate_neighbourhood(client, &params.account, &seeds).await?;
+        let touched_banks: HashSet<DupBankKey> = pending.iter().map(|b| b.key).collect();
+        near.banks.extend(pending);
+        let changes = plan_duplicate_changes(
+            &near.manuals,
+            &near.banks,
+            &near.excluded_pairs,
+            &HashSet::new(),
+            &touched_banks,
+        );
+        let match_by_line: HashMap<usize, i64> = changes
+            .iter()
+            .filter_map(|c| match c.bank {
+                Some(DupBankKey::PendingLine(line)) => Some((line, c.manual_id)),
+                _ => None,
+            })
+            .collect();
         for &idx in &new_row_indices {
-            let line = planned[idx].line;
-            if let Some(&(mid, mver)) = match_by_line.get(&line) {
+            if let Some(&manual_id) = match_by_line.get(&planned[idx].line) {
                 planned[idx].result = ImportItemResult::NewManualMatch;
-                planned[idx].manual_match_id = Some(mid);
-                planned[idx].manual_match_version = Some(mver);
+                planned[idx].manual_match_id = Some(manual_id);
+                planned[idx].manual_match_version = near.manual_versions.get(&manual_id).copied();
             }
         }
     }

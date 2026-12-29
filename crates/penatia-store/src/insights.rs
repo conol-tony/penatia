@@ -6,6 +6,7 @@
 //!   pool for owner startup checks, live condition (e), and `FOR SHARE` write
 //!   commit serialization (`OwnerLivePort`).
 
+mod duplicates;
 mod reads;
 mod writes;
 
