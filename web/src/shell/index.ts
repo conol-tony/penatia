@@ -84,18 +84,23 @@ function invalidateOtherTokens(keepToken: string) {
   }
 }
 
+const PENDING_SNAPSHOT: LoaderSnapshot = { state: "pending", module: null, generation: 0 };
+
 export function useShellModule(token: string, onUnauthorized: () => void): ShellModuleHandle {
   const onUnauthRef = useRef(onUnauthorized);
   onUnauthRef.current = onUnauthorized;
 
   const sessionRef = useRef<{ token: string; session: ModuleSession } | null>(null);
-  const [snap, setSnap] = useState<LoaderSnapshot>(() => {
+  const [bound, setBound] = useState<{ token: string; snap: LoaderSnapshot }>(() => {
     const existing = activeByToken.get(token);
-    if (existing) {
-      return existing.session.snapshot();
-    }
-    return { state: "pending", module: null, generation: 0 };
+    return { token, snap: existing ? existing.session.snapshot() : PENDING_SNAPSHOT };
   });
+
+  // Synchronously hide any previous token's module before the effect runs on in-place token replacement.
+  const activeSnap: LoaderSnapshot =
+    bound.token === token
+      ? bound.snap
+      : (activeByToken.get(token)?.session.snapshot() ?? PENDING_SNAPSHOT);
 
   useEffect(() => {
     invalidateOtherTokens(token);
@@ -112,8 +117,12 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
 
     const session = entry.session;
     sessionRef.current = { token, session };
-    setSnap(session.snapshot());
-    const unsub = session.subscribe(setSnap);
+    setBound({ token, snap: session.snapshot() });
+    const unsub = session.subscribe((nextSnap) => {
+      if (sessionRef.current?.session === session) {
+        setBound({ token, snap: nextSnap });
+      }
+    });
 
     return () => {
       unsub();
@@ -141,20 +150,20 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
       activeByToken.delete(token);
     }
     ref.session.invalidate();
-    setSnap(ref.session.snapshot());
+    setBound({ token, snap: ref.session.snapshot() });
   }, [token]);
 
   const claims = useCallback(
-    (hash: string) => claimsForState(snap.state, snap.module, hash),
-    [snap.state, snap.module],
+    (hash: string) => claimsForState(activeSnap.state, activeSnap.module, hash),
+    [activeSnap.state, activeSnap.module],
   );
 
   return {
-    state: snap.state,
-    home: snap.state === "loaded" && snap.module ? snap.module.home : null,
+    state: activeSnap.state,
+    home: activeSnap.state === "loaded" && activeSnap.module ? activeSnap.module.home : null,
     claims,
-    module: snap.state === "loaded" ? snap.module : null,
-    generation: snap.generation,
+    module: activeSnap.state === "loaded" ? activeSnap.module : null,
+    generation: activeSnap.generation,
     onGone,
   };
 }

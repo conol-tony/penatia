@@ -35,6 +35,9 @@ const VIEW_TITLE = {
   wealth: "Wealth",
 } as const;
 
+let mountedOnce = false;
+let lastOwnedTitle: string | null = null;
+
 function TopBarSlot(props: TopBarSlotProps) {
   useEffect(() => {
     return insightsStore.retainSourcesPolling(props.token, props.onGone);
@@ -49,9 +52,14 @@ function RailSlot(props: RailSlotProps) {
     ? parseInsightsRoute(props.hash, { defaultSegment: store.spendingSegment }).route.view
     : null;
 
+  const reviewUnavailable =
+    store.sources?.errors?.review !== undefined ||
+    (store.sources !== undefined && store.sources.review === null) ||
+    store.todayCache?.errors?.review !== undefined;
   const reviewTotal = store.sources?.review?.total ?? 0;
+  const effectiveSegment = insightsStore.ensurePreferencesLoaded().spendingSegment;
   const spendingBase =
-    store.spendingSegment === "personal"
+    effectiveSegment === "personal"
       ? `${INSIGHTS_BASE}/spending/personal`
       : `${INSIGHTS_BASE}/spending/work`;
 
@@ -79,7 +87,11 @@ function RailSlot(props: RailSlotProps) {
       >
         <Icon name="spending" size={16} />
         <span>Spending</span>
-        {reviewTotal > 0 ? (
+        {reviewUnavailable ? (
+          <span className="ins-count ins-count-warn" aria-label="Review count unavailable" title="Review count unavailable">
+            !
+          </span>
+        ) : reviewTotal > 0 ? (
           <span className="ins-count" aria-label={`${reviewTotal} transactions to review`}>
             {reviewTotal}
           </span>
@@ -110,12 +122,16 @@ function TabsSlot(props: TabsSlotProps) {
 
 function PageSlot(props: PageSlotProps) {
   const store = useInsightsStore();
+  // Synchronously initialize sessionStorage preferences before parsing routes so
+  // `#/insights/spending` honours a saved "personal" segment on the very first render.
+  const prefs = insightsStore.ensurePreferencesLoaded();
 
   useEffect(() => {
+    mountedOnce = true;
     insightsStore.activate(props.token, props.onGone, props.onUnauthorized);
   }, [props.token, props.onGone, props.onUnauthorized]);
 
-  const parsed = parseInsightsRoute(props.hash, { defaultSegment: store.spendingSegment });
+  const parsed = parseInsightsRoute(props.hash, { defaultSegment: prefs.spendingSegment });
   const route = parsed.route;
 
   // Normalize invalid or redirect hashes via replaceState (never sent to API).
@@ -123,6 +139,7 @@ function PageSlot(props: PageSlotProps) {
     if (parsed.changed) {
       try {
         window.history.replaceState(window.history.state, "", parsed.normalizedHash);
+        window.dispatchEvent(new HashChangeEvent("hashchange"));
       } catch {
         window.location.replace(parsed.normalizedHash);
       }
@@ -131,7 +148,10 @@ function PageSlot(props: PageSlotProps) {
 
   // Set document title and remember view query for rail resume.
   useEffect(() => {
-    document.title = `${VIEW_TITLE[route.view]} · Penatia`;
+    const nextTitle = `${VIEW_TITLE[route.view]} · Penatia`;
+    mountedOnce = true;
+    lastOwnedTitle = nextTitle;
+    document.title = nextTitle;
     if (route.view === "work" || route.view === "personal") {
       insightsStore.setSpendingSegment(route.view);
     }
@@ -223,9 +243,16 @@ const insightsModule: ShellModule = {
   claims: claimsInsightsHash,
   dispose() {
     insightsStore.dispose();
-    if (typeof document !== "undefined" && document.title.endsWith(" · Penatia")) {
+    if (
+      mountedOnce &&
+      lastOwnedTitle !== null &&
+      typeof document !== "undefined" &&
+      document.title === lastOwnedTitle
+    ) {
       document.title = "Penatia";
     }
+    mountedOnce = false;
+    lastOwnedTitle = null;
   },
   slots: {
     page: PageSlot,

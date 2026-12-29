@@ -66,21 +66,30 @@ export function parseModuleDescriptor(body: unknown, baseOrigin: string): Module
   return { id, script, style: validStyle };
 }
 
-/** Validate the loaded ES module's default export contract. */
+/** Validate the loaded ES module's default export contract, including optional slots. */
 export function isValidShellModule(candidate: unknown): candidate is ShellModule {
   if (!candidate || typeof candidate !== "object") return false;
   const m = candidate as Partial<ShellModule>;
-  return (
-    typeof m.id === "string" &&
-    m.id.length > 0 &&
-    typeof m.home === "string" &&
-    m.home.startsWith("#/") &&
-    typeof m.claims === "function" &&
-    typeof m.dispose === "function" &&
-    Boolean(m.slots) &&
-    typeof m.slots === "object" &&
-    typeof m.slots!.page === "function"
-  );
+  if (
+    typeof m.id !== "string" ||
+    m.id.length === 0 ||
+    typeof m.home !== "string" ||
+    !m.home.startsWith("#/") ||
+    typeof m.claims !== "function" ||
+    typeof m.dispose !== "function" ||
+    !m.slots ||
+    typeof m.slots !== "object" ||
+    typeof m.slots.page !== "function"
+  ) {
+    return false;
+  }
+  const slots = m.slots as unknown as Record<string, unknown>;
+  for (const opt of ["topBar", "rail", "tabs"]) {
+    if (slots[opt] !== undefined && typeof slots[opt] !== "function") {
+      return false;
+    }
+  }
+  return true;
 }
 
 /** Compute whether a hash is claimed in a given loader state. */

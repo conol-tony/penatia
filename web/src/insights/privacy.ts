@@ -11,6 +11,8 @@ export interface ViewMemory {
 }
 
 const memoryByKey = new Map<string, ViewMemory>();
+/** Keys minted by this module instance only, so late disposal never scrubs another session's history.state. */
+const ownedKeys = new Set<string>();
 
 function randomOpaqueKey(): string {
   const bytes = new Uint8Array(12);
@@ -35,14 +37,21 @@ export function writeHidePreference(hide: boolean): void {
   }
 }
 
-/** Return the opaque key from current history.state, creating one if requested. */
+/** Return the opaque key from current history.state if owned by this instance, or mint a new one. */
 export function ensureHistoryMemoryKey(): string {
   try {
     const existing = window.history.state as { ins?: unknown } | null;
-    if (existing && typeof existing === "object" && typeof existing.ins === "string" && existing.ins.length > 0) {
+    if (
+      existing &&
+      typeof existing === "object" &&
+      typeof existing.ins === "string" &&
+      existing.ins.length > 0 &&
+      ownedKeys.has(existing.ins)
+    ) {
       return existing.ins;
     }
     const key = randomOpaqueKey();
+    ownedKeys.add(key);
     window.history.replaceState({ ins: key }, "", window.location.href);
     return key;
   } catch {
@@ -53,7 +62,7 @@ export function ensureHistoryMemoryKey(): string {
 export function readCurrentViewMemory(): ViewMemory {
   try {
     const st = window.history.state as { ins?: unknown } | null;
-    if (!st || typeof st !== "object" || typeof st.ins !== "string") return {};
+    if (!st || typeof st !== "object" || typeof st.ins !== "string" || !ownedKeys.has(st.ins)) return {};
     return memoryByKey.get(st.ins) ?? {};
   } catch {
     return {};
@@ -71,15 +80,25 @@ export function writeCurrentViewMemory(patch: ViewMemory): void {
   else memoryByKey.set(key, next);
 }
 
-/** Clear all in-memory view state and scrub any opaque key from current history.state. */
+export function clearSessionPreferences(): void {
+  try {
+    window.sessionStorage.removeItem(HIDE_SESSION_KEY);
+    window.sessionStorage.removeItem("penatia.insights.spending.segment");
+  } catch {
+    // Session storage unavailable.
+  }
+}
+
+/** Clear all in-memory view state and scrub history.state ONLY if its key belongs to this instance. */
 export function clearAllViewMemory(): void {
   memoryByKey.clear();
   try {
     const st = window.history.state as { ins?: unknown } | null;
-    if (st && typeof st === "object" && "ins" in st) {
+    if (st && typeof st === "object" && typeof st.ins === "string" && ownedKeys.has(st.ins)) {
       window.history.replaceState(null, "", window.location.href);
     }
   } catch {
     // Ignore history API restrictions.
   }
+  ownedKeys.clear();
 }

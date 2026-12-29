@@ -239,7 +239,7 @@ export const insightsApi = {
     ]);
     return call<ImportPreview>(token, `/ledger/imports/preview${qs}`, {
       method: "POST",
-      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      headers: { "Content-Type": "text/csv" },
       body: csvBytes as BodyInit,
       signal,
     });
@@ -262,7 +262,7 @@ export const insightsApi = {
     ]);
     return call<ImportConfirmResponse>(token, `/ledger/imports${qs}`, {
       method: "POST",
-      headers: { "Content-Type": "text/csv; charset=utf-8" },
+      headers: { "Content-Type": "text/csv" },
       body: csvBytes as BodyInit,
       signal,
     });

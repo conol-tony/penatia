@@ -3,7 +3,7 @@
 
 import { useSyncExternalStore } from "react";
 import { insightsApi, isGateGoneError, isUnauthorizedError } from "./api";
-import { clearAllViewMemory, readHidePreference, writeHidePreference } from "./privacy";
+import { clearAllViewMemory, clearSessionPreferences, readHidePreference, writeHidePreference } from "./privacy";
 import { readSpendingSegment, type SpendingSegment, writeSpendingSegment } from "./routes";
 import type { SourcesResponse, TodayResponse } from "./types";
 
@@ -25,10 +25,13 @@ export interface InsightsStoreSnapshot {
 class InsightsStore {
   private generation = 1;
   private alive = true;
+  private hasActivated = false;
+  private prefsLoaded = false;
   private hide = false;
   private sources: SourcesResponse | undefined = undefined;
   private sourcesAt: number | undefined = undefined;
   private sourcesError: unknown = undefined;
+  private sourcesSeq = 0;
   private sourcesDialogOpen = false;
   private toast: string | null = null;
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
@@ -81,13 +84,26 @@ class InsightsStore {
 
   getSnapshot = (): InsightsStoreSnapshot => this.snap;
 
+  /** Synchronously read sessionStorage UI preferences once on first render (no side effects). */
+  ensurePreferencesLoaded(): { hide: boolean; spendingSegment: SpendingSegment } {
+    if (!this.prefsLoaded && typeof window !== "undefined") {
+      this.prefsLoaded = true;
+      this.hide = readHidePreference();
+      this.spendingSegment = readSpendingSegment();
+      this.snap = this.buildSnapshot();
+    }
+    return { hide: this.hide, spendingSegment: this.spendingSegment };
+  }
+
   /** Called when a slot mounts for a token; initializes session UI preferences lazily. */
   activate(token: string, onGone: () => void, onUnauthorized?: () => void) {
+    this.hasActivated = true;
     if (this.activeToken !== null && this.activeToken !== token) {
       this.resetData();
       this.alive = true;
       this.generation += 1;
       this.activeToken = token;
+      this.prefsLoaded = true;
       this.hide = readHidePreference();
       this.spendingSegment = readSpendingSegment();
       this.emit();
@@ -95,6 +111,7 @@ class InsightsStore {
       // Fresh generation (initial mount or after dispose() already advanced generation).
       this.alive = true;
       this.activeToken = token;
+      this.prefsLoaded = true;
       this.hide = readHidePreference();
       this.spendingSegment = readSpendingSegment();
       this.emit();
@@ -157,13 +174,14 @@ class InsightsStore {
   async refreshSources(): Promise<void> {
     if (!this.alive || !this.activeToken) return;
     const gen = this.generation;
+    const seq = ++this.sourcesSeq;
     const token = this.activeToken;
     if (this.pollAbort) this.pollAbort.abort();
     const ctrl = new AbortController();
     this.pollAbort = ctrl;
     try {
       const data = await insightsApi.sources(token, ctrl.signal);
-      if (!this.alive || this.generation !== gen || ctrl.signal.aborted) return;
+      if (!this.alive || this.generation !== gen || this.sourcesSeq !== seq || ctrl.signal.aborted) return;
       if (!data || !Array.isArray(data.sources)) {
         this.sourcesError = new Error("Invalid sources response");
         this.emit();
@@ -174,7 +192,7 @@ class InsightsStore {
       this.sourcesError = undefined;
       this.emit();
     } catch (error) {
-      if (!this.alive || this.generation !== gen || ctrl.signal.aborted) return;
+      if (!this.alive || this.generation !== gen || this.sourcesSeq !== seq || ctrl.signal.aborted) return;
       if (this.handleError(error, gen)) return;
       this.sourcesError = error;
       this.emit();
@@ -260,6 +278,15 @@ class InsightsStore {
     this.emit();
   }
 
+  /** Invalidate cached /today so revisiting Today always fetches authoritative state. */
+  invalidateTodayCache(gen: number) {
+    if (!this.isCurrent(gen)) return;
+    this.todayCache = undefined;
+    this.todayCacheAt = undefined;
+    this.todayNonce += 1;
+    this.emit();
+  }
+
   /**
    * After a write (CONTRACT.md §3): re-read /sources and invalidate/re-read /today when cached.
    */
@@ -286,7 +313,7 @@ class InsightsStore {
     await Promise.all(jobs);
   }
 
-  private resetData() {
+  private resetData(clearHistory = true) {
     this.stopSourcesPolling();
     if (this.toastTimer !== null) {
       clearTimeout(this.toastTimer);
@@ -295,24 +322,29 @@ class InsightsStore {
     this.sources = undefined;
     this.sourcesAt = undefined;
     this.sourcesError = undefined;
+    this.sourcesSeq += 1;
     this.sourcesDialogOpen = false;
     this.toast = null;
     this.todayCache = undefined;
     this.todayCacheAt = undefined;
     this.todayNonce = 0;
     this.remembered.clear();
-    clearAllViewMemory();
+    if (clearHistory) clearAllViewMemory();
   }
 
   /** Idempotent disposal called by the shell on sign-out, token change, unmount or onGone. */
   dispose() {
+    const wasActivated = this.hasActivated;
     this.alive = false;
+    this.hasActivated = false;
+    this.prefsLoaded = false;
     this.generation += 1;
     this.activeToken = null;
     this.sourcesRefCount = 0;
     this.onGoneCallback = null;
     this.onUnauthorizedCallback = null;
-    this.resetData();
+    this.resetData(wasActivated);
+    if (wasActivated) clearSessionPreferences();
     this.emit();
   }
 }

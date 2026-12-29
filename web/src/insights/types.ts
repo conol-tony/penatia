@@ -675,7 +675,7 @@ export interface WealthResponse extends Envelope {
     fx: (Rate | null)[];
     fx_day: (Day | null)[];
     manual_updates: { day: Day; holdings: string[] }[];
-  };
+  } | null;
   accounts: { name: string; value: Money | null; partial: boolean; holdings: Holding[] }[];
   manual_holdings: {
     holding_id: string;
