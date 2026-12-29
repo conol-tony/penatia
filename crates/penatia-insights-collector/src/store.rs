@@ -1446,6 +1446,8 @@ impl ConfigStore {
         cfg: &InsightsConfig,
         at_utc: OffsetDateTime,
     ) -> Result<(), StoreError> {
+        cfg.check_accepted_gaps(at_utc)
+            .map_err(StoreError::Config)?;
         let offset_minutes = cfg.local_utc_offset_minutes().map_err(StoreError::Config)?;
         let utc_today = at_utc.date();
         let utc_today_str = format_date(utc_today);
@@ -1724,7 +1726,7 @@ impl ConfigStore {
             let interval_s = id.default_interval_s();
             let lag_s = id.default_lag_s();
             let estimated = id.default_estimated();
-            let note = id.default_note();
+            let note = cfg.source_note(id);
             tx.execute(
                 "UPDATE activity.source \
                  SET configured = $2, interval_s = $3, lag_s = $4, estimated = $5, note = $6 \

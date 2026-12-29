@@ -8,9 +8,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use time::Date;
+use time::{Date, OffsetDateTime};
 
-use crate::clock::{format_date, parse_date, parse_utc_offset_minutes};
+use crate::clock::{format_date, local_date, parse_date, parse_utc_offset_minutes};
 use crate::links::is_valid_github_repo_id;
 use crate::money::Decimal;
 use crate::redact::looks_like_secret_token;
@@ -21,7 +21,7 @@ use crate::secrets::{
     is_aws_credentials_file_usable, is_token_file_usable, read_aws_credentials_file,
     read_token_file,
 };
-use crate::types::SourceId;
+use crate::types::{DayBasis, SourceId};
 
 /// Raw TOML configuration schema for `insights.toml`.
 #[derive(Debug, Clone, Deserialize)]
@@ -148,7 +148,7 @@ pub struct ToggleSourceConfig {
     pub enabled: bool,
 }
 
-/// Closed days that a provider never answers. They are not requested or reported as an open gap any
+/// Past days that a provider never answers. They are not collected or reported as an open gap any
 /// more; their coverage stays as it is, so totals still name them.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -397,6 +397,47 @@ impl InsightsConfig {
             .iter()
             .filter_map(|gap| gap.parse().ok())
             .any(|(id, from, to)| id == source && (from..=to).contains(&day))
+    }
+
+    /// Refuse an accepted gap that reaches the current day of its source: it would accept days
+    /// that nobody has seen missing yet. Checked wherever the clock is known, before any request.
+    pub fn check_accepted_gaps(&self, now_utc: OffsetDateTime) -> Result<(), String> {
+        let local_offset = self.local_utc_offset_minutes()?;
+        for gap in &self.accepted_gaps {
+            let (source, _, to) = gap.parse()?;
+            let today = match source.day_basis() {
+                DayBasis::Utc => now_utc.date(),
+                DayBasis::Local => local_date(now_utc, local_offset),
+            };
+            if to >= today {
+                return Err(format!(
+                    "accepted_gap for '{source}' from {} to {}: the last day must be before the current day ({})",
+                    gap.from,
+                    gap.to,
+                    format_date(today)
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Text for `activity.source.note`: what the source always says, plus its accepted gaps.
+    pub fn source_note(&self, source: SourceId) -> Option<String> {
+        let gaps = self
+            .accepted_gaps
+            .iter()
+            .filter_map(|gap| gap.parse().ok())
+            .filter(|(id, _, _)| *id == source)
+            .map(|(_, from, to)| {
+                format!("accepted gap {} to {}", format_date(from), format_date(to))
+            });
+        let parts: Vec<String> = source
+            .default_note()
+            .map(str::to_owned)
+            .into_iter()
+            .chain(gaps)
+            .collect();
+        (!parts.is_empty()).then(|| parts.join("; "))
     }
 
     /// Validate all structural and business rules (no DB, no token file reads).
