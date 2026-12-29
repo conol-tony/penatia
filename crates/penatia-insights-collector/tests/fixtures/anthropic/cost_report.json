@@ -1,22 +1,15 @@
 {
-  "data_as_of": "2026-12-27T21:00:00Z",
-  "has_more": false,
   "data": [
     {
       "starting_at": "2026-12-27T00:00:00Z",
+      "ending_at": "2026-12-28T00:00:00Z",
       "results": [
         { "amount": "277.5", "currency": "USD", "model": "claude-opus" },
         { "amount": "165.0", "currency": "USD", "model": "claude-sonnet" },
         { "amount": "32.5", "currency": "USD", "model": "claude-haiku" }
       ]
-    },
-    {
-      "starting_at": "2026-12-28T00:00:00Z",
-      "results": [
-        { "amount": "270", "currency": "USD", "model": "claude-opus" },
-        { "amount": "129", "currency": "USD", "model": "claude-sonnet" },
-        { "amount": "25", "currency": "USD", "model": "claude-haiku" }
-      ]
     }
-  ]
+  ],
+  "has_more": false,
+  "next_page": null
 }

@@ -71,7 +71,7 @@ services:
     volumes:
       - ${PENATIA_INSIGHTS_DIR:-}/insights.toml:/etc/penatia/insights.toml:ro
       - ${PENATIA_INSIGHTS_DIR:-}/secrets:/run/secrets/insights:ro
-    restart: unless-stopped
+    restart: on-failure:3
 
 volumes:
   pgdata:

@@ -1,0 +1,12 @@
+{
+  "data": [
+    {
+      "start_time": 1798329600,
+      "results": [
+        { "model": "text-embedding-3", "input_tokens": 520000 }
+      ]
+    }
+  ],
+  "has_more": false,
+  "next_page": null
+}

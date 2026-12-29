@@ -100,7 +100,7 @@ CREATE TABLE IF NOT EXISTS activity.observation (
         OR (metric = 'rate' AND value > 0)
         OR (metric NOT IN ('cost', 'rate') AND value >= 0)
     ),
-    CHECK (metric <> 'cost' OR (unit = 'USD' AND value = round(value, 2)))
+    CHECK (metric <> 'cost' OR (unit = 'USD' AND value <> 'NaN'::numeric AND scale(value) <= 2))
 );
 
 CREATE INDEX IF NOT EXISTS observation_metric_day_idx
@@ -115,7 +115,7 @@ CREATE TABLE IF NOT EXISTS activity.coverage (
     PRIMARY KEY (source, day),
     CHECK (
         (state = 'complete' AND reason IS NULL)
-        OR (state = 'partial' AND reason IN ('open', 'settling', 'pending', 'incomplete'))
+        OR (state = 'partial' AND reason IS NOT NULL AND reason IN ('open', 'settling', 'pending', 'incomplete'))
     )
 );
 
@@ -202,13 +202,13 @@ CREATE TABLE IF NOT EXISTS activity.bill (
     PRIMARY KEY (id, starts_on),
     CHECK (
         (interval = 'monthly' AND month_of_year IS NULL)
-        OR (interval = 'yearly' AND month_of_year BETWEEN 1 AND 12)
+        OR (interval = 'yearly' AND month_of_year IS NOT NULL AND month_of_year BETWEEN 1 AND 12)
     ),
     CHECK (ends_on IS NULL OR ends_on >= starts_on)
 );
 
 CREATE TABLE IF NOT EXISTS activity.budget (
-    scope text NOT NULL,
+    scope text NOT NULL CHECK (scope IN ('anthropic', 'openai', 'openrouter', 'aws', 'fixed', 'personal')),
     effective_from date NOT NULL CHECK (extract(day FROM effective_from) = 1),
     amount numeric(14,2) CHECK (amount IS NULL OR amount > 0),
     ccy char(3) NOT NULL,
@@ -672,7 +672,7 @@ CREATE TABLE IF NOT EXISTS wealth.holding (
     closed_on date,
     CHECK (
         (kind = 'manual' AND symbol IS NULL AND price_source IS NULL)
-        OR (kind = 'market' AND symbol IS NOT NULL AND price_source IN ('yahoo', 'coingecko', 'manual'))
+        OR (kind = 'market' AND symbol IS NOT NULL AND price_source IS NOT NULL AND price_source IN ('yahoo', 'coingecko', 'manual'))
     ),
     CHECK (closed_on IS NULL OR closed_on > opened_on)
 );
@@ -928,7 +928,7 @@ DECLARE
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('wealth.snapshot'));
     IF p_amount IS NULL OR p_amount = 'NaN'::numeric OR p_amount = 'Infinity'::numeric OR p_amount = '-Infinity'::numeric
-       OR p_amount < 0 OR p_amount > 99999999.00 OR p_amount <> round(p_amount, 2)
+       OR p_amount < 0 OR p_amount > 99999999.00 OR scale(p_amount) > 2 OR p_amount <> round(p_amount, 2)
     THEN
         RAISE EXCEPTION 'invalid balance amount';
     END IF;
@@ -971,7 +971,7 @@ DECLARE
 BEGIN
     PERFORM pg_advisory_xact_lock(hashtext('wealth.snapshot'));
     IF p_price IS NULL OR p_price = 'NaN'::numeric OR p_price = 'Infinity'::numeric OR p_price = '-Infinity'::numeric
-       OR p_price <= 0 OR p_price > 99999999 OR p_price <> round(p_price, 8)
+       OR p_price <= 0 OR p_price > 99999999 OR scale(p_price) > 8 OR p_price <> round(p_price, 8)
     THEN
         RAISE EXCEPTION 'invalid price';
     END IF;

@@ -2,6 +2,14 @@
   {
     "sha": "1111111111111111111111111111111111111111",
     "html_url": "https://evil.example.com/commit/1?token=PLANTED_TOKEN#frag",
+    "commit": {
+      "author": {
+        "date": "2026-12-27T11:30:00Z"
+      },
+      "committer": {
+        "date": "2026-12-27T11:30:00Z"
+      }
+    },
     "stats": {
       "additions": 37,
       "deletions": 11
