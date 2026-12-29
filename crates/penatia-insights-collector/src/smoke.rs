@@ -4,7 +4,7 @@
 //! - Requires real configured market holdings for Yahoo and CoinGecko (fails if absent).
 //! - Requires explicit `allow_aws == true` to issue the single billable Cost Explorer request.
 //! - Fails if zero probes were enabled so a silent zero-request pass is impossible.
-//! - Validates response structure and redacts all mounted secrets on failure.
+//! - Validates the typed response of every provider and redacts all mounted secrets on failure.
 
 use std::path::Path;
 
@@ -13,9 +13,13 @@ use serde_json::json;
 use time::OffsetDateTime;
 use tokio::sync::watch;
 
-use crate::adapters::aws::sign_aws_v4;
+use crate::adapters::anthropic::validate_cost_page;
+use crate::adapters::aws::{sign_aws_v4, validate_cost_response};
 use crate::adapters::coingecko::parse_simple_price;
 use crate::adapters::fx::parse_fx_response;
+use crate::adapters::github::validate_commit_list;
+use crate::adapters::openai::validate_costs_page;
+use crate::adapters::openrouter::parse_activity_response;
 use crate::adapters::yahoo::parse_yahoo_chart;
 use crate::adapters::{ProviderEndpoints, percent_encode_component};
 use crate::clock::{format_date, local_date, start_of_utc_day, sub_days};
@@ -94,13 +98,7 @@ pub async fn run_smoke_probes(
                     },
                 )
                 .await?;
-                let arr: serde_json::Value = serde_json::from_str(&resp.body)
-                    .map_err(|_| FetchError::parse("github smoke probe returned non-JSON"))?;
-                if !arr.is_array() {
-                    return Err(FetchError::parse(
-                        "github smoke probe expected JSON array from commits endpoint",
-                    ));
-                }
+                validate_commit_list(&resp.body)?;
                 results.push(SmokeProbeResult {
                     source,
                     detail: format!("probed {}", first.id),
@@ -138,13 +136,7 @@ pub async fn run_smoke_probes(
                     },
                 )
                 .await?;
-                let val: serde_json::Value = serde_json::from_str(&resp.body)
-                    .map_err(|_| FetchError::parse("anthropic smoke probe returned non-JSON"))?;
-                if !val.get("data").is_some_and(serde_json::Value::is_array) {
-                    return Err(FetchError::parse(
-                        "anthropic smoke probe missing data array",
-                    ));
-                }
+                validate_cost_page(&resp.body)?;
                 results.push(SmokeProbeResult {
                     source,
                     detail: "cost_report reachable".to_owned(),
@@ -177,11 +169,7 @@ pub async fn run_smoke_probes(
                     |_attempt, req| Ok(req.header("Authorization", format!("Bearer {token}"))),
                 )
                 .await?;
-                let val: serde_json::Value = serde_json::from_str(&resp.body)
-                    .map_err(|_| FetchError::parse("openai smoke probe returned non-JSON"))?;
-                if !val.get("data").is_some_and(serde_json::Value::is_array) {
-                    return Err(FetchError::parse("openai smoke probe missing data array"));
-                }
+                validate_costs_page(&resp.body)?;
                 results.push(SmokeProbeResult {
                     source,
                     detail: "organization costs reachable".to_owned(),
@@ -210,13 +198,15 @@ pub async fn run_smoke_probes(
                     |_attempt, req| Ok(req.header("Authorization", format!("Bearer {token}"))),
                 )
                 .await?;
-                let val: serde_json::Value = serde_json::from_str(&resp.body)
-                    .map_err(|_| FetchError::parse("openrouter smoke probe returned non-JSON"))?;
-                if !val.get("data").is_some_and(serde_json::Value::is_array) {
-                    return Err(FetchError::parse(
-                        "openrouter smoke probe missing data array",
-                    ));
-                }
+                let yesterday = sub_days(utc_today, 1);
+                let win = FetchWindow {
+                    from: yesterday,
+                    to: yesterday,
+                    now_utc,
+                    local_offset_minutes: offset,
+                    is_backfill: false,
+                };
+                parse_activity_response(&resp.body, win, &s)?;
                 results.push(SmokeProbeResult {
                     source,
                     detail: "activity endpoint reachable".to_owned(),
@@ -287,16 +277,7 @@ pub async fn run_smoke_probes(
                     },
                 )
                 .await?;
-                let val: serde_json::Value = serde_json::from_str(&resp.body)
-                    .map_err(|_| FetchError::parse("aws smoke probe returned non-JSON"))?;
-                if !val
-                    .get("ResultsByTime")
-                    .is_some_and(serde_json::Value::is_array)
-                {
-                    return Err(FetchError::parse(
-                        "aws smoke probe missing ResultsByTime array",
-                    ));
-                }
+                validate_cost_response(&resp.body)?;
                 results.push(SmokeProbeResult {
                     source,
                     detail: "Cost Explorer reachable (1 request)".to_owned(),

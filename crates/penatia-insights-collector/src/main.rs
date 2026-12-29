@@ -100,6 +100,9 @@ fn require_config_path(raw: Option<&str>) -> Result<PathBuf, String> {
 
 fn spawn_shutdown_channel() -> watch::Receiver<bool> {
     let (tx, rx) = watch::channel(false);
+    // Registered before the task starts, so that no signal falls in between.
+    #[cfg(unix)]
+    let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate());
     tokio::spawn(async move {
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
@@ -107,10 +110,11 @@ fn spawn_shutdown_channel() -> watch::Receiver<bool> {
 
         #[cfg(unix)]
         let terminate = async {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            {
-                sig.recv().await;
+            match sigterm {
+                Ok(mut sig) => {
+                    sig.recv().await;
+                }
+                Err(_) => std::future::pending().await,
             }
         };
 
@@ -183,13 +187,17 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 "insights_collector",
             )
             .map_err(|e| e.to_string())?;
-            let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
-                .await
-                .map_err(|e| e.to_string())?;
+            let cancel = spawn_shutdown_channel();
+            let mut stopped = cancel.clone();
+            let mut store = tokio::select! {
+                store = CollectorStore::connect(&db_url, StartupOptions::default()) => {
+                    store.map_err(|e| e.to_string())?
+                }
+                _ = stopped.wait_for(|stop| *stop) => return Ok(()),
+            };
             let http = build_production_client(Duration::from_secs(30))
                 .map_err(|e| format!("failed to build HTTP client: {e}"))?;
             let endpoints = ProviderEndpoints::production();
-            let cancel = spawn_shutdown_channel();
             run_loop(
                 &mut store,
                 &http,

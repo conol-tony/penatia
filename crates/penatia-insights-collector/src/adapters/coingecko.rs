@@ -2,9 +2,10 @@
 //!
 //! - Local day basis (`day_basis = 'local'`).
 //! - Writes no coverage if no `coingecko` market holdings are configured.
-//! - Live runs fetch spot prices via `/api/v3/simple/price` for `local_today`, AND close
-//!   any prior `partial`/`open` days via `/api/v3/coins/{id}/market_chart/range` without
-//!   carrying prices forward.
+//! - A window that starts today uses the spot price (`/api/v3/simple/price`). A window that
+//!   starts earlier uses `/api/v3/coins/{id}/market_chart/range` and never carries prices
+//!   forward: the runner requests it for days that a previous run left open, and `backfill` uses
+//!   it for repairs.
 //! - Requires every requested `(symbol, ccy)` to be present before certifying a day; missing
 //!   symbols mark the day `Incomplete` while preserving verified sibling prices.
 //! - Attribution line ("Crypto prices by CoinGecko") is documented and shown on Wealth.
@@ -213,7 +214,7 @@ impl Adapter for CoinGeckoAdapter {
             let expected_count = symbols.len();
             let mut batch = FetchedBatch::new();
 
-            if window.is_backfill && window.from < local_today {
+            if window.from < local_today {
                 let mut prices_by_day = fetch_range_for_symbols(
                     ctx,
                     base,
@@ -264,63 +265,7 @@ impl Adapter for CoinGeckoAdapter {
                     }
                 }
             } else {
-                // Live run: first close any prior `partial`/`open` days via market_chart/range
-                // so yesterday closes cleanly to `complete` on day rollover (Astra #11).
-                let prior_days: Vec<Date> = ctx
-                    .open_prior_days
-                    .iter()
-                    .copied()
-                    .filter(|&d| d < local_today)
-                    .collect();
-                if let (Some(&first_prior), Some(&last_prior)) =
-                    (prior_days.first(), prior_days.last())
-                {
-                    let mut prior_prices = fetch_range_for_symbols(
-                        ctx,
-                        base,
-                        &symbols,
-                        first_prior,
-                        last_prior,
-                        window.local_offset_minutes,
-                        local_today,
-                        api_key.as_deref(),
-                        &secret_refs,
-                    )
-                    .await?;
-                    for day in prior_days {
-                        let day_prices = prior_prices.remove(&day).unwrap_or_default();
-                        let present: BTreeSet<(&str, &str)> = day_prices
-                            .iter()
-                            .map(|p| (p.symbol.as_str(), p.ccy.as_str()))
-                            .collect();
-                        if present.len() < expected_count {
-                            batch.incomplete = true;
-                            if batch.first_uncertified_day.is_none() {
-                                batch.first_uncertified_day = Some(day);
-                            }
-                            batch.days.push((
-                                day,
-                                DayOutcome::Incomplete {
-                                    certified_observations: Vec::new(),
-                                    certified_events: Vec::new(),
-                                    certified_prices: day_prices,
-                                },
-                            ));
-                        } else {
-                            batch.days.push((
-                                day,
-                                DayOutcome::Certified {
-                                    coverage: CoverageState::Complete,
-                                    observations: Vec::new(),
-                                    events: Vec::new(),
-                                    prices: day_prices,
-                                },
-                            ));
-                        }
-                    }
-                }
-
-                // Then fetch today's spot prices via simple/price.
+                // Today's spot prices via simple/price.
                 let ids: String = symbols
                     .iter()
                     .map(|(s, _)| percent_encode_component(s))

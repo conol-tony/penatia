@@ -211,15 +211,17 @@ pub fn advance_page_token(
 
 /// Shared daily batch builder for work cost/usage providers (Anthropic and OpenAI).
 ///
-/// Enforces bucket-presence certification so missing provider buckets never become
-/// synthetic measured zeros or overwrite existing complete days.
+/// A day is certified only when every report in `reports` (costs first, then each usage report)
+/// returned a bucket for it, so a missing bucket never becomes a measured zero and never replaces
+/// a complete day. Days in `unsettled` are closed but the provider may still change them; they
+/// are stored as `partial`/`settling`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_daily_work_batch(
     window: FetchWindow,
     costs: &BTreeMap<(Date, String), Decimal>,
     tokens: &BTreeMap<(Date, String), u128>,
-    seen_cost_days: &BTreeSet<Date>,
-    incomplete_days: &BTreeSet<Date>,
+    reports: &[BTreeSet<Date>],
+    unsettled: &BTreeSet<Date>,
     today_reason: PartialReason,
     lag_s: i32,
     emit_open_zero_when_cost_bucket_empty: bool,
@@ -242,7 +244,9 @@ pub fn build_daily_work_batch(
             .unwrap_or(window.now_utc);
         lag_s <= 0 || window.now_utc >= next_day_start + Duration::seconds(i64::from(lag_s))
     });
-    let any_requested_bucket_seen = requested_days.iter().any(|d| seen_cost_days.contains(d));
+    let any_requested_bucket_seen = requested_days
+        .iter()
+        .any(|d| reports.first().is_some_and(|costs| costs.contains(d)));
     if has_closed_outside_lag && !any_requested_bucket_seen {
         return Err(FetchError::parse(format!(
             "{provider_label}: response returned no cost buckets for requested window"
@@ -279,11 +283,23 @@ pub fn build_daily_work_batch(
             }
         }
 
-        if incomplete_days.contains(&day) {
-            batch.incomplete = true;
-            if batch.first_uncertified_day.is_none() {
-                batch.first_uncertified_day = Some(day);
+        let all_seen = reports.iter().all(|days| days.contains(&day));
+        let is_today = day == utc_today;
+        let next_day_start = day
+            .next_day()
+            .map(start_of_utc_day)
+            .unwrap_or(window.now_utc);
+        let within_lag =
+            lag_s > 0 && window.now_utc < next_day_start + Duration::seconds(i64::from(lag_s));
+
+        if !all_seen {
+            if within_lag {
+                // Not published yet. Keeps a complete row and any value stored before.
+                batch.days.push((day, DayOutcome::SettlingIfNotComplete));
+                continue;
             }
+            batch.incomplete = true;
+            batch.first_uncertified_day.get_or_insert(day);
             batch.days.push((
                 day,
                 DayOutcome::Incomplete {
@@ -295,94 +311,35 @@ pub fn build_daily_work_batch(
             continue;
         }
 
-        let bucket_seen = seen_cost_days.contains(&day);
-        if day == utc_today {
-            if today_reason == PartialReason::Settling {
-                batch.days.push((
-                    day,
-                    DayOutcome::Certified {
-                        coverage: CoverageState::Partial(PartialReason::Settling),
-                        observations: obs,
-                        events: Vec::new(),
-                        prices: Vec::new(),
-                    },
-                ));
-            } else if bucket_seen {
-                if emit_open_zero_when_cost_bucket_empty && !obs.iter().any(|o| o.metric == "cost")
-                {
-                    obs.push(ObservationRow {
-                        metric: "cost".to_owned(),
-                        entity: "Unattributed".to_owned(),
-                        day,
-                        value: "0.00".to_owned(),
-                        unit: "USD".to_owned(),
-                        estimated: false,
-                    });
-                }
-                batch.days.push((
-                    day,
-                    DayOutcome::Certified {
-                        coverage: CoverageState::Partial(PartialReason::Open),
-                        observations: obs,
-                        events: Vec::new(),
-                        prices: Vec::new(),
-                    },
-                ));
-            } else {
-                batch.incomplete = true;
-                if batch.first_uncertified_day.is_none() {
-                    batch.first_uncertified_day = Some(day);
-                }
-                batch.days.push((
-                    day,
-                    DayOutcome::Incomplete {
-                        certified_observations: obs,
-                        certified_events: Vec::new(),
-                        certified_prices: Vec::new(),
-                    },
-                ));
-            }
-            continue;
-        }
-
-        // Closed day (`day < utc_today`).
-        if bucket_seen {
-            batch.days.push((
-                day,
-                DayOutcome::Certified {
-                    coverage: CoverageState::Complete,
-                    observations: obs,
-                    events: Vec::new(),
-                    prices: Vec::new(),
-                },
-            ));
+        let coverage = if is_today {
+            CoverageState::Partial(today_reason)
+        } else if unsettled.contains(&day) {
+            CoverageState::Partial(PartialReason::Settling)
         } else {
-            let next_day_start = day
-                .next_day()
-                .map(start_of_utc_day)
-                .unwrap_or(window.now_utc);
-            let within_lag =
-                lag_s > 0 && window.now_utc < next_day_start + Duration::seconds(i64::from(lag_s));
-            if within_lag {
-                // Inside settling lag (e.g. Anthropic just after UTC midnight): write
-                // `partial/settling` if no complete row exists yet, while protecting any
-                // previously certified `complete` row from erasure.
-                batch.days.push((day, DayOutcome::SettlingIfNotComplete));
-            } else {
-                batch.incomplete = true;
-                if batch.first_uncertified_day.is_none() {
-                    batch.first_uncertified_day = Some(day);
-                }
-                batch.days.push((
-                    day,
-                    DayOutcome::Incomplete {
-                        certified_observations: obs,
-                        certified_events: Vec::new(),
-                        certified_prices: Vec::new(),
-                    },
-                ));
-            }
+            CoverageState::Complete
+        };
+        if is_today
+            && emit_open_zero_when_cost_bucket_empty
+            && !obs.iter().any(|o| o.metric == "cost")
+        {
+            obs.push(ObservationRow {
+                metric: "cost".to_owned(),
+                entity: "Unattributed".to_owned(),
+                day,
+                value: "0.00".to_owned(),
+                unit: "USD".to_owned(),
+                estimated: false,
+            });
         }
+        batch.days.push((
+            day,
+            DayOutcome::Certified {
+                coverage,
+                observations: obs,
+                events: Vec::new(),
+                prices: Vec::new(),
+            },
+        ));
     }
 
     let cursor_day = batch
@@ -394,8 +351,22 @@ pub fn build_daily_work_batch(
     Ok(batch)
 }
 
-/// Shared per-run cache of GitHub commit detail stats keyed by `"{repo_id}:{sha}"`.
-pub type CommitStatsCache = Arc<Mutex<HashMap<String, Option<(u64, u64)>>>>;
+/// GitHub commit `(additions, deletions)` keyed by `"{repo_id}:{sha}"`. Only answers that carried
+/// the numbers are kept.
+pub type CommitStatsCache = Arc<Mutex<HashMap<String, (u64, u64)>>>;
+
+/// Submitted reviews of one pull request, kept for one run.
+#[derive(Debug)]
+pub struct PrReviews {
+    /// `(review id, reviewer login, submission instant)`.
+    pub submitted: Vec<(u64, Option<String>, OffsetDateTime)>,
+    /// False when the page cap was reached.
+    pub complete: bool,
+}
+
+/// Reviews by `(repo id, pull request number)`, so that consecutive windows of one run do not
+/// request the same pull request again.
+pub type PrReviewsCache = Arc<Mutex<HashMap<(String, u64), Arc<PrReviews>>>>;
 
 /// Shared execution context passed into every adapter fetch.
 pub struct AdapterContext<'a> {
@@ -407,12 +378,11 @@ pub struct AdapterContext<'a> {
     pub cancel: watch::Receiver<bool>,
     pub market_holdings: Vec<MarketHolding>,
     pub open_github_prs: Vec<(String, u64)>,
-    pub open_prior_days: Vec<Date>,
     /// When set for GitHub stale-day catch-up, fetch ONLY these newly added repo IDs
     /// and emit `MergeCertifiedEntities` / `MergeIncompleteEntities` outcomes.
     pub github_repo_filter: Option<BTreeSet<String>>,
-    /// Per-run in-memory cache of immutable GitHub commit detail `(additions, deletions)` by SHA.
     pub commit_stats_cache: CommitStatsCache,
+    pub pr_reviews_cache: PrReviewsCache,
 }
 
 impl<'a> AdapterContext<'a> {

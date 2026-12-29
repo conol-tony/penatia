@@ -54,15 +54,17 @@ pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch
         if day > local_today {
             return Err(FetchError::parse("frankfurter returned future rate date"));
         }
-        if let Some(raw_val) = map.get("SGD") {
-            let dec = Decimal::parse_raw_json(raw_val)
-                .map_err(|_| FetchError::parse("invalid frankfurter SGD rate"))?;
-            if !dec.is_positive() {
-                return Err(FetchError::parse("non-positive frankfurter SGD rate"));
-            }
-            rates_by_day.insert(day, dec.to_string());
-            latest_rate_day = Some(latest_rate_day.map_or(day, |prev| prev.max(day)));
+        // A published day without SGD is a broken answer, not a closed market.
+        let raw_val = map
+            .get("SGD")
+            .ok_or_else(|| FetchError::parse("frankfurter published a day without SGD"))?;
+        let dec = Decimal::parse_raw_json(raw_val)
+            .map_err(|_| FetchError::parse("invalid frankfurter SGD rate"))?;
+        if !dec.is_positive() {
+            return Err(FetchError::parse("non-positive frankfurter SGD rate"));
         }
+        rates_by_day.insert(day, dec.to_string());
+        latest_rate_day = Some(latest_rate_day.map_or(day, |prev| prev.max(day)));
     }
 
     let mut batch = FetchedBatch::new();
@@ -111,7 +113,8 @@ pub fn parse_fx_response(body: &str, window: FetchWindow) -> Result<FetchedBatch
     }
 
     batch.next_cursor = Some(json!({ "last_day": format_date(eff_to) }));
-    batch.data_as_of = latest_rate_day.map(|d| end_of_day_utc(d, window.local_offset_minutes));
+    batch.data_as_of =
+        latest_rate_day.map(|d| end_of_day_utc(d, window.local_offset_minutes).min(window.now_utc));
     Ok(batch)
 }
 

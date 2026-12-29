@@ -151,6 +151,7 @@ fn testbed_runner_options() -> RunnerOptions {
         max_jitter_s: 0,
         poll_interval: Duration::from_secs(60),
         retry: RetryPolicy::fast_for_tests(),
+        backfill_yield: Duration::ZERO,
     }
 }
 

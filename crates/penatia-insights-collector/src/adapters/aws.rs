@@ -4,8 +4,8 @@
 //! - Supports optional AWS session token (`x-amz-security-token`) and redacts credentials in `Debug`.
 //! - Refreshes SigV4 signing timestamps on retries.
 //! - Honors each period's `Estimated` flag (defaulting to `true` when omitted).
-//! - Issues at most ONE billable Cost Explorer request on scheduled live runs (treating an
-//!   unexpected `NextPageToken` as incomplete rather than issuing extra billed requests).
+//! - Issues at most ONE billable Cost Explorer request on scheduled live runs: no inline retries,
+//!   and an unexpected `NextPageToken` means incomplete rather than another billed request.
 //! - Preserves unit semantics, omits mixed-unit / `N/A` usage, propagates arithmetic overflows,
 //!   and never fabricates missing days as measured zeros.
 
@@ -26,7 +26,7 @@ use url::Url;
 
 use crate::adapters::{Adapter, AdapterContext};
 use crate::clock::{date_range_inclusive, format_date, parse_date, sub_days};
-use crate::http::send_with_retry;
+use crate::http::{RetryPolicy, send_with_retry};
 use crate::money::Decimal;
 use crate::redact::reject_credential_echo;
 use crate::secrets::{AwsCredentials, read_aws_credentials_file};
@@ -208,8 +208,9 @@ struct CeTimeResult {
     time_period: CeTimePeriod,
     #[serde(default, rename = "Estimated")]
     estimated: Option<bool>,
+    /// Present, possibly empty, in every answer to a `GroupBy` request.
     #[serde(default, rename = "Groups")]
-    groups: Vec<CeGroup>,
+    groups: Option<Vec<CeGroup>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -279,7 +280,10 @@ pub fn build_aws_batch(
                 .and_modify(|e| *e = *e || period_est)
                 .or_insert(period_est);
 
-            for group in &tr.groups {
+            let groups = tr.groups.as_ref().ok_or_else(|| {
+                FetchError::parse("aws Cost Explorer returned a period without Groups")
+            })?;
+            for group in groups {
                 let entity = group
                     .keys
                     .first()
@@ -289,63 +293,58 @@ pub fn build_aws_batch(
                     .to_owned();
                 reject_credential_echo(&entity, secrets, "aws service key")?;
 
-                if let Some(cost_m) = group.metrics.get("UnblendedCost") {
-                    if !cost_m.unit.eq_ignore_ascii_case("USD") {
-                        return Err(FetchError::parse(
-                            "aws Cost Explorer returned non-USD UnblendedCost unit",
-                        ));
-                    }
-                    let dec = Decimal::parse_raw_json(&cost_m.amount)
-                        .map_err(|_| FetchError::parse("invalid aws UnblendedCost amount"))?;
-                    let entry = costs.entry((day, entity.clone())).or_insert(Decimal::ZERO);
-                    *entry = entry
-                        .checked_add(dec)
-                        .map_err(|_| FetchError::parse("aws UnblendedCost arithmetic overflow"))?;
+                let cost_m = group.metrics.get("UnblendedCost").ok_or_else(|| {
+                    FetchError::parse("aws Cost Explorer returned a group without UnblendedCost")
+                })?;
+                if !cost_m.unit.eq_ignore_ascii_case("USD") {
+                    return Err(FetchError::parse(
+                        "aws Cost Explorer returned non-USD UnblendedCost unit",
+                    ));
                 }
+                let dec = Decimal::parse_raw_json(&cost_m.amount)
+                    .map_err(|_| FetchError::parse("invalid aws UnblendedCost amount"))?;
+                let entry = costs.entry((day, entity.clone())).or_insert(Decimal::ZERO);
+                *entry = entry
+                    .checked_add(dec)
+                    .map_err(|_| FetchError::parse("aws UnblendedCost arithmetic overflow"))?;
 
-                if let Some(u_m) = group.metrics.get("UsageQuantity") {
-                    let dec = Decimal::parse_raw_json(&u_m.amount)
-                        .map_err(|_| FetchError::parse("invalid aws UsageQuantity amount"))?;
-                    if dec.is_positive() {
-                        match classify_aws_usage_unit(&u_m.unit) {
-                            Some((metric_kind, norm_unit)) => {
-                                let key = (day, entity);
-                                match usage_rows.get_mut(&key) {
-                                    None => {
-                                        usage_rows.insert(
-                                            key,
-                                            UsageAccum::Single {
-                                                metric: metric_kind.to_owned(),
-                                                unit: norm_unit,
-                                                value: dec,
-                                            },
-                                        );
-                                    }
-                                    Some(UsageAccum::Single {
-                                        metric,
-                                        unit,
-                                        value,
-                                    }) if *metric == metric_kind && *unit == norm_unit => {
-                                        *value = value.checked_add(dec).map_err(|_| {
-                                            FetchError::parse(
-                                                "aws UsageQuantity arithmetic overflow",
-                                            )
-                                        })?;
-                                    }
-                                    Some(slot) => {
-                                        *slot = UsageAccum::Mixed;
-                                    }
-                                }
-                            }
-                            None => {
-                                // `N/A` or unrecognized mixed unit: omit usage for this (day, entity).
-                                if usage_rows.contains_key(&(day, entity.clone())) {
-                                    usage_rows.insert((day, entity), UsageAccum::Mixed);
-                                }
-                            }
-                        }
-                    }
+                let Some(u_m) = group.metrics.get("UsageQuantity") else {
+                    // The quantity of this service is not fully known.
+                    usage_rows.insert((day, entity), UsageAccum::Mixed);
+                    continue;
+                };
+                let dec = Decimal::parse_raw_json(&u_m.amount)
+                    .map_err(|_| FetchError::parse("invalid aws UsageQuantity amount"))?;
+                if !dec.is_positive() {
+                    continue;
                 }
+                let next = match (
+                    classify_aws_usage_unit(&u_m.unit),
+                    usage_rows.remove(&(day, entity.clone())),
+                ) {
+                    (Some((metric, unit)), None) => UsageAccum::Single {
+                        metric: metric.to_owned(),
+                        unit,
+                        value: dec,
+                    },
+                    (
+                        Some((new_metric, new_unit)),
+                        Some(UsageAccum::Single {
+                            metric,
+                            unit,
+                            value,
+                        }),
+                    ) if metric == new_metric && unit == new_unit => UsageAccum::Single {
+                        metric,
+                        unit,
+                        value: value.checked_add(dec).map_err(|_| {
+                            FetchError::parse("aws UsageQuantity arithmetic overflow")
+                        })?,
+                    },
+                    // `N/A`, an unknown unit, or units that cannot be added, in any order.
+                    _ => UsageAccum::Mixed,
+                };
+                usage_rows.insert((day, entity), next);
             }
         }
     }
@@ -451,6 +450,22 @@ pub fn build_aws_batch(
     Ok(batch)
 }
 
+/// Check that `body` answers an ungrouped one-day request (live smoke probe).
+pub fn validate_cost_response(body: &str) -> Result<(), FetchError> {
+    let parsed: CostExplorerResponse = serde_json::from_str(body)
+        .map_err(|_| FetchError::parse("invalid aws Cost Explorer JSON"))?;
+    if parsed.results_by_time.is_empty() {
+        return Err(FetchError::parse(
+            "aws Cost Explorer returned no TimePeriod entries",
+        ));
+    }
+    for period in &parsed.results_by_time {
+        parse_date(&period.time_period.start)
+            .map_err(|_| FetchError::parse("invalid aws TimePeriod.Start date"))?;
+    }
+    Ok(())
+}
+
 fn classify_aws_usage_unit(raw_unit: &str) -> Option<(&'static str, String)> {
     let lower = raw_unit.trim().to_ascii_lowercase();
     if lower.is_empty() || lower == "n/a" || lower == "none" {
@@ -510,6 +525,15 @@ impl Adapter for AwsAdapter {
             let mut next_token: Option<String> = None;
             let mut seen_tokens: BTreeSet<String> = BTreeSet::new();
             let mut truncated_by_budget = false;
+            // Every attempt may be billed, so a scheduled run never repeats its request.
+            let retry = if window.is_backfill {
+                ctx.retry
+            } else {
+                RetryPolicy {
+                    max_attempts: 1,
+                    ..ctx.retry
+                }
+            };
 
             loop {
                 let mut payload_obj = json!({
@@ -532,7 +556,7 @@ impl Adapter for AwsAdapter {
                     Method::POST,
                     &url,
                     "aws/cost_explorer",
-                    ctx.retry,
+                    retry,
                     &secret_refs,
                     ctx.endpoints.loopback_only,
                     &ctx.cancel,
@@ -718,6 +742,22 @@ mod tests {
                             "UnblendedCost": {"Amount": "0.36", "Unit": "USD"},
                             "UsageQuantity": {"Amount": "412", "Unit": "GB-Mo"}
                         }},
+                        {"Keys": ["UnknownFirst"], "Metrics": {
+                            "UnblendedCost": {"Amount": "0.01", "Unit": "USD"},
+                            "UsageQuantity": {"Amount": "3", "Unit": "N/A"}
+                        }},
+                        {"Keys": ["UnknownFirst"], "Metrics": {
+                            "UnblendedCost": {"Amount": "0.01", "Unit": "USD"},
+                            "UsageQuantity": {"Amount": "1", "Unit": "hours"}
+                        }},
+                        {"Keys": ["UnknownLast"], "Metrics": {
+                            "UnblendedCost": {"Amount": "0.01", "Unit": "USD"},
+                            "UsageQuantity": {"Amount": "1", "Unit": "hours"}
+                        }},
+                        {"Keys": ["UnknownLast"], "Metrics": {
+                            "UnblendedCost": {"Amount": "0.01", "Unit": "USD"},
+                            "UsageQuantity": {"Amount": "3", "Unit": "N/A"}
+                        }},
                         {"Keys": ["MixedSvc"], "Metrics": {
                             "UnblendedCost": {"Amount": "0.10", "Unit": "USD"},
                             "UsageQuantity": {"Amount": "10", "Unit": "hours"}
@@ -759,11 +799,15 @@ mod tests {
                         .iter()
                         .any(|o| o.entity == "MixedSvc" && o.metric == "cost" && o.value == "0.15")
                 );
-                assert!(
-                    !observations
-                        .iter()
-                        .any(|o| o.entity == "MixedSvc" && o.metric != "cost")
-                );
+                // Whichever unit comes first, a partly unknown quantity is not a quantity.
+                for entity in ["MixedSvc", "UnknownFirst", "UnknownLast"] {
+                    assert!(
+                        !observations
+                            .iter()
+                            .any(|o| o.entity == entity && o.metric != "cost"),
+                        "{entity}"
+                    );
+                }
             }
             _ => panic!("expected complete"),
         }

@@ -26,6 +26,9 @@ pub struct RetryPolicy {
     pub max_jitter: Duration,
     /// Maximum Retry-After duration to wait inline before deferring durably via `next_attempt_at`.
     pub max_inline_retry_after: Duration,
+    /// Read a 403 that carries `Retry-After` or `x-ratelimit-remaining: 0` as a rate limit. Only
+    /// GitHub documents this; for every other provider a 403 is a credential error.
+    pub forbidden_can_be_rate_limit: bool,
 }
 
 impl Default for RetryPolicy {
@@ -36,6 +39,7 @@ impl Default for RetryPolicy {
             max_delay: Duration::from_secs(60),
             max_jitter: Duration::from_millis(500),
             max_inline_retry_after: Duration::from_secs(60),
+            forbidden_can_be_rate_limit: false,
         }
     }
 }
@@ -49,6 +53,7 @@ impl RetryPolicy {
             max_delay: Duration::from_millis(50),
             max_jitter: Duration::ZERO,
             max_inline_retry_after: Duration::from_secs(2),
+            forbidden_can_be_rate_limit: false,
         }
     }
 
@@ -60,6 +65,7 @@ impl RetryPolicy {
             max_delay: Duration::ZERO,
             max_jitter: Duration::ZERO,
             max_inline_retry_after: Duration::ZERO,
+            forbidden_can_be_rate_limit: false,
         }
     }
 
@@ -146,14 +152,13 @@ async fn sleep_or_cancel(delay: Duration, cancel: &mut watch::Receiver<bool>) ->
     }
 }
 
-/// Execute an HTTP request with retry/backoff on 429, rate-limited 403, 5xx,
+/// Execute an HTTP request with retry/backoff on 429, 5xx,
 /// transport errors, and body read timeouts.
 ///
 /// - Rejects any non-loopback target when `loopback_only == true`.
 /// - Never follows redirects (3xx is rejected immediately).
-/// - Never retries genuine auth errors (401 or non-rate-limited 403).
-/// - Treats HTTP 403 carrying `Retry-After` or `X-RateLimit-Remaining: 0` as
-///   `ErrorKind::RateLimited` (GitHub primary/secondary rate limits).
+/// - Never retries 401 or 403. With `RetryPolicy::forbidden_can_be_rate_limit` (GitHub) a 403
+///   carrying `Retry-After` or `X-RateLimit-Remaining: 0` is reported as `ErrorKind::RateLimited`.
 /// - Honors full `Retry-After` / `X-RateLimit-Reset` durations (waits inline if
 ///   `<= max_inline_retry_after`, otherwise returns immediately with full `retry_after_s`).
 /// - Never interpolates request URLs or query strings into error messages (uses `endpoint_label`).
@@ -279,7 +284,8 @@ where
 
                 // GitHub signals primary (x-ratelimit-remaining: 0) and secondary (Retry-After)
                 // rate limits with HTTP 403 as well as 429.
-                let is_rate_limited_403 = status == StatusCode::FORBIDDEN
+                let is_rate_limited_403 = policy.forbidden_can_be_rate_limit
+                    && status == StatusCode::FORBIDDEN
                     && (retry_after.is_some() || ratelimit_remaining_zero);
 
                 if status == StatusCode::TOO_MANY_REQUESTS || is_rate_limited_403 {
@@ -289,6 +295,10 @@ where
                         secrets,
                     );
                     let err = FetchError::rate_limited(Some(code), effective_ra, rl_msg);
+                    // A 403 is never repeated inline; the next run waits for the reset.
+                    if is_rate_limited_403 {
+                        return Err(err);
+                    }
                     if let Some(ra) = effective_ra {
                         let ra_dur = Duration::from_secs(ra);
                         // If Retry-After exceeds inline cap, do NOT shorten it: defer durably!
@@ -323,8 +333,8 @@ where
                 }
 
                 if status.is_server_error() {
-                    let mut err = FetchError::upstream(Some(code), safe_msg);
-                    err.retry_after_s = retry_after;
+                    let err =
+                        FetchError::upstream(Some(code), safe_msg).with_retry_after(retry_after);
                     if let Some(ra) = retry_after {
                         let ra_dur = Duration::from_secs(ra);
                         if ra_dur > policy.max_inline_retry_after || attempt + 1 >= attempts {
@@ -386,6 +396,7 @@ mod tests {
             max_delay: Duration::from_secs(30),
             max_jitter: Duration::ZERO,
             max_inline_retry_after: Duration::from_secs(60),
+            forbidden_can_be_rate_limit: false,
         };
         assert_eq!(policy.backoff_delay_for(0), Duration::from_secs(2));
         assert_eq!(policy.backoff_delay_for(1), Duration::from_secs(4));

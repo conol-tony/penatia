@@ -6,8 +6,9 @@
 //! - Keeps exact decimal text from JSON `RawValue` (never `f64`).
 //! - Aligns cost entity names to identified model names; stores generic or undetailed
 //!   line items under `"Unattributed"` without guessing across models.
-//! - Requires an explicit cost bucket for every certified day (never turns missing buckets
-//!   into synthetic measured zeros).
+//! - Requires a bucket from all three reports for every certified day (never turns missing
+//!   buckets into synthetic measured zeros).
+//! - `input_tokens` already includes `input_cached_tokens`, so cached tokens are not added again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -87,8 +88,6 @@ struct UsageItem {
     #[serde(default)]
     input_tokens: Option<u64>,
     #[serde(default)]
-    input_cached_tokens: Option<u64>,
-    #[serde(default)]
     output_tokens: Option<u64>,
 }
 
@@ -146,7 +145,8 @@ fn looks_like_openai_model(s: &str) -> bool {
 /// Pure combiner for OpenAI costs, completions usage, and embeddings usage pages.
 pub fn build_openai_batch(
     cost_pages: &[String],
-    usage_pages: &[String],
+    completions_pages: &[String],
+    embeddings_pages: &[String],
     window: FetchWindow,
     secrets: &[&str],
 ) -> Result<FetchedBatch, FetchError> {
@@ -154,11 +154,16 @@ pub fn build_openai_batch(
     let mut costs: BTreeMap<(Date, String), Decimal> = BTreeMap::new();
     let mut tokens: BTreeMap<(Date, String), u128> = BTreeMap::new();
     let mut seen_cost_days: BTreeSet<Date> = BTreeSet::new();
-    let incomplete_days: BTreeSet<Date> = BTreeSet::new();
+    let mut seen_completions_days: BTreeSet<Date> = BTreeSet::new();
+    let mut seen_embeddings_days: BTreeSet<Date> = BTreeSet::new();
     let mut known_usage_models: BTreeSet<String> = BTreeSet::new();
 
     // Parse usage pages first so known usage model identifiers inform line_item attribution.
-    for body in usage_pages {
+    let usage_pages = completions_pages
+        .iter()
+        .map(|body| (body, true))
+        .chain(embeddings_pages.iter().map(|body| (body, false)));
+    for (body, is_completions) in usage_pages {
         let page: UsagePage = serde_json::from_str(body)
             .map_err(|_| FetchError::parse("invalid openai usage JSON"))?;
         for bucket in &page.data {
@@ -168,10 +173,13 @@ pub fn build_openai_batch(
                     "openai usage response returned future bucket date",
                 ));
             }
+            if is_completions {
+                seen_completions_days.insert(day);
+            } else {
+                seen_embeddings_days.insert(day);
+            }
             for item in &bucket.results {
-                let has_any = item.input_tokens.is_some()
-                    || item.input_cached_tokens.is_some()
-                    || item.output_tokens.is_some();
+                let has_any = item.input_tokens.is_some() || item.output_tokens.is_some();
                 if !has_any {
                     continue;
                 }
@@ -187,7 +195,6 @@ pub fn build_openai_batch(
                     known_usage_models.insert(entity.clone());
                 }
                 let sum = u128::from(item.input_tokens.unwrap_or(0))
-                    + u128::from(item.input_cached_tokens.unwrap_or(0))
                     + u128::from(item.output_tokens.unwrap_or(0));
                 *tokens.entry((day, entity)).or_insert(0) += sum;
             }
@@ -234,14 +241,28 @@ pub fn build_openai_batch(
         window,
         &costs,
         &tokens,
-        &seen_cost_days,
-        &incomplete_days,
+        &[seen_cost_days, seen_completions_days, seen_embeddings_days],
+        &BTreeSet::new(),
         PartialReason::Open,
         SourceId::OpenAi.default_lag_s(),
         true,
         Some(window.now_utc),
         "openai",
     )
+}
+
+/// Check that `body` is a costs page with well-formed buckets (live smoke probe).
+pub fn validate_costs_page(body: &str) -> Result<(), FetchError> {
+    let page: CostsPage =
+        serde_json::from_str(body).map_err(|_| FetchError::parse("invalid openai costs JSON"))?;
+    for bucket in &page.data {
+        unix_to_utc_date(bucket.start_time)?;
+        for item in &bucket.results {
+            Decimal::parse_raw_json(&item.amount.value)
+                .map_err(|_| FetchError::parse("invalid openai cost amount"))?;
+        }
+    }
+    Ok(())
 }
 
 fn unix_to_utc_date(ts: i64) -> Result<Date, FetchError> {
@@ -324,7 +345,8 @@ impl Adapter for OpenAiAdapter {
             let secrets = ctx.secret_refs(&[token.as_str()]);
 
             let mut cost_pages = Vec::new();
-            let mut usage_pages = Vec::new();
+            let mut completions_pages = Vec::new();
+            let mut embeddings_pages = Vec::new();
 
             let eff_to = window.to.min(window.now_utc.date());
             let mut chunk_start = window.from;
@@ -384,7 +406,7 @@ impl Adapter for OpenAiAdapter {
                     end_unix,
                     &token,
                     &secrets,
-                    &mut usage_pages,
+                    &mut completions_pages,
                 )
                 .await?;
 
@@ -398,7 +420,7 @@ impl Adapter for OpenAiAdapter {
                     end_unix,
                     &token,
                     &secrets,
-                    &mut usage_pages,
+                    &mut embeddings_pages,
                 )
                 .await?;
 
@@ -408,7 +430,13 @@ impl Adapter for OpenAiAdapter {
                 };
             }
 
-            build_openai_batch(&cost_pages, &usage_pages, window, &secrets)
+            build_openai_batch(
+                &cost_pages,
+                &completions_pages,
+                &embeddings_pages,
+                window,
+                &secrets,
+            )
         })
     }
 }
@@ -445,12 +473,19 @@ mod tests {
             }}"#
         );
         let completions = format!(
-            r#"{{"data": [{{"start_time": {day27}, "results": [{{"model": "gpt-5", "input_tokens": 5000, "output_tokens": 1000}}]}}], "has_more": false}}"#
+            r#"{{"data": [
+                {{"start_time": {day27}, "results": [{{"model": "gpt-5", "input_tokens": 100, "input_cached_tokens": 20, "output_tokens": 3}}]}},
+                {{"start_time": {day28}, "results": []}}
+            ], "has_more": false}}"#
         );
         let embeddings = format!(
-            r#"{{"data": [{{"start_time": {day27}, "results": [{{"model": "text-embedding-3", "input_tokens": 25000}}]}}], "has_more": false}}"#
+            r#"{{"data": [
+                {{"start_time": {day27}, "results": [{{"model": "text-embedding-3", "input_tokens": 25000}}]}},
+                {{"start_time": {day28}, "results": []}}
+            ], "has_more": false}}"#
         );
-        let batch = build_openai_batch(&[costs], &[completions, embeddings], window, &[]).unwrap();
+        let batch =
+            build_openai_batch(&[costs], &[completions], &[embeddings], window, &[]).unwrap();
         match &batch.days[0] {
             (_, DayOutcome::Certified { observations, .. }) => {
                 assert!(
@@ -461,6 +496,12 @@ mod tests {
                 assert!(observations.iter().any(|o| o.entity == "text-embedding-3"
                     && o.metric == "cost"
                     && o.value == "0.40"));
+                // `input_tokens` includes the cached ones: 100 + 3, not 100 + 20 + 3.
+                assert!(
+                    observations
+                        .iter()
+                        .any(|o| o.entity == "gpt-5" && o.metric == "usage" && o.value == "103")
+                );
                 assert!(observations.iter().any(|o| o.entity == "text-embedding-3"
                     && o.metric == "usage"
                     && o.value == "25000"));
@@ -502,8 +543,16 @@ mod tests {
         // Only 27 Dec present; 26 Dec and 28 Dec missing!
         let costs =
             format!(r#"{{"data": [{{"start_time": {day27}, "results": []}}], "has_more": false}}"#);
-        let usage = r#"{"data": [], "has_more": false}"#.to_owned();
-        let batch = build_openai_batch(&[costs], &[usage], window, &[]).unwrap();
+        // Costs and both usage reports answer 27 Dec with a verified empty bucket.
+        let usage = costs.clone();
+        let batch = build_openai_batch(
+            std::slice::from_ref(&costs),
+            std::slice::from_ref(&usage),
+            std::slice::from_ref(&usage),
+            window,
+            &[],
+        )
+        .unwrap();
         assert!(batch.incomplete);
         assert!(matches!(batch.days[0].1, DayOutcome::Incomplete { .. }));
         assert!(matches!(
@@ -515,10 +564,25 @@ mod tests {
         ));
         assert!(matches!(batch.days[2].1, DayOutcome::Incomplete { .. }));
 
+        // Costs alone do not certify 27 Dec: either usage report without its bucket leaves it open.
+        let none = r#"{"data": [], "has_more": false}"#.to_owned();
+        for (completions, embeddings) in [(&none, &usage), (&usage, &none)] {
+            let batch = build_openai_batch(
+                std::slice::from_ref(&costs),
+                std::slice::from_ref(completions),
+                std::slice::from_ref(embeddings),
+                window,
+                &[],
+            )
+            .unwrap();
+            assert!(matches!(batch.days[1].1, DayOutcome::Incomplete { .. }));
+        }
+
         // Completely empty costs response for closed window is a parse error.
         let empty = r#"{"data": [], "has_more": false}"#.to_owned();
         assert!(
             build_openai_batch(
+                std::slice::from_ref(&empty),
                 std::slice::from_ref(&empty),
                 std::slice::from_ref(&empty),
                 window,

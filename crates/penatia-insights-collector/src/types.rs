@@ -1,6 +1,7 @@
 //! Core domain types shared by adapters, runner, and store (Contract §3.3, §6.2, §8.2).
 
 use std::fmt;
+use std::time::Instant;
 
 use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
 
@@ -296,17 +297,33 @@ pub struct FetchError {
     pub kind: ErrorKind,
     pub http_status: Option<i32>,
     pub message: String,
+    /// Provider wait in seconds, counted from the moment the response arrived.
     pub retry_after_s: Option<u64>,
+    /// The same wait as a fixed point in time, so that work done before the error is recorded
+    /// does not shorten it.
+    pub retry_deadline: Option<Instant>,
     pub cancelled: bool,
 }
 
+fn retry_deadline(wait_s: u64) -> Option<Instant> {
+    Instant::now().checked_add(std::time::Duration::from_secs(wait_s))
+}
+
 impl FetchError {
+    /// Attach a provider wait that starts now.
+    pub fn with_retry_after(mut self, wait_s: Option<u64>) -> Self {
+        self.retry_after_s = wait_s;
+        self.retry_deadline = wait_s.and_then(retry_deadline);
+        self
+    }
+
     pub fn auth(status: Option<i32>, message: impl Into<String>) -> Self {
         Self {
             kind: ErrorKind::Auth,
             http_status: status,
             message: message.into(),
             retry_after_s: None,
+            retry_deadline: None,
             cancelled: false,
         }
     }
@@ -321,6 +338,7 @@ impl FetchError {
             http_status: status,
             message: message.into(),
             retry_after_s,
+            retry_deadline: retry_after_s.and_then(retry_deadline),
             cancelled: false,
         }
     }
@@ -331,6 +349,7 @@ impl FetchError {
             http_status: None,
             message: message.into(),
             retry_after_s: None,
+            retry_deadline: None,
             cancelled: false,
         }
     }
@@ -341,6 +360,7 @@ impl FetchError {
             http_status: status,
             message: message.into(),
             retry_after_s: None,
+            retry_deadline: None,
             cancelled: false,
         }
     }
@@ -351,6 +371,7 @@ impl FetchError {
             http_status: None,
             message: message.into(),
             retry_after_s: None,
+            retry_deadline: None,
             cancelled: false,
         }
     }
@@ -361,6 +382,7 @@ impl FetchError {
             http_status: None,
             message: "collection cancelled by shutdown signal".to_owned(),
             retry_after_s: None,
+            retry_deadline: None,
             cancelled: true,
         }
     }
@@ -511,6 +533,15 @@ impl FetchedBatch {
             incomplete: false,
             first_uncertified_day: None,
         }
+    }
+}
+
+impl FetchedBatch {
+    /// True when at least one day was answered in full.
+    pub fn certifies_any_day(&self) -> bool {
+        self.days
+            .iter()
+            .any(|(_, outcome)| matches!(outcome, DayOutcome::Certified { .. }))
     }
 }
 

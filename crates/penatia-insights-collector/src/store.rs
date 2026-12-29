@@ -14,15 +14,18 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use time::{Date, OffsetDateTime};
-use tokio_postgres::{Client, Config as PgConfig, NoTls, Transaction};
+use tokio_postgres::{Client, Config as PgConfig, GenericClient, NoTls, Transaction};
 use tracing::{info, warn};
 use url::Url;
 
-use crate::clock::{format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days};
+use crate::adapters::CommitStatsCache;
+use crate::clock::{
+    end_of_day_utc, format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days,
+};
 use crate::config::InsightsConfig;
 use crate::redact::redact_error;
 use crate::types::{
-    DayOutcome, ErrorKind, EventRow, FetchError, FetchedBatch, ObservationRow, PriceRow, SourceId,
+    DayOutcome, EventRow, FetchError, FetchedBatch, ObservationRow, PriceRow, SourceId,
 };
 
 /// Advisory lock key shared by `sync-config` and fixed-bill posting (§3.3).
@@ -311,7 +314,7 @@ pub struct SourceRow {
 }
 
 /// Market holding read by price adapters (`yahoo`, `coingecko`) from `wealth.holding`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketHolding {
     pub id: String,
     pub symbol: String,
@@ -328,37 +331,53 @@ pub struct ActiveRepoRow {
     pub added_at: OffsetDateTime,
 }
 
-/// Controls which `activity.source` metadata columns `write_fetched_run` updates.
+/// Controls which `activity.source` columns `write_fetched_run` updates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteMode {
-    /// Complete live run (or final catch-up chunk): promotes `last_success_at` and clears
-    /// error columns when `!batch.incomplete`.
+    /// The whole live run is this one batch: data and run outcome commit together (§3.3 #3, #4).
     LiveFinal,
-    /// Intermediate live/catch-up chunk while older history still remains unresolved:
-    /// commits days, coverage, `covered_through`, `data_as_of`, and `cursor`, but NEVER
-    /// advances `last_success_at` (so an overall incomplete run never moves `last_success_at`).
+    /// The live window of a run that still has older days to fetch. Commits data and progress;
+    /// the outcome is written afterwards by [`CollectorStore::finish_live_run`].
     LiveDeferred,
+    /// Older days fetched after the live window. Like `LiveDeferred`, but never touches
+    /// `data_as_of`, which describes the newest data.
+    History,
     /// Explicit `backfill` command: owns ONLY `backfill_cursor` (§3.3 #5).
     Backfill,
 }
 
-/// Snapshot of the GitHub repository plan captured before fetching, re-checked
-/// under `CONFIG_SYNC_LOCK_KEY` before committing so concurrent `sync-config`
-/// cannot cause omitted repositories to be stamped as complete.
-#[derive(Debug, Clone)]
-pub struct ExpectedRepoPlan {
-    pub repos: BTreeMap<String, OffsetDateTime>,
+/// What a run asked the provider for, captured before fetching. Every commit compares it again
+/// under `CONFIG_SYNC_LOCK_KEY`, so that a config change during the fetch cannot stamp
+/// repositories, holdings or local days as collected that the answer never covered.
+#[derive(Debug, Clone, Default)]
+pub struct ExpectedPlan {
+    /// Visible GitHub repositories with their `added_at`.
+    pub repos: Option<BTreeMap<String, OffsetDateTime>>,
+    /// Market holdings of the price source being fetched.
+    pub holdings: Option<Vec<MarketHolding>>,
+    /// Local day boundary, for sources with local days.
+    pub local_offset_minutes: Option<i32>,
 }
 
 /// Database handle for the `insights_collector` role.
 pub struct CollectorStore {
     client: Client,
+    commit_stats_cache: CommitStatsCache,
 }
 
 impl CollectorStore {
     pub async fn connect(url: &str, opts: StartupOptions) -> Result<Self, StoreError> {
         let client = connect_as_role(url, "insights_collector", opts).await?;
-        Ok(Self { client })
+        Ok(Self {
+            client,
+            commit_stats_cache: CommitStatsCache::default(),
+        })
+    }
+
+    /// In-memory GitHub commit statistics, kept for the life of the process: the numbers of a
+    /// SHA never change, so hourly runs need not request them again.
+    pub fn commit_stats_cache(&self) -> CommitStatsCache {
+        self.commit_stats_cache.clone()
     }
 
     pub fn client(&self) -> &Client {
@@ -376,18 +395,6 @@ impl CollectorStore {
             .await
             .map_err(StoreError::from_pg)?;
         Ok(row.get(0))
-    }
-
-    /// Acquire the per-source session advisory lock (blocking until any overlapping run finishes).
-    pub async fn lock_source(&self, source: SourceId) -> Result<(), StoreError> {
-        self.client
-            .execute(
-                "SELECT pg_advisory_lock($1)",
-                &[&source.advisory_lock_key()],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-        Ok(())
     }
 
     /// Release the per-source session advisory lock.
@@ -486,48 +493,12 @@ impl CollectorStore {
 
     /// Read configured `local_utc_offset_minutes` from `activity.setting` (fallback 480).
     pub async fn load_local_utc_offset_minutes(&self) -> Result<i32, StoreError> {
-        let row = self
-            .client
-            .query_opt(
-                "SELECT value FROM activity.setting WHERE key = 'local_utc_offset_minutes'",
-                &[],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-        match row {
-            Some(r) => {
-                let v: String = r.get(0);
-                v.trim().parse::<i32>().map_err(|_| {
-                    StoreError::Database("invalid local_utc_offset_minutes".to_owned())
-                })
-            }
-            None => Ok(480),
-        }
+        query_local_offset(&self.client).await
     }
 
     /// Read visible repositories from `activity.repo`.
     pub async fn load_visible_repos(&self) -> Result<Vec<ActiveRepoRow>, StoreError> {
-        let rows = self
-            .client
-            .query(
-                "SELECT id, to_char(added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
-                 FROM activity.repo \
-                 WHERE NOT hidden \
-                 ORDER BY id",
-                &[],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let id: String = row.get(0);
-            let ts: String = row.get(1);
-            out.push(ActiveRepoRow {
-                id,
-                added_at: parse_rfc3339(&ts).map_err(StoreError::Database)?,
-            });
-        }
-        Ok(out)
+        query_visible_repos(&self.client).await
     }
 
     /// Find existing coverage days for `github` whose `fetched_at` is older than a visible repo's `added_at` (§3.3),
@@ -567,30 +538,53 @@ impl CollectorStore {
             .collect())
     }
 
-    /// Return open coverage days strictly before `today` for a given source (used by CoinGecko
-    /// to close yesterday's open row cleanly on rollover).
-    pub async fn load_open_prior_days(
+    /// Older days that still need fetching, oldest first: days in `[floor, to]` whose coverage row
+    /// is not `complete`, and days from `uncollected_from` on without any coverage row.
+    pub async fn load_open_days(
         &self,
         source: SourceId,
-        today: Date,
+        floor: Date,
+        uncollected_from: Option<Date>,
+        to: Date,
     ) -> Result<Vec<Date>, StoreError> {
-        let today_str = format_date(today);
         let rows = self
             .client
             .query(
-                "SELECT day::text FROM activity.coverage \
-                 WHERE source = $1 AND state = 'partial' AND reason = 'open' AND day < $2::text::date \
-                 ORDER BY day ASC",
-                &[&source.as_str(), &today_str],
+                "SELECT g::date::text \
+                 FROM generate_series($2::text::date, $3::text::date, interval '1 day') AS g \
+                 LEFT JOIN activity.coverage c ON c.source = $1 AND c.day = g::date \
+                 WHERE c.state <> 'complete' \
+                    OR (c.state IS NULL AND g::date >= $4::text::date) \
+                 ORDER BY g",
+                &[
+                    &source.as_str(),
+                    &format_date(floor),
+                    &format_date(to),
+                    &uncollected_from.map(format_date),
+                ],
             )
             .await
             .map_err(StoreError::from_pg)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let s: String = row.get(0);
-            out.push(parse_date(&s).map_err(StoreError::Database)?);
-        }
-        Ok(out)
+        rows.iter()
+            .map(|r| parse_date(r.get(0)).map_err(StoreError::Database))
+            .collect()
+    }
+
+    /// Oldest day with a coverage row for `source`.
+    pub async fn first_covered_day(&self, source: SourceId) -> Result<Option<Date>, StoreError> {
+        let day: Option<String> = self
+            .client
+            .query_one(
+                "SELECT min(day)::text FROM activity.coverage WHERE source = $1",
+                &[&source.as_str()],
+            )
+            .await
+            .map_err(StoreError::from_pg)?
+            .get(0);
+        day.as_deref()
+            .map(parse_date)
+            .transpose()
+            .map_err(StoreError::Database)
     }
 
     /// Load open PR numbers for GitHub so older still-open PRs can be refreshed (§6.2).
@@ -624,35 +618,7 @@ impl CollectorStore {
         &self,
         price_source: &str,
     ) -> Result<Vec<MarketHolding>, StoreError> {
-        let rows = self
-            .client
-            .query(
-                "SELECT id, symbol, trim(ccy), price_source, opened_on::text, closed_on::text \
-                 FROM wealth.holding \
-                 WHERE kind = 'market' AND price_source = $1 \
-                 ORDER BY sort, id",
-                &[&price_source],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in rows {
-            let opened_s: String = row.get(4);
-            let closed_s: Option<String> = row.get(5);
-            out.push(MarketHolding {
-                id: row.get(0),
-                symbol: row.get(1),
-                ccy: row.get(2),
-                price_source: row.get(3),
-                opened_on: parse_date(&opened_s).map_err(StoreError::Database)?,
-                closed_on: closed_s
-                    .as_deref()
-                    .map(parse_date)
-                    .transpose()
-                    .map_err(StoreError::Database)?,
-            });
-        }
-        Ok(out)
+        query_market_holdings(&self.client, price_source).await
     }
 
     /// Dedicated posting transaction for `fixed` bills (§3.3).
@@ -789,8 +755,8 @@ impl CollectorStore {
 
     /// Commit a staged fetched-source batch in a single transaction (§3.3 Outcomes 3, 4, 5).
     ///
-    /// Acquires `CONFIG_SYNC_LOCK_KEY` and revalidates source activation (and visible repo plan
-    /// for GitHub) before writing so concurrent config changes cannot corrupt coverage.
+    /// Acquires `CONFIG_SYNC_LOCK_KEY` and revalidates source activation and [`ExpectedPlan`]
+    /// before writing so concurrent config changes cannot corrupt coverage.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_fetched_run(
         &mut self,
@@ -801,7 +767,7 @@ impl CollectorStore {
         next_attempt_at: OffsetDateTime,
         mode: WriteMode,
         backfill_span: Option<(Date, Date)>,
-        expected_repo_plan: Option<&ExpectedRepoPlan>,
+        expected_plan: Option<&ExpectedPlan>,
         override_cursor: Option<Option<&serde_json::Value>>,
     ) -> Result<(), StoreError> {
         let is_backfill = mode == WriteMode::Backfill;
@@ -835,28 +801,8 @@ impl CollectorStore {
             )));
         }
 
-        if let Some(plan) = expected_repo_plan {
-            let db_repos = tx
-                .query(
-                    "SELECT id, to_char(added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
-                     FROM activity.repo WHERE NOT hidden ORDER BY id",
-                    &[],
-                )
-                .await
-                .map_err(StoreError::from_pg)?;
-            let mut current: BTreeMap<String, OffsetDateTime> = BTreeMap::new();
-            for r in db_repos {
-                let id: String = r.get(0);
-                let ts: String = r.get(1);
-                let dt = parse_rfc3339(&ts).map_err(StoreError::Database)?;
-                current.insert(id, dt);
-            }
-            if current != plan.repos {
-                return Err(StoreError::StaleConfig(
-                    "visible GitHub repository set changed concurrently during fetch; aborting commit"
-                        .to_owned(),
-                ));
-            }
+        if let Some(plan) = expected_plan {
+            verify_plan_tx(&tx, source, plan).await?;
         }
 
         let mut earliest_wealth_day: Option<Date> = None;
@@ -1111,6 +1057,16 @@ impl CollectorStore {
             .transpose()
             .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
 
+        // A removed rate must also take back its freshness, so FX reports the newest stored rate.
+        let data_as_of = if source == SourceId::Fx && !is_backfill {
+            newest_fx_rate_day_tx(&tx)
+                .await?
+                .map(|day| end_of_day_utc(day, local_offset_minutes).min(at_utc))
+        } else {
+            batch.data_as_of
+        };
+        let exact_data_as_of = source == SourceId::Fx;
+
         if mode == WriteMode::Backfill {
             // Backfill owns ONLY backfill_cursor (§3.3 #5).
             tx.execute(
@@ -1121,7 +1077,7 @@ impl CollectorStore {
             .map_err(StoreError::from_pg)?;
         } else if mode == WriteMode::LiveFinal && !batch.incomplete {
             // Outcome 3: Complete live run.
-            let data_as_of_str = batch.data_as_of.map(format_rfc3339);
+            let data_as_of_str = data_as_of.map(format_rfc3339);
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
@@ -1132,7 +1088,8 @@ impl CollectorStore {
                      last_error_status = NULL, \
                      last_error = NULL, \
                      next_attempt_at = $3::text::timestamptz, \
-                     data_as_of = COALESCE($4::text::timestamptz, data_as_of), \
+                     data_as_of = CASE WHEN $7 THEN $4::text::timestamptz \
+                         ELSE COALESCE($4::text::timestamptz, data_as_of) END, \
                      covered_through = CASE \
                          WHEN $5::text::date IS NULL THEN covered_through \
                          WHEN covered_through IS NULL THEN $5::text::date \
@@ -1147,24 +1104,26 @@ impl CollectorStore {
                     &data_as_of_str,
                     &covered_str,
                     &cursor_json,
+                    &exact_data_as_of,
                 ],
             )
             .await
             .map_err(StoreError::from_pg)?;
-        } else if mode == WriteMode::LiveDeferred && !batch.incomplete {
-            // Intermediate live/catch-up chunk: commits data & progress without moving `last_success_at`.
-            let data_as_of_str = batch.data_as_of.map(format_rfc3339);
+        } else if matches!(mode, WriteMode::LiveDeferred | WriteMode::History) {
+            // Data and progress only; `finish_live_run` or `record_failure` writes the outcome.
+            let data_as_of_str = data_as_of
+                .filter(|_| {
+                    exact_data_as_of || (mode == WriteMode::LiveDeferred && !batch.incomplete)
+                })
+                .map(format_rfc3339);
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
                  SET last_attempt_at = $2::text::timestamptz, \
                      next_attempt_at = $3::text::timestamptz, \
-                     data_as_of = COALESCE($4::text::timestamptz, data_as_of), \
-                     covered_through = CASE \
-                         WHEN $5::text::date IS NULL THEN covered_through \
-                         WHEN covered_through IS NULL THEN $5::text::date \
-                         ELSE GREATEST(covered_through, $5::text::date) \
-                     END, \
+                     data_as_of = CASE WHEN $7 THEN $4::text::timestamptz \
+                         ELSE COALESCE($4::text::timestamptz, data_as_of) END, \
+                     covered_through = GREATEST(covered_through, $5::text::date), \
                      cursor = COALESCE($6::text::jsonb, cursor) \
                  WHERE id = $1",
                 &[
@@ -1174,6 +1133,7 @@ impl CollectorStore {
                     &data_as_of_str,
                     &covered_str,
                     &cursor_json,
+                    &exact_data_as_of,
                 ],
             )
             .await
@@ -1183,13 +1143,20 @@ impl CollectorStore {
             // Record the uncertified gap visibly in `last_error` alongside `last_incomplete_at`.
             let covered_str = latest_covered_day.map(format_date);
             let gap_msg = match batch.first_uncertified_day {
-                Some(d) => format!("day {} could not be certified complete (uncertified gap)", format_date(d)),
-                None => "one or more days could not be certified complete (uncertified gap)".to_owned(),
+                Some(d) => format!(
+                    "day {} could not be certified complete (uncertified gap)",
+                    format_date(d)
+                ),
+                None => {
+                    "one or more days could not be certified complete (uncertified gap)".to_owned()
+                }
             };
             tx.execute(
                 "UPDATE activity.source \
                  SET last_attempt_at = $2::text::timestamptz, \
                      last_incomplete_at = $2::text::timestamptz, \
+                     last_error_kind = NULL, \
+                     last_error_status = NULL, \
                      last_error = $6, \
                      next_attempt_at = $3::text::timestamptz, \
                      covered_through = CASE \
@@ -1216,39 +1183,52 @@ impl CollectorStore {
         Ok(())
     }
 
-    /// Record an incomplete live outcome without modifying `last_success_at` or `data_as_of`.
-    pub async fn record_incomplete_status(
+    /// Write the outcome of a live run whose data was committed in several parts.
+    ///
+    /// `gap = None` is a complete run (§3.3 #3). `gap = Some(text)` is an incomplete run (§3.3 #4):
+    /// `last_success_at` and `data_as_of` do not move and `text` names the open gap.
+    pub async fn finish_live_run(
         &mut self,
         source: SourceId,
         at_utc: OffsetDateTime,
         next_attempt_at: OffsetDateTime,
-        cursor: Option<&serde_json::Value>,
+        cursor: &serde_json::Value,
+        gap: Option<&str>,
     ) -> Result<(), StoreError> {
-        let source_str = source.as_str();
-        let at_str = format_rfc3339(at_utc);
-        let next_str = format_rfc3339(next_attempt_at);
-        let cursor_json = cursor
-            .map(serde_json::to_string)
-            .transpose()
+        let cursor_json = serde_json::to_string(cursor)
             .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
-        let gap_msg = "one or more historical days remain uncertified (retried daily)";
+        let outcome_columns = if gap.is_some() {
+            "last_incomplete_at = $2::text::timestamptz"
+        } else {
+            "last_success_at = $2::text::timestamptz, last_failure_at = NULL"
+        };
         self.client
             .execute(
-                "UPDATE activity.source \
-                 SET last_attempt_at = $2::text::timestamptz, \
-                     last_incomplete_at = $2::text::timestamptz, \
-                     last_error = COALESCE(last_error, $5), \
-                     next_attempt_at = $3::text::timestamptz, \
-                     cursor = COALESCE($4::text::jsonb, cursor) \
-                 WHERE id = $1",
-                &[&source_str, &at_str, &next_str, &cursor_json, &gap_msg],
+                &format!(
+                    "UPDATE activity.source \
+                     SET last_attempt_at = $2::text::timestamptz, \
+                         next_attempt_at = $3::text::timestamptz, \
+                         cursor = $4::text::jsonb, \
+                         last_error_kind = NULL, \
+                         last_error_status = NULL, \
+                         last_error = $5, \
+                         {outcome_columns} \
+                     WHERE id = $1"
+                ),
+                &[
+                    &source.as_str(),
+                    &format_rfc3339(at_utc),
+                    &format_rfc3339(next_attempt_at),
+                    &cursor_json,
+                    &gap,
+                ],
             )
             .await
             .map_err(StoreError::from_pg)?;
         Ok(())
     }
 
-    /// Update only `activity.source.cursor` (used to record daily retry throttling on a failed old catch-up chunk).
+    /// Update only `activity.source.cursor` (progress of older days when the run itself failed).
     pub async fn update_live_cursor(
         &mut self,
         source: SourceId,
@@ -1320,6 +1300,136 @@ impl CollectorStore {
             .map_err(StoreError::from_pg)?;
         Ok(())
     }
+}
+
+/// Compare the plan captured before the fetch with the current configuration.
+async fn verify_plan_tx(
+    tx: &Transaction<'_>,
+    source: SourceId,
+    plan: &ExpectedPlan,
+) -> Result<(), StoreError> {
+    if let Some(expected) = &plan.repos {
+        let current: BTreeMap<String, OffsetDateTime> = query_visible_repos(tx)
+            .await?
+            .into_iter()
+            .map(|repo| (repo.id, repo.added_at))
+            .collect();
+        if current != *expected {
+            return Err(StoreError::StaleConfig(
+                "visible GitHub repository set changed concurrently during fetch; aborting commit"
+                    .to_owned(),
+            ));
+        }
+    }
+    if let Some(expected) = &plan.holdings
+        && query_market_holdings(tx, source.as_str()).await? != *expected
+    {
+        return Err(StoreError::StaleConfig(format!(
+            "market holdings of '{}' changed concurrently during fetch; aborting commit",
+            source.as_str()
+        )));
+    }
+    if let Some(expected) = plan.local_offset_minutes
+        && query_local_offset(tx).await? != expected
+    {
+        return Err(StoreError::StaleConfig(
+            "the local UTC offset changed concurrently during fetch; aborting commit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Configured `local_utc_offset_minutes` (fallback 480).
+async fn query_local_offset(db: &impl GenericClient) -> Result<i32, StoreError> {
+    let row = db
+        .query_opt(
+            "SELECT value FROM activity.setting WHERE key = 'local_utc_offset_minutes'",
+            &[],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
+    match row {
+        Some(r) => {
+            let v: String = r.get(0);
+            v.trim()
+                .parse::<i32>()
+                .map_err(|_| StoreError::Database("invalid local_utc_offset_minutes".to_owned()))
+        }
+        None => Ok(480),
+    }
+}
+
+async fn query_visible_repos(db: &impl GenericClient) -> Result<Vec<ActiveRepoRow>, StoreError> {
+    let rows = db
+        .query(
+            "SELECT id, to_char(added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+             FROM activity.repo \
+             WHERE NOT hidden \
+             ORDER BY id",
+            &[],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
+    rows.iter()
+        .map(|row| {
+            let ts: String = row.get(1);
+            Ok(ActiveRepoRow {
+                id: row.get(0),
+                added_at: parse_rfc3339(&ts).map_err(StoreError::Database)?,
+            })
+        })
+        .collect()
+}
+
+async fn query_market_holdings(
+    db: &impl GenericClient,
+    price_source: &str,
+) -> Result<Vec<MarketHolding>, StoreError> {
+    let rows = db
+        .query(
+            "SELECT id, symbol, trim(ccy), price_source, opened_on::text, closed_on::text \
+             FROM wealth.holding \
+             WHERE kind = 'market' AND price_source = $1 \
+             ORDER BY sort, id",
+            &[&price_source],
+        )
+        .await
+        .map_err(StoreError::from_pg)?;
+    rows.iter()
+        .map(|row| {
+            let opened: String = row.get(4);
+            let closed: Option<String> = row.get(5);
+            Ok(MarketHolding {
+                id: row.get(0),
+                symbol: row.get(1),
+                ccy: row.get(2),
+                price_source: row.get(3),
+                opened_on: parse_date(&opened).map_err(StoreError::Database)?,
+                closed_on: closed
+                    .as_deref()
+                    .map(parse_date)
+                    .transpose()
+                    .map_err(StoreError::Database)?,
+            })
+        })
+        .collect()
+}
+
+/// Newest stored USD/SGD rate day, after this transaction's changes.
+async fn newest_fx_rate_day_tx(tx: &Transaction<'_>) -> Result<Option<Date>, StoreError> {
+    let day: Option<String> = tx
+        .query_one(
+            "SELECT max(day)::text FROM activity.observation \
+             WHERE source = 'fx' AND metric = 'rate'",
+            &[],
+        )
+        .await
+        .map_err(StoreError::from_pg)?
+        .get(0);
+    day.as_deref()
+        .map(parse_date)
+        .transpose()
+        .map_err(StoreError::Database)
 }
 
 fn track_min_day(slot: &mut Option<Date>, day: Date) {
@@ -1486,6 +1596,7 @@ impl ConfigStore {
         .map_err(StoreError::from_pg)?;
 
         let mut active_repo_ids: Vec<String> = Vec::with_capacity(resolved_repos.len());
+        // `added_at` is written once: a repository that is shown again keeps it (§6.2 step 4).
         for repo in &resolved_repos {
             active_repo_ids.push(repo.id.clone());
             tx.execute(
@@ -1494,8 +1605,7 @@ impl ConfigStore {
                  ON CONFLICT (id) DO UPDATE \
                  SET name = EXCLUDED.name, \
                      slot = EXCLUDED.slot, \
-                     hidden = false, \
-                     added_at = CASE WHEN activity.repo.hidden THEN EXCLUDED.added_at ELSE activity.repo.added_at END",
+                     hidden = false",
                 &[&repo.id, &repo.name, &repo.slot, &at_str],
             )
             .await
@@ -1748,14 +1858,11 @@ impl ConfigStore {
 
 /// Helper to construct an `auth` failure when a required credential becomes unreadable after activation.
 pub fn missing_credential_error(source: SourceId) -> FetchError {
-    FetchError {
-        kind: ErrorKind::Auth,
-        http_status: None,
-        message: format!(
+    FetchError::auth(
+        None,
+        format!(
             "required credential file for {} is missing or unreadable; check mounted secrets",
             source.as_str()
         ),
-        retry_after_s: None,
-        cancelled: false,
-    }
+    )
 }

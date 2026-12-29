@@ -3,10 +3,9 @@
 //! non-blocking per-source locking, backoff/jitter, and cancellation-aware shutdown
 //! (Contract §1 A10, §3.3, §6.2).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rand::RngExt;
 use reqwest::Client;
@@ -15,16 +14,21 @@ use time::{Date, Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::watch;
 use tracing::{error, info, warn};
 
-use crate::adapters::{AdapterContext, CommitStatsCache, ProviderEndpoints, adapter_for};
+use crate::adapters::{Adapter, AdapterContext, PrReviewsCache, ProviderEndpoints, adapter_for};
 use crate::clock::{Clock, format_date, local_date, parse_date, sub_days};
 use crate::config::InsightsConfig;
 use crate::http::RetryPolicy;
 use crate::redact::redact_error;
-use crate::store::{CollectorStore, ExpectedRepoPlan, SourceRow, StoreError, WriteMode};
-use crate::types::{DayBasis, ErrorKind, FetchError, FetchWindow, SourceId};
+use crate::store::{CollectorStore, ExpectedPlan, SourceRow, StoreError, WriteMode};
+use crate::types::{
+    DayBasis, DayOutcome, ErrorKind, FetchError, FetchWindow, FetchedBatch, SourceId,
+};
 
 /// Maximum number of historical stale GitHub days caught up per hourly live run (Fable #11).
 pub const MAX_STALE_GITHUB_DAYS_PER_RUN: usize = 7;
+
+/// Longest wait taken from a provider header; protects the date arithmetic.
+const MAX_RETRY_AFTER_S: u64 = 366 * 86_400;
 
 /// Runner tuning parameters.
 #[derive(Debug, Clone, Copy)]
@@ -35,6 +39,9 @@ pub struct RunnerOptions {
     pub poll_interval: Duration,
     /// HTTP retry policy for transient failures.
     pub retry: RetryPolicy,
+    /// How long a backfill that has given up its lock waits for a due scheduled run to take
+    /// over. Longer than `poll_interval`, so that a running collector notices the slot.
+    pub backfill_yield: Duration,
 }
 
 impl Default for RunnerOptions {
@@ -43,6 +50,7 @@ impl Default for RunnerOptions {
             max_jitter_s: 60,
             poll_interval: Duration::from_secs(60),
             retry: RetryPolicy::default(),
+            backfill_yield: Duration::from_secs(90),
         }
     }
 }
@@ -101,9 +109,11 @@ pub fn compute_failure_next_attempt(
 ) -> OffsetDateTime {
     let next_slot = compute_next_slot(source, now_utc, local_offset_minutes, max_jitter_s);
     match err.kind {
+        // A new AWS run is a new billed request, so AWS waits for its daily slot.
+        _ if source == SourceId::Aws && err.retry_after_s.is_none() => next_slot,
         ErrorKind::Auth => next_slot,
         ErrorKind::RateLimited | ErrorKind::Upstream if err.retry_after_s.is_some() => {
-            let ra = err.retry_after_s.unwrap_or(0) as i64;
+            let ra = err.retry_after_s.unwrap_or(0).min(MAX_RETRY_AFTER_S) as i64;
             let deadline = now_utc + TimeDuration::seconds(ra);
             let slot_at_or_after = source.next_slot_after_with_offset(
                 deadline - TimeDuration::seconds(1),
@@ -146,7 +156,8 @@ fn live_chunk_days(source: SourceId) -> i64 {
     match source {
         SourceId::Anthropic | SourceId::OpenAi | SourceId::Github => 31,
         SourceId::OpenRouter => 31,
-        SourceId::Aws => 90,
+        // Only used after AWS paged the long request; as long as the live window, which fits.
+        SourceId::Aws => 7,
         SourceId::Fx | SourceId::Yahoo | SourceId::CoinGecko => 31,
         SourceId::Fixed => 400,
     }
@@ -161,10 +172,6 @@ fn backfill_chunk_days(source: SourceId) -> i64 {
         SourceId::Fx | SourceId::Yahoo | SourceId::CoinGecko => 31,
         SourceId::Fixed => 400,
     }
-}
-
-fn new_commit_stats_cache() -> CommitStatsCache {
-    Arc::new(Mutex::new(HashMap::new()))
 }
 
 /// Reload and validate `insights.toml` from `config_path`, then execute one live run.
@@ -183,16 +190,16 @@ pub async fn run_once_from_path(
     run_once(store, http, &cfg, endpoints, clock, opts, source, cancel).await
 }
 
-/// Run a single live collection pass for `source` with non-blocking per-source locking.
+/// Release the source lock. A statement that was cancelled while it waited in PostgreSQL still
+/// occupies the connection, so the wait is bounded; closing the connection frees the lock too.
+async fn release_lock(store: &CollectorStore, source: SourceId) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), store.unlock_source(source)).await;
+}
+
+/// Run a single live collection pass for `source`.
 ///
-/// - Uses `try_lock_source` so an overlapping manual backfill causes a clean skip rather
-///   than a 30-second statement timeout failure (Fable R2-4).
-/// - ALWAYS collects and commits the current live re-fetch window ending today FIRST so an
-///   old incomplete/failing chunk can never block current data (Fable R2-1).
-/// - Performs oldest-first historical catch-up (fresh install or downtime > refetch window)
-///   after the live window, throttling stuck old chunks to at most one retry per day and
-///   never moving `last_success_at` when the overall run ends incomplete.
-/// - Records stale repository plan refusals and DB write failures in `activity.source`.
+/// The per-source lock is not waited for: when a backfill of the same source holds it, the run
+/// is skipped instead of failing on the role's statement timeout. See [`run_once_locked`].
 #[allow(clippy::too_many_arguments)]
 pub async fn run_once(
     store: &mut CollectorStore,
@@ -212,10 +219,241 @@ pub async fn run_once(
         return Ok(RunOutcome::SkippedLocked);
     }
     let res = run_once_locked(store, http, config, endpoints, clock, opts, source, cancel).await;
-    let _ = store.unlock_source(source).await;
+    release_lock(store, source).await;
     res
 }
 
+/// Delay before the second request of an AWS day while older days are still open. Every run
+/// sends at most one billed request, so older days are fetched by a follow-up run.
+const AWS_FOLLOW_UP_DELAY: TimeDuration = TimeDuration::minutes(5);
+
+/// Values shared by every write of one live run.
+struct RunScope<'a> {
+    source: SourceId,
+    now_utc: OffsetDateTime,
+    /// Taken together with `now_utc`; turns a `Retry-After` received later in the run into an
+    /// absolute time.
+    started: Instant,
+    local_offset: i32,
+    next_slot: OffsetDateTime,
+    plan: &'a ExpectedPlan,
+    secrets: &'a [&'a str],
+    max_jitter_s: u64,
+}
+
+impl RunScope<'_> {
+    /// Record a failed run (§3.3 #2) with the retry time that fits the error.
+    async fn fail(
+        &self,
+        store: &mut CollectorStore,
+        err: &FetchError,
+    ) -> Result<RunOutcome, StoreError> {
+        let mut timed = err.clone();
+        if let Some(deadline) = err.retry_deadline {
+            let from_start = deadline.saturating_duration_since(self.started);
+            timed.retry_after_s = Some(from_start.as_millis().div_ceil(1000) as u64);
+        }
+        let next_try = compute_failure_next_attempt(
+            self.source,
+            &timed,
+            self.now_utc,
+            self.local_offset,
+            self.max_jitter_s,
+        );
+        store
+            .record_failure(self.source, err, self.secrets, self.now_utc, next_try)
+            .await?;
+        Ok(RunOutcome::Failed)
+    }
+
+    /// Commit one batch. A refused plan or a database write error is recorded in
+    /// `activity.source`, so the source is not fetched again every 60 seconds.
+    async fn commit(
+        &self,
+        store: &mut CollectorStore,
+        batch: &FetchedBatch,
+        mode: WriteMode,
+        override_cursor: Option<Option<&serde_json::Value>>,
+    ) -> Result<RunOutcome, StoreError> {
+        let written = store
+            .write_fetched_run(
+                self.source,
+                batch,
+                self.now_utc,
+                self.local_offset,
+                self.next_slot,
+                mode,
+                None,
+                Some(self.plan),
+                override_cursor,
+            )
+            .await;
+        match written {
+            Ok(()) => {
+                info!(
+                    source = self.source.as_str(),
+                    days = batch.days.len(),
+                    incomplete = batch.incomplete,
+                    "collection chunk committed"
+                );
+                Ok(if batch.incomplete {
+                    RunOutcome::Incomplete
+                } else {
+                    RunOutcome::Succeeded
+                })
+            }
+            Err(StoreError::StaleConfig(msg)) => {
+                let _ = self
+                    .fail(store, &FetchError::upstream(None, msg.clone()))
+                    .await;
+                Err(StoreError::StaleConfig(msg))
+            }
+            Err(err) => {
+                let err = FetchError::upstream(None, format!("database commit failed: {err}"));
+                warn!(
+                    source = self.source.as_str(),
+                    error = %redact_error(&err.message, self.secrets),
+                    "collection write failed; recording failure to prevent tight retry loop"
+                );
+                self.fail(store, &err).await
+            }
+        }
+    }
+}
+
+/// True when the error concerns the requested days (the provider refused or garbled this one
+/// answer) and other days may still be fetched. Rate limits, network and credential errors
+/// concern the whole provider and end the run.
+fn is_window_specific(err: &FetchError) -> bool {
+    matches!(err.kind, ErrorKind::Parse | ErrorKind::Upstream) && err.retry_after_s.is_none()
+}
+
+fn history_gap_text(first_open: Date) -> String {
+    format!(
+        "day {} is uncertified; it and other open older days are requested again, newer days are collected",
+        format_date(first_open)
+    )
+}
+
+/// Oldest day this source collects by itself. CoinGecko starts with its first run, so its
+/// history begins at the first stored day.
+async fn history_floor(
+    store: &CollectorStore,
+    source: SourceId,
+    today: Date,
+) -> Result<Date, StoreError> {
+    let floor = source.backfill_floor_date(today);
+    if source != SourceId::CoinGecko {
+        return Ok(floor);
+    }
+    Ok(store
+        .first_covered_day(source)
+        .await?
+        .map_or(floor, |day| day.min(floor)))
+}
+
+/// Read what this run will vouch for: repositories, market holdings and the local day boundary.
+/// Every commit compares it again under the config lock.
+async fn capture_plan(
+    store: &CollectorStore,
+    config: &InsightsConfig,
+    source: SourceId,
+    local_offset: i32,
+) -> Result<ExpectedPlan, StoreError> {
+    let mut plan = ExpectedPlan::default();
+    match source {
+        SourceId::Github => {
+            let visible = store.load_visible_repos().await?;
+            let cfg_ids: BTreeSet<String> = config
+                .resolved_github_repos()
+                .map_err(StoreError::Config)?
+                .into_iter()
+                .map(|r| r.id)
+                .collect();
+            let repos: BTreeMap<String, OffsetDateTime> =
+                visible.into_iter().map(|r| (r.id, r.added_at)).collect();
+            if !repos.keys().eq(cfg_ids.iter()) {
+                return Err(StoreError::StaleConfig(
+                    "local insights.toml GitHub repository set differs from synced activity.repo; run sync-config".to_owned(),
+                ));
+            }
+            plan.repos = Some(repos);
+        }
+        SourceId::Yahoo => plan.holdings = Some(store.load_market_holdings("yahoo").await?),
+        SourceId::CoinGecko => {
+            plan.holdings = Some(store.load_market_holdings("coingecko").await?);
+        }
+        _ => {}
+    }
+    if source.day_basis() == DayBasis::Local {
+        plan.local_offset_minutes = Some(local_offset);
+    }
+    Ok(plan)
+}
+
+fn cursor_day(cursor: Option<&serde_json::Value>, key: &str) -> Option<Date> {
+    cursor?
+        .get(key)?
+        .as_str()
+        .and_then(|text| parse_date(text).ok())
+}
+
+/// Group uncertified days into request windows of at most `chunk_days`, oldest first.
+///
+/// With `with_neighbours` a gap is widened by one day on each side inside `[from, to]`: an answer
+/// that holds the neighbours but not the gap proves that the provider replied and left the day out.
+fn history_windows(
+    days: &[Date],
+    from: Date,
+    to: Date,
+    chunk_days: i64,
+    with_neighbours: bool,
+) -> Vec<(Date, Date)> {
+    let mut groups: Vec<(Date, Date)> = Vec::new();
+    for &day in days {
+        match groups.last_mut() {
+            Some((_, end)) if end.next_day() == Some(day) => *end = day,
+            _ => groups.push((day, day)),
+        }
+    }
+    let mut windows = Vec::new();
+    for (start, end) in groups {
+        let (mut cur, end) = if with_neighbours {
+            (
+                sub_days(start, 1).max(from),
+                end.next_day().unwrap_or(end).min(to),
+            )
+        } else {
+            (start, end)
+        };
+        while cur <= end {
+            let chunk_end = (cur + TimeDuration::days(chunk_days - 1)).min(end);
+            windows.push((cur, chunk_end));
+            match chunk_end.next_day() {
+                Some(next) => cur = next,
+                None => break,
+            }
+        }
+    }
+    windows
+}
+
+/// Run one live pass while the source lock is held.
+///
+/// 1. The re-fetch window ending today is fetched and committed first.
+/// 2. Older days without complete coverage follow, oldest first. A window that cannot be
+///    certified stays an open gap, the pass continues behind it, and the gap is requested
+///    again at most once per day.
+/// 3. Days fetched before a repository was added are fetched again for that repository.
+///
+/// Every window is one transaction, so a day is stored only with its own coverage row. The
+/// outcome of the run is written last: success needs every requested day and leaves no open
+/// day behind, a failure names the days that failed, and both never carry the same instant.
+///
+/// The cursor keeps `last_day` before the first uncertified day, plus:
+/// `retry_day` (day of the last finished pass over older days), `resume_from` (where an
+/// unfinished pass continues), `paged` and `live_day` (AWS paged its long answer; day of the
+/// last stored live window), and `stale_retry_day` / `stale_after` (the pass of step 3).
 #[allow(clippy::too_many_arguments)]
 async fn run_once_locked(
     store: &mut CollectorStore,
@@ -243,14 +481,21 @@ async fn run_once_locked(
     }
 
     let now_utc = clock.now_utc();
+    let started = Instant::now();
     let local_offset = store.load_local_utc_offset_minutes().await?;
     let next_slot = compute_next_slot(source, now_utc, local_offset, opts.max_jitter_s);
 
     // Fixed bills use their own serialized posting transaction (§3.3).
     if source == SourceId::Fixed {
-        let posted = store.post_fixed_bills(now_utc, next_slot, None).await?;
-        info!(source = "fixed", posted, "fixed bill posting complete");
-        return Ok(RunOutcome::Succeeded);
+        let mut cancel = cancel.clone();
+        tokio::select! {
+            posted = store.post_fixed_bills(now_utc, next_slot, None) => {
+                info!(source = "fixed", posted = posted?, "fixed bill posting complete");
+                return Ok(RunOutcome::Succeeded);
+            }
+            // Dropping the transaction rolls it back.
+            _ = cancel.wait_for(|stop| *stop) => return Ok(RunOutcome::Cancelled),
+        }
     }
 
     let adapter = adapter_for(source)
@@ -259,640 +504,444 @@ async fn run_once_locked(
     let mounted_secrets = config.collect_mounted_secrets();
     let secret_refs: Vec<&str> = mounted_secrets.iter().map(String::as_str).collect();
 
-    // For GitHub, capture and verify the visible repository plan BEFORE fetching (Astra #4).
-    // Record a visible failure in `activity.source` on refusal (Fable R2-4).
-    let expected_repo_plan = if source == SourceId::Github {
-        let visible = store.load_visible_repos().await?;
-        let db_ids: BTreeSet<String> = visible.iter().map(|r| r.id.clone()).collect();
-        let cfg_repos = config.resolved_github_repos().map_err(StoreError::Config)?;
-        let cfg_ids: BTreeSet<String> = cfg_repos.into_iter().map(|r| r.id).collect();
-        if db_ids != cfg_ids {
-            let msg = "local insights.toml GitHub repository set differs from synced activity.repo; run sync-config".to_owned();
+    let plan = match capture_plan(store, config, source, local_offset).await {
+        Ok(plan) => plan,
+        Err(StoreError::StaleConfig(msg)) => {
             let err = FetchError::upstream(None, msg.clone());
             let _ = store
                 .record_failure(source, &err, &secret_refs, now_utc, next_slot)
                 .await;
             return Err(StoreError::StaleConfig(msg));
         }
-        let repos_map: BTreeMap<String, OffsetDateTime> =
-            visible.into_iter().map(|r| (r.id, r.added_at)).collect();
-        Some(ExpectedRepoPlan { repos: repos_map })
-    } else {
-        None
+        Err(err) => return Err(err),
     };
-
-    let market_holdings = match source {
-        SourceId::Yahoo => store.load_market_holdings("yahoo").await?,
-        SourceId::CoinGecko => store.load_market_holdings("coingecko").await?,
-        _ => Vec::new(),
+    let scope = RunScope {
+        source,
+        now_utc,
+        started,
+        local_offset,
+        next_slot,
+        plan: &plan,
+        secrets: &secret_refs,
+        max_jitter_s: opts.max_jitter_s,
     };
-    let open_github_prs = if source == SourceId::Github {
-        store.load_open_github_prs().await?
-    } else {
-        Vec::new()
-    };
+    let market_holdings = plan.holdings.clone().unwrap_or_default();
 
     let today = source_today(source, now_utc, local_offset);
-    let today_str = format_date(today);
-    let open_prior_days = if source == SourceId::CoinGecko {
-        store
-            .load_open_prior_days(SourceId::CoinGecko, today)
-            .await?
-    } else {
-        Vec::new()
-    };
-
-    let commit_stats_cache = new_commit_stats_cache();
-    let ctx = AdapterContext {
+    let live_ctx = AdapterContext {
         http,
         config,
         endpoints,
         retry: opts.retry,
         secrets: mounted_secrets.clone(),
         cancel: cancel.clone(),
-        market_holdings,
-        open_github_prs,
-        open_prior_days,
+        market_holdings: market_holdings.clone(),
+        open_github_prs: if source == SourceId::Github {
+            store.load_open_github_prs().await?
+        } else {
+            Vec::new()
+        },
         github_repo_filter: None,
-        commit_stats_cache: commit_stats_cache.clone(),
+        commit_stats_cache: store.commit_stats_cache(),
+        pr_reviews_cache: PrReviewsCache::default(),
+    };
+    // Older windows and re-fetches for new repositories skip the refresh of open pull requests:
+    // the live window has just done it.
+    let older_ctx = |repo_filter: Option<BTreeSet<String>>| AdapterContext {
+        http,
+        config,
+        endpoints,
+        retry: opts.retry,
+        secrets: mounted_secrets.clone(),
+        cancel: cancel.clone(),
+        market_holdings: market_holdings.clone(),
+        open_github_prs: Vec::new(),
+        github_repo_filter: repo_filter,
+        commit_stats_cache: live_ctx.commit_stats_cache.clone(),
+        pr_reviews_cache: live_ctx.pr_reviews_cache.clone(),
     };
 
+    let live_win = live_window(source, now_utc, local_offset);
+    let window = |from: Date, to: Date| FetchWindow {
+        from,
+        to,
+        ..live_win
+    };
+
+    // Older days that still need fetching: everything on a new installation, otherwise the days
+    // after the cursor that never became complete.
     let is_fresh =
         row.last_success_at.is_none() && row.cursor.is_none() && row.covered_through.is_none();
-    let live_win = live_window(source, now_utc, local_offset);
-    let live_from = live_win.from;
-
-    // Single-request fresh initial collection for AWS (90 d in 1 billed request, falling back
-    // to 7 d live window if paged, R2-1 item 4) and OpenRouter (all 30 d returned in 1 GET).
-    if is_fresh && matches!(source, SourceId::Aws | SourceId::OpenRouter) {
-        let init_start = source.initial_start_date(today);
-        let init_win = FetchWindow {
-            from: init_start,
-            to: today,
-            now_utc,
-            local_offset_minutes: local_offset,
-            is_backfill: false,
-        };
-        match adapter.fetch(&ctx, init_win, None).await {
-            Ok(batch) if !batch.incomplete => {
-                return commit_or_record_write_error(
-                    store,
-                    source,
-                    &batch,
-                    now_utc,
-                    local_offset,
-                    next_slot,
-                    WriteMode::LiveFinal,
-                    expected_repo_plan.as_ref(),
-                    None,
-                    &secret_refs,
-                    opts.max_jitter_s,
-                )
-                .await;
-            }
-            Ok(_paged_batch) if source == SourceId::Aws => {
-                // R2-1 item 4: AWS 90-day live answer was paged (`NextPageToken`). Fall back to
-                // the 7-day live window so recent days are collected and stored immediately,
-                // while keeping `last_success_at` unmoved and recording `last_incomplete_at`.
-                warn!(
-                    source = "aws",
-                    "90-day initial Cost Explorer response was paged; falling back to 7-day live window"
-                );
-                let throttled_cursor = json!({
-                    "last_day": format_date(sub_days(init_start, 1)),
-                    "retry_day": today_str,
-                });
-                match adapter.fetch(&ctx, live_win, None).await {
-                    Ok(live_batch) => {
-                        let res = commit_or_record_write_error(
-                            store,
-                            source,
-                            &live_batch,
-                            now_utc,
-                            local_offset,
-                            next_slot,
-                            WriteMode::LiveDeferred,
-                            expected_repo_plan.as_ref(),
-                            Some(Some(&throttled_cursor)),
-                            &secret_refs,
-                            opts.max_jitter_s,
-                        )
-                        .await?;
-                        if res == RunOutcome::Failed {
-                            return Ok(RunOutcome::Failed);
-                        }
-                        store
-                            .record_incomplete_status(
-                                source,
-                                now_utc,
-                                next_slot,
-                                Some(&throttled_cursor),
-                            )
-                            .await?;
-                        return Ok(RunOutcome::Incomplete);
-                    }
-                    Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
-                    Err(err) => {
-                        let next_try = compute_failure_next_attempt(
-                            source,
-                            &err,
-                            now_utc,
-                            local_offset,
-                            opts.max_jitter_s,
-                        );
-                        store
-                            .record_failure(source, &err, &secret_refs, now_utc, next_try)
-                            .await?;
-                        return Ok(RunOutcome::Failed);
-                    }
-                }
-            }
-            Ok(batch) => {
-                return commit_or_record_write_error(
-                    store,
-                    source,
-                    &batch,
-                    now_utc,
-                    local_offset,
-                    next_slot,
-                    WriteMode::LiveFinal,
-                    expected_repo_plan.as_ref(),
-                    None,
-                    &secret_refs,
-                    opts.max_jitter_s,
-                )
-                .await;
-            }
-            Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
-            Err(err) => {
-                let next_try = compute_failure_next_attempt(
-                    source,
-                    &err,
-                    now_utc,
-                    local_offset,
-                    opts.max_jitter_s,
-                );
-                store
-                    .record_failure(source, &err, &secret_refs, now_utc, next_try)
-                    .await?;
-                return Ok(RunOutcome::Failed);
-            }
-        }
-    }
-
-    // Determine whether older history needs catch-up (fresh install OR cursor behind live_from).
-    let catchup_start: Option<Date> = if is_fresh {
-        let init_start = source.initial_start_date(today);
-        (init_start < live_from).then_some(init_start)
-    } else if let Some(last_str) = row
-        .cursor
+    let old_cursor = if is_fresh {
+        Some(json!({
+            "last_day": format_date(sub_days(source.initial_start_date(today), 1)),
+        }))
+    } else {
+        row.cursor.clone()
+    };
+    let history_end = sub_days(live_win.from, 1);
+    let floor = history_floor(store, source, today).await?;
+    let mut open_days: BTreeSet<Date> = store
+        .load_open_days(
+            source,
+            floor,
+            cursor_day(old_cursor.as_ref(), "last_day").and_then(Date::next_day),
+            history_end,
+        )
+        .await?
+        .into_iter()
+        .collect();
+    let open_before = open_days.len();
+    let retried_today = cursor_day(old_cursor.as_ref(), "retry_day") == Some(today);
+    let paged = old_cursor
         .as_ref()
-        .and_then(|c| c.get("last_day"))
-        .and_then(|v| v.as_str())
-        && let Ok(cursor_last) = parse_date(last_str)
-        && let Some(resume_day) = cursor_last.next_day()
-        && resume_day < live_from
+        .and_then(|c| c.get("paged"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    // Days of the current pass over older days: nothing left once a pass has finished today.
+    let mut resume_from = cursor_day(old_cursor.as_ref(), "resume_from");
+    let pass_open = open_before > 0 && (resume_from.is_some() || !retried_today);
+
+    // AWS bills each request and OpenRouter returns its whole history in one answer, so older
+    // days and the live window go into a single request.
+    if let Some(&from) = open_days.first()
+        && matches!(source, SourceId::Aws | SourceId::OpenRouter)
+        && !retried_today
+        && !paged
     {
-        let floored = resume_day.max(source.backfill_floor_date(today));
-        (floored < live_from).then_some(floored)
-    } else {
-        None
-    };
-
-    let has_stale_github = if source == SourceId::Github {
-        !store.stale_github_days_with_new_repos().await?.is_empty()
-    } else {
-        false
-    };
-    let has_catchup = catchup_start.is_some();
-    let defer_live_final = has_catchup || has_stale_github;
-    let live_mode = if defer_live_final {
-        WriteMode::LiveDeferred
-    } else {
-        WriteMode::LiveFinal
-    };
-    let live_cursor_override = if defer_live_final {
-        Some(row.cursor.as_ref())
-    } else {
-        None
-    };
-
-    // PHASE 1: ALWAYS fetch and commit the current live re-fetch window ending today FIRST (R2-1)!
-    let mut cur_cursor = row.cursor.clone();
-    match adapter.fetch(&ctx, live_win, row.cursor.as_ref()).await {
-        Ok(live_batch) => {
-            let outcome = commit_or_record_write_error(
-                store,
+        let failed = match adapter.fetch(&live_ctx, window(from, today), None).await {
+            Ok(batch) if source != SourceId::Aws || batch.certifies_any_day() => {
+                return scope
+                    .commit(store, &batch, WriteMode::LiveFinal, None)
+                    .await;
+            }
+            Ok(_) => None,
+            Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
+            Err(err) if source != SourceId::Aws || !is_window_specific(&err) => {
+                return scope.fail(store, &err).await;
+            }
+            Err(err) => Some(err),
+        };
+        warn!(
+            source = "aws",
+            "the long Cost Explorer answer was paged or unusable; the live window and the older days follow in separate small runs"
+        );
+        let cursor = json!({
+            "last_day": format_date(sub_days(from, 1)),
+            "paged": true,
+        });
+        if let Some(err) = failed {
+            // Tomorrow's run starts with the small live window.
+            store.update_live_cursor(source, &cursor).await?;
+            return scope.fail(store, &err).await;
+        }
+        let soon = now_utc + AWS_FOLLOW_UP_DELAY;
+        store
+            .finish_live_run(
                 source,
-                &live_batch,
                 now_utc,
-                local_offset,
-                next_slot,
-                live_mode,
-                expected_repo_plan.as_ref(),
-                live_cursor_override,
-                &secret_refs,
-                opts.max_jitter_s,
+                soon,
+                &cursor,
+                Some(&history_gap_text(from)),
             )
             .await?;
-            match outcome {
-                RunOutcome::Failed => return Ok(RunOutcome::Failed),
-                RunOutcome::Incomplete => return Ok(RunOutcome::Incomplete),
-                _ => {
-                    if !defer_live_final && live_batch.next_cursor.is_some() {
-                        cur_cursor = live_batch.next_cursor;
-                    }
-                }
-            }
-        }
-        Err(err) if err.cancelled => {
+        return Ok(RunOutcome::Incomplete);
+    }
+    let live_day = cursor_day(old_cursor.as_ref(), "live_day");
+    let aws_history_turn = source == SourceId::Aws && paged && pass_open && live_day == Some(today);
+
+    let has_stale_days =
+        source == SourceId::Github && !store.stale_github_days_with_new_repos().await?.is_empty();
+    let single_batch = open_days.is_empty() && !has_stale_days;
+
+    // Step 1: the live window. Nothing older can prevent it.
+    let live_fetch = if aws_history_turn {
+        None
+    } else {
+        Some(
+            adapter
+                .fetch(&live_ctx, live_win, old_cursor.as_ref())
+                .await,
+        )
+    };
+    let live_batch = match live_fetch {
+        None => FetchedBatch::new(), // stored by the previous run of today
+        Some(Ok(batch)) => batch,
+        Some(Err(err)) if err.cancelled => {
             info!(
                 source = source.as_str(),
                 "collection interrupted cleanly by shutdown signal"
             );
             return Ok(RunOutcome::Cancelled);
         }
-        Err(err) => {
-            let next_try = compute_failure_next_attempt(
-                source,
-                &err,
-                now_utc,
-                local_offset,
-                opts.max_jitter_s,
-            );
+        Some(Err(err)) => {
             warn!(
                 source = source.as_str(),
                 kind = err.kind.as_str(),
                 status = ?err.http_status,
                 "collection run failed; staged data discarded"
             );
-            store
-                .record_failure(source, &err, &secret_refs, now_utc, next_try)
-                .await?;
-            return Ok(RunOutcome::Failed);
+            return scope.fail(store, &err).await;
         }
+    };
+    if single_batch {
+        return scope
+            .commit(store, &live_batch, WriteMode::LiveFinal, None)
+            .await;
+    }
+    if !aws_history_turn
+        && scope
+            .commit(
+                store,
+                &live_batch,
+                WriteMode::LiveDeferred,
+                Some(old_cursor.as_ref()),
+            )
+            .await?
+            == RunOutcome::Failed
+    {
+        return Ok(RunOutcome::Failed);
     }
 
-    // PHASE 2: Bounded historical catch-up oldest-first from `catchup_start` up to `live_from - 1`.
-    // Today's data is ALREADY committed; an old incomplete/failing chunk never blocks today
-    // and never advances `last_success_at` (Fable R2-1).
-    let mut overall_incomplete = false;
-    if let Some(catchup_from) = catchup_start {
-        let already_retried_today = row
-            .cursor
-            .as_ref()
-            .and_then(|c| c.get("retry_day"))
-            .and_then(|v| v.as_str())
-            == Some(today_str.as_str());
-
-        if already_retried_today {
-            info!(
-                source = source.as_str(),
-                "skipping already-retried incomplete historical chunk until next day; live window committed"
-            );
-            store
-                .record_incomplete_status(source, now_utc, next_slot, row.cursor.as_ref())
-                .await?;
-            return Ok(RunOutcome::Incomplete);
+    // Step 2: older days, oldest window first, continuing behind a window that stays open.
+    let mut failure: Option<FetchError> = None;
+    let mut provider_down = false;
+    let mut retry_day = cursor_day(old_cursor.as_ref(), "retry_day");
+    if pass_open && (source != SourceId::Aws || aws_history_turn) {
+        let days: Vec<Date> = open_days.iter().copied().collect();
+        let all = history_windows(
+            &days,
+            floor,
+            history_end,
+            live_chunk_days(source),
+            matches!(source, SourceId::Anthropic | SourceId::OpenAi),
+        );
+        let resumed: Vec<(Date, Date)> = all
+            .iter()
+            .copied()
+            .filter(|w| resume_from.is_some_and(|day| w.1 >= day))
+            .collect();
+        let mut todo = if !resumed.is_empty() {
+            resumed
+        } else if retried_today {
+            Vec::new()
+        } else {
+            all
+        };
+        resume_from = None;
+        if source == SourceId::Aws && todo.len() > 1 {
+            resume_from = Some(todo[1].0);
+            todo.truncate(1);
         }
 
-        let catchup_end = sub_days(live_from, 1);
-        let chunk_days = live_chunk_days(source);
-        let mut cur_start = catchup_from;
-
-        while cur_start <= catchup_end {
+        let ctx = older_ctx(None);
+        for (win_from, win_to) in todo {
             if *cancel.borrow() {
                 return Ok(RunOutcome::Cancelled);
             }
-            let cur_end = (cur_start + TimeDuration::days(chunk_days - 1)).min(catchup_end);
-            let is_last_chunk = cur_end >= catchup_end;
-            let chunk_win = FetchWindow {
-                from: cur_start,
-                to: cur_end,
-                now_utc,
-                local_offset_minutes: local_offset,
-                is_backfill: false,
-            };
-
-            match adapter.fetch(&ctx, chunk_win, cur_cursor.as_ref()).await {
+            match adapter.fetch(&ctx, window(win_from, win_to), None).await {
                 Ok(batch) => {
-                    if batch.incomplete {
-                        let completed_day = batch
-                            .first_uncertified_day
-                            .map(|d| sub_days(d, 1))
-                            .unwrap_or_else(|| sub_days(cur_start, 1));
-                        let throttled_cursor = json!({
-                            "last_day": format_date(completed_day),
-                            "retry_day": today_str,
-                        });
-                        let res = commit_or_record_write_error(
-                            store,
-                            source,
-                            &batch,
-                            now_utc,
-                            local_offset,
-                            next_slot,
-                            WriteMode::LiveDeferred,
-                            expected_repo_plan.as_ref(),
-                            Some(Some(&throttled_cursor)),
-                            &secret_refs,
-                            opts.max_jitter_s,
-                        )
-                        .await?;
-                        if res == RunOutcome::Failed {
-                            return Ok(RunOutcome::Failed);
-                        }
-                        overall_incomplete = true;
-                        break;
-                    }
-
-                    let (mode, next_cur) = if is_last_chunk {
-                        (
-                            WriteMode::LiveFinal,
-                            json!({ "last_day": format_date(today) }),
-                        )
-                    } else {
-                        (
-                            WriteMode::LiveDeferred,
-                            json!({ "last_day": format_date(cur_end) }),
-                        )
-                    };
-                    let res = commit_or_record_write_error(
-                        store,
-                        source,
-                        &batch,
-                        now_utc,
-                        local_offset,
-                        next_slot,
-                        mode,
-                        expected_repo_plan.as_ref(),
-                        Some(Some(&next_cur)),
-                        &secret_refs,
-                        opts.max_jitter_s,
-                    )
-                    .await?;
-                    if res == RunOutcome::Failed {
+                    if scope
+                        .commit(store, &batch, WriteMode::History, Some(None))
+                        .await?
+                        == RunOutcome::Failed
+                    {
                         return Ok(RunOutcome::Failed);
                     }
-                    cur_cursor = Some(next_cur);
+                    if batch.incomplete {
+                        for (day, outcome) in &batch.days {
+                            if matches!(outcome, DayOutcome::Certified { .. }) {
+                                open_days.remove(day);
+                            }
+                        }
+                    } else {
+                        open_days.retain(|d| *d < win_from || *d > win_to);
+                    }
                 }
-                Err(err) if err.cancelled => {
-                    return Ok(RunOutcome::Cancelled);
-                }
-                Err(err) => {
-                    // Live window is already committed; record failure and throttle retries of
-                    // this stuck old chunk to once per day without moving `last_success_at`.
-                    let throttled_cursor = json!({
-                        "last_day": format_date(sub_days(cur_start, 1)),
-                        "retry_day": today_str,
-                    });
-                    let _ = store.update_live_cursor(source, &throttled_cursor).await;
-                    let next_try = compute_failure_next_attempt(
-                        source,
-                        &err,
-                        now_utc,
-                        local_offset,
-                        opts.max_jitter_s,
+                Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
+                Err(mut err) => {
+                    err.message = format!(
+                        "days {} to {}: {}",
+                        format_date(win_from),
+                        format_date(win_to),
+                        err.message
                     );
                     warn!(
                         source = source.as_str(),
                         kind = err.kind.as_str(),
-                        from = %format_date(cur_start),
-                        to = %format_date(cur_end),
-                        "historical catch-up chunk failed; live window already committed"
+                        from = %format_date(win_from),
+                        to = %format_date(win_to),
+                        "older days could not be fetched; the live window is already committed"
                     );
-                    store
-                        .record_failure(source, &err, &secret_refs, now_utc, next_try)
-                        .await?;
-                    return Ok(RunOutcome::Failed);
+                    let stop = !is_window_specific(&err);
+                    failure.get_or_insert(err);
+                    if stop {
+                        provider_down = true;
+                        resume_from = Some(win_from);
+                        break;
+                    }
                 }
             }
-
-            cur_start = match cur_end.next_day() {
-                Some(n) => n,
-                None => break,
-            };
+        }
+        if resume_from.is_none() {
+            retry_day = Some(today);
         }
     }
 
-    // PHASE 3: Bounded stale-repo catch-up for GitHub AFTER live window & catch-up (Fable #11).
-    if !overall_incomplete && source == SourceId::Github && !*cancel.borrow() {
-        let stale_entries = store.stale_github_days_with_new_repos().await?;
-        let bounded: Vec<(Date, Vec<String>)> = stale_entries
-            .iter()
-            .filter(|(d, _)| *d <= today)
-            .take(MAX_STALE_GITHUB_DAYS_PER_RUN)
-            .cloned()
+    // Step 3: days fetched before a repository was added, bounded per run.
+    let mut stale_retry_day = cursor_day(old_cursor.as_ref(), "stale_retry_day");
+    let mut stale_after = cursor_day(old_cursor.as_ref(), "stale_after");
+    let mut stale_gap: Option<Date> = None;
+    if source == SourceId::Github && !provider_down {
+        let stale: Vec<(Date, Vec<String>)> = store
+            .stale_github_days_with_new_repos()
+            .await?
+            .into_iter()
+            .filter(|(day, _)| *day <= today)
             .collect();
-
-        if !bounded.is_empty() {
-            let stale_throttled_today = cur_cursor
-                .as_ref()
-                .and_then(|c| c.get("stale_retry_day"))
-                .and_then(|v| v.as_str())
-                == Some(today_str.as_str());
-
-            if stale_throttled_today {
-                info!(
-                    source = "github",
-                    "skipping already-retried incomplete stale-repo chunk until next day; live window committed"
-                );
-                store
-                    .record_incomplete_status(
-                        SourceId::Github,
-                        now_utc,
-                        next_slot,
-                        cur_cursor.as_ref(),
-                    )
-                    .await?;
-                overall_incomplete = true;
-            } else {
-                let stale_day_set: BTreeSet<Date> = bounded.iter().map(|(d, _)| *d).collect();
-                let new_repo_ids: BTreeSet<String> = bounded
-                    .iter()
-                    .flat_map(|(_, repos)| repos.iter().cloned())
-                    .collect();
-                let min_stale = *stale_day_set.iter().next().expect("non-empty");
-                let max_stale = *stale_day_set.iter().next_back().expect("non-empty");
-                let more_stale_remain =
-                    stale_entries.iter().filter(|(d, _)| *d <= today).count() > bounded.len();
-
-                let merge_ctx = AdapterContext {
-                    http,
-                    config,
-                    endpoints,
-                    retry: opts.retry,
-                    secrets: mounted_secrets.clone(),
-                    cancel: cancel.clone(),
-                    market_holdings: Vec::new(),
-                    open_github_prs: Vec::new(),
-                    open_prior_days: Vec::new(),
-                    github_repo_filter: Some(new_repo_ids),
-                    commit_stats_cache,
-                };
-                let stale_window = FetchWindow {
-                    from: min_stale,
-                    to: max_stale,
-                    now_utc,
-                    local_offset_minutes: local_offset,
-                    is_backfill: false,
-                };
-
-                match adapter.fetch(&merge_ctx, stale_window, None).await {
-                    Ok(mut merge_batch) => {
-                        merge_batch.days.retain(|(d, _)| stale_day_set.contains(d));
-                        let mut next_cur = cur_cursor
-                            .clone()
-                            .unwrap_or_else(|| json!({ "last_day": format_date(today) }));
-                        if merge_batch.incomplete {
-                            if let Some(obj) = next_cur.as_object_mut() {
-                                obj.insert("stale_retry_day".to_owned(), json!(today_str));
-                            }
-                            overall_incomplete = true;
-                        } else if let Some(obj) = next_cur.as_object_mut() {
-                            obj.remove("stale_retry_day");
-                            obj.insert("last_day".to_owned(), json!(format_date(today)));
-                        }
-                        let mode = if merge_batch.incomplete || more_stale_remain {
-                            WriteMode::LiveDeferred
-                        } else {
-                            WriteMode::LiveFinal
-                        };
-                        store
-                            .write_fetched_run(
-                                SourceId::Github,
-                                &merge_batch,
-                                now_utc,
-                                local_offset,
-                                next_slot,
-                                mode,
-                                None,
-                                expected_repo_plan.as_ref(),
-                                Some(Some(&next_cur)),
-                            )
-                            .await?;
-                        info!(
-                            source = "github",
-                            stale_days = merge_batch.days.len(),
-                            incomplete = merge_batch.incomplete,
-                            "bounded stale-repo catch-up chunk committed"
-                        );
-                    }
-                    Err(err) if err.cancelled => {
-                        return Ok(RunOutcome::Cancelled);
-                    }
-                    Err(err) => {
-                        let mut throttled = cur_cursor
-                            .clone()
-                            .unwrap_or_else(|| json!({ "last_day": format_date(today) }));
-                        if let Some(obj) = throttled.as_object_mut() {
-                            obj.insert("stale_retry_day".to_owned(), json!(today_str));
-                        }
-                        let _ = store.update_live_cursor(SourceId::Github, &throttled).await;
-                        let next_try = compute_failure_next_attempt(
-                            SourceId::Github,
-                            &err,
-                            now_utc,
-                            local_offset,
-                            opts.max_jitter_s,
-                        );
-                        warn!(
-                            source = "github",
-                            kind = err.kind.as_str(),
-                            "bounded stale-repo catch-up failed; live data already committed"
-                        );
-                        store
-                            .record_failure(SourceId::Github, &err, &secret_refs, now_utc, next_try)
-                            .await?;
+        let has_later = stale
+            .iter()
+            .any(|(day, _)| stale_after.is_some_and(|after| *day > after));
+        if stale_after.is_some() && !has_later && stale_retry_day != Some(today) {
+            // Everything behind the open days is done: try the open days again.
+            stale_after = None;
+        }
+        let todo: Vec<&(Date, Vec<String>)> = stale
+            .iter()
+            .filter(|(day, _)| stale_after.is_none_or(|after| *day > after))
+            .take(MAX_STALE_GITHUB_DAYS_PER_RUN)
+            .collect();
+        if let (Some((first, _)), Some((last, _))) = (todo.first(), todo.last()) {
+            let stale_days: BTreeSet<Date> = todo.iter().map(|(day, _)| *day).collect();
+            let repos: BTreeSet<String> =
+                todo.iter().flat_map(|(_, r)| r.iter().cloned()).collect();
+            match adapter
+                .fetch(&older_ctx(Some(repos)), window(*first, *last), None)
+                .await
+            {
+                Ok(mut batch) => {
+                    batch.days.retain(|(day, _)| stale_days.contains(day));
+                    batch.incomplete = batch
+                        .days
+                        .iter()
+                        .any(|(_, o)| matches!(o, DayOutcome::MergeIncompleteEntities { .. }));
+                    if scope
+                        .commit(store, &batch, WriteMode::History, Some(None))
+                        .await?
+                        == RunOutcome::Failed
+                    {
                         return Ok(RunOutcome::Failed);
                     }
+                    if batch.incomplete {
+                        stale_after = Some(*last);
+                        stale_retry_day = Some(today);
+                    }
+                }
+                Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
+                Err(mut err) => {
+                    err.message = format!(
+                        "new repositories, days {} to {}: {}",
+                        format_date(*first),
+                        format_date(*last),
+                        err.message
+                    );
+                    warn!(
+                        source = "github",
+                        kind = err.kind.as_str(),
+                        "re-fetch for new repositories failed; the live window is already committed"
+                    );
+                    if is_window_specific(&err) {
+                        stale_after = Some(*last);
+                        stale_retry_day = Some(today);
+                    } else {
+                        provider_down = true;
+                    }
+                    failure.get_or_insert(err);
                 }
             }
         }
     }
+    if source == SourceId::Github {
+        stale_gap = store
+            .stale_github_days_with_new_repos()
+            .await?
+            .first()
+            .map(|(day, _)| *day);
+        if stale_gap.is_none() {
+            stale_after = None;
+        }
+    }
 
-    Ok(if overall_incomplete {
+    // Outcome of the whole run.
+    let history_gap = open_days.first().copied();
+    let live_gap = live_batch
+        .incomplete
+        .then(|| live_batch.first_uncertified_day.unwrap_or(live_win.from));
+    let last_day = history_gap
+        .or(live_gap)
+        .map_or(today, |first_open| sub_days(first_open, 1));
+    let mut cursor = json!({ "last_day": format_date(last_day) });
+    for (key, day) in [
+        ("retry_day", retry_day.filter(|_| history_gap.is_some())),
+        ("resume_from", resume_from.filter(|_| history_gap.is_some())),
+        (
+            "stale_retry_day",
+            stale_retry_day.filter(|_| stale_after.is_some()),
+        ),
+        ("stale_after", stale_after),
+    ] {
+        if let Some(day) = day {
+            cursor[key] = json!(format_date(day));
+        }
+    }
+    let mut next_attempt = next_slot;
+    if paged && history_gap.is_some() {
+        cursor["paged"] = json!(true);
+        if live_gap.is_none() {
+            cursor["live_day"] = json!(format_date(today));
+            // A history window that certified nothing ends the day, so days AWS never answers
+            // cost at most one extra request per day.
+            let progressed = open_days.len() < open_before;
+            if pass_open && (!aws_history_turn || (resume_from.is_some() && progressed)) {
+                next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
+            }
+        }
+    }
+
+    if let Some(err) = failure {
+        store.update_live_cursor(source, &cursor).await?;
+        if provider_down {
+            return scope.fail(store, &err).await;
+        }
+        // Only some older days failed; they wait for the next daily pass.
+        store
+            .record_failure(source, &err, &secret_refs, now_utc, next_slot)
+            .await?;
+        return Ok(RunOutcome::Failed);
+    }
+    let gap = match (history_gap, live_gap, stale_gap) {
+        (Some(day), _, _) => Some(history_gap_text(day)),
+        (None, Some(day), _) => Some(format!("day {} is uncertified", format_date(day))),
+        (None, None, Some(day)) => Some(format!(
+            "days from {} on are uncertified for newly added repositories; they are requested again",
+            format_date(day)
+        )),
+        (None, None, None) => None,
+    };
+    store
+        .finish_live_run(source, now_utc, next_attempt, &cursor, gap.as_deref())
+        .await?;
+    Ok(if gap.is_some() {
         RunOutcome::Incomplete
     } else {
         RunOutcome::Succeeded
     })
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn commit_or_record_write_error(
-    store: &mut CollectorStore,
-    source: SourceId,
-    batch: &crate::types::FetchedBatch,
-    now_utc: OffsetDateTime,
-    local_offset: i32,
-    next_slot: OffsetDateTime,
-    mode: WriteMode,
-    expected_repo_plan: Option<&ExpectedRepoPlan>,
-    override_cursor: Option<Option<&serde_json::Value>>,
-    secret_refs: &[&str],
-    max_jitter_s: u64,
-) -> Result<RunOutcome, StoreError> {
-    match store
-        .write_fetched_run(
-            source,
-            batch,
-            now_utc,
-            local_offset,
-            next_slot,
-            mode,
-            None,
-            expected_repo_plan,
-            override_cursor,
-        )
-        .await
-    {
-        Ok(()) => {
-            info!(
-                source = source.as_str(),
-                days = batch.days.len(),
-                incomplete = batch.incomplete,
-                "collection chunk committed"
-            );
-            Ok(if batch.incomplete {
-                RunOutcome::Incomplete
-            } else {
-                RunOutcome::Succeeded
-            })
-        }
-        Err(StoreError::StaleConfig(msg)) => {
-            let err = FetchError::upstream(None, msg.clone());
-            let _ = store
-                .record_failure(source, &err, secret_refs, now_utc, next_slot)
-                .await;
-            Err(StoreError::StaleConfig(msg))
-        }
-        Err(err) => {
-            // Fable #3: record DB write failure so the source is NOT re-fetched every 60 s!
-            let write_fetch_err =
-                FetchError::upstream(None, format!("database commit failed: {err}"));
-            let next_try = compute_failure_next_attempt(
-                source,
-                &write_fetch_err,
-                now_utc,
-                local_offset,
-                max_jitter_s,
-            );
-            warn!(
-                source = source.as_str(),
-                error = %redact_error(&write_fetch_err.message, secret_refs),
-                "collection write failed; recording failure to prevent tight retry loop"
-            );
-            store
-                .record_failure(source, &write_fetch_err, secret_refs, now_utc, next_try)
-                .await?;
-            Ok(RunOutcome::Failed)
-        }
-    }
-}
-
 /// Run a chunked backfill oldest-window-first for `source` over `[from, to]`.
 ///
-/// - Uses non-blocking `try_lock_source` per source (Fable R2-4).
+/// - Holds the source lock for one chunk at a time. Between chunks it lets a due scheduled run
+///   of the same source go first, for at most `opts.backfill_yield` per scheduled slot.
 /// - Scopes `backfill_cursor` to `{"from", "to", "last_day"}`: resumes ONLY when the
 ///   requested effective range equals the stored range; clears `backfill_cursor` to `NULL`
 ///   when the final chunk completes (Astra #6, Fable #10).
@@ -902,33 +951,6 @@ async fn commit_or_record_write_error(
 ///   `data_as_of`, `cursor`, or `covered_through` (§3.3 #5).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_backfill(
-    store: &mut CollectorStore,
-    http: &Client,
-    config: &InsightsConfig,
-    endpoints: &ProviderEndpoints,
-    clock: &dyn Clock,
-    opts: RunnerOptions,
-    source: SourceId,
-    from: Date,
-    to: Date,
-    cancel: &watch::Receiver<bool>,
-) -> Result<(), StoreError> {
-    if !store.try_lock_source(source).await? {
-        return Err(StoreError::Config(format!(
-            "source '{}' is currently locked by another run",
-            source.as_str()
-        )));
-    }
-    let res = run_backfill_locked(
-        store, http, config, endpoints, clock, opts, source, from, to, cancel,
-    )
-    .await;
-    let _ = store.unlock_source(source).await;
-    res
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_backfill_locked(
     store: &mut CollectorStore,
     http: &Client,
     config: &InsightsConfig,
@@ -951,7 +973,7 @@ async fn run_backfill_locked(
     let now_utc = clock.now_utc();
     let local_offset = store.load_local_utc_offset_minutes().await?;
     let today = source_today(source, now_utc, local_offset);
-    let earliest_allowed = source.backfill_floor_date(today);
+    let earliest_allowed = history_floor(store, source, today).await?;
     let eff_from = from.max(earliest_allowed);
     let eff_to = to.min(today);
 
@@ -967,9 +989,12 @@ async fn run_backfill_locked(
 
     if source == SourceId::Fixed {
         let next_slot = compute_next_slot(source, now_utc, local_offset, opts.max_jitter_s);
+        lock_for_chunk(store, source, true, cancel).await?;
         let posted = store
             .post_fixed_bills(now_utc, next_slot, Some((eff_from, eff_to)))
-            .await?;
+            .await;
+        release_lock(store, source).await;
+        let posted = posted?;
         info!(
             source = "fixed",
             from = %format_date(eff_from),
@@ -984,25 +1009,8 @@ async fn run_backfill_locked(
         .ok_or_else(|| StoreError::Config(format!("no adapter registered for {source}")))?;
 
     let mounted_secrets = config.collect_mounted_secrets();
-    let secret_refs: Vec<&str> = mounted_secrets.iter().map(String::as_str).collect();
 
-    let expected_repo_plan = if source == SourceId::Github {
-        let visible = store.load_visible_repos().await?;
-        let db_ids: BTreeSet<String> = visible.iter().map(|r| r.id.clone()).collect();
-        let cfg_repos = config.resolved_github_repos().map_err(StoreError::Config)?;
-        let cfg_ids: BTreeSet<String> = cfg_repos.into_iter().map(|r| r.id).collect();
-        if db_ids != cfg_ids {
-            return Err(StoreError::StaleConfig(
-                "local insights.toml GitHub repository set differs from synced activity.repo; run sync-config"
-                    .to_owned(),
-            ));
-        }
-        Some(ExpectedRepoPlan {
-            repos: visible.into_iter().map(|r| (r.id, r.added_at)).collect(),
-        })
-    } else {
-        None
-    };
+    let plan = capture_plan(store, config, source, local_offset).await?;
 
     let eff_from_s = format_date(eff_from);
     let eff_to_s = format_date(eff_to);
@@ -1030,12 +1038,6 @@ async fn run_backfill_locked(
         }
     }
 
-    let market_holdings = match source {
-        SourceId::Yahoo => store.load_market_holdings("yahoo").await?,
-        SourceId::CoinGecko => store.load_market_holdings("coingecko").await?,
-        _ => Vec::new(),
-    };
-
     let chunk_days = backfill_chunk_days(source);
     let ctx = AdapterContext {
         http,
@@ -1044,21 +1046,16 @@ async fn run_backfill_locked(
         retry: opts.retry,
         secrets: mounted_secrets.clone(),
         cancel: cancel.clone(),
-        market_holdings,
+        market_holdings: plan.holdings.clone().unwrap_or_default(),
         open_github_prs: Vec::new(),
-        open_prior_days: Vec::new(),
         github_repo_filter: None,
-        commit_stats_cache: new_commit_stats_cache(),
+        commit_stats_cache: store.commit_stats_cache(),
+        pr_reviews_cache: PrReviewsCache::default(),
     };
 
-    let next_slot = compute_next_slot(source, now_utc, local_offset, opts.max_jitter_s);
+    let mut yielded_slot = None;
     while cur_start <= eff_to {
-        if *cancel.borrow() {
-            return Err(StoreError::Incomplete(
-                "backfill interrupted by shutdown signal".to_owned(),
-            ));
-        }
-
+        lock_for_chunk(store, source, cur_start == eff_from, cancel).await?;
         let cur_end = (cur_start + TimeDuration::days(chunk_days - 1)).min(eff_to);
         let window = FetchWindow {
             from: cur_start,
@@ -1067,94 +1064,176 @@ async fn run_backfill_locked(
             local_offset_minutes: local_offset,
             is_backfill: true,
         };
-        let batch = adapter
-            .fetch(&ctx, window, cur_bf_cursor.as_ref())
-            .await
-            .map_err(|e| {
-                let safe = redact_error(&e.message, &secret_refs);
-                error!(
-                    source = source.as_str(),
-                    kind = e.kind.as_str(),
-                    from = %format_date(cur_start),
-                    to = %format_date(cur_end),
-                    "backfill chunk failed"
-                );
-                StoreError::Database(format!("backfill failed ({}): {safe}", e.kind.as_str()))
-            })?;
-
-        if batch.incomplete {
-            let new_checkpoint = batch
-                .first_uncertified_day
-                .map(|d| sub_days(d, 1))
-                .filter(|&d| d >= eff_from)
-                .map(|d| {
-                    json!({
-                        "from": eff_from_s,
-                        "to": eff_to_s,
-                        "last_day": format_date(d),
-                    })
-                });
-            let cursor_to_write = new_checkpoint.as_ref().or(cur_bf_cursor.as_ref());
-            store
-                .write_fetched_run(
-                    source,
-                    &batch,
-                    now_utc,
-                    local_offset,
-                    next_slot,
-                    WriteMode::Backfill,
-                    Some((cur_start, cur_end)),
-                    expected_repo_plan.as_ref(),
-                    Some(cursor_to_write),
-                )
-                .await?;
-            return Err(StoreError::Incomplete(format!(
-                "backfill for '{}' stopped at incomplete chunk {}..={}",
-                source.as_str(),
-                format_date(cur_start),
-                format_date(cur_end)
-            )));
-        }
-
-        let next_checkpoint = if cur_end >= eff_to {
-            None
-        } else {
-            Some(json!({
-                "from": eff_from_s,
-                "to": eff_to_s,
-                "last_day": format_date(cur_end),
-            }))
-        };
-
-        store
-            .write_fetched_run(
-                source,
-                &batch,
-                now_utc,
-                local_offset,
-                next_slot,
-                WriteMode::Backfill,
-                Some((cur_start, cur_end)),
-                expected_repo_plan.as_ref(),
-                Some(next_checkpoint.as_ref()),
-            )
-            .await?;
-
-        info!(
-            source = source.as_str(),
-            from = %format_date(cur_start),
-            to = %format_date(cur_end),
-            "backfill chunk committed"
-        );
-
-        cur_bf_cursor = next_checkpoint;
+        let written = backfill_chunk(
+            store,
+            adapter.as_ref(),
+            &ctx,
+            window,
+            &plan,
+            (eff_from, eff_to),
+            cur_bf_cursor.as_ref(),
+        )
+        .await;
+        release_lock(store, source).await;
+        cur_bf_cursor = written?;
         cur_start = match cur_end.next_day() {
             Some(n) => n,
             None => break,
         };
+        if cur_start <= eff_to {
+            yield_to_scheduled_run(store, clock, opts, source, &mut yielded_slot, cancel).await?;
+        }
     }
 
     Ok(())
+}
+
+fn backfill_interrupted() -> StoreError {
+    StoreError::Incomplete("backfill interrupted by shutdown signal".to_owned())
+}
+
+/// Take the source lock for one backfill chunk. The first chunk refuses at once when another run
+/// holds it; later chunks wait for the scheduled run that went in between.
+async fn lock_for_chunk(
+    store: &CollectorStore,
+    source: SourceId,
+    first: bool,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), StoreError> {
+    let mut cancel = cancel.clone();
+    loop {
+        if *cancel.borrow() {
+            return Err(backfill_interrupted());
+        }
+        if store.try_lock_source(source).await? {
+            return Ok(());
+        }
+        if first {
+            return Err(StoreError::Config(format!(
+                "source '{}' is currently locked by another run",
+                source.as_str()
+            )));
+        }
+        pause(Duration::from_millis(500), &mut cancel).await;
+    }
+}
+
+async fn pause(delay: Duration, cancel: &mut watch::Receiver<bool>) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = cancel.wait_for(|stop| *stop) => {}
+    }
+}
+
+/// Between chunks, while the lock is free: when a scheduled run is due, wait until it has moved
+/// `next_attempt_at`. Each due slot is waited for once, so that a backfill also finishes when no
+/// collector is running.
+async fn yield_to_scheduled_run(
+    store: &CollectorStore,
+    clock: &dyn Clock,
+    opts: RunnerOptions,
+    source: SourceId,
+    yielded_slot: &mut Option<OffsetDateTime>,
+    cancel: &watch::Receiver<bool>,
+) -> Result<(), StoreError> {
+    let mut cancel = cancel.clone();
+    let deadline = Instant::now() + opts.backfill_yield;
+    let Some(slot) = store.load_source(source).await?.next_attempt_at else {
+        return Ok(());
+    };
+    if slot > clock.now_utc() || *yielded_slot == Some(slot) {
+        return Ok(());
+    }
+    *yielded_slot = Some(slot);
+    info!(
+        source = source.as_str(),
+        "backfill pauses for the due scheduled run"
+    );
+    while Instant::now() < deadline && !*cancel.borrow() {
+        if store.load_source(source).await?.next_attempt_at != Some(slot) {
+            break;
+        }
+        pause(
+            Duration::from_millis(500).min(opts.backfill_yield),
+            &mut cancel,
+        )
+        .await;
+    }
+    Ok(())
+}
+
+/// Fetch and commit one backfill chunk; returns the checkpoint it stored.
+async fn backfill_chunk(
+    store: &mut CollectorStore,
+    adapter: &dyn Adapter,
+    ctx: &AdapterContext<'_>,
+    window: FetchWindow,
+    plan: &ExpectedPlan,
+    (eff_from, eff_to): (Date, Date),
+    old_checkpoint: Option<&serde_json::Value>,
+) -> Result<Option<serde_json::Value>, StoreError> {
+    let source = adapter.source();
+    let checkpoint = |last_day: Date| {
+        json!({
+            "from": format_date(eff_from),
+            "to": format_date(eff_to),
+            "last_day": format_date(last_day),
+        })
+    };
+    let batch = adapter
+        .fetch(ctx, window, old_checkpoint)
+        .await
+        .map_err(|e| {
+            let safe = redact_error(&e.message, &ctx.secret_refs(&[]));
+            error!(
+                source = source.as_str(),
+                kind = e.kind.as_str(),
+                from = %format_date(window.from),
+                to = %format_date(window.to),
+                "backfill chunk failed"
+            );
+            StoreError::Database(format!("backfill failed ({}): {safe}", e.kind.as_str()))
+        })?;
+    let new_checkpoint = if batch.incomplete {
+        batch
+            .first_uncertified_day
+            .map(|d| sub_days(d, 1))
+            .filter(|&d| d >= eff_from)
+            .map(checkpoint)
+            .or_else(|| old_checkpoint.cloned())
+    } else if window.to >= eff_to {
+        None
+    } else {
+        Some(checkpoint(window.to))
+    };
+    store
+        .write_fetched_run(
+            source,
+            &batch,
+            window.now_utc,
+            window.local_offset_minutes,
+            window.now_utc, // `next_attempt_at` is not written by a backfill
+            WriteMode::Backfill,
+            Some((window.from, window.to)),
+            Some(plan),
+            Some(new_checkpoint.as_ref()),
+        )
+        .await?;
+    if batch.incomplete {
+        return Err(StoreError::Incomplete(format!(
+            "backfill for '{}' stopped at incomplete chunk {}..={}",
+            source.as_str(),
+            format_date(window.from),
+            format_date(window.to)
+        )));
+    }
+    info!(
+        source = source.as_str(),
+        from = %format_date(window.from),
+        to = %format_date(window.to),
+        "backfill chunk committed"
+    );
+    Ok(new_checkpoint)
 }
 
 /// Long-running scheduler loop (§1 A10, §6.2 step 5).

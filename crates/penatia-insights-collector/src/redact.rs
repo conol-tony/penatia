@@ -219,24 +219,24 @@ pub fn looks_like_secret_token(s: &str) -> bool {
         }
     }
 
-    // Anthropic / OpenAI / OpenRouter / CoinGecko tokens: prefix + >= 20 token chars.
-    for p in ["sk-ant-", "sk-proj-", "sk-or-", "CG-"] {
+    // Provider keys with a named prefix hold at least one long random part. Hyphenated words
+    // ("sk-or-something-else") do not: no part has 16 characters and a digit.
+    for p in ["sk-ant-", "sk-proj-", "sk-or-", "sk-svcacct-", "sk-admin-"] {
         if let Some(rest) = trimmed.strip_prefix(p) {
-            return rest.len() >= 20
+            return rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
                 && rest
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+                    .split(['-', '_'])
+                    .any(|part| part.len() >= 16 && part.bytes().any(|b| b.is_ascii_digit()));
         }
     }
 
-    // Legacy `sk-` keys: at least 20 chars with at least 16 alphanumerics (never matches "sk-learn").
-    if let Some(rest) = trimmed.strip_prefix("sk-") {
-        let alnum = rest.bytes().filter(u8::is_ascii_alphanumeric).count();
-        return rest.len() >= 20
-            && alnum >= 16
-            && rest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    // CoinGecko and legacy OpenAI keys: one unbroken part of at least 20 characters.
+    for p in ["CG-", "sk-"] {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            return rest.len() >= 20 && rest.bytes().all(|b| b.is_ascii_alphanumeric());
+        }
     }
 
     false
@@ -287,6 +287,9 @@ mod tests {
             "CG-build",
             "ASIA Brokerage",
             "sk-learn cloud",
+            "Pin sk-learn-compatible-estimators-v2",
+            "CG-fix-login-redirect-on-safari",
+            "sk-or-swim-lane-diagram-for-2026",
         ] {
             assert!(
                 !looks_like_secret_token(ordinary),

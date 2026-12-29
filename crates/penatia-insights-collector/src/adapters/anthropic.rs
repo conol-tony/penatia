@@ -6,9 +6,12 @@
 //! - Converts cost report decimal cents strings to USD exactly once (`div_by_100`).
 //! - Parses disjoint documented usage counters including nested `cache_creation`
 //!   (`ephemeral_5m_input_tokens` and `ephemeral_1h_input_tokens`).
-//! - Derives `data_as_of` strictly from the newest returned bucket `ending_at` (never guessed).
-//! - Marks missing closed buckets inside `lag_s` (86400 s) as settling (protecting complete days)
-//!   and outside `lag_s` as incomplete.
+//! - The API does not say when it published a bucket, so `data_as_of` is set only when a bucket
+//!   declares a cut-off before the end of its day; otherwise the stored value stays.
+//! - A closed day is final [`SETTLE_HOURS`] after its cut-off (the declared one, or midnight) and
+//!   `partial`/`settling` before that.
+//! - Certifies a day only when both the cost and the usage report returned its bucket. Missing
+//!   buckets inside `lag_s` (86400 s) are settling, older ones incomplete.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -34,6 +37,8 @@ use crate::types::{FetchError, FetchWindow, FetchedBatch, PartialReason, SourceI
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const MAX_CHUNK_DAYS: i64 = 31;
 const MAX_PAGES: usize = 50;
+/// Cost and usage settle in about four hours (`activity.source.note`, §8.2).
+const SETTLE_HOURS: i64 = 4;
 
 pub struct AnthropicAdapter;
 
@@ -114,8 +119,9 @@ pub fn build_anthropic_batch(
     let mut costs: BTreeMap<(Date, String), Decimal> = BTreeMap::new();
     let mut tokens: BTreeMap<(Date, String), u128> = BTreeMap::new();
     let mut seen_cost_days: BTreeSet<Date> = BTreeSet::new();
-    let incomplete_days: BTreeSet<Date> = BTreeSet::new();
-    let mut latest_bucket_end: Option<OffsetDateTime> = None;
+    let mut seen_usage_days: BTreeSet<Date> = BTreeSet::new();
+    // Cut-offs that buckets declare before the end of their day.
+    let mut cutoffs: BTreeMap<Date, OffsetDateTime> = BTreeMap::new();
 
     for body in cost_pages {
         let page: CostReportPage = serde_json::from_str(body)
@@ -128,8 +134,12 @@ pub fn build_anthropic_batch(
                 ));
             }
             seen_cost_days.insert(day);
-            let bucket_end = parse_bucket_end(day, bucket.ending_at.as_deref())?;
-            latest_bucket_end = Some(latest_bucket_end.map_or(bucket_end, |p| p.max(bucket_end)));
+            note_cutoff(
+                &mut cutoffs,
+                day,
+                bucket.ending_at.as_deref(),
+                window.now_utc,
+            )?;
 
             for item in &bucket.results {
                 let ccy = item.currency.as_deref().unwrap_or("USD");
@@ -167,11 +177,13 @@ pub fn build_anthropic_batch(
                     "anthropic usage_report returned future bucket date",
                 ));
             }
-            if let Some(end_str) = bucket.ending_at.as_deref() {
-                let bucket_end = parse_bucket_end(day, Some(end_str))?;
-                latest_bucket_end =
-                    Some(latest_bucket_end.map_or(bucket_end, |p| p.max(bucket_end)));
-            }
+            seen_usage_days.insert(day);
+            note_cutoff(
+                &mut cutoffs,
+                day,
+                bucket.ending_at.as_deref(),
+                window.now_utc,
+            )?;
             for item in &bucket.results {
                 let cache_5m = item
                     .cache_creation
@@ -207,16 +219,25 @@ pub fn build_anthropic_batch(
         }
     }
 
+    let unsettled: BTreeSet<Date> = seen_cost_days
+        .iter()
+        .copied()
+        .filter(|day| {
+            let cutoff = cutoffs.get(day).copied().unwrap_or_else(|| day_end(*day));
+            window.now_utc < cutoff + Duration::hours(SETTLE_HOURS)
+        })
+        .collect();
+
     build_daily_work_batch(
         window,
         &costs,
         &tokens,
-        &seen_cost_days,
-        &incomplete_days,
+        &[seen_cost_days, seen_usage_days],
+        &unsettled,
         PartialReason::Settling,
         SourceId::Anthropic.default_lag_s(),
         false,
-        latest_bucket_end,
+        cutoffs.values().max().copied(),
         "anthropic",
     )
 }
@@ -226,12 +247,43 @@ fn parse_bucket_date(s: &str) -> Result<Date, FetchError> {
     parse_date(prefix).map_err(|_| FetchError::parse("invalid anthropic bucket starting_at date"))
 }
 
-fn parse_bucket_end(day: Date, ending_at: Option<&str>) -> Result<OffsetDateTime, FetchError> {
-    if let Some(ts) = ending_at {
-        parse_rfc3339(ts).map_err(|_| FetchError::parse("invalid anthropic bucket ending_at"))
-    } else {
-        Ok(start_of_utc_day(day.next_day().unwrap_or(day)))
+fn day_end(day: Date) -> OffsetDateTime {
+    start_of_utc_day(day.next_day().unwrap_or(day))
+}
+
+/// Remember the earliest cut-off a bucket declares inside its own day and not in the future.
+fn note_cutoff(
+    cutoffs: &mut BTreeMap<Date, OffsetDateTime>,
+    day: Date,
+    ending_at: Option<&str>,
+    now_utc: OffsetDateTime,
+) -> Result<(), FetchError> {
+    let Some(text) = ending_at else {
+        return Ok(());
+    };
+    let end =
+        parse_rfc3339(text).map_err(|_| FetchError::parse("invalid anthropic bucket ending_at"))?;
+    if end > start_of_utc_day(day) && end < day_end(day) && end <= now_utc {
+        cutoffs
+            .entry(day)
+            .and_modify(|known| *known = (*known).min(end))
+            .or_insert(end);
     }
+    Ok(())
+}
+
+/// Check that `body` is a cost report page with well-formed buckets (live smoke probe).
+pub fn validate_cost_page(body: &str) -> Result<(), FetchError> {
+    let page: CostReportPage = serde_json::from_str(body)
+        .map_err(|_| FetchError::parse("invalid anthropic cost_report JSON"))?;
+    for bucket in &page.data {
+        parse_bucket_date(&bucket.starting_at)?;
+        for item in &bucket.results {
+            Decimal::parse_raw_json(&item.amount)
+                .map_err(|_| FetchError::parse("invalid anthropic cost amount"))?;
+        }
+    }
+    Ok(())
 }
 
 impl Adapter for AnthropicAdapter {
@@ -370,7 +422,7 @@ mod tests {
     use crate::types::{CoverageState, DayOutcome};
 
     #[test]
-    fn converts_cents_sums_nested_cache_creation_and_derives_data_as_of_from_bucket_end() {
+    fn converts_cents_sums_nested_cache_creation_and_takes_data_as_of_from_a_declared_cutoff() {
         let now = parse_rfc3339("2026-12-28T01:02:00Z").unwrap();
         let window = FetchWindow {
             from: parse_date("2026-12-27").unwrap(),
@@ -383,7 +435,7 @@ mod tests {
             "data": [
                 {
                     "starting_at": "2026-12-27T00:00:00Z",
-                    "ending_at": "2026-12-28T00:00:00Z",
+                    "ending_at": "2026-12-27T21:00:00Z",
                     "results": [
                         {"amount": "520.5", "currency": "USD", "model": "claude-opus"},
                         {"amount": "-100", "currency": "USD", "model": "claude-opus"},
@@ -399,7 +451,7 @@ mod tests {
             "data": [
                 {
                     "starting_at": "2026-12-27T00:00:00Z",
-                    "ending_at": "2026-12-28T00:00:00Z",
+                    "ending_at": "2026-12-27T21:00:00Z",
                     "results": [
                         {
                             "model": "claude-opus",
@@ -419,10 +471,10 @@ mod tests {
         }"#
         .to_owned();
         let batch = build_anthropic_batch(&[cost], &[usage], window, &[]).unwrap();
-        // data_as_of comes from ending_at of the newest returned bucket (never now - 4h).
+        // The §8.2 value: the declared cut-off, never the end of the day or a guess.
         assert_eq!(
             batch.data_as_of,
-            Some(parse_rfc3339("2026-12-28T00:00:00Z").unwrap())
+            Some(parse_rfc3339("2026-12-27T21:00:00Z").unwrap())
         );
 
         // 27 Dec: claude-opus = (520.5 - 100) cents = $4.21; description-only row = Unattributed $0.50;
@@ -453,22 +505,60 @@ mod tests {
             }
             _ => panic!("expected complete"),
         }
-        // 28 Dec (today): partial/settling with no synthetic observations.
-        match &batch.days[1] {
-            (
-                d,
-                DayOutcome::Certified {
-                    coverage,
-                    observations,
-                    ..
-                },
-            ) => {
-                assert_eq!(format_date(*d), "2026-12-28");
-                assert_eq!(*coverage, CoverageState::Partial(PartialReason::Settling));
-                assert!(observations.is_empty());
-            }
-            _ => panic!("expected settling"),
-        }
+        // 28 Dec (today) has no bucket yet: settling, and nothing stored before is removed.
+        assert_eq!(format_date(batch.days[1].0), "2026-12-28");
+        assert!(matches!(batch.days[1].1, DayOutcome::SettlingIfNotComplete));
+    }
+
+    #[test]
+    fn closed_day_settles_four_hours_after_its_end_and_reports_no_invented_publication_time() {
+        let page = |end: &str| {
+            format!(
+                r#"{{"data": [{{"starting_at": "2026-12-27T00:00:00Z", "ending_at": "{end}", "results": []}}], "has_more": false}}"#
+            )
+        };
+        let state = |now: &str, end: &str| {
+            let window = FetchWindow {
+                from: parse_date("2026-12-27").unwrap(),
+                to: parse_date("2026-12-27").unwrap(),
+                now_utc: parse_rfc3339(now).unwrap(),
+                local_offset_minutes: 480,
+                is_backfill: false,
+            };
+            let batch = build_anthropic_batch(&[page(end)], &[page(end)], window, &[]).unwrap();
+            let DayOutcome::Certified { coverage, .. } = batch.days[0].1 else {
+                panic!("expected a certified day");
+            };
+            (coverage, batch.data_as_of)
+        };
+        let settling = CoverageState::Partial(PartialReason::Settling);
+        let midnight = "2026-12-28T00:00:00Z";
+        assert_eq!(state("2026-12-28T01:02:00Z", midnight), (settling, None));
+        assert_eq!(
+            state("2026-12-28T04:02:00Z", midnight),
+            (CoverageState::Complete, None)
+        );
+        // An end that lies in the future is no publication time either.
+        assert_eq!(
+            state("2026-12-27T20:00:00Z", "2026-12-27T22:00:00Z"),
+            (settling, None)
+        );
+    }
+
+    #[test]
+    fn cost_without_a_usage_bucket_does_not_certify_the_day() {
+        let window = FetchWindow {
+            from: parse_date("2026-12-25").unwrap(),
+            to: parse_date("2026-12-25").unwrap(),
+            now_utc: parse_rfc3339("2026-12-28T01:02:00Z").unwrap(),
+            local_offset_minutes: 480,
+            is_backfill: false,
+        };
+        let cost = r#"{"data": [{"starting_at": "2026-12-25T00:00:00Z", "results": []}]}"#;
+        let usage = r#"{"data": []}"#;
+        let batch =
+            build_anthropic_batch(&[cost.to_owned()], &[usage.to_owned()], window, &[]).unwrap();
+        assert!(matches!(batch.days[0].1, DayOutcome::Incomplete { .. }));
     }
 
     #[test]
@@ -489,7 +579,7 @@ mod tests {
             "has_more": false
         }"#
         .to_owned();
-        let usage = r#"{"data": [], "has_more": false}"#.to_owned();
+        let usage = cost.clone();
         let batch = build_anthropic_batch(&[cost], &[usage], window, &[]).unwrap();
         assert!(batch.incomplete);
         // 25 Dec: outside lag -> Incomplete
@@ -504,14 +594,8 @@ mod tests {
         ));
         // 27 Dec: inside lag -> SettlingIfNotComplete (never complete/zero, protects complete!)
         assert!(matches!(batch.days[2].1, DayOutcome::SettlingIfNotComplete));
-        // 28 Dec: today -> Settling
-        assert!(matches!(
-            batch.days[3].1,
-            DayOutcome::Certified {
-                coverage: CoverageState::Partial(PartialReason::Settling),
-                ..
-            }
-        ));
+        // 28 Dec: today, no bucket yet -> settling as well
+        assert!(matches!(batch.days[3].1, DayOutcome::SettlingIfNotComplete));
     }
 
     #[test]
