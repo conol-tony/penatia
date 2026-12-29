@@ -115,7 +115,8 @@ export function Wealth({
     holdingId: "",
   });
   const [priceDlgHoldingId, setPriceDlgHoldingId] = useState<string | null>(null);
-  const [allocIdx, setAllocIdx] = useState<number | null>(null);
+  /** The opened asset class, with its name for when a later report no longer has it. */
+  const [openAlloc, setOpenAlloc] = useState<{ class: string; name: string } | null>(null);
 
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
@@ -227,6 +228,20 @@ export function Wealth({
   const displayCcy: WealthCcy = loaded?.ccy ?? ccy;
   const displayScope: WealthScope = loaded?.scope ?? scope;
   const displayRange: WealthRange = loaded?.range ?? range;
+  const selectedAlloc = openAlloc ? data?.allocation.find((a) => a.class === openAlloc.class) ?? null : null;
+
+  // Details of an asset or a holding that left the report close for good: they must not open again when it returns.
+  useEffect(() => {
+    if (!data) return;
+    if (openAlloc && !data.allocation.some((a) => a.class === openAlloc.class)) {
+      setOpenAlloc(null);
+      insightsStore.showToast(`${openAlloc.name} is no longer in this allocation`);
+    }
+    if (priceDlgHoldingId && !data.accounts.some((a) => a.holdings.some((h) => h.id === priceDlgHoldingId))) {
+      setPriceDlgHoldingId(null);
+    }
+  }, [data, openAlloc, priceDlgHoldingId]);
+
   const isStaleFilter = Boolean(loaded && loaded.key !== reqKey);
   const series = data?.series ?? null;
 
@@ -348,7 +363,6 @@ export function Wealth({
   const priceDlgHolding = priceDlgHoldingId
     ? allHoldings.find((h) => h.id === priceDlgHoldingId) ?? null
     : null;
-  const selectedAlloc = allocIdx !== null ? data.allocation[allocIdx] ?? null : null;
 
   const partialLabel = data.partial
     ? `Partial · excludes ${data.excludes.map((e) => e.name).join(", ")}`
@@ -538,7 +552,10 @@ export function Wealth({
                 slices={data.allocation}
                 ccy={displayCcy}
                 hide={hide}
-                onSelect={(idx) => setAllocIdx(idx)}
+                onSelect={(assetClass) => {
+                  const slice = data.allocation.find((a) => a.class === assetClass);
+                  if (slice) setOpenAlloc({ class: slice.class, name: slice.name });
+                }}
               />
             )}
           </section>
@@ -974,7 +991,7 @@ export function Wealth({
       <Dialog
         open={Boolean(selectedAlloc)}
         title={selectedAlloc?.name ?? ""}
-        onClose={() => setAllocIdx(null)}
+        onClose={() => setOpenAlloc(null)}
       >
         {selectedAlloc ? (
           <>

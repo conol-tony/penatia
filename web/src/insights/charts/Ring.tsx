@@ -21,11 +21,13 @@ export function Ring({
   slices: readonly AllocationSlice[];
   ccy: string;
   hide: boolean;
-  onSelect: (index: number) => void;
+  /** Receives the asset class, which stays the same when the list is reordered or shortened. */
+  onSelect: (assetClass: string) => void;
 }) {
-  const [active, setActive] = useState<number | null>(null);
+  // Slices are remembered by asset class, never by position: a new report can reorder or shorten the list.
+  const [activeClass, setActiveClass] = useState<string | null>(null);
   // The slice last reached by keyboard or opened. Focus coming back from the details dialog lands on it again.
-  const lastRef = useRef(0);
+  const lastRef = useRef<string | null>(null);
 
   if (slices.length === 0) return null;
 
@@ -44,8 +46,11 @@ export function Ring({
     return { slice, idx, len, offset, color: seriesColor(slice.slot) };
   });
 
-  const centerIdx = active ?? 0;
-  const centerSlice = slices[centerIdx]!;
+  const indexOfClass = (assetClass: string | null) => slices.findIndex((s) => s.class === assetClass);
+  const found = indexOfClass(activeClass);
+  const active = found >= 0 ? found : null;
+  const lastIndex = () => Math.max(0, indexOfClass(lastRef.current));
+  const centerSlice = slices[active ?? 0]!;
   const centerShare = formatShare(centerSlice.share, hide);
 
   const summaryLabel = spokenText(
@@ -64,16 +69,15 @@ export function Ring({
           role="application"
           aria-label={summaryLabel}
           onFocus={() => {
-            if (active === null) setActive(Math.min(lastRef.current, slices.length - 1));
+            if (active === null) setActiveClass(slices[lastIndex()]!.class);
           }}
-          onBlur={() => setActive(null)}
+          onBlur={() => setActiveClass(null)}
           onKeyDown={(e) => {
             const n = slices.length;
-            if (n === 0) return;
-            const cur = active ?? Math.min(lastRef.current, n - 1);
+            const cur = active ?? lastIndex();
             const moveTo = (idx: number) => {
-              lastRef.current = idx;
-              setActive(idx);
+              lastRef.current = slices[idx]!.class;
+              setActiveClass(lastRef.current);
             };
             if (e.key === "ArrowRight" || e.key === "ArrowDown") {
               e.preventDefault();
@@ -89,11 +93,11 @@ export function Ring({
               moveTo(n - 1);
             } else if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              lastRef.current = cur;
-              onSelect(cur);
+              lastRef.current = slices[cur]!.class;
+              onSelect(lastRef.current);
             } else if (e.key === "Escape") {
               e.preventDefault();
-              setActive(null);
+              setActiveClass(null);
             }
           }}
         >
@@ -111,11 +115,11 @@ export function Ring({
               strokeDashoffset={-a.offset}
               transform="rotate(-90 90 90)"
               opacity={active === null || active === a.idx ? 1 : 0.36}
-              onPointerEnter={() => setActive(a.idx)}
-              onPointerLeave={() => setActive(null)}
+              onPointerEnter={() => setActiveClass(a.slice.class)}
+              onPointerLeave={() => setActiveClass(null)}
               onClick={() => {
-                lastRef.current = a.idx;
-                onSelect(a.idx);
+                lastRef.current = a.slice.class;
+                onSelect(a.slice.class);
               }}
             />
           ))}
@@ -137,9 +141,9 @@ export function Ring({
                 tabIndex={-1}
                 className={active === idx ? "ins-lit" : undefined}
                 aria-label={spokenText(`${slice.name} · ${valText} · ${shareText}, view holdings`)}
-                onPointerEnter={() => setActive(idx)}
-                onPointerLeave={() => setActive(null)}
-                onClick={() => onSelect(idx)}
+                onPointerEnter={() => setActiveClass(slice.class)}
+                onPointerLeave={() => setActiveClass(null)}
+                onClick={() => onSelect(slice.class)}
               >
                 <span className="ins-inline">
                   <Swatch color={seriesColor(slice.slot)} />
