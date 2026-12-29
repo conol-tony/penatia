@@ -239,6 +239,12 @@
   gap: 6px;
 }
 
+/* A short action beside a long message keeps its words whole; the message wraps. */
+.ins-between > button.ins-link {
+  flex: none;
+  overflow-wrap: normal;
+}
+
 .ins-link:hover {
   text-decoration: underline;
   text-underline-offset: 4px;
