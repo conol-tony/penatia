@@ -462,27 +462,31 @@ async fn the_note_is_short_and_a_run_needs_the_synced_gaps() {
 }
 
 /// Every repository has one commit on 21 December. Its details have no line counts (mode 0), the
-/// commit lists of older days are no JSON (mode 1), or everything is whole (mode 2). Repositories
-/// in `whole` always answer in full.
+/// commit lists of older days are no JSON except for `new` (mode 1), everything is whole (mode 2),
+/// or every list is refused with 401 (mode 3). Repositories in `whole` always answer in full.
 fn commits_without_counts(mode: Switch, whole: &'static [&'static str]) -> Router {
     let details = mode.clone();
     Router::new()
         .route(
             "/repos/fixture/{repo}/commits",
-            get(move |Query(q): Params| {
-                let at = "2026-12-21T10:00:00Z";
-                let asked = q["since"].as_str() <= at && at <= q["until"].as_str();
-                let garbled = mode.load(Ordering::SeqCst) == 1;
-                async move {
-                    match (asked, garbled) {
-                        (true, true) => "not json".to_owned(),
-                        (true, false) => format!(
-                            r#"[{{"sha":"c1","commit":{{"committer":{{"date":"{at}"}}}}}}]"#
-                        ),
-                        _ => "[]".to_owned(),
+            get(
+                move |axum::extract::Path(repo): axum::extract::Path<String>, Query(q): Params| {
+                    let at = "2026-12-21T10:00:00Z";
+                    let asked = q["since"].as_str() <= at && at <= q["until"].as_str();
+                    let mode = mode.load(Ordering::SeqCst);
+                    async move {
+                        match (asked, mode) {
+                            (_, 3) => status(StatusCode::UNAUTHORIZED),
+                            (true, 1) if repo != "new" => "not json".into_response(),
+                            (true, _) => format!(
+                                r#"[{{"sha":"c1","commit":{{"committer":{{"date":"{at}"}}}}}}]"#
+                            )
+                            .into_response(),
+                            _ => "[]".into_response(),
+                        }
                     }
-                }
-            }),
+                },
+            ),
         )
         .route(
             "/repos/fixture/{repo}/commits/c1",
@@ -520,10 +524,13 @@ fn from_21_december(dir: &TempDir, repos: &[String]) -> String {
 /// The open day, its named repositories and the number of repositories that are only counted.
 async fn named(rig: &Rig) -> (Vec<String>, usize) {
     let message = rig.status(Github, "last_error").await.unwrap();
+    named_in(&message)
+        .unwrap_or_else(|| panic!("the day and its repositories are missing: {message}"))
+}
+
+fn named_in(message: &str) -> Option<(Vec<String>, usize)> {
     assert!(message.chars().count() <= 300, "{message}");
-    let (_, after) = message
-        .split_once("day 2026-12-21 is uncertified for ")
-        .unwrap_or_else(|| panic!("the day and its repositories are missing: {message}"));
+    let (_, after) = message.split_once("day 2026-12-21 is uncertified for ")?;
     let mut more = 0;
     let mut names = Vec::new();
     for item in after.split(';').next().unwrap().split(", ") {
@@ -532,10 +539,10 @@ async fn named(rig: &Rig) -> (Vec<String>, usize) {
             .map(|rest| rest.trim_start_matches("and "))
         {
             Some(count) => more = count.parse().unwrap(),
-            None => names.push(item.strip_prefix("fixture/").expect(&message).to_owned()),
+            None => names.push(item.strip_prefix("fixture/").expect(message).to_owned()),
         }
     }
-    (names, more)
+    Some((names, more))
 }
 
 /// A new process: nothing is known but the database.
@@ -860,6 +867,224 @@ async fn a_refused_source_runs_again_with_the_next_pass() {
             "a day later otherwise"
         );
         assert_eq!(rig.time(Fx, "last_failure_at").await, None);
+    })
+    .await;
+}
+
+/// The live window is refused with 401 while one of its days is open. The repositories stay in the
+/// status and are complete when the day has become an older one (Astra R7, 1).
+#[tokio::test]
+async fn a_refused_live_window_keeps_the_repositories_of_its_open_day() {
+    for (name, is_refused) in [("live401no", false), ("live401", true)] {
+        with_test_db(name, true, move |db, _ctl| async move {
+            let dir = TempDir::new().unwrap();
+            let ids =
+                |names: &str| -> Vec<String> { names.split(' ').map(str::to_owned).collect() };
+            let mut rig = Rig::new(&db, &github_toml(&dir, "\"r1\"")).await;
+            let toml = |repos: &str| {
+                let list: Vec<String> = ids(repos).iter().map(|r| format!("\"{r}\"")).collect();
+                let gap = accept("github", "2025-12-20", "2026-12-20");
+                format!("{}{gap}", github_toml(&dir, &list.join(", ")))
+            };
+            rig.cfg = sync(
+                &mut rig.cfg_store,
+                &toml("ok r1 r2 r3 r4"),
+                "2026-12-27T00:30:00Z",
+            )
+            .await;
+            let mode = Switch::default();
+            rig.serve(Github, commits_without_counts(mode.clone(), &["ok"]))
+                .await;
+            // 21 December is the first day of the live window of 27 December.
+            for at in ["2026-12-27T01:05:00Z", "2026-12-27T02:05:00Z"] {
+                assert_eq!(rig.run(Github, at).await.unwrap(), RunOutcome::Incomplete);
+                assert_eq!(named(&rig).await, (ids("r1 r2 r3 r4"), 0));
+            }
+            let mut seen = Vec::new();
+            if is_refused {
+                mode.store(3, Ordering::SeqCst);
+            }
+            for at in ["2026-12-27T03:05:00Z", "2026-12-27T04:05:00Z"] {
+                rig.run(Github, at).await.unwrap();
+                assert_eq!(shown(&rig, Github).await == "error", is_refused);
+                assert_eq!(
+                    rig.status(Github, "last_error_kind").await.as_deref(),
+                    is_refused.then_some("auth")
+                );
+                seen.push(rig.status(Github, "last_error").await.unwrap());
+            }
+            restart(&mut rig, &db).await;
+            rig.cfg = sync(
+                &mut rig.cfg_store,
+                &toml("ok r1 r2 r3 r4 new"),
+                "2026-12-28T00:30:00Z",
+            )
+            .await;
+            // The older day is no JSON for the old repositories; the new one lacks its line counts.
+            mode.store(1, Ordering::SeqCst);
+            for (at, outcome) in [
+                ("2026-12-28T01:05:00Z", RunOutcome::Failed),
+                ("2026-12-28T02:05:00Z", RunOutcome::Incomplete),
+            ] {
+                assert_eq!(rig.run(Github, at).await.unwrap(), outcome);
+                seen.push(rig.status(Github, "last_error").await.unwrap());
+            }
+            let four = Some((ids("r1 r2 r3 r4"), 0));
+            let five = Some((ids("new r1 r2 r3 r4"), 0));
+            let found: Vec<_> = seen.iter().map(|message| named_in(message)).collect();
+            assert_eq!(
+                found,
+                [four.clone(), four, five.clone(), five],
+                "{name}: {seen:#?}"
+            );
+            assert_eq!(
+                rig.coverage(Github, "2026-12-21").await.as_deref(),
+                Some("incomplete")
+            );
+            mode.store(2, Ordering::SeqCst);
+            assert_eq!(
+                rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(),
+                RunOutcome::Succeeded
+            );
+            assert_eq!(rig.status(Github, "last_error").await, None);
+        })
+        .await;
+    }
+}
+
+/// A run of another source does not touch what is known about GitHub: the number stays exact when
+/// a repository that is only counted is removed (Astra R7, 2).
+#[tokio::test]
+async fn another_source_does_not_change_the_number_of_repositories() {
+    with_test_db("othersource", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let long = |names: &[&str]| -> Vec<String> {
+            let long = names.iter().map(|name| name.repeat(90));
+            std::iter::once("ok".to_owned()).chain(long).collect()
+        };
+        let toml =
+            |repos: &[String]| format!("{}{}", from_21_december(&dir, repos), openai_toml(&dir));
+        let start = format!("{}{}", github_toml(&dir, "\"ok\""), openai_toml(&dir));
+        let mut rig = Rig::new(&db, &start).await;
+        let four = long(&["a", "b", "c", "d"]);
+        rig.cfg = sync(&mut rig.cfg_store, &toml(&four), "2026-12-28T00:30:00Z").await;
+        rig.serve(Github, commits_without_counts(Switch::default(), &["ok"]))
+            .await;
+        rig.serve(
+            OpenAi,
+            openai_router(get(|Query(q): Params| async move { openai_costs(&q, "") })),
+        )
+        .await;
+        assert_eq!(
+            rig.run(Github, "2026-12-28T01:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        assert_eq!(named(&rig).await, (four[1..3].to_vec(), 2));
+        assert_eq!(
+            rig.run(OpenAi, "2026-12-28T02:15:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+        rig.cfg = sync(
+            &mut rig.cfg_store,
+            &toml(&four[..4]),
+            "2026-12-28T02:30:00Z",
+        )
+        .await;
+        for at in ["2026-12-28T03:05:00Z", "2026-12-28T04:05:00Z"] {
+            assert_eq!(rig.run(Github, at).await.unwrap(), RunOutcome::Incomplete);
+            assert_eq!(named(&rig).await, (four[1..3].to_vec(), 1), "{at}");
+        }
+    })
+    .await;
+}
+
+/// The database refuses the answer that would have closed the day: the day is still open, and so
+/// are its repositories.
+#[tokio::test]
+async fn a_refused_write_keeps_the_repositories_of_the_open_day() {
+    with_test_db("refusedwrite", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let repos = ["ok", "r1", "r2"].map(str::to_owned);
+        let mut rig = Rig::new(&db, &github_toml(&dir, "\"r1\"")).await;
+        rig.cfg = sync(
+            &mut rig.cfg_store,
+            &from_21_december(&dir, &repos),
+            "2026-12-28T00:30:00Z",
+        )
+        .await;
+        let mode = Switch::default();
+        rig.serve(Github, commits_without_counts(mode.clone(), &["ok"]))
+            .await;
+        let open = (repos[1..].to_vec(), 0);
+        assert_eq!(
+            rig.run(Github, "2026-12-28T01:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        assert_eq!(named(&rig).await, open);
+        rig.owner
+            .batch_execute(
+                "ALTER TABLE activity.coverage ADD CONSTRAINT refused
+                 CHECK (day <> '2026-12-21' OR state <> 'complete') NOT VALID",
+            )
+            .await
+            .unwrap();
+        mode.store(2, Ordering::SeqCst);
+        assert_eq!(
+            rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(),
+            RunOutcome::Failed
+        );
+        let message = rig.status(Github, "last_error").await.unwrap();
+        assert!(message.starts_with("database commit failed"), "{message}");
+        assert_eq!(named(&rig).await, open);
+        rig.owner
+            .batch_execute("ALTER TABLE activity.coverage DROP CONSTRAINT refused")
+            .await
+            .unwrap();
+        assert_eq!(
+            rig.run(Github, "2026-12-29T02:05:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+    })
+    .await;
+}
+
+/// The status holds the names of one day only. When those of an open day are not known, an added
+/// repository is not shown as if it were the only one.
+#[tokio::test]
+async fn an_added_repository_is_not_named_alone_when_the_others_are_unknown() {
+    with_test_db("unknownrepos", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let repos = ["ok", "r1", "r2", "new"].map(str::to_owned);
+        let mut rig = Rig::new(&db, &github_toml(&dir, "\"r1\"")).await;
+        rig.cfg = sync(&mut rig.cfg_store, &from_21_december(&dir, &repos[..3]), "2026-12-28T00:30:00Z").await;
+        rig.serve(Github, commits_without_counts(Switch::default(), &["ok"])).await;
+        assert_eq!(
+            rig.run(Github, "2026-12-28T01:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        // As after a restart when the status named the repositories of an earlier day.
+        rig.owner
+            .batch_execute(
+                "UPDATE activity.source SET last_error = 'day 2026-12-21 is uncertified' WHERE id = 'github'",
+            )
+            .await
+            .unwrap();
+        restart(&mut rig, &db).await;
+        rig.cfg = sync(&mut rig.cfg_store, &from_21_december(&dir, &repos), "2026-12-28T01:30:00Z").await;
+        assert_eq!(
+            rig.run(Github, "2026-12-28T02:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        let message = rig.status(Github, "last_error").await.unwrap();
+        assert!(message.starts_with("day 2026-12-21 is uncertified"), "{message}");
+        assert_eq!(named_in(&message), None, "{message}");
+        // The next pass asks every repository and names them all.
+        assert_eq!(
+            rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        let (names, more) = named(&rig).await;
+        assert_eq!((names.join(" ").as_str(), more), ("new r1 r2", 0));
     })
     .await;
 }

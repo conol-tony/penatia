@@ -308,7 +308,7 @@ impl RunScope<'_> {
         &self,
         store: &mut CollectorStore,
         batch: &FetchedBatch,
-        progress: &Progress,
+        progress: &mut Progress,
     ) -> Result<Option<RunOutcome>, StoreError> {
         let cursor = progress.cursor();
         // A run in which a range failed is no success, whatever is stored behind the failure.
@@ -344,6 +344,7 @@ impl RunScope<'_> {
             .await;
         match written {
             Ok(()) => {
+                progress.chunk_stored();
                 info!(
                     source = self.source.as_str(),
                     days = batch.days.len(),
@@ -390,8 +391,10 @@ struct Progress {
     stale: Vec<(Date, Vec<String>)>,
     /// GitHub: repositories that are known to lack a whole answer for an open day.
     lacking: BTreeMap<Date, Lacking>,
-    /// The same for later runs of this process.
-    known_lacking: OpenDayRepos,
+    /// The same for later runs of this process; only a GitHub run has it.
+    known_lacking: Option<OpenDayRepos>,
+    /// Open day and repositories as the database has them, without a chunk not stored yet.
+    stored_open: Option<(Date, Lacking)>,
     retry_day: Option<Date>,
     resume_from: Option<Date>,
     stale_retry_day: Option<Date>,
@@ -491,14 +494,39 @@ impl Progress {
         }
     }
 
-    /// An error of a source with an open day names that day's repositories too.
+    /// First day that is known to be open and whose repositories are known. A day of the live
+    /// window is in `lacking` only while it is open, also before the window is fetched.
+    fn open_with_repos(&self) -> Option<(Date, Lacking)> {
+        self.lacking
+            .iter()
+            .find(|(day, lacking)| {
+                !lacking.is_empty()
+                    && (**day >= self.live_from
+                        || self.open_days.contains(day)
+                        || self.stale.iter().any(|(stale, _)| stale == *day))
+            })
+            .map(|(day, lacking)| (*day, lacking.clone()))
+    }
+
+    /// An error of a source with an open day names that day's repositories too. When a chunk could
+    /// not be stored, what was open before it still is.
     fn with_open_day(&self, mut err: FetchError, secrets: &[&str]) -> FetchError {
-        if let Some(day) = self.open_days.first().copied().or(self.live_gap)
-            && let Some(lacking) = self.lacking.get(&day).filter(|open| !open.is_empty())
-        {
-            err.message = append_open_day(&redact_error(&err.message, secrets), day, lacking);
+        let open = match (self.stored_open.clone(), self.open_with_repos()) {
+            (Some((day, stored)), Some((same, now))) if day == same => {
+                Some((day, stored.merged(now)))
+            }
+            (stored, now) => stored.into_iter().chain(now).min_by_key(|(day, _)| *day),
+        };
+        if let Some((day, lacking)) = open {
+            err.message = append_open_day(&redact_error(&err.message, secrets), day, &lacking);
         }
         err
+    }
+
+    /// The chunk that was taken over last is in the database.
+    fn chunk_stored(&mut self) {
+        self.stored_open = self.open_with_repos();
+        self.remember_lacking();
     }
 
     /// Take over an answer for `[from, to]`, which may reach from older days into the live window.
@@ -515,7 +543,6 @@ impl Progress {
             };
             self.lacking.insert(*day, lacking);
         }
-        self.remember_lacking();
         if to >= self.live_from {
             let names_no_day = batch.incomplete && batch.uncertified_days().next().is_none();
             self.live_gap = date_range_inclusive(self.live_from, self.today)
@@ -527,13 +554,16 @@ impl Progress {
     }
 
     fn remember_lacking(&self) {
+        let Some(memory) = &self.known_lacking else {
+            return;
+        };
         let known = self
             .lacking
             .iter()
             .filter(|(_, lacking)| lacking.unnamed == 0)
             .map(|(day, lacking)| (*day, lacking.repos.clone()))
             .collect();
-        *self.known_lacking.lock().expect("no panic while locked") = known;
+        *memory.lock().expect("no panic while locked") = known;
     }
 
     /// Take over an answer that concerns only `repos`, which were added later. It closes no day:
@@ -547,13 +577,17 @@ impl Progress {
             }
         }
         for (day, more) in &batch.uncertified_entities {
+            if self.open_days.contains(day) && !self.lacking.contains_key(day) {
+                // Others lack this day too, but which ones is not known: naming only the added
+                // ones would look complete. The next request of the day names them all.
+                continue;
+            }
             self.lacking
                 .entry(*day)
                 .or_default()
                 .repos
                 .extend(more.iter().cloned());
         }
-        self.remember_lacking();
     }
 
     /// Choose the days that this run fetches for new repositories, bounded per run. The choice is
@@ -632,6 +666,14 @@ impl Lacking {
     fn is_empty(&self) -> bool {
         self.repos.is_empty() && self.unnamed == 0
     }
+
+    /// Everything that one of the two names, and no fewer repositories than either counts.
+    fn merged(mut self, other: Self) -> Self {
+        let count = (self.repos.len() + self.unnamed).max(other.repos.len() + other.unnamed);
+        self.repos.extend(other.repos);
+        self.unnamed = count.saturating_sub(self.repos.len());
+        self
+    }
 }
 
 /// `prefix` and the repositories in at most `room` characters: whole names, as many as fit, and
@@ -677,28 +719,41 @@ fn read_lacking(last_error: Option<&str>) -> Option<(Date, Lacking)> {
     Some((day, found))
 }
 
-/// The same for the configured repositories. `known` completes the names when it is the same set.
+/// What earlier runs found out about the days that are still open, for the configured
+/// repositories. The status has the names of one day, as far as they fit; `known` has those of
+/// every day, but only in the process that found them. For the day of the status it counts only
+/// when it is the same set.
 fn named_repos(
     last_error: Option<&str>,
     configured: &BTreeMap<String, OffsetDateTime>,
     known: &BTreeMap<Date, BTreeSet<String>>,
+    still_open: &BTreeSet<Date>,
 ) -> BTreeMap<Date, Lacking> {
-    let Some((day, mut found)) = read_lacking(last_error) else {
-        return BTreeMap::new();
-    };
-    if let Some(all) = known.get(&day)
-        && all.len() == found.repos.len() + found.unnamed
-        && all.is_superset(&found.repos)
-    {
-        found = Lacking {
-            repos: all.clone(),
-            unnamed: 0,
-        };
+    let mut out: BTreeMap<Date, Lacking> = known
+        .iter()
+        .map(|(day, repos)| {
+            let lacking = Lacking {
+                repos: repos.clone(),
+                unnamed: 0,
+            };
+            (*day, lacking)
+        })
+        .collect();
+    if let Some((day, found)) = read_lacking(last_error) {
+        let is_same = out.get(&day).is_some_and(|all| {
+            all.repos.len() == found.repos.len() + found.unnamed
+                && all.repos.is_superset(&found.repos)
+        });
+        if !is_same {
+            out.insert(day, found);
+        }
     }
-    found.repos.retain(|repo| configured.contains_key(repo));
-    let others = configured.len() - found.repos.len();
-    found.unnamed = found.unnamed.min(others);
-    BTreeMap::from([(day, found)])
+    out.retain(|day, lacking| {
+        lacking.repos.retain(|repo| configured.contains_key(repo));
+        lacking.unnamed = lacking.unnamed.min(configured.len() - lacking.repos.len());
+        still_open.contains(day)
+    });
+    out
 }
 
 fn lacking_text(day: Date, lacking: &Lacking, room: usize) -> String {
@@ -1120,7 +1175,22 @@ async fn run_once_locked(
     }
 
     let old_turn = old_day("stale_turn").filter(|_| passed_day.is_some());
-    let known_lacking = store.open_day_repos();
+    let known_lacking = (source == SourceId::Github).then(|| store.open_day_repos());
+    let lacking = match (&plan.repos, &known_lacking) {
+        (Some(repos), Some(memory)) => {
+            // A day of the live window counts too: when this run cannot fetch the window, the day
+            // is as open as before.
+            let mut still_open: BTreeSet<Date> = store
+                .load_open_days(source, live_win.from, Some(live_win.from), today)
+                .await?
+                .into_iter()
+                .collect();
+            still_open.extend(open_days.iter().chain(&accepted));
+            let known = memory.lock().expect("no panic while locked");
+            named_repos(row.last_error.as_deref(), repos, &known, &still_open)
+        }
+        _ => BTreeMap::new(),
+    };
     let mut progress = Progress {
         today,
         live_from: live_win.from,
@@ -1128,15 +1198,9 @@ async fn run_once_locked(
         accepted,
         live_gap: None,
         stale: load_stale_days(store, config, source, live_win.from).await?,
-        lacking: plan
-            .repos
-            .as_ref()
-            .map(|repos| {
-                let known = known_lacking.lock().expect("no panic while locked");
-                named_repos(row.last_error.as_deref(), repos, &known)
-            })
-            .unwrap_or_default(),
-        known_lacking: known_lacking.clone(),
+        lacking,
+        known_lacking,
+        stored_open: None,
         retry_day,
         resume_from: todo.first().map(|w| w.0),
         stale_retry_day: old_turn.and(passed_day).or(old_day("stale_retry_day")),
@@ -1148,6 +1212,7 @@ async fn run_once_locked(
         next_attempt: next_slot,
         failure: None,
     };
+    progress.stored_open = progress.open_with_repos();
 
     // AWS bills each request and OpenRouter returns its whole history in one answer, so older
     // days and the live window go into a single request.
@@ -1171,7 +1236,9 @@ async fn run_once_locked(
             progress.paged_day = Some(today);
             progress.next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
             // No data, but a checkpoint: it is checked against the configuration like data.
-            let stored = scope.commit(store, &FetchedBatch::new(), &progress).await?;
+            let stored = scope
+                .commit(store, &FetchedBatch::new(), &mut progress)
+                .await?;
             return Ok(stored.unwrap_or(RunOutcome::Failed));
         }
         // The request spans days that are verified or accepted already: they are left alone.
@@ -1180,7 +1247,7 @@ async fn run_once_locked(
         // Days that stay open are part of tomorrow's request again.
         progress.resume_from = None;
         progress.retry_day = None;
-        let stored = scope.commit(store, &batch, &progress).await?;
+        let stored = scope.commit(store, &batch, &mut progress).await?;
         return Ok(stored.unwrap_or(RunOutcome::Failed));
     }
 
@@ -1226,7 +1293,7 @@ async fn run_once_locked(
         if source == SourceId::Aws && pass_open && progress.live_gap.is_none() {
             progress.next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
         }
-        match scope.commit(store, &batch, &progress).await? {
+        match scope.commit(store, &batch, &mut progress).await? {
             Some(stored) => outcome = stored,
             None => return Ok(RunOutcome::Failed),
         }
@@ -1263,7 +1330,7 @@ async fn run_once_locked(
                 {
                     progress.next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
                 }
-                match scope.commit(store, &batch, &progress).await? {
+                match scope.commit(store, &batch, &mut progress).await? {
                     Some(stored) => outcome = stored,
                     None => return Ok(RunOutcome::Failed),
                 }
@@ -1335,7 +1402,7 @@ async fn run_once_locked(
                     progress.stale_after = Some(to);
                     progress.stale_retry_day = Some(today);
                 }
-                match scope.commit(store, &batch, &progress).await? {
+                match scope.commit(store, &batch, &mut progress).await? {
                     Some(stored) => outcome = stored,
                     None => return Ok(RunOutcome::Failed),
                 }
@@ -1858,6 +1925,52 @@ mod tests {
         let text = lacking_text(day, &unnamed, MAX_ERROR_CHARS);
         assert_eq!(text, "day 2026-12-21 is uncertified for 2 repositories");
         assert_eq!(read_lacking(Some(&text)), Some((day, unnamed)));
+    }
+
+    #[test]
+    fn the_repositories_of_every_open_day_are_known_again() {
+        let day = |text: &str| parse_date(text).unwrap();
+        let set = |names: &[&str]| -> BTreeSet<String> {
+            names.iter().map(|name| (*name).to_owned()).collect()
+        };
+        let lacking = |names: &[&str], unnamed: usize| Lacking {
+            repos: set(names),
+            unnamed,
+        };
+        let configured = ["a", "b", "c", "d"]
+            .map(|name| (name.to_owned(), OffsetDateTime::UNIX_EPOCH))
+            .into();
+        let days = ["2026-12-21", "2026-12-22", "2026-12-23"].map(day);
+        let known = BTreeMap::from([
+            (days[0], set(&["a", "b", "c", "gone"])),
+            (days[1], set(&["b", "gone"])),
+            (days[2], set(&["d"])),
+        ]);
+        let text = "HTTP 401; day 2026-12-21 is uncertified for a, and 3 more";
+        // 23 December was completed by a backfill in the meantime.
+        let open = BTreeSet::from([days[0], days[1]]);
+        assert_eq!(
+            named_repos(Some(text), &configured, &known, &open),
+            BTreeMap::from([
+                (days[0], lacking(&["a", "b", "c"], 0)),
+                (days[1], lacking(&["b"], 0)),
+            ])
+        );
+        // Another process wrote the status: it is right, not the memory.
+        let text = "day 2026-12-21 is uncertified for d, and 1 more";
+        assert_eq!(
+            named_repos(Some(text), &configured, &known, &open)[&days[0]],
+            lacking(&["d"], 1)
+        );
+        assert_eq!(
+            named_repos(Some(text), &configured, &BTreeMap::new(), &BTreeSet::new()),
+            BTreeMap::new()
+        );
+
+        assert_eq!(
+            lacking(&["a", "b"], 2).merged(lacking(&["b", "c"], 0)),
+            lacking(&["a", "b", "c"], 1)
+        );
     }
 
     #[test]
