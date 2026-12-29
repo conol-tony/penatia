@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { Device } from "../api";
 import type { Catalog } from "../locations";
-import { searchPlacesAndDevices } from "./placeModel";
+import { searchPlacesAndDevices, type FindEntry } from "./placeModel";
 import type { PlaceViewQuery } from "./routes";
 import { deviceHash, placeHash } from "./routes";
 import { PlaceIcon, PlaceModal, plural } from "./ui";
@@ -31,13 +31,48 @@ export function FindDialog({
         query,
         catalog,
         devices,
-        (id) => deviceHash(id, view),
+        (id) => deviceHash(id, view, true),
         (path) => placeHash(path, view),
       ),
     [query, catalog, devices, view],
   );
 
-  const totalMatches = results.places.length + results.devices.length;
+  const totalMatches = results.direct.length + results.indirect.length;
+
+  const renderEntry = (entry: FindEntry) => {
+    if (entry.kind === "place") {
+      const p = entry.place;
+      const kindLabel = p.room
+        ? "Room"
+        : p.direct
+          ? "Without a room"
+          : p.site
+            ? "Site"
+            : "No site";
+      return (
+        <a key={`p:${p.path}`} className="plc-found-link" href={entry.href} onClick={onClose}>
+          <PlaceIcon name={p.room ? "door" : p.site ? "home" : "pending"} size={17} />
+          <span>
+            <span>{p.label}</span>
+            <small>
+              {kindLabel} · {plural(p.deviceIds.length, "device")}
+            </small>
+          </span>
+          <PlaceIcon name="next" size={16} className="plc-found-end" />
+        </a>
+      );
+    }
+    return (
+      <a key={`d:${entry.device.id}`} className="plc-found-link" href={entry.href} onClick={onClose}>
+        <PlaceIcon name={isHost(entry.device) ? "devices" : "climate"} size={17} />
+        <span>
+          <span>{entry.device.name}</span>
+          <small>{entry.placeLabel}</small>
+        </span>
+        <PlaceIcon name="next" size={16} className="plc-found-end" />
+      </a>
+    );
+  };
 
   return (
     <PlaceModal title="Find a place or device" onClose={onClose}>
@@ -69,55 +104,16 @@ export function FindDialog({
           {totalMatches} {totalMatches === 1 ? "match" : "matches"}
         </span>
         <div>
-          {results.places.length > 0 && (
+          {results.direct.length > 0 && (
             <div className="plc-found-group">
-              <h3>Places</h3>
-              {results.places.map((p) => {
-                const kindLabel = p.room
-                  ? "Room"
-                  : p.direct
-                    ? "Without a room"
-                    : p.site
-                      ? "Site"
-                      : "No site";
-                return (
-                  <a
-                    key={p.path}
-                    className="plc-found-link"
-                    href={placeHash(p.path, view)}
-                    onClick={onClose}
-                  >
-                    <PlaceIcon name={p.room ? "door" : p.site ? "home" : "pending"} size={17} />
-                    <span>
-                      <span>{p.label}</span>
-                      <small>
-                        {kindLabel} · {plural(p.deviceIds.length, "device")}
-                      </small>
-                    </span>
-                    <PlaceIcon name="next" size={16} className="plc-found-end" />
-                  </a>
-                );
-              })}
+              <h3>{query.trim() ? "Direct matches" : "Places and devices"}</h3>
+              {results.direct.map(renderEntry)}
             </div>
           )}
-          {results.devices.length > 0 && (
+          {results.indirect.length > 0 && (
             <div className="plc-found-group">
-              <h3>Devices</h3>
-              {results.devices.map(({ device, placeLabel }) => (
-                <a
-                  key={device.id}
-                  className="plc-found-link"
-                  href={deviceHash(device.id, view)}
-                  onClick={onClose}
-                >
-                  <PlaceIcon name={isHost(device) ? "devices" : "climate"} size={17} />
-                  <span>
-                    <span>{device.name}</span>
-                    <small>{placeLabel}</small>
-                  </span>
-                  <PlaceIcon name="next" size={16} className="plc-found-end" />
-                </a>
-              ))}
+              <h3>Related matches</h3>
+              {results.indirect.map(renderEntry)}
             </div>
           )}
           {totalMatches === 0 && (

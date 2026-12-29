@@ -2,7 +2,7 @@ import { useMemo, useState, type FormEvent } from "react";
 import type { Device } from "../api";
 import type { Catalog } from "../locations";
 import { placementPathOf, resolvePlace, type PlaceManyEntry, type ResolvedPlace } from "./placeModel";
-import { PlaceModal, plural } from "./ui";
+import { PlaceDestinationSelect, PlaceModal, plural } from "./ui";
 
 const MAX_BATCH = 64;
 
@@ -27,9 +27,14 @@ export function BulkMoveDialog({
     destinationLabel: string,
     destinationPath: string,
     deviceNames: string[],
+    expectedRevision: number,
   ) => void;
   onClose: () => void;
 }) {
+  // Pin the opening revision so concurrent edits cannot be silently overwritten (A4).
+  const [openingRevision] = useState<number>(() => catalog.revision);
+  const externallyChanged = catalog.revision !== openingRevision;
+
   const inbound = mode === "in";
   const lockedTarget = inbound && (place.room !== null || place.direct);
   const placementByDevice = useMemo(
@@ -37,6 +42,7 @@ export function BulkMoveDialog({
     [catalog.placements],
   );
 
+  // Exclude pending devices (placementPathOf === null) from placement-dependent bulk actions (A9).
   const candidateDevices = useMemo(() => {
     if (inbound) {
       const isSiteWhole = place.site !== null && place.room === null && !place.direct;
@@ -44,7 +50,7 @@ export function BulkMoveDialog({
       return devices
         .filter((d) => {
           const curPath = placementPathOf(placementByDevice.get(d.id));
-          // Inbound to a site excludes devices already in any child room or direct of that site.
+          if (curPath === null) return false;
           if (isSiteWhole) return !inPlaceSet.has(d.id);
           return curPath !== place.path;
         })
@@ -56,7 +62,7 @@ export function BulkMoveDialog({
     }
     const memberSet = new Set(place.deviceIds);
     return devices
-      .filter((d) => memberSet.has(d.id))
+      .filter((d) => memberSet.has(d.id) && placementPathOf(placementByDevice.get(d.id)) !== null)
       .sort((a, b) => a.name.localeCompare(b.name));
   }, [inbound, place, devices, placementByDevice]);
 
@@ -90,13 +96,16 @@ export function BulkMoveDialog({
   const targetResolved = targetPath ? resolvePlace(catalog, targetPath) : null;
 
   const selectedList = candidateDevices.filter((d) => selectedIds.has(d.id));
+  // Enforce the 64-device limit on the full checked selection BEFORE filtering unchanged items (A9).
+  const checkedCount = selectedList.length;
+  const overLimit = checkedCount > MAX_BATCH;
+
   const unchangedCount = targetPath
     ? selectedList.filter((d) => placementPathOf(placementByDevice.get(d.id)) === targetPath).length
     : 0;
   const toMove = targetPath
     ? selectedList.filter((d) => placementPathOf(placementByDevice.get(d.id)) !== targetPath)
     : [];
-  const overLimit = toMove.length > MAX_BATCH;
 
   const toggle = (id: number) => {
     setLocalError("");
@@ -120,16 +129,20 @@ export function BulkMoveDialog({
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (externallyChanged) {
+      setLocalError("Locations changed while this form was open. Close and reopen to review the refreshed list.");
+      return;
+    }
+    if (overLimit) {
+      setLocalError(`Select at most ${MAX_BATCH} devices at once (${checkedCount} selected).`);
+      return;
+    }
     if (!targetResolved) {
       setLocalError("Choose a destination and select devices.");
       return;
     }
     if (toMove.length === 0) {
       setLocalError("Choose a different destination.");
-      return;
-    }
-    if (overLimit) {
-      setLocalError(`Select at most ${MAX_BATCH} devices at once.`);
       return;
     }
     setLocalError("");
@@ -145,16 +158,19 @@ export function BulkMoveDialog({
       targetResolved.label,
       targetResolved.path,
       toMove.map((d) => d.name),
+      openingRevision,
     );
   };
 
-  const hintText = overLimit
-    ? `Select at most ${MAX_BATCH} devices at once (${toMove.length} selected).`
-    : !targetResolved
-      ? "Choose a destination and select devices."
-      : toMove.length === 0
-        ? `Select devices to move.${unchangedCount > 0 ? ` ${unchangedCount} already here.` : ""}`
-        : `${targetResolved.unassigned ? "Remove from site" : `Move to ${targetResolved.label}`}. History stays with each device.${unchangedCount > 0 ? ` ${unchangedCount} already here.` : ""}`;
+  const hintText = externallyChanged
+    ? "Locations changed while this form was open. Close and reopen before moving devices."
+    : overLimit
+      ? `Select at most ${MAX_BATCH} devices at once (${checkedCount} selected).`
+      : !targetResolved
+        ? "Choose a destination and select devices."
+        : toMove.length === 0
+          ? `Select devices to move.${unchangedCount > 0 ? ` ${unchangedCount} already here.` : ""}`
+          : `${targetResolved.unassigned ? "Remove from site" : `Move to ${targetResolved.label}`}. History stays with each device.${unchangedCount > 0 ? ` ${unchangedCount} already here.` : ""}`;
 
   return (
     <PlaceModal title={inbound ? "Add devices" : "Move devices"} busy={busy} onClose={onClose}>
@@ -175,73 +191,38 @@ export function BulkMoveDialog({
           )}
         </p>
 
-        {!lockedTarget && !inbound && (
-          <label className="plc-field">
-            Site
-            <select
-              autoFocus
-              aria-label="Site"
-              value={siteValue}
-              disabled={busy}
-              onChange={(e) => handleSiteChange(e.target.value)}
-            >
-              {siteValue === "?" && (
-                <option value="?" disabled>
-                  Choose a destination
-                </option>
-              )}
-              <option value="">Unassigned</option>
-              {catalog.sites.map((s) => (
-                <option key={s.id} value={String(s.id)}>
-                  {/^Unassigned$/i.test(s.name) ? `Site · ${s.name}` : s.name}
-                </option>
-              ))}
-            </select>
-          </label>
-        )}
-
         {!lockedTarget && (
-          <label className="plc-field">
-            Room
-            <select
-              autoFocus={inbound}
-              aria-label="Room"
-              value={roomValue}
-              disabled={busy || selectedSiteId === null}
-              onChange={(e) => {
-                setLocalError("");
-                setRoomValue(e.target.value);
-              }}
-            >
-              {selectedSiteId !== null && roomValue === "?" && (
-                <option value="?" disabled>
-                  Choose room or No room
-                </option>
-              )}
-              <option value="">No room</option>
-              {siteRooms.map((r) => (
-                <option key={r.id} value={String(r.id)}>
-                  {/^No room$/i.test(r.name) ? `Room · ${r.name}` : r.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <PlaceDestinationSelect
+            catalog={catalog}
+            siteValue={siteValue}
+            roomValue={roomValue}
+            showSite={!inbound}
+            showRoom
+            includeChooseSite={!inbound}
+            autoFocusField={inbound ? "room" : "site"}
+            busy={busy || externallyChanged}
+            onSiteChange={handleSiteChange}
+            onRoomChange={(nextRoom) => {
+              setLocalError("");
+              setRoomValue(nextRoom);
+            }}
+          />
         )}
 
         <fieldset className="plc-move-set">
-          <legend>Devices and current locations</legend>
+          <legend>Devices and current locations ({checkedCount} selected)</legend>
           {candidateDevices.length === 0 ? (
             <p className="quiet small">No eligible devices to move.</p>
           ) : (
             candidateDevices.map((d) => {
               const curPath = placementPathOf(placementByDevice.get(d.id));
-              const curLabel = resolvePlace(catalog, curPath)?.label ?? "Unassigned";
+              const curLabel = curPath ? (resolvePlace(catalog, curPath)?.label ?? "Unassigned") : "Location pending";
               return (
                 <label key={d.id}>
                   <input
                     type="checkbox"
                     checked={selectedIds.has(d.id)}
-                    disabled={busy}
+                    disabled={busy || externallyChanged}
                     onChange={() => toggle(d.id)}
                   />
                   <span>
@@ -254,7 +235,7 @@ export function BulkMoveDialog({
           )}
         </fieldset>
 
-        <p className={overLimit ? "plc-err" : "quiet small"} role="status">
+        <p className={overLimit || externallyChanged ? "plc-err" : "quiet small"} role="status">
           {hintText}
         </p>
 
@@ -271,7 +252,7 @@ export function BulkMoveDialog({
           <button
             type="submit"
             className="button button-primary"
-            disabled={busy || !targetResolved || toMove.length === 0 || overLimit}
+            disabled={busy || externallyChanged || !targetResolved || toMove.length === 0 || overLimit}
           >
             {busy ? "Saving…" : toMove.length > 0 ? `Move ${plural(toMove.length, "device")}` : "Move"}
           </button>

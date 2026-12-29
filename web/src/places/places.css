@@ -715,6 +715,28 @@
 .plc-err { color: var(--crit); font-size: var(--fs-13); margin: 0; }
 .plc-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 
+.plc-mt-sm { margin-top: 10px; }
+.plc-mt-md { margin-top: 14px; }
+.plc-chart-state {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 18px 14px;
+  border-radius: 10px;
+  background: color-mix(in oklch, var(--raised) 50%, var(--surface));
+  border: 1px dashed var(--line);
+}
+.plc-roster-sub { display: block; font-size: var(--fs-12); line-height: 1.25; }
+.plc-hybrid-climate { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; }
+.plc-rail-device-status {
+  margin-left: auto;
+  font-size: var(--fs-12);
+  color: var(--muted);
+  white-space: nowrap;
+}
+
 /* Moment comparison inspector */
 .plc-scrub {
   margin: 12px 0;
@@ -723,6 +745,13 @@
   border-radius: 11px;
   text-align: center;
 }
+.plc-scrub-head {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+}
+.plc-scrub-center { min-width: 0; overflow-wrap: anywhere; }
 .plc-scrub .button { min-width: 44px; min-height: 44px; display: inline-flex; align-items: center; justify-content: center; }
 .plc-prev-icon { transform: rotate(180deg); }
 .plc-scrub input[type="range"] {
@@ -909,6 +938,9 @@
   .plc-device-title,
   .plc-crumbs a,
   .plc-rooms-nav nav a,
+  .plc-site-head a,
+  .plc-table-disclosure summary,
+  .plc-iconbtn,
   .plc-peak,
   .plc-seg button,
   .plc-field input,
@@ -916,6 +948,11 @@
   .plc-trace-bar select,
   .plc-dialog .button,
   .plc-actions .button { min-height: 44px; }
+  .plc-iconbtn { min-width: 44px; }
+  .plc-switcher-row { flex-wrap: wrap; gap: 6px; }
+  .plc-switcher-row > .switcher-home { min-height: 44px; flex: 0 0 auto; }
+  .plc-switcher-row > .switcher { flex: 1 1 130px; min-width: 110px; }
+  .plc-switcher-row > .switcher summary { min-height: 44px; }
 }
 
 @media (max-width: 730px) {

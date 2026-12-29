@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { normalizeLocationName, type Catalog, type LocationChange } from "../locations";
-import type { ResolvedPlace } from "./placeModel";
+import { placeDeleteLockReason, type ResolvedPlace } from "./placeModel";
 import { PlaceIcon, PlaceModal } from "./ui";
 
 type Step = "menu" | "rename" | "add_room" | "delete";
@@ -11,6 +11,9 @@ export function ManageDialog({
   place,
   catalog,
   everOccupied,
+  placementsLoading,
+  placementsError,
+  onRetryPlacements,
   busy,
   error,
   onSave,
@@ -18,31 +21,33 @@ export function ManageDialog({
 }: {
   place: ResolvedPlace;
   catalog: Catalog & { can_manage: true };
-  everOccupied: boolean;
+  everOccupied: boolean | null;
+  placementsLoading: boolean;
+  placementsError: boolean;
+  onRetryPlacements: () => void;
   busy: boolean;
   error: string;
-  onSave: (change: LocationChange, afterDeletePath?: string) => void;
+  onSave: (
+    change: LocationChange,
+    expectedRevision: number,
+    meta: { afterDeletePath?: string; createdRoomName?: string },
+  ) => void;
   onClose: () => void;
 }) {
+  // Capture opening revision so concurrent edits cannot be silently overwritten (A4).
+  const [openingRevision] = useState<number>(() => catalog.revision);
+  const externallyChanged = catalog.revision !== openingRevision;
+
   const isRoom = place.room !== null;
   const site = place.site!;
   const room = place.room;
   const siteRooms = catalog.rooms.filter((r) => r.site_id === site.id);
-  const deviceCount = place.deviceIds.length;
-  const roomCount = isRoom ? 0 : siteRooms.length;
-
-  const lockReason =
-    deviceCount > 0 && roomCount > 0
-      ? "Move devices and remove any rooms first."
-      : deviceCount > 0
-        ? "Move assigned devices first."
-        : roomCount > 0
-          ? "Remove the rooms first."
-          : "";
+  const lockReason = placeDeleteLockReason({ siteId: site.id, roomId: room ? room.id : null }, catalog);
 
   const [step, setStep] = useState<Step>("menu");
   const [nameInput, setNameInput] = useState(place.name);
   const [localError, setLocalError] = useState("");
+  const [suppressFocusReturn, setSuppressFocusReturn] = useState(false);
   const renameBtnRef = useRef<HTMLButtonElement>(null);
   const addRoomBtnRef = useRef<HTMLButtonElement>(null);
   const deleteBtnRef = useRef<HTMLButtonElement>(null);
@@ -72,7 +77,11 @@ export function ManageDialog({
     onClose();
   };
 
-  const validateName = (raw: string, duplicateAgainst: readonly { id: number; name: string }[], selfId?: number): string | null => {
+  const validateName = (
+    raw: string,
+    duplicateAgainst: readonly { id: number; name: string }[],
+    selfId?: number,
+  ): string | null => {
     const normalized = normalizeLocationName(raw);
     if (!normalized) return "Enter a name.";
     if (BAD_CHARS_RE.test(raw) || Array.from(normalized).length > 64) {
@@ -87,6 +96,10 @@ export function ManageDialog({
 
   const handleRenameSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (externallyChanged) {
+      setLocalError("Locations changed while this form was open. Close and reopen to review.");
+      return;
+    }
     const normalized = normalizeLocationName(nameInput);
     const problem = isRoom
       ? validateName(nameInput, siteRooms, room!.id)
@@ -100,12 +113,17 @@ export function ManageDialog({
       return;
     }
     setLocalError("");
-    if (isRoom) onSave({ op: "rename_room", room_id: room!.id, name: normalized });
-    else onSave({ op: "rename_site", site_id: site.id, name: normalized });
+    setSuppressFocusReturn(true);
+    if (isRoom) onSave({ op: "rename_room", room_id: room!.id, name: normalized }, openingRevision, {});
+    else onSave({ op: "rename_site", site_id: site.id, name: normalized }, openingRevision, {});
   };
 
   const handleAddRoomSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (externallyChanged) {
+      setLocalError("Locations changed while this form was open. Close and reopen to review.");
+      return;
+    }
     const normalized = normalizeLocationName(nameInput);
     const problem = validateName(nameInput, siteRooms);
     if (problem) {
@@ -113,18 +131,30 @@ export function ManageDialog({
       return;
     }
     setLocalError("");
-    onSave({ op: "create_room", site_id: site.id, name: normalized });
+    setSuppressFocusReturn(true);
+    onSave({ op: "create_room", site_id: site.id, name: normalized }, openingRevision, {
+      createdRoomName: normalized,
+    });
   };
 
   const handleDeleteSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (externallyChanged) {
+      setLocalError("Locations changed while this form was open. Close and reopen to review.");
+      return;
+    }
     if (lockReason) {
       setLocalError(lockReason);
       return;
     }
+    if (placementsLoading || placementsError || everOccupied === null) {
+      setLocalError("Placement history must load before deleting.");
+      return;
+    }
     setLocalError("");
-    if (isRoom) onSave({ op: "delete_room", room_id: room!.id }, String(site.id));
-    else onSave({ op: "delete_site", site_id: site.id }, "");
+    setSuppressFocusReturn(true);
+    if (isRoom) onSave({ op: "delete_room", room_id: room!.id }, openingRevision, { afterDeletePath: String(site.id) });
+    else onSave({ op: "delete_site", site_id: site.id }, openingRevision, { afterDeletePath: "" });
   };
 
   const dialogTitle =
@@ -136,20 +166,27 @@ export function ManageDialog({
           ? "New room"
           : `Delete ${isRoom ? "room" : "site"}`;
 
+  const deleteBlockedByHistory = placementsLoading || placementsError || everOccupied === null;
+
   return (
-    <PlaceModal title={dialogTitle} busy={busy} onClose={handleClose}>
+    <PlaceModal title={dialogTitle} busy={busy} restoreFocus={!suppressFocusReturn} onClose={handleClose}>
       {step === "menu" && (
         <div className="plc-dialog-body">
           <p>
             <strong>{place.label}</strong>
           </p>
+          {externallyChanged && (
+            <p className="plc-err" role="alert">
+              Locations changed while this dialog was open. Close and reopen to review the refreshed list.
+            </p>
+          )}
           <div className="plc-actions">
             {!isRoom && (
               <button
                 ref={addRoomBtnRef}
                 type="button"
                 className="button"
-                disabled={busy}
+                disabled={busy || externallyChanged}
                 onClick={() => {
                   setLocalError("");
                   setNameInput("");
@@ -164,7 +201,7 @@ export function ManageDialog({
               type="button"
               className="button"
               autoFocus
-              disabled={busy}
+              disabled={busy || externallyChanged}
               onClick={() => {
                 setLocalError("");
                 setNameInput(place.name);
@@ -177,7 +214,7 @@ export function ManageDialog({
               ref={deleteBtnRef}
               type="button"
               className="button location-delete"
-              disabled={busy || Boolean(lockReason)}
+              disabled={busy || externallyChanged || Boolean(lockReason)}
               aria-describedby="plc-lock-reason"
               onClick={() => {
                 setLocalError("");
@@ -203,7 +240,7 @@ export function ManageDialog({
               required
               autoComplete="off"
               value={nameInput}
-              disabled={busy}
+              disabled={busy || externallyChanged}
               onChange={(e) => {
                 setLocalError("");
                 setNameInput(e.target.value);
@@ -220,7 +257,7 @@ export function ManageDialog({
             <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
               Back
             </button>
-            <button type="submit" className="button button-primary" disabled={busy}>
+            <button type="submit" className="button button-primary" disabled={busy || externallyChanged}>
               {busy ? "Saving…" : "Save"}
             </button>
           </div>
@@ -237,7 +274,7 @@ export function ManageDialog({
               required
               autoComplete="off"
               value={nameInput}
-              disabled={busy}
+              disabled={busy || externallyChanged}
               onChange={(e) => {
                 setLocalError("");
                 setNameInput(e.target.value);
@@ -254,7 +291,7 @@ export function ManageDialog({
             <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
               Back
             </button>
-            <button type="submit" className="button button-primary" disabled={busy}>
+            <button type="submit" className="button button-primary" disabled={busy || externallyChanged}>
               {busy ? "Saving…" : "Create"}
             </button>
           </div>
@@ -266,11 +303,22 @@ export function ManageDialog({
           <p>
             Delete <strong>{place.label}</strong>? Only empty {isRoom ? "rooms" : "sites"} can be deleted.
           </p>
-          {everOccupied && (
+          {placementsLoading ? (
+            <p className="quiet small" role="status">
+              Checking placement history…
+            </p>
+          ) : placementsError || everOccupied === null ? (
+            <div className="plc-box plc-between" role="alert">
+              <span className="plc-err">Placement history could not be loaded.</span>
+              <button type="button" className="plc-link-btn" onClick={onRetryPlacements}>
+                Retry
+              </button>
+            </div>
+          ) : everOccupied ? (
             <p className="plc-box" role="note">
               Devices were placed here before; their history stays with the devices.
             </p>
-          )}
+          ) : null}
           {(localError || error) && (
             <p className="plc-err" role="alert">
               {localError || error}
@@ -280,7 +328,11 @@ export function ManageDialog({
             <button type="button" className="button" disabled={busy} onClick={() => setStep("menu")}>
               Back
             </button>
-            <button type="submit" className="button location-delete" disabled={busy}>
+            <button
+              type="submit"
+              className="button location-delete"
+              disabled={busy || externallyChanged || deleteBlockedByHistory}
+            >
               {busy ? "Deleting…" : "Delete"}
             </button>
           </div>

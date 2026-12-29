@@ -17,6 +17,7 @@ import {
   buildMoments,
   matchMomentsByTimestamp,
   POINT_NON_READING_LABELS,
+  stepMomentIndex,
   summarizeMomentMetric,
   type PlacePointMoment,
   type PlacePointReading,
@@ -32,9 +33,10 @@ import {
   TrackBar,
   formatClock,
   formatDayClock,
+  formatDayClockWithTz,
 } from "./ui";
 
-const POINT_CAPABILITIES = [...ALL_HOST_CAPABILITIES, ...ALL_CLIMATE_CAPABILITIES];
+const POINT_CAPABILITIES = [...ALL_HOST_CAPABILITIES, ...ALL_HOST_CAPABILITIES.slice(0, 0), ...ALL_CLIMATE_CAPABILITIES];
 const POINT_RATIOS = [...ALL_HOST_RATIOS];
 
 type FocusMetric = HostMetricKey | "Temperature" | "Humidity";
@@ -56,6 +58,7 @@ export function InspectorDialog({
   view,
   initialAt,
   initialMetric,
+  forceExact = false,
   onUnauthorized,
   onClose,
 }: {
@@ -67,14 +70,18 @@ export function InspectorDialog({
   view: PlaceViewQuery;
   initialAt: number;
   initialMetric?: FocusMetric;
+  forceExact?: boolean;
   onUnauthorized: () => void;
   onClose: () => void;
 }) {
-  const moments = useMemo(() => buildMoments(now, hours), [now, hours]);
+  // Capture the grid clock once when opening so 1s clock ticks never rebuild or abort requests.
+  const [baseNow, setBaseNow] = useState<number>(() => now);
+  const [refreshNonce, setRefreshNonce] = useState(0);
+  const moments = useMemo(() => buildMoments(baseNow, hours), [baseNow, hours]);
+
   const initialIndex = useMemo(() => {
     const exactIdx = moments.indexOf(initialAt);
     if (exactIdx >= 0) return exactIdx;
-    // Closest slider index for fallback when stepping from an off-grid peak/bucket time.
     let best = moments.length - 1;
     let bestDiff = Infinity;
     for (let i = 0; i < moments.length; i++) {
@@ -87,26 +94,49 @@ export function InspectorDialog({
     return best;
   }, [moments, initialAt]);
 
-  const isInitiallyOffGrid = !moments.includes(initialAt);
-  const [sliderIdx, setSliderIdx] = useState(initialIndex);
-  const [exactOverrideAt, setExactOverrideAt] = useState<number | null>(
-    isInitiallyOffGrid ? initialAt : null,
+  const [sliderIdx, setSliderIdx] = useState<number>(initialIndex);
+  // Opening from a peak (`forceExact`) or an off-grid instant ALWAYS issues a single-instant exact query.
+  const [exactOverrideAt, setExactOverrideAt] = useState<number | null>(() =>
+    forceExact || !moments.includes(initialAt) ? initialAt : null,
   );
   const [focusMetric, setFocusMetric] = useState<FocusMetric>(initialMetric ?? view.metric);
 
-  const [gridMoments, setGridMoments] = useState<PlacePointMoment[] | null>(null);
-  const [extraMoment, setExtraMoment] = useState<PlacePointMoment | null>(null);
+  const [loadedGrid, setLoadedGrid] = useState<{
+    moments: readonly number[];
+    data: PlacePointMoment[];
+  } | null>(null);
+  const [gridLoading, setGridLoading] = useState(true);
+  const [extraState, setExtraState] = useState<{
+    requestedAt: number | null;
+    moment: PlacePointMoment | null;
+    loading: boolean;
+    missing: boolean;
+  }>({ requestedAt: null, moment: null, loading: false, missing: false });
   const [error, setError] = useState("");
   const sliderRef = useRef<HTMLInputElement>(null);
+  const lastPlaceHoursRef = useRef(`${place.path}|${hours}`);
 
   useEffect(() => {
     sliderRef.current?.focus({ preventScroll: true });
   }, []);
 
+  // Reset baseNow only when place or window hours changes.
+  useEffect(() => {
+    const key = `${place.path}|${hours}`;
+    if (lastPlaceHoursRef.current !== key) {
+      lastPlaceHoursRef.current = key;
+      setBaseNow(now);
+      setLoadedGrid(null);
+      setExactOverrideAt(null);
+      setSliderIdx(hours === 1 ? 12 : 24);
+    }
+  }, [place.path, hours, now]);
+
   // Fetch all 25 (or 13) slider moments in ONE strictly ascending C2 point-mode request.
   useEffect(() => {
     const controller = new AbortController();
     setError("");
+    setGridLoading(true);
     api
       .placeTelemetryPoints(
         token,
@@ -120,23 +150,29 @@ export function InspectorDialog({
         controller.signal,
       )
       .then((res) => {
-        if (!controller.signal.aborted) setGridMoments(res.moments);
+        if (!controller.signal.aborted) {
+          setLoadedGrid({ moments, data: res.moments });
+          setGridLoading(false);
+        }
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
+        setGridLoading(false);
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
-        else setError(e instanceof Error ? e.message : "Could not load readings for this moment.");
+        else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, moments, onUnauthorized]);
+  }, [token, place.path, moments, refreshNonce, onUnauthorized]);
 
-  // If opened from a peak or off-grid bucket end, issue a single exact point-mode request.
+  // Exact single-instant query for peaks and off-grid bucket selections. Never falls back to moments[0].
   useEffect(() => {
     if (exactOverrideAt === null) {
-      setExtraMoment(null);
+      setExtraState({ requestedAt: null, moment: null, loading: false, missing: false });
       return;
     }
     const controller = new AbortController();
+    const targetAt = exactOverrideAt;
+    setExtraState({ requestedAt: targetAt, moment: null, loading: true, missing: false });
     api
       .placeTelemetryPoints(
         token,
@@ -144,38 +180,64 @@ export function InspectorDialog({
           place: place.path,
           capabilities: POINT_CAPABILITIES,
           ratios: POINT_RATIOS,
-          at: [exactOverrideAt],
+          at: [targetAt],
           max_age_ms: DEFAULT_MAX_AGE_MS,
         },
         controller.signal,
       )
       .then((res) => {
         if (controller.signal.aborted) return;
-        const found = res.moments.find((m) => m.at === exactOverrideAt) ?? res.moments[0] ?? null;
-        setExtraMoment(found);
+        const found = res.moments.find((m) => m.at === targetAt) ?? null;
+        setExtraState({
+          requestedAt: targetAt,
+          moment: found,
+          loading: false,
+          missing: found === null,
+        });
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
+        setExtraState({ requestedAt: targetAt, moment: null, loading: false, missing: false });
         if (e instanceof ApiError && e.status === 401) onUnauthorized();
-        else setError(e instanceof Error ? e.message : "Could not load reading for this peak.");
+        else setError("Readings could not be loaded.");
       });
     return () => controller.abort();
-  }, [token, place.path, exactOverrideAt, onUnauthorized]);
+  }, [token, place.path, exactOverrideAt, refreshNonce, onUnauthorized]);
 
   const matchedGrid = useMemo(
-    () => (gridMoments ? matchMomentsByTimestamp(moments, gridMoments) : []),
-    [moments, gridMoments],
+    () => (loadedGrid ? matchMomentsByTimestamp(loadedGrid.moments, loadedGrid.data) : []),
+    [loadedGrid],
   );
 
-  const activeAt = exactOverrideAt ?? moments[sliderIdx] ?? now;
-  const activeMoment: PlacePointMoment | undefined =
-    exactOverrideAt !== null ? (extraMoment ?? undefined) : matchedGrid[sliderIdx];
+  const displayMoments = loadedGrid ? loadedGrid.moments : moments;
+  const clampedIdx = Math.max(0, Math.min(displayMoments.length - 1, sliderIdx));
+  const activeAt = exactOverrideAt ?? displayMoments[clampedIdx] ?? baseNow;
+
+  const isExactMode = exactOverrideAt !== null;
+  const activeMoment: PlacePointMoment | undefined = isExactMode
+    ? (extraState.requestedAt === exactOverrideAt ? (extraState.moment ?? undefined) : undefined)
+    : matchedGrid[clampedIdx];
+  const activeLoading = isExactMode ? extraState.loading : gridLoading;
+  const activeMissing = isExactMode
+    ? extraState.requestedAt === exactOverrideAt && !extraState.loading && extraState.missing
+    : Boolean(loadedGrid) && !gridLoading && !matchedGrid[clampedIdx];
+  const isUpdating = activeLoading && Boolean(activeMoment);
 
   const deviceById = useMemo(() => new Map(devices.map((d) => [d.id, d])), [devices]);
 
-  const stepBy = (delta: number) => {
+  const stepBy = (delta: -1 | 1) => {
+    const nextIdx = stepMomentIndex(displayMoments, activeAt, delta);
     setExactOverrideAt(null);
-    setSliderIdx((idx) => Math.max(0, Math.min(moments.length - 1, idx + delta)));
+    setSliderIdx(nextIdx);
+  };
+
+  const canStepEarlier = displayMoments.length > 0 && activeAt > displayMoments[0]!;
+  const canStepLater = displayMoments.length > 0 && activeAt < displayMoments[displayMoments.length - 1]!;
+
+  const handleRefresh = () => {
+    setError("");
+    setBaseNow(now);
+    setRefreshNonce((n) => n + 1);
   };
 
   const focusCapability = FOCUS_CAPABILITY[focusMetric];
@@ -206,13 +268,24 @@ export function InspectorDialog({
       if (metricSummary.unknownCount > 0) {
         parts.push(`${metricSummary.unknownCount} not known`);
       }
+      if (metricSummary.leaders.length > 0 && metricSummary.freshCount > 1) {
+        const names = metricSummary.leaders
+          .map((l) => deviceById.get(l.deviceId)?.name ?? `Device #${l.deviceId}`)
+          .join(", ");
+        const val = formatMetricNumber(
+          metricSummary.leaders[0]!.value ?? 0,
+          metricSummary.leaders[0]!.unit,
+          metricSummary.leaders[0]!.kind,
+        );
+        parts.push(`Highest: ${names} (${val})`);
+      }
     }
     return parts.join(" · ");
-  }, [metricSummary, focusMetric]);
+  }, [metricSummary, focusMetric, deviceById]);
 
   const stepLabel = hours === 1 ? "Every 5 minutes" : "Every hour";
 
-  const renderReadingCell = (devId: number, label: string, r: PlacePointReading) => {
+  const renderReadingCell = (devId: number, label: string, r: PlacePointReading, keySuffix: string) => {
     const compKey = `${devId}:${r.endpoint ?? "none"}:${r.capability}`;
     const comparable = comparableByKey.get(compKey) ?? true;
     const isPercentBar =
@@ -226,7 +299,7 @@ export function InspectorDialog({
     if (r.reason !== "ok" || r.value === null) {
       const reasonText = POINT_NON_READING_LABELS[r.reason === "ok" ? "missing" : r.reason];
       return (
-        <div className="plc-sample-cell" key={`${r.capability}-${r.endpoint ?? "null"}`}>
+        <div className="plc-sample-cell" key={keySuffix}>
           <small>{label}</small>
           <b className="num">—</b>
           <div className="plc-sample-meta">{reasonText}</div>
@@ -246,7 +319,7 @@ export function InspectorDialog({
         : "stale";
 
     return (
-      <div className="plc-sample-cell" key={`${r.capability}-${r.endpoint ?? "null"}`}>
+      <div className="plc-sample-cell" key={keySuffix}>
         <small>{label}</small>
         <b className="num">{formattedValue}</b>
         {isPercentBar && (
@@ -269,35 +342,46 @@ export function InspectorDialog({
         <div className="plc-between">
           <p className="quiet small">
             <strong>{place.label}</strong> · Readings during placement only.
+            {isUpdating && " Updating…"}
           </p>
-          <SegmentedControl
-            label="Focus metric"
-            value={focusMetric}
-            options={[
-              { value: "CPU", label: "CPU" },
-              { value: "RAM", label: "RAM" },
-              { value: "Disk", label: "Disk" },
-              { value: "Temperature", label: "Temp" },
-              { value: "Humidity", label: "Humidity" },
-            ]}
-            onChange={setFocusMetric}
-          />
+          <div className="plc-actions">
+            <SegmentedControl
+              label="Focus metric"
+              value={focusMetric}
+              options={[
+                { value: "CPU", label: "CPU" },
+                { value: "RAM", label: "RAM" },
+                { value: "Disk", label: "Disk" },
+                { value: "Temperature", label: "Temp" },
+                { value: "Humidity", label: "Humidity" },
+              ]}
+              onChange={setFocusMetric}
+            />
+            <button
+              type="button"
+              className="button button-quiet"
+              disabled={activeLoading}
+              onClick={handleRefresh}
+            >
+              Refresh
+            </button>
+          </div>
         </div>
 
         <div className="plc-scrub">
-          <div className="plc-between">
+          <div className="plc-scrub-head">
             <button
               type="button"
               className="button"
               aria-label="Earlier moment"
-              disabled={exactOverrideAt === null && sliderIdx <= 0}
+              disabled={!canStepEarlier}
               onClick={() => stepBy(-1)}
             >
               <PlaceIcon name="next" size={16} className="plc-prev-icon" />
             </button>
-            <div>
+            <div className="plc-scrub-center">
               <strong id="plc-moment-time" aria-live="polite">
-                {formatDayClock(activeAt)}
+                {formatDayClockWithTz(activeAt)}
               </strong>
               <div className="quiet small" id="plc-moment-coverage">
                 {coverageText}
@@ -307,7 +391,7 @@ export function InspectorDialog({
               type="button"
               className="button"
               aria-label="Later moment"
-              disabled={exactOverrideAt === null && sliderIdx >= moments.length - 1}
+              disabled={!canStepLater}
               onClick={() => stepBy(1)}
             >
               <PlaceIcon name="next" size={16} />
@@ -318,169 +402,204 @@ export function InspectorDialog({
             type="range"
             aria-label="Moment time"
             min={0}
-            max={moments.length - 1}
+            max={displayMoments.length - 1}
             step={1}
-            value={sliderIdx}
+            value={clampedIdx}
             aria-valuetext={`${formatDayClock(activeAt)}${coverageText ? ` · ${coverageText}` : ""}`}
             onChange={(e) => {
               setExactOverrideAt(null);
               setSliderIdx(Number(e.target.value));
             }}
             onKeyDown={(e) => {
-              if (e.key === "Home") {
+              if (e.key === "ArrowLeft") {
+                if (isExactMode) {
+                  e.preventDefault();
+                  stepBy(-1);
+                }
+              } else if (e.key === "ArrowRight") {
+                if (isExactMode) {
+                  e.preventDefault();
+                  stepBy(1);
+                }
+              } else if (e.key === "Home") {
                 e.preventDefault();
                 setExactOverrideAt(null);
                 setSliderIdx(0);
               } else if (e.key === "End") {
                 e.preventDefault();
                 setExactOverrideAt(null);
-                setSliderIdx(moments.length - 1);
+                setSliderIdx(displayMoments.length - 1);
               }
             }}
           />
           <div className="plc-between">
-            <small className="quiet">{formatDayClock(moments[0]!)}</small>
+            <small className="quiet">{formatDayClock(displayMoments[0]!)}</small>
             <small className="quiet">{stepLabel}</small>
-            <small className="quiet">{formatDayClock(moments[moments.length - 1]!)}</small>
+            <small className="quiet">{formatDayClock(displayMoments[displayMoments.length - 1]!)}</small>
           </div>
         </div>
 
         <p className="plc-sample-rule">Each device&apos;s last reading at or before this moment.</p>
 
-        {error ? (
-          <p className="plc-err" role="alert">
-            {error}
-          </p>
+        {error && !activeMoment ? (
+          <div className="plc-chart-state" role="alert">
+            <p className="plc-err">{error}</p>
+            <button type="button" className="button" onClick={handleRefresh}>
+              Retry
+            </button>
+          </div>
+        ) : activeMissing ? (
+          <div className="plc-chart-state" role="alert">
+            <p className="plc-err">Readings for this moment are unavailable.</p>
+            <button type="button" className="button" onClick={handleRefresh}>
+              Retry
+            </button>
+          </div>
         ) : !activeMoment ? (
-          <p className="quiet small">Loading readings…</p>
+          <p className="quiet small" role="status">Loading readings…</p>
         ) : activeMoment.devices.length === 0 ? (
           <p className="quiet small">No devices recorded in this place during this window.</p>
         ) : (
-          <div className="plc-sample-rows" role="region" aria-label="Device readings at selected moment">
-            {activeMoment.devices.map((dev) => {
-              const info = deviceById.get(dev.device);
-              const name = info?.name ?? `Device #${dev.device}`;
-              const focusReadings = dev.readings.filter((r) => r.capability === focusCapability);
+          <>
+            {error && (
+              <div className="plc-between" role="alert">
+                <p className="plc-err">{error}</p>
+                <button type="button" className="plc-link-btn" onClick={handleRefresh}>
+                  Retry
+                </button>
+              </div>
+            )}
+            <div className="plc-sample-rows" role="region" aria-label="Device readings at selected moment">
+              {activeMoment.devices.map((dev) => {
+                const info = deviceById.get(dev.device);
+                const name = info?.name ?? `Device #${dev.device}`;
+                const isOfflineNow = info?.availability === "unavailable";
 
-              // Group secondary readings cleanly: if device is inside, show its supported metrics plus
-              // the focus metric (so unsupported focus metric like CPU on Daikin remote is explicitly visible!).
-              const hostReadings = dev.readings.filter(
-                (r) =>
-                  r.capability === HOST_METRIC_SPECS.CPU.capability ||
-                  r.capability === HOST_METRIC_SPECS.RAM.capability ||
-                  r.capability === HOST_METRIC_SPECS.Disk.capability,
-              );
-              const climateReadings = dev.readings.filter(
-                (r) =>
-                  r.capability === CLIMATE_METRIC_SPECS.temperature.capability ||
-                  r.capability === CLIMATE_METRIC_SPECS.humidity.capability,
-              );
+                // Always place the selected focus metric FIRST, then every other supported reading once.
+                const focusReadings = dev.readings.filter((r) => r.capability === focusCapability);
+                const otherSupported = dev.readings.filter(
+                  (r) => r.capability !== focusCapability && r.reason !== "unsupported",
+                );
 
-              const hasSupportedHost = hostReadings.some((r) => r.reason !== "unsupported");
-              const hasSupportedClimate = climateReadings.some((r) => r.reason !== "unsupported");
+                const hasSupportedHost = dev.readings.some(
+                  (r) =>
+                    r.reason !== "unsupported" &&
+                    (r.capability === HOST_METRIC_SPECS.CPU.capability ||
+                      r.capability === HOST_METRIC_SPECS.RAM.capability ||
+                      r.capability === HOST_METRIC_SPECS.Disk.capability),
+                );
+                const hasSupportedClimate = dev.readings.some(
+                  (r) =>
+                    r.reason !== "unsupported" &&
+                    (r.capability === CLIMATE_METRIC_SPECS.temperature.capability ||
+                      r.capability === CLIMATE_METRIC_SPECS.humidity.capability),
+                );
 
-              const visibleReadings: { label: string; r: PlacePointReading }[] = [];
-              const capLabel = (cap: string, ep: number | null, multiEp: boolean): string => {
-                const base =
-                  cap === HOST_METRIC_SPECS.CPU.capability
-                    ? "CPU"
-                    : cap === HOST_METRIC_SPECS.RAM.capability
-                      ? "RAM"
-                      : cap === HOST_METRIC_SPECS.Disk.capability
-                        ? "Disk"
-                        : cap === CLIMATE_METRIC_SPECS.temperature.capability
-                          ? "Temperature"
-                          : cap === CLIMATE_METRIC_SPECS.humidity.capability
-                            ? "Humidity"
-                            : cap;
-                if (!multiEp || ep === null) return base;
-                const epLabel = info?.endpoints.find((e) => e.number === ep)?.label;
-                return epLabel ? `${epLabel} · ${base}` : `EP ${ep} · ${base}`;
-              };
+                const capLabel = (cap: string, ep: number | null, multiEp: boolean): string => {
+                  const base =
+                    cap === HOST_METRIC_SPECS.CPU.capability
+                      ? "CPU"
+                      : cap === HOST_METRIC_SPECS.RAM.capability
+                        ? "RAM"
+                        : cap === HOST_METRIC_SPECS.Disk.capability
+                          ? "Disk"
+                          : cap === CLIMATE_METRIC_SPECS.temperature.capability
+                            ? "Temperature"
+                            : cap === CLIMATE_METRIC_SPECS.humidity.capability
+                              ? "Humidity"
+                              : cap;
+                  if (!multiEp || ep === null) return base;
+                  const epLabel = info?.endpoints.find((e) => e.number === ep)?.label;
+                  return epLabel ? `${epLabel} · ${base}` : `EP ${ep} · ${base}`;
+                };
 
-              if (dev.inside === true) {
-                const chosen = hasSupportedHost
-                  ? [
-                      ...hostReadings,
-                      ...(hasSupportedClimate ? climateReadings.filter((r) => r.reason !== "unsupported") : []),
-                    ]
-                  : hasSupportedClimate
-                    ? [
-                        ...(focusReadings.some((r) => r.reason === "unsupported") ? focusReadings : []),
-                        ...climateReadings.filter((r) => r.reason !== "unsupported"),
-                      ]
-                    : focusReadings.length > 0
-                      ? focusReadings
-                      : dev.readings.slice(0, 3);
-
-                const epCountByCap = new Map<string, number>();
-                for (const r of chosen) {
-                  epCountByCap.set(r.capability, (epCountByCap.get(r.capability) ?? 0) + 1);
+                const visibleReadings: { key: string; label: string; r: PlacePointReading }[] = [];
+                if (dev.inside === true) {
+                  // Deduplicate by capability:endpoint, with focusMetric entries always first.
+                  const ordered: PlacePointReading[] = [];
+                  const seen = new Set<string>();
+                  for (const r of [...focusReadings, ...otherSupported]) {
+                    const k = `${r.capability}:${r.endpoint ?? "null"}`;
+                    if (seen.has(k)) continue;
+                    seen.add(k);
+                    ordered.push(r);
+                  }
+                  const epCountByCap = new Map<string, number>();
+                  for (const r of ordered) {
+                    epCountByCap.set(r.capability, (epCountByCap.get(r.capability) ?? 0) + 1);
+                  }
+                  for (const r of ordered) {
+                    const multiEp = (epCountByCap.get(r.capability) ?? 0) > 1;
+                    visibleReadings.push({
+                      key: `${r.capability}:${r.endpoint ?? "null"}`,
+                      label: capLabel(r.capability, r.endpoint, multiEp),
+                      r,
+                    });
+                  }
                 }
-                for (const r of chosen) {
-                  const multiEp = (epCountByCap.get(r.capability) ?? 0) > 1;
-                  visibleReadings.push({ label: capLabel(r.capability, r.endpoint, multiEp), r });
-                }
-              }
 
-              return (
-                <div className="plc-sample-row" key={dev.device} data-device-id={dev.device}>
-                  <div>
-                    <a
-                      className="plc-device-title"
-                      href={deviceHash(dev.device, view)}
-                      onClick={onClose}
-                    >
-                      {hasSupportedClimate && !hasSupportedHost ? (
-                        <PlaceIcon name="climate" size={15} />
-                      ) : (
-                        <Swatch color={seriesColorForDevice(dev.device)} />
+                return (
+                  <div className="plc-sample-row" key={dev.device} data-device-id={dev.device}>
+                    <div>
+                      <a
+                        className="plc-device-title"
+                        href={deviceHash(dev.device, view, true)}
+                        onClick={onClose}
+                      >
+                        {hasSupportedClimate && !hasSupportedHost ? (
+                          <PlaceIcon name="climate" size={15} />
+                        ) : (
+                          <Swatch color={seriesColorForDevice(dev.device)} />
+                        )}
+                        <span>
+                          {name}
+                          {dev.retired ? " · retired" : ""}
+                        </span>
+                        <PlaceIcon name="next" size={14} />
+                      </a>
+                      {isOfflineNow && (
+                        <div className="plc-sample-meta">
+                          <StatusBadge tone="crit" label="Offline now" />
+                        </div>
                       )}
-                      <span>
-                        {name}
-                        {dev.retired ? " · retired" : ""}
-                      </span>
-                      <PlaceIcon name="next" size={14} />
-                    </a>
-                    {dev.inside === false && (
-                      <div className="plc-sample-meta">{POINT_NON_READING_LABELS.outside}</div>
-                    )}
-                    {dev.inside === null && (
-                      <div className="plc-sample-meta">{POINT_NON_READING_LABELS.unknown}</div>
-                    )}
-                    {dev.inside === true &&
-                      focusReadings.length > 0 &&
-                      focusReadings.every((r) => r.reason === "missing") && (
-                        <StatusBadge tone="warn" label={POINT_NON_READING_LABELS.missing} />
-                      )}
-                  </div>
-                  <div className="plc-sample-values">
-                    {dev.inside === false ? (
-                      <div className="plc-sample-cell">
-                        <small>{focusMetric}</small>
-                        <b className="num">—</b>
+                      {dev.inside === false && (
                         <div className="plc-sample-meta">{POINT_NON_READING_LABELS.outside}</div>
-                      </div>
-                    ) : dev.inside === null ? (
-                      <div className="plc-sample-cell">
-                        <small>{focusMetric}</small>
-                        <b className="num">—</b>
+                      )}
+                      {dev.inside === null && (
                         <div className="plc-sample-meta">{POINT_NON_READING_LABELS.unknown}</div>
-                      </div>
-                    ) : visibleReadings.length > 0 ? (
-                      visibleReadings.map(({ label, r }) => renderReadingCell(dev.device, label, r))
-                    ) : (
-                      <div className="plc-sample-cell">
-                        <small>{focusMetric}</small>
-                        <b className="num">—</b>
-                        <div className="plc-sample-meta">{POINT_NON_READING_LABELS.missing}</div>
-                      </div>
-                    )}
+                      )}
+                      {dev.inside === true &&
+                        focusReadings.length > 0 &&
+                        focusReadings.every((r) => r.reason === "missing") && (
+                          <StatusBadge tone="warn" label={POINT_NON_READING_LABELS.missing} />
+                        )}
+                    </div>
+                    <div className="plc-sample-values">
+                      {dev.inside === false ? (
+                        <div className="plc-sample-cell">
+                          <small>{focusMetric}</small>
+                          <b className="num">—</b>
+                          <div className="plc-sample-meta">{POINT_NON_READING_LABELS.outside}</div>
+                        </div>
+                      ) : dev.inside === null ? (
+                        <div className="plc-sample-cell">
+                          <small>{focusMetric}</small>
+                          <b className="num">—</b>
+                          <div className="plc-sample-meta">{POINT_NON_READING_LABELS.unknown}</div>
+                        </div>
+                      ) : visibleReadings.length > 0 ? (
+                        visibleReadings.map(({ key, label, r }) => renderReadingCell(dev.device, label, r, key))
+                      ) : (
+                        <div className="plc-sample-cell">
+                          <small className="quiet">No readable measurements</small>
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </div>
     </PlaceModal>

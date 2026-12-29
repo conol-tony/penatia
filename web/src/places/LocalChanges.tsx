@@ -8,6 +8,7 @@ export function LocalChanges({
   token,
   placePath,
   devices,
+  catalogRevision,
   refreshKey,
   onUnauthorized,
   onAuditForbidden,
@@ -15,12 +16,14 @@ export function LocalChanges({
   token: string;
   placePath: string;
   devices: readonly Device[];
+  catalogRevision: number;
   refreshKey: number;
   onUnauthorized: () => void;
   onAuditForbidden: () => void;
 }) {
   const [events, setEvents] = useState<LocationEvent[] | undefined>(undefined);
   const [error, setError] = useState<string>("");
+  const [retryNonce, setRetryNonce] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -46,7 +49,7 @@ export function LocalChanges({
         }
       });
     return () => controller.abort();
-  }, [token, placePath, refreshKey, onUnauthorized, onAuditForbidden]);
+  }, [token, placePath, catalogRevision, refreshKey, retryNonce, onUnauthorized, onAuditForbidden]);
 
   return (
     <section className="panel plc-local-changes">
@@ -61,11 +64,14 @@ export function LocalChanges({
         </a>
       </header>
       {error ? (
-        <p className="plc-err" role="alert">
-          {error}
-        </p>
+        <div className="plc-between" role="alert">
+          <p className="plc-err">{error}</p>
+          <button type="button" className="button" onClick={() => setRetryNonce((n) => n + 1)}>
+            Retry
+          </button>
+        </div>
       ) : events === undefined ? (
-        <p className="quiet small">Loading recent changes…</p>
+        <p className="quiet small" role="status">Loading recent changes…</p>
       ) : events.length === 0 ? (
         <p className="quiet small">No recent changes recorded.</p>
       ) : (

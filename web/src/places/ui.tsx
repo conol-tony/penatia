@@ -5,10 +5,18 @@ import {
   type ReactNode,
 } from "react";
 import type { Device } from "../api";
-import { HOST, type HostHealth, isHost, offenders, worst } from "../host";
+import { type HostHealth, isHost, offenders, worst } from "../host";
+import type { Catalog } from "../locations";
 import { capabilities, warnings } from "../model";
-import { climateSensorState, type TimeSpan } from "./placeModel";
+import {
+  climateSensorState,
+  formatClock,
+  readCurrentHostMetric,
+  type PlacePlacementsResponse,
+} from "./placeModel";
 import { DEFAULT_MAX_AGE_MS } from "./metrics";
+
+export { formatClock };
 
 export type PlaceIconName =
   | "home"
@@ -136,6 +144,87 @@ export function SegmentedControl<T extends string | number>({
   );
 }
 
+/** Shared site/room destination selector used by MoveDialog and BulkMoveDialog. */
+export function PlaceDestinationSelect({
+  catalog,
+  siteValue,
+  roomValue,
+  showSite = true,
+  showRoom = true,
+  includeChooseSite = false,
+  autoFocusField,
+  busy,
+  onSiteChange,
+  onRoomChange,
+}: {
+  catalog: Catalog;
+  siteValue: string;
+  roomValue: string;
+  showSite?: boolean;
+  showRoom?: boolean;
+  includeChooseSite?: boolean;
+  autoFocusField?: "site" | "room";
+  busy: boolean;
+  onSiteChange: (nextSite: string) => void;
+  onRoomChange: (nextRoom: string) => void;
+}) {
+  const selectedSiteId = siteValue && siteValue !== "?" ? Number(siteValue) : null;
+  const siteRooms = selectedSiteId !== null ? catalog.rooms.filter((r) => r.site_id === selectedSiteId) : [];
+
+  return (
+    <>
+      {showSite && (
+        <label className="plc-field">
+          Site
+          <select
+            autoFocus={autoFocusField === "site"}
+            aria-label="Site"
+            value={siteValue}
+            disabled={busy}
+            onChange={(e) => onSiteChange(e.target.value)}
+          >
+            {includeChooseSite && siteValue === "?" && (
+              <option value="?" disabled>
+                Choose a destination
+              </option>
+            )}
+            <option value="">Unassigned</option>
+            {catalog.sites.map((s) => (
+              <option key={s.id} value={String(s.id)}>
+                {/^Unassigned$/i.test(s.name) ? `Site · ${s.name}` : s.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      {showRoom && (
+        <label className="plc-field">
+          Room
+          <select
+            autoFocus={autoFocusField === "room"}
+            aria-label="Room"
+            value={roomValue}
+            disabled={busy || selectedSiteId === null}
+            onChange={(e) => onRoomChange(e.target.value)}
+          >
+            {selectedSiteId !== null && roomValue === "?" && (
+              <option value="?" disabled>
+                Choose room or No room
+              </option>
+            )}
+            <option value="">No room</option>
+            {siteRooms.map((r) => (
+              <option key={r.id} value={String(r.id)}>
+                {/^No room$/i.test(r.name) ? `Room · ${r.name}` : r.name}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+    </>
+  );
+}
+
 /** Small line drawings identifying rooms without implying floor geometry. */
 export function RoomVignette({ name }: { name: string }) {
   const glyphs: Record<string, string> = {
@@ -166,20 +255,22 @@ export function RoomVignette({ name }: { name: string }) {
   );
 }
 
-let sparkUid = 0;
+let nextDomId = 0;
 
 /** Compact inline SVG sparkline with hatched gaps where values are null. */
 export function MiniSpark({
   values,
   color,
   domain,
+  ariaLabel,
 }: {
   values: readonly (number | null)[];
   color: string;
   domain?: readonly [number, number];
+  ariaLabel?: string;
 }) {
   const idRef = useRef<string | null>(null);
-  if (idRef.current === null) idRef.current = `plc-sp-${++sparkUid}`;
+  if (idRef.current === null) idRef.current = `plc-sp-${++nextDomId}`;
   const id = idRef.current;
 
   const clean = values.filter((v): v is number => v !== null && Number.isFinite(v));
@@ -223,7 +314,7 @@ export function MiniSpark({
   }
 
   return (
-    <div className="plc-mini" aria-hidden="true">
+    <div className="plc-mini" aria-label={ariaLabel} role={ariaLabel ? "img" : undefined} aria-hidden={!ariaLabel || undefined}>
       <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
         <defs>
           <pattern id={`${id}-gap`} width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(40)">
@@ -254,18 +345,22 @@ export function PlaceModal({
   title,
   wide = false,
   busy = false,
+  restoreFocus = true,
   onClose,
   children,
 }: {
   title: string;
   wide?: boolean;
   busy?: boolean;
+  restoreFocus?: boolean;
   onClose: () => void;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
   const openerRef = useRef<HTMLElement | null>(null);
-  const titleId = useRef(`plc-dlg-${++sparkUid}`).current;
+  const restoreFocusRef = useRef(restoreFocus);
+  restoreFocusRef.current = restoreFocus;
+  const titleId = useRef(`plc-dlg-${++nextDomId}`).current;
 
   useLayoutEffect(() => {
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -273,6 +368,7 @@ export function PlaceModal({
     if (el && !el.open) el.showModal();
     return () => {
       if (el?.open) el.close();
+      if (!restoreFocusRef.current) return;
       const prev = openerRef.current;
       if (prev && prev.isConnected && !prev.hasAttribute("disabled")) {
         prev.focus({ preventScroll: true });
@@ -343,8 +439,8 @@ export function PlaceModal({
   );
 }
 
-const clockFmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
 const dayMonthFmt = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short" });
+const tzShortFmt = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZoneName: "short" });
 const fullDateTimeFmt = new Intl.DateTimeFormat("en-GB", {
   day: "numeric",
   month: "short",
@@ -354,16 +450,27 @@ const fullDateTimeFmt = new Intl.DateTimeFormat("en-GB", {
   hour12: false,
 });
 
-export function formatClock(ms: number): string {
-  return clockFmt.format(ms);
+export function formatTimeZoneShort(ms: number): string {
+  const parts = tzShortFmt.formatToParts(ms);
+  return parts.find((p) => p.type === "timeZoneName")?.value ?? "";
+}
+
+export function formatClockWithTz(ms: number): string {
+  const tz = formatTimeZoneShort(ms);
+  return tz ? `${formatClock(ms)} ${tz}` : formatClock(ms);
 }
 
 export function formatDayClock(ms: number): string {
-  return `${dayMonthFmt.format(ms)} ${clockFmt.format(ms)}`;
+  return `${dayMonthFmt.format(ms)} ${formatClock(ms)}`;
+}
+
+export function formatDayClockWithTz(ms: number): string {
+  const tz = formatTimeZoneShort(ms);
+  return tz ? `${dayMonthFmt.format(ms)} ${formatClock(ms)} ${tz}` : formatDayClock(ms);
 }
 
 export function formatPlacedAt(ms: number): string {
-  return `${dayMonthFmt.format(ms)}, ${clockFmt.format(ms)}`;
+  return `${dayMonthFmt.format(ms)}, ${formatClock(ms)}`;
 }
 
 export function formatAuditTime(ms: number): string {
@@ -388,6 +495,7 @@ export interface DevicePlaceStatus {
   tone: Tone;
   label: string;
   offline: boolean;
+  unknown: boolean;
   noData: boolean;
   staleClimate: boolean;
   hasIssue: boolean;
@@ -409,6 +517,7 @@ export function summarizeDevicePlaceStatus(
       tone: "info",
       label: "Unknown",
       offline: false,
+      unknown: true,
       noData: false,
       staleClimate: false,
       hasIssue: false,
@@ -421,6 +530,7 @@ export function summarizeDevicePlaceStatus(
       tone: "crit",
       label: "Offline",
       offline: true,
+      unknown: false,
       noData: false,
       staleClimate: false,
       hasIssue: true,
@@ -433,6 +543,7 @@ export function summarizeDevicePlaceStatus(
       tone: "info",
       label: "Pending",
       offline: false,
+      unknown: true,
       noData: true,
       staleClimate: false,
       hasIssue: false,
@@ -442,21 +553,20 @@ export function summarizeDevicePlaceStatus(
   }
 
   const host = isHost(device);
-  const climate = climateSensorState(device, now, maxAgeMs);
+  const climate = climateSensorState(device, now, maxAgeMs, connected);
 
   if (host) {
-    const caps = capabilities(device);
-    const hasCoreMetric = caps.some(
-      (c) =>
-        (c.id === HOST.cpu || c.id === HOST.memory || c.id === HOST.diskUsed || c.id === HOST.diskFree) &&
-        c.reported_at !== null &&
-        typeof c.value === "number",
-    );
-    if (!hasCoreMetric) {
+    const opts = { now, connected, maxAgeMs };
+    const hasFreshCore =
+      readCurrentHostMetric(device, "CPU", opts) !== null ||
+      readCurrentHostMetric(device, "RAM", opts) !== null ||
+      readCurrentHostMetric(device, "Disk", opts) !== null;
+    if (!hasFreshCore) {
       return {
         tone: "crit",
         label: "No data",
         offline: false,
+        unknown: false,
         noData: true,
         staleClimate: false,
         hasIssue: true,
@@ -471,10 +581,25 @@ export function summarizeDevicePlaceStatus(
         tone: topLevel === "crit" ? "crit" : "warn",
         label: bad[0]!.phrase,
         offline: false,
+        unknown: false,
         noData: false,
-        staleClimate: false,
+        staleClimate: climate.hasClimate && !climate.fresh,
         hasIssue: true,
         detail: bad.map((s) => s.phrase).join(" · "),
+        reportAt,
+      };
+    }
+    if (climate.hasClimate && !climate.fresh) {
+      const lastStr = climate.latestAt ? `Stale · ${formatClock(climate.latestAt)}` : "Stale";
+      return {
+        tone: "warn",
+        label: lastStr,
+        offline: false,
+        unknown: false,
+        noData: false,
+        staleClimate: true,
+        hasIssue: true,
+        detail: climate.latestAt ? `Climate last report ${formatClock(climate.latestAt)}` : "No current climate readings",
         reportAt,
       };
     }
@@ -482,6 +607,7 @@ export function summarizeDevicePlaceStatus(
       tone: "ok",
       label: "Online",
       offline: false,
+      unknown: false,
       noData: false,
       staleClimate: false,
       hasIssue: false,
@@ -496,6 +622,7 @@ export function summarizeDevicePlaceStatus(
       tone: "warn",
       label: lastStr,
       offline: false,
+      unknown: false,
       noData: false,
       staleClimate: true,
       hasIssue: true,
@@ -510,6 +637,7 @@ export function summarizeDevicePlaceStatus(
       tone: "warn",
       label: w[0]!,
       offline: false,
+      unknown: false,
       noData: false,
       staleClimate: false,
       hasIssue: true,
@@ -522,6 +650,7 @@ export function summarizeDevicePlaceStatus(
     tone: "ok",
     label: "Online",
     offline: false,
+    unknown: false,
     noData: false,
     staleClimate: false,
     hasIssue: false,
@@ -530,7 +659,10 @@ export function summarizeDevicePlaceStatus(
   };
 }
 
-/** Group-level health summary counting each affected device once. */
+/**
+ * Group-level health summary counting online, offline, unknown/pending, and distinct affected devices.
+ * Unknown/pending availability is never counted as online; distinct issue count includes every affected device.
+ */
 export function PlaceHealthSummary({
   devices,
   connected,
@@ -545,46 +677,89 @@ export function PlaceHealthSummary({
   if (devices.length === 0) return <span className="quiet small">Empty</span>;
   const statuses = devices.map((d) => summarizeDevicePlaceStatus(d, connected, healthOf(d), now));
   const offlineCount = statuses.filter((s) => s.offline).length;
-  const onlineCount = devices.length - offlineCount;
-  const nonOfflineIssues = statuses.filter((s) => !s.offline && s.hasIssue);
-  const worstNonOffline: Tone = nonOfflineIssues.some((s) => s.tone === "crit") ? "crit" : "warn";
+  const unknownCount = statuses.filter((s) => s.unknown).length;
+  const onlineCount = devices.length - offlineCount - unknownCount;
+  const affected = statuses.filter((s) => s.hasIssue);
+  const nonOfflineIssues = affected.filter((s) => !s.offline);
+  const worstAffected: Tone = affected.some((s) => s.tone === "crit") ? "crit" : "warn";
+
+  const parts: string[] = [];
+  if (onlineCount > 0 || (offlineCount === 0 && unknownCount === 0)) parts.push(`${onlineCount} online`);
+  if (offlineCount > 0) parts.push(`${offlineCount} offline`);
+  if (unknownCount > 0) parts.push(`${unknownCount} unknown`);
+  const connTone: Tone = offlineCount > 0 ? "crit" : unknownCount > 0 && onlineCount === 0 ? "info" : "ok";
 
   return (
     <span className="plc-inline">
-      {offlineCount > 0 ? (
-        <StatusBadge tone="crit" label={`${onlineCount} online · ${offlineCount} offline`} />
-      ) : (
-        <StatusBadge tone="ok" label={`${onlineCount} online`} />
-      )}
+      <StatusBadge tone={connTone} label={parts.join(" · ")} />
       {nonOfflineIssues.length > 0 && (
-        <StatusBadge tone={worstNonOffline} label={plural(nonOfflineIssues.length, "issue")} />
+        <StatusBadge tone={worstAffected} label={plural(affected.length, "issue")} />
       )}
     </span>
   );
 }
 
-export function buildVisitNotes(
-  deviceIds: readonly number[],
+/**
+ * Build honest placement & provenance notes directly from C1 placement spans (never C2 series alone).
+ * Handles lower bounds (`since_at_least`), silent former occupants, multiple visits, `known_since`, and `truncated`.
+ */
+export function buildC1VisitNotes(
+  placementsResp: PlacePlacementsResponse | null,
   currentIds: ReadonlySet<number>,
   deviceNameOf: (id: number) => string,
-  visitsByDevice: ReadonlyMap<number, readonly TimeSpan[]>,
   windowFrom: number,
-  knownSince: number | null,
+  filterDevice?: (deviceId: number) => boolean,
 ): string[] {
+  if (!placementsResp) return [];
   const notes: string[] = [];
-  if (knownSince !== null && windowFrom < knownSince) {
-    notes.push(`Not known before ${formatPlacedAt(knownSince)}.`);
+  if (windowFrom < placementsResp.known_since) {
+    notes.push(`Not known before ${formatPlacedAt(placementsResp.known_since)}.`);
   }
-  for (const id of deviceIds) {
-    const spans = visitsByDevice.get(id);
-    if (!spans || spans.length === 0) continue;
-    const latest = spans[spans.length - 1]!;
+  if (placementsResp.truncated) {
+    notes.push("Earlier placement history truncated.");
+  }
+
+  const byDevice = new Map<number, PlacePlacementsResponse["spans"]>();
+  for (const span of placementsResp.spans) {
+    if (span.kind === "unknown") continue;
+    if (filterDevice && !filterDevice(span.device_id)) continue;
+    let list = byDevice.get(span.device_id);
+    if (!list) {
+      list = [];
+      byDevice.set(span.device_id, list);
+    }
+    list.push(span);
+  }
+
+  for (const [id, spans] of byDevice.entries()) {
+    const ordered = [...spans].sort((a, b) => a.from - b.from);
+    const latest = ordered[ordered.length - 1]!;
     const name = deviceNameOf(id);
-    if (!currentIds.has(id)) {
+    const isCurrent = currentIds.has(id);
+
+    if (ordered.length > 1) {
+      const latestEnd = latest.to !== null ? ` until ${formatPlacedAt(latest.to)}` : "";
+      if (!isCurrent) {
+        notes.push(
+          `${name} had ${ordered.length} visits here (last from ${formatPlacedAt(latest.from)}${latestEnd}). Earlier readings remain here.`,
+        );
+      } else {
+        notes.push(
+          `${name} had ${ordered.length} visits here (returned ${formatPlacedAt(latest.from)}). Only readings during placement are included.`,
+        );
+      }
+      continue;
+    }
+
+    if (!isCurrent) {
       if (latest.to !== null) {
         notes.push(`${name} left at ${formatPlacedAt(latest.to)}. Earlier readings remain here.`);
       } else {
         notes.push(`${name} previously placed here. Earlier readings remain here.`);
+      }
+    } else if (latest.since_at_least) {
+      if (latest.from > windowFrom) {
+        notes.push(`${name} here since at least ${formatPlacedAt(latest.from)}.`);
       }
     } else if (latest.from > windowFrom) {
       notes.push(`${name} arrived ${formatPlacedAt(latest.from)}. Earlier readings are excluded.`);

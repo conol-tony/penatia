@@ -5,17 +5,20 @@ import type { Catalog, LocationEditor } from "../locations";
 import {
   ALL_CLIMATE_CAPABILITIES,
   CLIMATE_METRIC_SPECS,
+  DEFAULT_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   HOST_METRICS,
   type HostMetricKey,
   type PlaceHours,
+  formatMetricNumber,
   scaleMetricValue,
   seriesColorForDevice,
 } from "./metrics";
 import {
   buildBucketWindow,
+  catalogVersionKey,
   climateSensorState,
-  readCurrentDeviceMetric,
+  readCurrentHostMetric,
   resolvePlace,
   type PlaceManyEntry,
   type PlaceTelemetryBucketsResponse,
@@ -34,6 +37,7 @@ import { FindDialog } from "./Find";
 import { MoveDialog } from "./MoveDialog";
 import {
   formatClock,
+  formatClockWithTz,
   MiniSpark,
   MoveUndoBanner,
   PlaceHealthSummary,
@@ -51,12 +55,16 @@ function sparkValuesFromBuckets(
   deviceId: number,
   capability: string,
   bucketCount: number,
+  endpoint?: number,
 ): (number | null)[] {
   const arr = Array<number | null>(bucketCount).fill(null);
   if (!resp) return arr;
   const dev = resp.devices.find((d) => d.device === deviceId);
   if (!dev) return arr;
-  const s = dev.series.find((x) => x.capability === capability);
+  const s =
+    endpoint !== undefined
+      ? dev.series.find((x) => x.capability === capability && x.endpoint === endpoint)
+      : dev.series.find((x) => x.capability === capability);
   if (!s) return arr;
   for (const pt of s.points) {
     const idx = pt[0];
@@ -66,6 +74,8 @@ function sparkValuesFromBuckets(
   }
   return arr;
 }
+
+type TileFetchState = "loading" | "error" | "loaded";
 
 export function PlaceIndex({
   token,
@@ -104,7 +114,8 @@ export function PlaceIndex({
     destinationLabel: string,
     destinationPath: string,
     deviceNames: string[],
-  ) => Promise<boolean>;
+    expectedRevision: number,
+  ) => Promise<{ ok: boolean; conflict?: boolean }>;
   onUndoMove: () => void;
   onDismissUndo: () => void;
   onEditCatalog: (editor: LocationEditor) => void;
@@ -118,9 +129,17 @@ export function PlaceIndex({
     () => resolvePlace(catalog, "unassigned", visibleIds)!,
     [catalog, visibleIds],
   );
-  const placedCount = devices.length - unassignedPlace.deviceIds.length;
+  // Count ONLY confirmed placements with a non-null site_id (never subtract unassigned from devices.length, A9).
+  const placedCount = useMemo(
+    () => catalog.placements.filter((p) => visibleIds.has(p.device_id) && p.site_id !== null).length,
+    [catalog.placements, visibleIds],
+  );
+  const pendingCount = useMemo(() => {
+    const knownPlacementIds = new Set(catalog.placements.map((p) => p.device_id));
+    return devices.filter((d) => !knownPlacementIds.has(d.id)).length;
+  }, [catalog.placements, devices]);
 
-  // Climate coverage: rooms with current fresh climate data (excludes site-only sensors).
+  // Climate coverage: rooms with current fresh climate data (excludes site-only sensors, offline, null values).
   const climateRoomsFresh = useMemo(() => {
     let count = 0;
     for (const room of catalog.rooms) {
@@ -128,62 +147,99 @@ export function PlaceIndex({
       if (!p) continue;
       const hasFresh = p.deviceIds.some((id) => {
         const d = deviceById.get(id);
-        return d ? climateSensorState(d, now).fresh : false;
+        return d ? climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).fresh : false;
       });
       if (hasFresh) count++;
     }
     return count;
-  }, [catalog, visibleIds, deviceById, now]);
+  }, [catalog, visibleIds, deviceById, now, connected]);
 
-  // All occupied tiles (rooms, direct-with-devices, and unassigned-with-devices) for ONE C2 call per tile.
-  const occupiedTilePlaces = useMemo(() => {
-    const list: ResolvedPlace[] = [];
+  // Occupied tiles and their required telemetry capabilities (stable plan key so effect has exhaustive deps, F24).
+  const tilePlans = useMemo(() => {
+    const places: ResolvedPlace[] = [];
     for (const site of catalog.sites) {
       for (const room of catalog.rooms.filter((r) => r.site_id === site.id)) {
         const rp = resolvePlace(catalog, `${site.id}/${room.id}`, visibleIds);
-        if (rp && rp.deviceIds.length > 0) list.push(rp);
+        if (rp && rp.deviceIds.length > 0) places.push(rp);
       }
       const dp = resolvePlace(catalog, `${site.id}/direct`, visibleIds);
-      if (dp && dp.deviceIds.length > 0) list.push(dp);
+      if (dp && dp.deviceIds.length > 0) places.push(dp);
     }
-    if (unassignedPlace.deviceIds.length > 0) list.push(unassignedPlace);
-    return list;
-  }, [catalog, visibleIds, unassignedPlace]);
+    if (unassignedPlace.deviceIds.length > 0) places.push(unassignedPlace);
+    return places.map((p) => {
+      const tileDevs = p.deviceIds
+        .map((id) => deviceById.get(id))
+        .filter((d): d is Device => Boolean(d));
+      const hasHost = tileDevs.some((d) => isHost(d));
+      const hasClim = tileDevs.some((d) =>
+        d.endpoints.some((ep) =>
+          ep.capabilities.some((c) => c.id === "0x0402/0x0000" || c.id === "0x0405/0x0000"),
+        ),
+      );
+      return { path: p.path, hasHost, hasClim };
+    });
+  }, [catalog, visibleIds, unassignedPlace, deviceById]);
 
-  const occupiedPathsKey = occupiedTilePlaces.map((p) => p.path).join(",");
+  const tilePlansKey = useMemo(
+    () => tilePlans.map((t) => `${t.path}:${t.hasHost ? 1 : 0}${t.hasClim ? 1 : 0}`).join("|"),
+    [tilePlans],
+  );
+
   const bucketMs = view.hours === 1 ? 300_000 : 3_600_000;
   const alignedWindowTo = Math.ceil(now / bucketMs) * bucketMs;
+  const minuteEpoch = Math.floor(now / 60_000);
   const bucketWindow = useMemo(
     () => buildBucketWindow(alignedWindowTo - 1, view.hours),
     [alignedWindowTo, view.hours],
   );
 
-  const [tileBuckets, setTileBuckets] = useState<Map<string, PlaceTelemetryBucketsResponse>>(() => new Map());
+  const catKey = useMemo(() => catalogVersionKey(catalog), [catalog]);
+  const tileReqKey = `${tilePlansKey}|${view.metric}|${bucketWindow.from}|${bucketWindow.to}|${catKey}`;
+  const [tileRetry, setTileRetry] = useState(0);
+  const [tileState, setTileState] = useState<{
+    key: string;
+    data: Map<string, PlaceTelemetryBucketsResponse>;
+    statusByPath: Map<string, TileFetchState>;
+  }>(() => ({ key: "", data: new Map(), statusByPath: new Map() }));
 
   // Fetch ONE C2 bucket request per occupied place shown (never one per device).
   useEffect(() => {
-    if (occupiedTilePlaces.length === 0) {
-      setTileBuckets(new Map());
+    const parsedPlans = tilePlansKey
+      ? tilePlansKey.split("|").map((chunk) => {
+          const [path, flags] = chunk.split(":");
+          return { path: path!, hasHost: flags?.[0] === "1", hasClim: flags?.[1] === "1" };
+        })
+      : [];
+
+    if (parsedPlans.length === 0) {
+      setTileState({ key: tileReqKey, data: new Map(), statusByPath: new Map() });
       return;
     }
+
     const controller = new AbortController();
     const spec = HOST_METRIC_SPECS[view.metric];
 
+    setTileState((prev) => {
+      if (prev.key === tileReqKey) return prev;
+      const loadingMap = new Map<string, TileFetchState>();
+      for (const p of parsedPlans) loadingMap.set(p.path, "loading");
+      return { key: tileReqKey, data: new Map(), statusByPath: loadingMap };
+    });
+
     Promise.all(
-      occupiedTilePlaces.map(async (p) => {
-        const tileDevs = p.deviceIds.map((id) => deviceById.get(id)).filter((d): d is Device => Boolean(d));
-        const hasHost = tileDevs.some((d) => isHost(d));
-        const hasClim = tileDevs.some((d) => climateSensorState(d, now).hasClimate);
+      parsedPlans.map(async (p) => {
         const caps: string[] = [];
         const ratios: string[] = [];
-        if (hasHost) {
+        if (p.hasHost) {
           if (spec.kind === "capability") caps.push(spec.capability);
           else ratios.push(spec.capability);
         }
-        if (hasClim) {
+        if (p.hasClim) {
           caps.push(...ALL_CLIMATE_CAPABILITIES);
         }
-        if (caps.length === 0 && ratios.length === 0) return null;
+        if (caps.length === 0 && ratios.length === 0) {
+          return { path: p.path, ok: true as const, res: null };
+        }
         try {
           const res = await api.placeTelemetryBuckets(
             token,
@@ -197,33 +253,48 @@ export function PlaceIndex({
             },
             controller.signal,
           );
-          return [p.path, res] as const;
+          return { path: p.path, ok: true as const, res };
         } catch (e) {
           if (controller.signal.aborted) return null;
           if (e instanceof ApiError && e.status === 401) onUnauthorized();
-          return null;
+          return { path: p.path, ok: false as const, res: null };
         }
       }),
-    ).then((pairs) => {
+    ).then((results) => {
       if (controller.signal.aborted) return;
-      const next = new Map<string, PlaceTelemetryBucketsResponse>();
-      for (const pair of pairs) {
-        if (pair) next.set(pair[0], pair[1]);
+      const nextData = new Map<string, PlaceTelemetryBucketsResponse>();
+      const nextStatus = new Map<string, TileFetchState>();
+      for (const r of results) {
+        if (!r) continue;
+        if (r.ok) {
+          nextStatus.set(r.path, "loaded");
+          if (r.res) nextData.set(r.path, r.res);
+        } else {
+          nextStatus.set(r.path, "error");
+        }
       }
-      setTileBuckets(next);
+      setTileState({ key: tileReqKey, data: nextData, statusByPath: nextStatus });
     });
 
     return () => controller.abort();
   }, [
     token,
-    occupiedPathsKey,
+    tilePlansKey,
+    tileReqKey,
     view.metric,
     bucketWindow.from,
     bucketWindow.to,
     bucketWindow.buckets,
+    tileRetry,
     refreshKey,
+    minuteEpoch,
     onUnauthorized,
   ]);
+
+  const activeTiles = tileState.key === tileReqKey ? tileState : null;
+  const tileBuckets = activeTiles?.data ?? new Map<string, PlaceTelemetryBucketsResponse>();
+  const getTileStatus = (path: string): TileFetchState =>
+    activeTiles?.statusByPath.get(path) ?? "loading";
 
   const [showFind, setShowFind] = useState(false);
   const [moveDevice, setMoveDevice] = useState<Device | null>(null);
@@ -236,86 +307,153 @@ export function PlaceIndex({
     [view, onReplaceHash],
   );
 
+  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: DEFAULT_MAX_AGE_MS }), [now, connected]);
   const hostDevices = devices.filter((d) => isHost(d));
   const reportingHosts = hostDevices.filter((d) => {
     const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
-    return !st.offline && !st.noData;
+    return !st.offline && !st.noData && !st.unknown;
   });
-  const climateDevices = devices.filter((d) => climateSensorState(d, now).hasClimate);
-  const anyStaleClimate = climateDevices.some((d) => !climateSensorState(d, now).fresh);
+  const climateDevices = devices.filter(
+    (d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate,
+  );
+  const anyStaleClimate = climateDevices.some(
+    (d) => !climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).fresh,
+  );
 
   const hostSpec = HOST_METRIC_SPECS[view.metric];
+
+  const renderClimateEndpoints = (
+    device: Device,
+    resp: PlaceTelemetryBucketsResponse | undefined,
+    tileStatus: TileFetchState,
+    st: ReturnType<typeof summarizeDevicePlaceStatus>,
+  ) => {
+    const climate = climateSensorState(device, now, DEFAULT_MAX_AGE_MS, connected);
+    // Offline, noData, unknown, or stale climate sensors MUST NOT show old values under "Now" (F6, A2, A10).
+    if (st.offline) {
+      return (
+        <small className="quiet">
+          {st.reportAt ? `Offline · last report ${formatClock(st.reportAt)}` : "Offline"}
+        </small>
+      );
+    }
+    if (st.unknown) {
+      return <small className="quiet">Availability unknown</small>;
+    }
+    if (st.noData || !climate.fresh) {
+      return (
+        <small className="quiet">
+          {climate.latestAt
+            ? `No current climate readings · last report ${formatClock(climate.latestAt)}`
+            : "No current climate readings"}
+        </small>
+      );
+    }
+    return climate.endpoints.map((ep) => {
+      if (!ep.fresh) {
+        return (
+          <div key={ep.endpoint} className="quiet small">
+            {climate.endpoints.length > 1 ? `${ep.label} · ` : ""}
+            {ep.latestAt ? `Stale · last report ${formatClock(ep.latestAt)}` : "No current climate readings"}
+          </div>
+        );
+      }
+      return (
+        <div key={ep.endpoint}>
+          {ep.temp && ep.temp.fresh && (
+            <div className="plc-sensors-row">
+              <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
+              {tileStatus === "loaded" ? (
+                <MiniSpark
+                  values={sparkValuesFromBuckets(
+                    resp,
+                    device.id,
+                    CLIMATE_METRIC_SPECS.temperature.capability,
+                    bucketWindow.buckets,
+                    ep.endpoint,
+                  )}
+                  color="var(--temperature)"
+                  ariaLabel={`${device.name} temperature ${view.hours}h bucket average`}
+                />
+              ) : (
+                <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
+              )}
+              <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
+            </div>
+          )}
+          {ep.humidity && ep.humidity.fresh && (
+            <div className="plc-sensors-row">
+              <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
+              {tileStatus === "loaded" ? (
+                <MiniSpark
+                  values={sparkValuesFromBuckets(
+                    resp,
+                    device.id,
+                    CLIMATE_METRIC_SPECS.humidity.capability,
+                    bucketWindow.buckets,
+                    ep.endpoint,
+                  )}
+                  color="var(--humidity)"
+                  ariaLabel={`${device.name} humidity ${view.hours}h bucket average`}
+                />
+              ) : (
+                <span className="quiet small">{tileStatus === "loading" ? "…" : ""}</span>
+              )}
+              <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
+            </div>
+          )}
+        </div>
+      );
+    });
+  };
 
   const renderDevicePreview = (device: Device, p: ResolvedPlace) => {
     const st = summarizeDevicePlaceStatus(device, connected, healthOf(device), now);
     const host = isHost(device);
-    const climate = climateSensorState(device, now);
+    const climate = climateSensorState(device, now, DEFAULT_MAX_AGE_MS, connected);
     const resp = tileBuckets.get(p.path);
+    const tStatus = getTileStatus(p.path);
 
     if (climate.hasClimate && !host) {
       return (
-        <a key={device.id} href={deviceHash(device.id, view)} className="plc-sensors-link">
+        <a key={device.id} href={deviceHash(device.id, view, true)} className="plc-sensors-link">
           <div className="plc-between">
             <span>{device.name}</span>
             {st.hasIssue && <StatusBadge tone={st.tone} label={st.label} />}
           </div>
-          {st.staleClimate ? (
-            <small className="quiet">No current climate readings</small>
-          ) : (
-            climate.endpoints.map((ep) => (
-              <div key={ep.endpoint}>
-                {ep.temp && (
-                  <div className="plc-sensors-row">
-                    <span>{climate.endpoints.length > 1 ? `${ep.label} · Temp` : "Temperature"}</span>
-                    <MiniSpark
-                      values={sparkValuesFromBuckets(
-                        resp,
-                        device.id,
-                        CLIMATE_METRIC_SPECS.temperature.capability,
-                        bucketWindow.buckets,
-                      )}
-                      color="var(--temperature)"
-                    />
-                    <b className="num">
-                      {ep.temp.value.toFixed(1)}&nbsp;{ep.temp.unit}
-                    </b>
-                  </div>
-                )}
-                {ep.humidity && (
-                  <div className="plc-sensors-row">
-                    <span>{climate.endpoints.length > 1 ? `${ep.label} · Humidity` : "Humidity"}</span>
-                    <MiniSpark
-                      values={sparkValuesFromBuckets(
-                        resp,
-                        device.id,
-                        CLIMATE_METRIC_SPECS.humidity.capability,
-                        bucketWindow.buckets,
-                      )}
-                      color="var(--humidity)"
-                    />
-                    <b className="num">
-                      {Math.round(ep.humidity.value)}
-                      {ep.humidity.unit}
-                    </b>
-                  </div>
-                )}
-              </div>
-            ))
-          )}
+          {renderClimateEndpoints(device, resp, tStatus, st)}
         </a>
       );
     }
 
-    const curVal = readCurrentDeviceMetric(device, view.metric);
-    const missing = st.offline || st.noData || curVal === null;
+    const curVal = readCurrentHostMetric(device, view.metric, metricOpts);
+    const missing = st.offline || st.noData || st.unknown || curVal === null;
     const spark = sparkValuesFromBuckets(resp, device.id, hostSpec.capability, bucketWindow.buckets);
     return (
-      <a key={device.id} className="plc-peek" data-host={device.id} href={deviceHash(device.id, view)}>
+      <a key={device.id} className="plc-peek" data-host={device.id} href={deviceHash(device.id, view, true)}>
         <span>
           <span>{device.name}</span>
           {st.hasIssue && (
             <div>
-              <StatusBadge tone={st.tone} label={st.label} />
+              <StatusBadge tone={st.tone} label={st.offline && st.reportAt ? `Offline · ${formatClock(st.reportAt)}` : st.label} />
+            </div>
+          )}
+          {climate.hasClimate && (
+            <div className="quiet small">
+              {climate.endpoints.map((ep) => (
+                <span key={ep.endpoint} className="plc-inline">
+                  {ep.label}:{" "}
+                  {ep.fresh ? (
+                    <>
+                      {ep.temp ? formatMetricNumber(ep.temp.value, ep.temp.unit) : ""}
+                      {ep.temp && ep.humidity ? " · " : ""}
+                      {ep.humidity ? formatMetricNumber(ep.humidity.value, ep.humidity.unit) : ""}
+                    </>
+                  ) : (
+                    "No current climate"
+                  )}
+                </span>
+              ))}
             </div>
           )}
         </span>
@@ -326,11 +464,17 @@ export function PlaceIndex({
           </>
         ) : (
           <>
-            <MiniSpark values={spark} color={seriesColorForDevice(device.id)} domain={[0, 100]} />
-            <b className="num">
-              {Math.round(curVal.value)}
-              {curVal.unit === "%" ? "%" : ` ${curVal.unit}`}
-            </b>
+            {tStatus === "loaded" ? (
+              <MiniSpark
+                values={spark}
+                color={seriesColorForDevice(device.id)}
+                domain={curVal.unit === "%" ? [0, 100] : undefined}
+                ariaLabel={`${device.name} ${view.metric} ${view.hours}h bucket average`}
+              />
+            ) : (
+              <span className="quiet small">{tStatus === "loading" ? "Loading…" : ""}</span>
+            )}
+            <b className="num">{formatMetricNumber(curVal.value, curVal.unit)}</b>
           </>
         )}
       </a>
@@ -367,12 +511,13 @@ export function PlaceIndex({
     const tileHosts = tileDevs.filter((d) => isHost(d));
     const reportingTileHosts = tileHosts.filter((d) => {
       const st = summarizeDevicePlaceStatus(d, connected, healthOf(d), now);
-      return !st.offline && !st.noData;
+      return !st.offline && !st.noData && !st.unknown;
     });
     const missingSomeHosts = tileHosts.length > 0 && reportingTileHosts.length < tileHosts.length;
+    const tStatus = getTileStatus(p.path);
 
     return (
-      <section className="panel plc-room-tile" key={p.path}>
+      <section className="panel plc-room-tile" key={p.path} data-tile-state={tStatus}>
         <a className="plc-room-head" href={placeHash(p.path, view)}>
           <div>
             <h3>
@@ -385,9 +530,17 @@ export function PlaceIndex({
         <div className="plc-tile-label">
           <span>{tileHosts.length > 0 ? (tileHosts.length !== tileDevs.length ? "Device" : "Host") : "Climate"}</span>
           <span>
-            {view.hours}h trend · {tileHosts.length > 0 ? `${view.metric} now` : "Now"}
+            {view.hours}h bucket avg · {tileHosts.length > 0 ? `${view.metric} now` : "Now"}
           </span>
         </div>
+        {tStatus === "error" && (
+          <div className="plc-between plc-tile-note" role="alert">
+            <span className="plc-err">Readings could not be loaded.</span>
+            <button type="button" className="plc-link-btn" onClick={() => setTileRetry((n) => n + 1)}>
+              Retry
+            </button>
+          </div>
+        )}
         {tileDevs.map((d) => renderDevicePreview(d, p))}
         {missingSomeHosts && (
           <p className="plc-tile-note">
@@ -412,6 +565,7 @@ export function PlaceIndex({
             <span>
               {placedCount} of {devices.length} placed
             </span>
+            {pendingCount > 0 && <span>{plural(pendingCount, "pending placement")}</span>}
             {catalog.rooms.length > 0 && (
               <span>
                 {climateRoomsFresh} of {catalog.rooms.length} rooms with current climate data
@@ -572,12 +726,23 @@ export function PlaceIndex({
           )}
         </div>
 
+        {unassignedPlace.deviceIds.length > 0 && getTileStatus("unassigned") === "error" && (
+          <div className="plc-between plc-tile-note" role="alert">
+            <span className="plc-err">Readings could not be loaded.</span>
+            <button type="button" className="plc-link-btn" onClick={() => setTileRetry((n) => n + 1)}>
+              Retry
+            </button>
+          </div>
+        )}
+
         {unassignedPlace.deviceIds.map((id) => {
           const device = deviceById.get(id);
           if (!device) return null;
           const st = summarizeDevicePlaceStatus(device, connected, healthOf(device), now);
           const host = isHost(device);
-          const curVal = host ? readCurrentDeviceMetric(device, view.metric) : null;
+          const climate = climateSensorState(device, now, DEFAULT_MAX_AGE_MS, connected);
+          const curVal = host ? readCurrentHostMetric(device, view.metric, metricOpts) : null;
+          const unStatus = getTileStatus("unassigned");
           const spark = sparkValuesFromBuckets(
             tileBuckets.get("unassigned"),
             device.id,
@@ -586,23 +751,46 @@ export function PlaceIndex({
           );
           return (
             <div className="plc-unassigned-row" key={device.id}>
-              <a className="plc-device-title" href={deviceHash(device.id, view)}>
+              <a className="plc-device-title" href={deviceHash(device.id, view, true)}>
                 <span>{device.name}</span>
-                <StatusBadge tone={st.tone} label={st.label} />
+                <StatusBadge
+                  tone={st.tone}
+                  label={st.offline && st.reportAt ? `Offline · ${formatClock(st.reportAt)}` : st.label}
+                />
               </a>
               <div className="plc-actions">
                 <div className="plc-unread">
-                  {st.offline || st.noData ? (
+                  {st.offline || st.noData || st.unknown ? (
                     <span>—</span>
                   ) : host && curVal !== null ? (
                     <>
                       <span>{view.metric}</span>
-                      <MiniSpark values={spark} color={seriesColorForDevice(device.id)} domain={[0, 100]} />
-                      <b className="num">
-                        {Math.round(curVal.value)}
-                        {curVal.unit === "%" ? "%" : ` ${curVal.unit}`}
-                      </b>
+                      {unStatus === "loaded" && (
+                        <MiniSpark
+                          values={spark}
+                          color={seriesColorForDevice(device.id)}
+                          domain={curVal.unit === "%" ? [0, 100] : undefined}
+                          ariaLabel={`${device.name} ${view.metric} ${view.hours}h bucket average`}
+                        />
+                      )}
+                      <b className="num">{formatMetricNumber(curVal.value, curVal.unit)}</b>
                     </>
+                  ) : climate.hasClimate ? (
+                    climate.fresh ? (
+                      climate.endpoints.map((ep) => (
+                        <span key={ep.endpoint} className="plc-inline">
+                          {climate.endpoints.length > 1 && <span>{ep.label}</span>}
+                          {ep.temp && ep.temp.fresh && (
+                            <b className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</b>
+                          )}
+                          {ep.humidity && ep.humidity.fresh && (
+                            <b className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</b>
+                          )}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="quiet small">No current climate readings</span>
+                    )
                   ) : (
                     <span>—</span>
                   )}
@@ -626,7 +814,7 @@ export function PlaceIndex({
 
       <div className="plc-place-foot">
         <p>
-          Online means connected to the gateway. Trends only include readings during placement · {formatClock(now)}.
+          Online means connected to the gateway. Trends show bucket averages during placement · {formatClockWithTz(now)}.
         </p>
         {catalog.can_manage && (
           <a className="plc-link" href={auditLocationsHash()}>
@@ -650,9 +838,9 @@ export function PlaceIndex({
           catalog={catalog}
           busy={busy}
           error={dialogError}
-          onSubmit={async (placements, destLabel, destPath, names) => {
-            const ok = await onMoveMany(placements, destLabel, destPath, names);
-            if (ok) setMoveDevice(null);
+          onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
+            const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
+            if (res.ok || res.conflict) setMoveDevice(null);
           }}
           onClose={() => setMoveDevice(null)}
         />
@@ -666,9 +854,9 @@ export function PlaceIndex({
           devices={devices}
           busy={busy}
           error={dialogError}
-          onSubmit={async (placements, destLabel, destPath, names) => {
-            const ok = await onMoveMany(placements, destLabel, destPath, names);
-            if (ok) setBulkTarget(null);
+          onSubmit={async (placements, destLabel, destPath, names, expectedRevision) => {
+            const res = await onMoveMany(placements, destLabel, destPath, names, expectedRevision);
+            if (res.ok || res.conflict) setBulkTarget(null);
           }}
           onClose={() => setBulkTarget(null)}
         />

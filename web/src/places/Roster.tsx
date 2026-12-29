@@ -3,11 +3,18 @@ import type { Device } from "../api";
 import { type HostHealth, isHost } from "../host";
 import type { Catalog } from "../locations";
 import {
+  DEFAULT_MAX_AGE_MS,
+  HOST_METRIC_SPECS,
+  formatMetricNumber,
+  type HostMetricKey,
+} from "./metrics";
+import {
   climateSensorState,
   computeCurrentExtremes,
   placementPathOf,
-  readCurrentDeviceMetric,
+  readCurrentHostMetric,
   resolvePlace,
+  type DeviceMeasurementsResponse,
   type ResolvedPlace,
 } from "./placeModel";
 import { deviceHash, placeHash, type PlaceViewQuery } from "./routes";
@@ -29,6 +36,7 @@ export function Roster({
   healthOf,
   canEdit,
   view,
+  measurementsByDevice,
   onCompareNow,
   onMoveDevice,
   onBulkMoveOut,
@@ -42,6 +50,7 @@ export function Roster({
   healthOf: (d: Device) => HostHealth | undefined;
   canEdit: boolean;
   view: PlaceViewQuery;
+  measurementsByDevice?: ReadonlyMap<number, DeviceMeasurementsResponse>;
   onCompareNow: () => void;
   onMoveDevice: (device: Device) => void;
   onBulkMoveOut: () => void;
@@ -55,10 +64,11 @@ export function Roster({
 
   const hosts = useMemo(() => devices.filter((d) => isHost(d)), [devices]);
   const climateCount = useMemo(
-    () => devices.filter((d) => climateSensorState(d, now).hasClimate).length,
-    [devices, now],
+    () => devices.filter((d) => climateSensorState(d, now, DEFAULT_MAX_AGE_MS, connected).hasClimate).length,
+    [devices, now, connected],
   );
-  const extremes = useMemo(() => computeCurrentExtremes(devices), [devices]);
+  const metricOpts = useMemo(() => ({ now, connected, maxAgeMs: DEFAULT_MAX_AGE_MS }), [now, connected]);
+  const extremes = useMemo(() => computeCurrentExtremes(devices, metricOpts), [devices, metricOpts]);
 
   const editable = catalog.can_manage;
   const headers = editable
@@ -76,6 +86,7 @@ export function Roster({
       const s = statusList.get(d.id);
       if (s?.offline) notes.push(`${d.name} offline${s.reportAt ? ` since ${formatClock(s.reportAt)}` : ""}`);
       else if (s?.noData) notes.push(`${d.name} connected, telemetry unavailable`);
+      else if (s?.staleClimate) notes.push(`${d.name} climate stale${s.reportAt ? ` since ${formatClock(s.reportAt)}` : ""}`);
     }
     return notes;
   }, [devices, statusList]);
@@ -83,6 +94,24 @@ export function Roster({
   const sheetClass = `plc-device-sheet${
     !editable ? " plc-readonly-sheet" : place.unassigned ? " plc-unplaced-sheet" : ""
   }`;
+
+  // Use C3 measurements (falling back to declared capabilities) to explain why a host metric is "—".
+  const missingMetricReason = (device: Device, metric: HostMetricKey): string => {
+    const c3 = measurementsByDevice?.get(device.id);
+    const hasCapInDevice = (id: string) =>
+      device.endpoints.some((ep) => ep.capabilities.some((c) => c.id === id));
+    const hasCapInC3 = (id: string) =>
+      Boolean(c3?.measurements.some((m) => m.capability === id));
+    if (metric === "Disk") {
+      const supported = c3
+        ? hasCapInC3("x.host.disk-used") && hasCapInC3("x.host.disk-total")
+        : hasCapInDevice("x.host.disk-used") && hasCapInDevice("x.host.disk-total");
+      return supported ? "No reading" : "Not measured by this device";
+    }
+    const capId = HOST_METRIC_SPECS[metric].capability;
+    const supported = c3 ? hasCapInC3(capId) : hasCapInDevice(capId);
+    return supported ? "No reading" : "Not measured by this device";
+  };
 
   return (
     <section className="panel plc-roster">
@@ -110,48 +139,57 @@ export function Roster({
         </div>
       </header>
 
-      {hosts.length > 0 && (
+      {/* Always show CPU coverage (including sensor-only rooms: "0 of 1 devices here report CPU", A2). */}
+      {devices.length > 0 && (
         <div className="plc-read-now">
-          <div className="plc-extreme">
-            <small>Highest CPU now</small>
-            <div className="plc-extreme-val">
-              <b className="num">
-                {extremes.highestCpu.value !== null ? `${Math.round(extremes.highestCpu.value)}%` : "—"}
-              </b>
-              {extremes.highestCpu.leaders.length > 0 ? (
-                extremes.highestCpu.leaders.map((leader) => (
-                  <a key={leader.deviceId} className="plc-link" href={deviceHash(leader.deviceId, view)}>
-                    {leader.name}
-                  </a>
-                ))
-              ) : (
-                <small>No report</small>
-              )}
-              {extremes.highestCpu.incomparable.map((inc) => (
-                <small key={inc.deviceId} className="quiet">
-                  {inc.name} ({inc.value} {inc.unit}, different unit, not compared)
-                </small>
-              ))}
-            </div>
-          </div>
+          {hosts.length > 0 && (
+            <>
+              <div className="plc-extreme">
+                <small>Highest CPU now</small>
+                <div className="plc-extreme-val">
+                  <b className="num">
+                    {extremes.highestCpu.value !== null
+                      ? formatMetricNumber(extremes.highestCpu.value, extremes.highestCpu.unit)
+                      : "—"}
+                  </b>
+                  {extremes.highestCpu.leaders.length > 0 ? (
+                    extremes.highestCpu.leaders.map((leader) => (
+                      <a key={leader.deviceId} className="plc-link" href={deviceHash(leader.deviceId, view, true)}>
+                        {leader.name}
+                      </a>
+                    ))
+                  ) : (
+                    <small>No report</small>
+                  )}
+                  {extremes.highestCpu.incomparable.map((inc) => (
+                    <small key={inc.deviceId} className="quiet">
+                      {inc.name} ({formatMetricNumber(inc.value, inc.unit)}, different unit, not compared)
+                    </small>
+                  ))}
+                </div>
+              </div>
 
-          <div className="plc-extreme">
-            <small>Fullest disk</small>
-            <div className="plc-extreme-val">
-              <b className="num">
-                {extremes.fullestDisk.value !== null ? `${Math.round(extremes.fullestDisk.value)}%` : "—"}
-              </b>
-              {extremes.fullestDisk.leaders.length > 0 ? (
-                extremes.fullestDisk.leaders.map((leader) => (
-                  <a key={leader.deviceId} className="plc-link" href={deviceHash(leader.deviceId, view)}>
-                    {leader.name}
-                  </a>
-                ))
-              ) : (
-                <small>No report</small>
-              )}
-            </div>
-          </div>
+              <div className="plc-extreme">
+                <small>Fullest disk</small>
+                <div className="plc-extreme-val">
+                  <b className="num">
+                    {extremes.fullestDisk.value !== null
+                      ? formatMetricNumber(extremes.fullestDisk.value, extremes.fullestDisk.unit)
+                      : "—"}
+                  </b>
+                  {extremes.fullestDisk.leaders.length > 0 ? (
+                    extremes.fullestDisk.leaders.map((leader) => (
+                      <a key={leader.deviceId} className="plc-link" href={deviceHash(leader.deviceId, view, true)}>
+                        {leader.name}
+                      </a>
+                    ))
+                  ) : (
+                    <small>No report</small>
+                  )}
+                </div>
+              </div>
+            </>
+          )}
 
           <p className="plc-read-now-cov">
             {extremes.reportingCpuCount} of {extremes.totalDevices} devices here report CPU
@@ -177,20 +215,21 @@ export function Roster({
         {devices.map((device) => {
           const st = statusList.get(device.id)!;
           const host = isHost(device);
-          const climate = climateSensorState(device, now);
-          const devPath = placementPathOf(placementByDevice.get(device.id));
-          const devPlace = resolvePlace(catalog, devPath);
+          const climate = climateSensorState(device, now, DEFAULT_MAX_AGE_MS, connected);
+          const placement = placementByDevice.get(device.id);
+          const devPath = placementPathOf(placement);
+          const devPlace = devPath ? resolvePlace(catalog, devPath) : null;
 
-          const cpu = host ? readCurrentDeviceMetric(device, "CPU") : null;
-          const ram = host ? readCurrentDeviceMetric(device, "RAM") : null;
-          const disk = host ? readCurrentDeviceMetric(device, "Disk") : null;
-          const hasHostBars = host && !st.offline && !st.noData && (cpu !== null || ram !== null || disk !== null);
-          const actionText = placementByDevice.get(device.id)?.site_id != null ? "Move" : "Set location";
+          const cpu = host ? readCurrentHostMetric(device, "CPU", metricOpts) : null;
+          const ram = host ? readCurrentHostMetric(device, "RAM", metricOpts) : null;
+          const disk = host ? readCurrentHostMetric(device, "Disk", metricOpts) : null;
+          const hasHostBars = host && !st.offline && !st.noData && !st.unknown && (cpu !== null || ram !== null || disk !== null);
+          const actionText = placement?.site_id != null ? "Move" : "Set location";
 
           return (
             <div className="plc-member" role="row" key={device.id} data-member={device.id}>
               <div className="plc-member-name" role="rowheader">
-                <a className="plc-device-title" href={deviceHash(device.id, view)}>
+                <a className="plc-device-title" href={deviceHash(device.id, view, true)}>
                   <PlaceIcon name={climate.hasClimate && !host ? "climate" : "devices"} size={15} />
                   <span>{device.name}</span>
                   <PlaceIcon name="next" size={14} />
@@ -199,6 +238,29 @@ export function Roster({
                   <a className="plc-link" href={placeHash(devPlace.path, view)}>
                     {devPlace.name}
                   </a>
+                )}
+                {host && climate.hasClimate && (
+                  <div className="plc-hybrid-climate quiet small">
+                    {climate.endpoints.map((ep) => (
+                      <span key={ep.endpoint} className="plc-inline">
+                        <span>{ep.label}:</span>
+                        {ep.fresh ? (
+                          <>
+                            {ep.temp && <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>}
+                            {ep.humidity && <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>}
+                          </>
+                        ) : (
+                          <span>
+                            {st.offline
+                              ? "Offline"
+                              : ep.latestAt
+                                ? `Stale · ${formatClock(ep.latestAt)}`
+                                : "No current climate readings"}
+                          </span>
+                        )}
+                      </span>
+                    ))}
+                  </div>
                 )}
               </div>
 
@@ -215,46 +277,58 @@ export function Roster({
                         ["RAM", ram],
                         ["Disk", disk],
                       ] as const
-                    ).map(([metricLabel, readingVal]) => (
-                      <div className="plc-reading" role="cell" key={metricLabel} data-metric={metricLabel}>
-                        <span className="plc-reading-label" aria-hidden="true">
-                          {metricLabel}
-                        </span>
-                        <span className="num">
-                          {readingVal !== null ? `${Math.round(readingVal.value)}${readingVal.unit === "%" ? "%" : ` ${readingVal.unit}`}` : "—"}
-                        </span>
-                        <TrackBar percent={readingVal !== null && readingVal.unit === "%" ? readingVal.value : 0} />
-                      </div>
-                    ))}
+                    ).map(([metricLabel, readingVal]) => {
+                      const reason = readingVal === null ? missingMetricReason(device, metricLabel) : null;
+                      return (
+                        <div className="plc-reading" role="cell" key={metricLabel} data-metric={metricLabel}>
+                          <span className="plc-reading-label" aria-hidden="true">
+                            {metricLabel}
+                          </span>
+                          <span className="num" title={reason ?? undefined}>
+                            {readingVal !== null ? formatMetricNumber(readingVal.value, readingVal.unit) : "—"}
+                          </span>
+                          {readingVal !== null && readingVal.unit === "%" ? (
+                            <TrackBar percent={readingVal.value} />
+                          ) : reason ? (
+                            <span className="plc-roster-sub quiet">{reason}</span>
+                          ) : null}
+                        </div>
+                      );
+                    })}
                   </>
                 ) : (
                   <span className="plc-no-host" role="cell" aria-colspan={3}>
                     {st.offline ? (
                       "No current readings"
+                    ) : st.unknown ? (
+                      "Availability unknown"
                     ) : st.noData ? (
                       "No data · connected, telemetry unavailable"
                     ) : climate.hasClimate ? (
-                      st.staleClimate ? (
+                      !climate.fresh ? (
                         "No current climate readings"
                       ) : (
                         climate.endpoints.map((ep) => (
                           <span key={ep.endpoint} className="plc-inline">
                             {climate.endpoints.length > 1 && <span>{ep.label}</span>}
-                            {ep.temp && (
-                              <span>
-                                Temperature{" "}
-                                <span className="num">
-                                  {ep.temp.value.toFixed(1)}&nbsp;{ep.temp.unit}
-                                </span>
-                              </span>
-                            )}
-                            {ep.humidity && (
-                              <span>
-                                Humidity{" "}
-                                <span className="num">
-                                  {Math.round(ep.humidity.value)}
-                                  {ep.humidity.unit}
-                                </span>
+                            {ep.fresh ? (
+                              <>
+                                {ep.temp && (
+                                  <span>
+                                    Temperature{" "}
+                                    <span className="num">{formatMetricNumber(ep.temp.value, ep.temp.unit)}</span>
+                                  </span>
+                                )}
+                                {ep.humidity && (
+                                  <span>
+                                    Humidity{" "}
+                                    <span className="num">{formatMetricNumber(ep.humidity.value, ep.humidity.unit)}</span>
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              <span className="quiet">
+                                {ep.latestAt ? `Stale · ${formatClock(ep.latestAt)}` : "No current readings"}
                               </span>
                             )}
                           </span>
@@ -278,7 +352,7 @@ export function Roster({
                     <button
                       type="button"
                       className="button"
-                      disabled={!canEdit}
+                      disabled={!canEdit || devPath === null}
                       aria-label={`${actionText} for ${device.name}`}
                       onClick={() => onMoveDevice(device)}
                     >
