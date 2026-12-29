@@ -62,6 +62,7 @@ export function AttentionPanel({
   const reviewUnavailable = store.review?.unavailable ?? false;
   const sourcesUnavailable = unified.failed;
 
+  const silentDevices = connected ? (devices ?? []).filter((d) => d.availability === "unknown") : [];
   const isClear = canClaimNothingNeedsYou({
     checking: unified.checking,
     connected,
@@ -73,6 +74,7 @@ export function AttentionPanel({
     review: store.review,
     attentionCount: merged.length,
     issueCount: unified.count,
+    unknownDevices: silentDevices.length,
   });
 
   const retrySources = () => void insightsStore.refreshSources();
@@ -136,6 +138,11 @@ export function AttentionPanel({
           </p>
         ) : unreported.length > 0 ? (
           <p>Not complete yet · {unreported.map((s) => s.name).join(", ")}</p>
+        ) : silentDevices.length > 0 ? (
+          <p>
+            {silentDevices.length} {silentDevices.length === 1 ? "device has" : "devices have"} not reported yet ·{" "}
+            {silentDevices.map((d) => d.name).join(", ")}
+          </p>
         ) : failedParts || staleSources ? (
           <p>No known items. This is confirmed only after everything has loaded.</p>
         ) : (attention && attention.length > 0) || todayErrors.review ? (

@@ -14,7 +14,8 @@ import {
 import { EmptyState, Icon, StatusPill } from "./ui";
 
 function deviceCompactReading(device: Device, now: number): string {
-  if (device.availability === "unavailable") return "—";
+  // Only a device that reports has a current reading; what is stored for the others is older.
+  if (device.availability !== "available") return "—";
   if (deviceHasNoData(device)) return "—";
   if (isHost(device)) {
     const cpu = reading(hostCapabilities(device), HOST.cpu);
@@ -93,6 +94,7 @@ export function Machines({
   }
 
   const onlineCount = devices.filter((d) => d.availability === "available").length;
+  const unknownCount = devices.filter((d) => d.availability === "unknown").length;
   const issuesByDevice = new Map(
     devices
       .map((d) => {
@@ -145,7 +147,17 @@ export function Machines({
 
   const subtitle = !connected
     ? "Gateway unreachable · showing last known devices"
-    : `${onlineCount} online · ${issueCount > 0 ? `${issueCount} ${issueCount === 1 ? "issue" : "issues"}` : "all current"}`;
+    : [
+        `${onlineCount} online`,
+        unknownCount > 0 ? `${unknownCount} unknown` : null,
+        issueCount > 0
+          ? `${issueCount} ${issueCount === 1 ? "issue" : "issues"}`
+          : unknownCount === 0
+            ? "all current"
+            : null,
+      ]
+        .filter(Boolean)
+        .join(" · ");
 
   return (
     <section className="ins-panel" aria-label="Machines">
@@ -170,6 +182,8 @@ export function Machines({
           const groupIssues = g.items
             .map((d) => ({ device: d, issue: issuesByDevice.get(d.id) }))
             .filter((x): x is { device: Device; issue: NonNullable<typeof x.issue> } => Boolean(x.issue));
+          const silent = g.items.filter((d) => d.availability === "unknown" && !issuesByDevice.has(d.id));
+          const named = (d: Device) => (g.items.length > 1 ? `${d.name} · ` : "");
 
           return (
             <div key={g.groupKey} className="ins-row ins-row-col">
@@ -202,17 +216,24 @@ export function Machines({
                 <div className="ins-inline">
                   {!connected ? (
                     <StatusPill tone="info">Unknown</StatusPill>
-                  ) : groupIssues.length > 0 ? (
-                    groupIssues.map(({ device, issue }) => (
-                      <StatusPill key={device.id} tone={issue.level}>
-                        {g.items.length > 1 ? `${device.name} · ` : ""}
-                        {device.availability === "unavailable"
-                          ? "Offline"
-                          : deviceHasNoData(device)
-                            ? "No data"
-                            : issue.detail}
-                      </StatusPill>
-                    ))
+                  ) : groupIssues.length + silent.length > 0 ? (
+                    <>
+                      {groupIssues.map(({ device, issue }) => (
+                        <StatusPill key={device.id} tone={issue.level}>
+                          {named(device)}
+                          {device.availability === "unavailable"
+                            ? "Offline"
+                            : deviceHasNoData(device)
+                              ? "No data"
+                              : `${device.availability === "unknown" ? "Unknown · " : ""}${issue.detail}`}
+                        </StatusPill>
+                      ))}
+                      {silent.map((device) => (
+                        <StatusPill key={device.id} tone="info">
+                          {named(device)}Unknown
+                        </StatusPill>
+                      ))}
+                    </>
                   ) : (
                     <StatusPill tone="ok">Online</StatusPill>
                   )}

@@ -164,7 +164,9 @@ export function PhoneTabs({
                     ? "crit"
                     : iss
                       ? iss.level
-                      : "ok";
+                      : d.availability === "unknown"
+                        ? "info"
+                        : "ok";
                 const word = !connected
                   ? "Unknown"
                   : d.availability === "unavailable"
@@ -173,7 +175,9 @@ export function PhoneTabs({
                       ? iss.level === "crit"
                         ? "Critical"
                         : "Attention"
-                      : "Online";
+                      : d.availability === "unknown"
+                        ? "Unknown"
+                        : "Online";
                 return (
                   <a
                     key={d.id}

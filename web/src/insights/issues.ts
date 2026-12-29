@@ -360,7 +360,10 @@ export function canClaimNothingNeedsYou(params: {
   review: ReviewStatus | undefined;
   attentionCount: number;
   issueCount: number;
+  /** Devices that have not reported. §5.2 does not count them as issues, but nobody can call them healthy. */
+  unknownDevices?: number;
 }): boolean {
+  if (params.unknownDevices) return false;
   if (params.checking || !params.connected || params.catalogError || params.sourcesError) return false;
   if (!params.todayErrors || Object.keys(params.todayErrors).length > 0) return false;
   if (!params.sources) return false;
