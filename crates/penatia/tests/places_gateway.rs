@@ -248,14 +248,16 @@ grant = "view"
     assert_eq!(loc["rooms"].as_array().unwrap().len(), 4);
     assert_eq!(loc["placements"].as_array().unwrap().len(), 7);
 
-    // 7. C2 point mode on Studio (1/2) at B - 1 hour: device 5 (NAS) has its seeded reading
-    //    with exact timestamp B - 1h.
+    // 7. C2 point mode on Studio (1/2) at B - 1 hour (on sample) AND B - 58 min (off sample):
+    //    device 5 (NAS) has exact seeded CPU value 8.0 (`6 + wave[(12*3)%7] = 6 + 2`),
+    //    sample_at = B - 1h, age_ms = 0 at B - 1h and age_ms = 120_000 at B - 58 min.
     let hist_at = b_ms - 3_600_000;
+    let off_sample_at = b_ms - 58 * 60_000;
     let (st, studio_before) = http_request(
         port,
         "GET",
         &format!(
-            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={hist_at}"
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={hist_at},{off_sample_at}"
         ),
         Some(ADMIN_TOKEN),
         None,
@@ -270,9 +272,51 @@ grant = "view"
         .expect("NAS in Studio before move");
     assert_eq!(nas_before["inside"], true);
     assert_eq!(nas_before["readings"][0]["reason"], "ok");
+    assert_eq!(nas_before["readings"][0]["value"], 8.0);
     assert_eq!(nas_before["readings"][0]["sample_at"], hist_at);
     assert_eq!(nas_before["readings"][0]["age_ms"], 0);
     assert_eq!(nas_before["readings"][0]["fresh"], true);
+
+    let nas_off_sample = studio_before["moments"][1]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 5)
+        .expect("NAS in Studio at B - 58 min");
+    assert_eq!(nas_off_sample["inside"], true);
+    assert_eq!(nas_off_sample["readings"][0]["reason"], "ok");
+    assert_eq!(nas_off_sample["readings"][0]["value"], 8.0);
+    assert_eq!(nas_off_sample["readings"][0]["sample_at"], hist_at);
+    assert_eq!(nas_off_sample["readings"][0]["age_ms"], 120_000);
+    assert_eq!(nas_off_sample["readings"][0]["fresh"], true);
+
+    // 7b. C2 bucket mode on Studio (1/2) over [B - 24h, B + 5 min) with CPU + disk ratio.
+    let (st, studio_buckets) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&ratios=x.host.disk-used:x.host.disk-total&from={}&to={}&buckets=24",
+            b_ms - 86_400_000,
+            b_ms + 300_000
+        ),
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "studio buckets: {studio_buckets}");
+    assert_eq!(studio_buckets["mode"], "buckets");
+    assert_eq!(studio_buckets["format"], "compact-v1");
+    let nas_b = studio_buckets["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 5)
+        .expect("NAS in Studio buckets");
+    assert_eq!(nas_b["current"], true);
+    assert_eq!(nas_b["retired"], false);
+    assert_eq!(nas_b["series"][0]["kind"], "capability");
+    assert_eq!(nas_b["series"][0]["samples"], 289);
+    assert_eq!(nas_b["series"][1]["kind"], "ratio");
+    assert_eq!(nas_b["series"][1]["samples"], 289);
 
     // 8. C3 device measurements on device 5: reports all 4 host capabilities with samples > 0.
     let (st, meas) = http_request(
@@ -384,7 +428,7 @@ grant = "view"
     assert_eq!(nas_study_after["readings"][0]["reason"], "missing");
     assert!(nas_study_after["readings"][0]["value"].is_null());
 
-    // 13. C5 audit filtered by Study (1/1) includes the move row and excludes denials.
+    // 13. C5 audit filtered by Study (1/1) includes exact 6 rows (5 seeded + our move) and excludes denials.
     let (st, audit) = http_request(
         port,
         "GET",
@@ -394,13 +438,14 @@ grant = "view"
     );
     assert_eq!(st, 200, "audit: {audit}");
     let events = audit["events"].as_array().unwrap();
+    assert_eq!(events.len(), 6, "expected 6 Study audit events: {events:?}");
     assert!(events.iter().all(|e| e["outcome"] == "changed"));
     assert_eq!(events[0]["revision"], 13);
     assert_eq!(events[0]["target"]["id"], 5);
 
-    // 14. Reader authorization on the real binary:
-    //     - 404 on empty Bedroom (1/4)
-    //     - 200 on Studio (1/2) with no revisions and place = null
+    // 14. Reader authorization on the real binary (C1, C2 bucket & point, C5):
+    //     - 404 on empty Bedroom (1/4) for C1 and both C2 modes
+    //     - 200 on Studio (1/2) for C1 (no revisions, place = null) and both C2 modes
     //     - 403 on audit
     let (st, _) = http_request(
         port,
@@ -410,6 +455,29 @@ grant = "view"
         None,
     );
     assert_eq!(st, 404);
+    let (st, _) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/4&capabilities=x.host.cpu-percent&from={}&to={}&buckets=4",
+            b_ms - 3_600_000,
+            b_ms
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 404);
+    let (st, _) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/4&capabilities=x.host.cpu-percent&at={hist_at}"
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 404);
+
     let (st, r_c1) = http_request(
         port,
         "GET",
@@ -426,6 +494,41 @@ grant = "view"
             .iter()
             .all(|s| !s.as_object().unwrap().contains_key("from_revision"))
     );
+    let (st, r_c2_b) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&from={}&to={}&buckets=4",
+            b_ms - 3_600_000,
+            b_ms
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "reader C2 buckets: {r_c2_b}");
+    assert_eq!(r_c2_b["mode"], "buckets");
+    assert!(!r_c2_b["devices"].as_array().unwrap().is_empty());
+
+    let (st, r_c2_p) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={hist_at}"
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "reader C2 points: {r_c2_p}");
+    assert_eq!(r_c2_p["mode"], "points");
+    let r_nas = r_c2_p["moments"][0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 5)
+        .expect("Reader sees NAS in Studio at B - 1h");
+    assert_eq!(r_nas["inside"], true);
+    assert_eq!(r_nas["readings"][0]["value"], 8.0);
+
     let (st, _) = http_request(
         port,
         "GET",
@@ -434,6 +537,188 @@ grant = "view"
         None,
     );
     assert_eq!(st, 403);
+
+    // 15. Astra #9: Real gateway reader-hidden & retired-device checks:
+    //     a) Move every device currently in Study (devices 1, 5, 6) into Studio (1/2) so Study
+    //        becomes empty -> hidden from Reader (404 on C1 & C2!), while Mac mini's (dev 4)
+    //        past Study visit is redacted to `unknown` for Reader in C1 and C2!
+    let (st, empty_study) = http_request(
+        port,
+        "POST",
+        "/api/v1/locations",
+        Some(ADMIN_TOKEN),
+        Some(&json!({
+            "op": "place_many",
+            "revision": 13,
+            "placements": [
+                {"device_id": 1, "site_id": 1, "room_id": 2},
+                {"device_id": 5, "site_id": 1, "room_id": 2},
+                {"device_id": 6, "site_id": 1, "room_id": 2}
+            ]
+        })),
+    );
+    assert_eq!(st, 200, "empty Study via place_many: {empty_study}");
+    assert_eq!(empty_study["revision"], 16);
+
+    // Reader cannot address now-empty Study (1/1) on C1 or C2.
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            "/api/v1/locations/placements?place=1/1",
+            Some(READER_TOKEN),
+            None
+        )
+        .0,
+        404
+    );
+    assert_eq!(
+        http_request(
+            port,
+            "GET",
+            &format!(
+                "/api/v1/locations/telemetry?place=1/1&capabilities=x.host.cpu-percent&at={hist_at}"
+            ),
+            Some(READER_TOKEN),
+            None
+        )
+        .0,
+        404
+    );
+    // Reader C1 on Mac mini (device 4) sees its earlier Study visit redacted to `unknown`!
+    let (st, r_mac_c1) = http_request(
+        port,
+        "GET",
+        "/api/v1/locations/placements?device_id=4",
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200, "reader C1 dev 4: {r_mac_c1}");
+    assert!(
+        r_mac_c1["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["kind"] == "unknown" && s["site_id"].is_null() && s["room_id"].is_null()),
+        "Reader must see redacted unknown span for hidden Study visit: {r_mac_c1}"
+    );
+
+    //     b) Insert a retired device (id 99) placed in Studio during [B - 2h, B - 30m) with a
+    //        historical CPU reading at B - 1h directly in DB, and verify through the live gateway:
+    //        - Admin sees retired: true in C1, C2 buckets, and C2 points
+    //        - Reader omits retired device 99 from C1 and C2
+    //        - place_many targeting retired device 99 returns 404!
+    let (db_c, db_conn) = tokio_postgres::connect(&owner_url, NoTls).await.unwrap();
+    tokio::spawn(db_conn);
+    let ret_from = b_ms - 2 * 3_600_000;
+    let ret_to = b_ms - 30 * 60_000;
+    db_c.execute(
+        "INSERT INTO app.devices (id, plugin_id, key, name, lifecycle, created_at, site_id, room_id)
+         OVERRIDING SYSTEM VALUE
+         VALUES (99, 'host', 'retired-99', 'Retired Box', 'removed',
+                 timestamptz 'epoch' + ($1::bigint * interval '1 millisecond'), NULL, NULL)",
+        &[&(b_ms - 48 * 3_600_000)],
+    )
+    .await
+    .unwrap();
+    db_c.execute(
+        "UPDATE app.device_removals
+         SET removed_at = timestamptz 'epoch' + ($1::bigint * interval '1 millisecond'),
+             provenance = 'recorded'
+         WHERE device_id = 99",
+        &[&ret_to],
+    )
+    .await
+    .unwrap();
+    db_c.execute(
+        "INSERT INTO app.endpoints (device_id, number, label) VALUES (99, 1, 'Host')",
+        &[],
+    )
+    .await
+    .unwrap();
+    db_c.execute(
+        "INSERT INTO app.capabilities
+             (id, device_id, endpoint, extension, value_type, readable, unit, fidelity)
+         OVERRIDING SYSTEM VALUE
+         VALUES (991, 99, 1, 'x.host.cpu-percent', 'float', true, '%', 'reported')",
+        &[],
+    )
+    .await
+    .unwrap();
+    db_c.execute(
+        "INSERT INTO app.device_placements
+             (device_id, site_id, room_id, from_at, to_at, from_revision, to_revision, provenance)
+         VALUES (99, 1, 2,
+                 timestamptz 'epoch' + ($1::bigint * interval '1 millisecond'),
+                 timestamptz 'epoch' + ($2::bigint * interval '1 millisecond'),
+                 1, 2, 'live')",
+        &[&ret_from, &ret_to],
+    )
+    .await
+    .unwrap();
+    db_c.execute(
+        "INSERT INTO telemetry.telemetry (ts, device_id, metric_id, value)
+         VALUES (timestamptz 'epoch' + ($1::bigint * interval '1 millisecond'), 99, 991, 42.5)",
+        &[&hist_at],
+    )
+    .await
+    .unwrap();
+    drop(db_c);
+
+    // Admin sees retired device 99 with value 42.5 in C2 points and buckets; Reader omits it.
+    let (st, adm_ret_p) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={hist_at}"
+        ),
+        Some(ADMIN_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200);
+    let d99_adm = adm_ret_p["moments"][0]["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device"] == 99)
+        .expect("Admin sees retired device 99 in C2 points");
+    assert_eq!(d99_adm["retired"], true);
+    assert_eq!(d99_adm["inside"], true);
+    assert_eq!(d99_adm["readings"][0]["value"], 42.5);
+
+    let (st, rdr_ret_p) = http_request(
+        port,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&at={hist_at}"
+        ),
+        Some(READER_TOKEN),
+        None,
+    );
+    assert_eq!(st, 200);
+    assert!(
+        rdr_ret_p["moments"][0]["devices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|d| d["device"] != 99),
+        "Reader must not see retired device 99"
+    );
+
+    // Attempting place_many on retired device 99 returns 404.
+    let (st, ret_move_err) = http_request(
+        port,
+        "POST",
+        "/api/v1/locations",
+        Some(ADMIN_TOKEN),
+        Some(&json!({
+            "op": "place_many",
+            "revision": 16,
+            "placements": [{"device_id": 99, "site_id": 1, "room_id": 2}]
+        })),
+    );
+    assert_eq!(st, 404, "move retired device: {ret_move_err}");
+    assert_eq!(ret_move_err["code"], "not_found");
 
     // Stop child before dropping database.
     drop(_guard);

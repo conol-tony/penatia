@@ -66,7 +66,7 @@ Every live placement write (`place`, `place_many`, and retirement) samples one e
 Query parameters:
 
 - Exactly one of `device_id=<id>` or `place=<place>` (both or neither → `400 bad_request`).
-- Optional `from`, `to` (RFC 3339 or Unix ms; default: `known_since` to `now`; `from >= to` → `400`).
+- Optional `from`, `to` (RFC 3339 or Unix ms; default: `known_since` to `now`; resolved `from >= to` — including one-sided bounds such as a future `from` or `to <= known_since` — returns `400 bad_request`).
 
 Response `200 OK`:
 
@@ -134,7 +134,9 @@ Common query parameters:
 - `capabilities` (comma-separated capability IDs, 0–12)
 - `ratios` (comma-separated `<numerator>:<denominator>` capability ID pairs, 0–4)
 - At least one of `capabilities` or `ratios` is required.
-- `after_device` (optional positive device ID cursor; returns at most 64 devices per page in ascending `device_id` order).
+- `after_device` (optional positive device ID cursor).
+
+**Pagination:** Both bucket and point modes return at most **64 devices per page**, ordered by ascending `device_id`. When more matching devices exist, `next_after_device` contains the last returned `device_id` on the current page (otherwise `null`). To fetch the next page, repeat the identical request with `&after_device=<next_after_device>` until `next_after_device` is `null`.
 
 Bucket keys (`from`, `to`, `buckets`) and point keys (`at`, `max_age_ms`) are mutually exclusive; mixing them returns `400 bad_request`.
 
@@ -142,12 +144,18 @@ Only stored samples with `fidelity = 'reported'` are admitted, and only while th
 
 #### Bucket Mode
 
-Query: `place`, `capabilities`/`ratios`, optional `from`, `to`, `buckets` (same defaults and limits as `/api/v1/devices/{id}/telemetry`), optional `after_device`.
+Query: `place`, `capabilities`/`ratios`, optional `from`, `to`, `buckets`, optional `after_device`.
 
-Example request:
+Window defaults and limits match `/api/v1/devices/{id}/telemetry`:
+
+- `to` defaults to `now`; `from` defaults to `to - 1 hour`.
+- `from` must be before `to`; spans longer than **31 days** are rejected with `400 bad_request` (`"the range is longer than 31 days"`).
+- `buckets` defaults to `120`, is capped at `500`, and is clamped so no bucket is shorter than `1 second`.
+
+Example request (1-hour window in 1 bucket):
 
 ```text
-GET /api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&ratios=x.host.disk-used:x.host.disk-total&from=1798336800000&to=1798423200000&buckets=24
+GET /api/v1/locations/telemetry?place=1/2&capabilities=x.host.cpu-percent&ratios=x.host.disk-used:x.host.disk-total&from=1798358400000&to=1798362000000&buckets=1
 ```
 
 Example response `200 OK`:
@@ -157,15 +165,15 @@ Example response `200 OK`:
   "mode": "buckets",
   "format": "compact-v1",
   "place": "1/2",
-  "from": 1798336800000,
-  "to": 1798423200000,
+  "from": 1798358400000,
+  "to": 1798362000000,
   "bucket_ms": 3600000.0,
   "devices": [
     {
       "device": 5,
       "current": true,
       "retired": false,
-      "visits": [{ "from": 1798336800000, "to": null }],
+      "visits": [{ "from": 1798358400000, "to": null }],
       "unknown": [],
       "series": [
         {
@@ -173,9 +181,9 @@ Example response `200 OK`:
           "endpoint": 1,
           "capability": "x.host.cpu-percent",
           "unit": "%",
-          "samples": 279,
-          "last_at": 1798420320000,
-          "points": [[6, 8.25, 3.0, 34.1, 12]],
+          "samples": 12,
+          "last_at": 1798361820000,
+          "points": [[0, 8.25, 3.0, 34.1, 12]],
           "peak_at": [1798359120000]
         },
         {
@@ -183,10 +191,10 @@ Example response `200 OK`:
           "endpoint": 1,
           "capability": "x.host.disk-used:x.host.disk-total",
           "unit": null,
-          "samples": 279,
-          "last_at": 1798420320000,
-          "points": [[6, 0.67, 0.67, 0.67, 12]],
-          "peak_at": [1798361520000]
+          "samples": 12,
+          "last_at": 1798361820000,
+          "points": [[0, 0.67, 0.67, 0.67, 12]],
+          "peak_at": [1798361820000]
         }
       ]
     }
@@ -217,6 +225,30 @@ Example response `200 OK`:
   "place": "1/2",
   "max_age_ms": 900000,
   "moments": [
+    {
+      "at": 1798416720000,
+      "devices": [
+        {
+          "device": 5,
+          "retired": false,
+          "inside": true,
+          "visit": { "from": 1798256040000, "to": null },
+          "readings": [
+            {
+              "kind": "capability",
+              "endpoint": 1,
+              "capability": "x.host.cpu-percent",
+              "unit": "%",
+              "value": 8.0,
+              "sample_at": 1798416720000,
+              "age_ms": 0,
+              "fresh": true,
+              "reason": "ok"
+            }
+          ]
+        }
+      ]
+    },
     {
       "at": 1798420320000,
       "devices": [
@@ -263,7 +295,7 @@ Each reading for an inside device is the latest reported sample (or valid ratio 
 
 ### C3 — `GET /api/v1/devices/{id}/measurements`
 
-Query parameters: optional `from`, `to` (default: last 24 hours).
+Query parameters: optional `from`, `to` (default: `to = now`, `from = to - 24 hours`; `from` must be before `to`; spans longer than **31 days** are rejected with `400 bad_request` `"the range is longer than 31 days"`).
 
 Response `200 OK`:
 

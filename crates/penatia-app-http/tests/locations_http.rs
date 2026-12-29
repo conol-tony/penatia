@@ -71,6 +71,9 @@ struct MemoryLocationsState {
     canned_placements: Option<Result<PlacementsResult, LocationServiceError>>,
     canned_buckets: Option<Result<PlaceBucketsResult, LocationServiceError>>,
     canned_points: Option<Result<PlacePointsResult, LocationServiceError>>,
+    reader_canned_placements: Option<Result<PlacementsResult, LocationServiceError>>,
+    reader_canned_buckets: Option<Result<PlaceBucketsResult, LocationServiceError>>,
+    reader_canned_points: Option<Result<PlacePointsResult, LocationServiceError>>,
     canned_measurements: Option<Result<Vec<MeasurementStats>, LocationServiceError>>,
     last_placements_query: Option<PlacementsQuery>,
     last_buckets_query: Option<PlaceBucketsQuery>,
@@ -491,8 +494,8 @@ impl LocationsService for MemoryLocations {
     {
         Box::pin(async move {
             let (delay, stall, entered) = {
-                let st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+                let mut st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.take(), st.entered_stall.take())
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -508,7 +511,14 @@ impl LocationsService for MemoryLocations {
             if st.fail_all {
                 return Err(LocationServiceError::Unavailable);
             }
+            let is_reader = matches!(
+                query.caller,
+                penatia_app_http::PlacementCaller::Reader { .. }
+            );
             st.last_placements_query = Some(query.clone());
+            if is_reader && let Some(res) = &st.reader_canned_placements {
+                return res.clone();
+            }
             if let Some(res) = &st.canned_placements {
                 return res.clone();
             }
@@ -530,8 +540,8 @@ impl LocationsService for MemoryLocations {
     {
         Box::pin(async move {
             let (delay, stall, entered) = {
-                let st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+                let mut st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.take(), st.entered_stall.take())
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -547,7 +557,14 @@ impl LocationsService for MemoryLocations {
             if st.fail_all {
                 return Err(LocationServiceError::Unavailable);
             }
+            let is_reader = matches!(
+                query.caller,
+                penatia_app_http::PlacementCaller::Reader { .. }
+            );
             st.last_buckets_query = Some(query.clone());
+            if is_reader && let Some(res) = &st.reader_canned_buckets {
+                return res.clone();
+            }
             if let Some(res) = &st.canned_buckets {
                 return res.clone();
             }
@@ -571,8 +588,8 @@ impl LocationsService for MemoryLocations {
     {
         Box::pin(async move {
             let (delay, stall, entered) = {
-                let st = self.0.lock().unwrap();
-                (st.op_delay, st.stall.clone(), st.entered_stall.clone())
+                let mut st = self.0.lock().unwrap();
+                (st.op_delay, st.stall.take(), st.entered_stall.take())
             };
             if let Some(d) = delay {
                 tokio::time::sleep(d).await;
@@ -588,7 +605,14 @@ impl LocationsService for MemoryLocations {
             if st.fail_all {
                 return Err(LocationServiceError::Unavailable);
             }
+            let is_reader = matches!(
+                query.caller,
+                penatia_app_http::PlacementCaller::Reader { .. }
+            );
             st.last_points_query = Some(query.clone());
+            if is_reader && let Some(res) = &st.reader_canned_points {
+                return res.clone();
+            }
             if let Some(res) = &st.canned_points {
                 return res.clone();
             }
@@ -2411,6 +2435,194 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(body, json!({"revision":3,"changed":true,"id":1}));
 
+    // Exercise the remaining 4 legacy POST ops (rename_site, rename_room, delete_room, delete_site)
+    // and assert their literal golden response bodies.
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_site","revision":3,"name":"Temp Site"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(body, json!({"revision":4,"changed":true,"id":2}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"rename_site","revision":4,"site_id":2,"name":"Temp Site Renamed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, json!({"revision":5,"changed":true,"id":2}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"create_room","revision":5,"site_id":2,"name":"Temp Room"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(body, json!({"revision":6,"changed":true,"id":2}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"rename_room","revision":6,"room_id":2,"name":"Temp Room Renamed"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, json!({"revision":7,"changed":true,"id":2}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"delete_room","revision":7,"room_id":2})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, json!({"revision":8,"changed":true,"id":2}));
+
+    let (st, _, body) = json_call(
+        &app,
+        "POST",
+        "/api/v1/locations",
+        Some("admin-user"),
+        Some(json!({"op":"delete_site","revision":8,"site_id":2})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body, json!({"revision":9,"changed":true,"id":2}));
+
+    // Literal golden body for GET /api/v1/devices (proves no placement fields leaked into /devices).
+    let (st, _, devs_body) =
+        json_call(&app, "GET", "/api/v1/devices", Some("admin-user"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(
+        devs_body,
+        json!({
+            "devices": [
+                {
+                    "id": 1,
+                    "plugin": "test",
+                    "name": "Living AC",
+                    "vendor": null,
+                    "model": null,
+                    "lifecycle": "ready",
+                    "availability": "unknown",
+                    "endpoints": [
+                        {
+                            "number": 1,
+                            "device_type": null,
+                            "label": "ac",
+                            "capabilities": [
+                                {
+                                    "id": "0x0201/0x0011",
+                                    "type": "float",
+                                    "unit": "°C",
+                                    "min": null,
+                                    "max": null,
+                                    "writable": true,
+                                    "nullable": false,
+                                    "can_set": true,
+                                    "label": null,
+                                    "choices": [],
+                                    "fidelity": "assumed",
+                                    "value": 24.0,
+                                    "reported": 24.0,
+                                    "reported_at": 1,
+                                    "desired": null,
+                                    "pending": false
+                                },
+                                {
+                                    "id": "0x0402/0x0000",
+                                    "type": "float",
+                                    "unit": "°C",
+                                    "min": null,
+                                    "max": null,
+                                    "writable": false,
+                                    "nullable": false,
+                                    "can_set": false,
+                                    "label": null,
+                                    "choices": [],
+                                    "fidelity": "reported",
+                                    "value": 25.5,
+                                    "reported": 25.5,
+                                    "reported_at": 1,
+                                    "desired": null,
+                                    "pending": false
+                                }
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": 2,
+                    "plugin": "test",
+                    "name": "Office AC",
+                    "vendor": null,
+                    "model": null,
+                    "lifecycle": "ready",
+                    "availability": "unknown",
+                    "endpoints": [
+                        {
+                            "number": 1,
+                            "device_type": null,
+                            "label": "ac",
+                            "capabilities": [
+                                {
+                                    "id": "0x0201/0x0011",
+                                    "type": "float",
+                                    "unit": "°C",
+                                    "min": null,
+                                    "max": null,
+                                    "writable": true,
+                                    "nullable": false,
+                                    "can_set": true,
+                                    "label": null,
+                                    "choices": [],
+                                    "fidelity": "assumed",
+                                    "value": 24.0,
+                                    "reported": 24.0,
+                                    "reported_at": 1,
+                                    "desired": null,
+                                    "pending": false
+                                },
+                                {
+                                    "id": "0x0402/0x0000",
+                                    "type": "float",
+                                    "unit": "°C",
+                                    "min": null,
+                                    "max": null,
+                                    "writable": false,
+                                    "nullable": false,
+                                    "can_set": false,
+                                    "label": null,
+                                    "choices": [],
+                                    "fidelity": "reported",
+                                    "value": 25.5,
+                                    "reported": 25.5,
+                                    "reported_at": 1,
+                                    "desired": null,
+                                    "pending": false
+                                }
+                            ]
+                        }
+                    ]
+                }
+            ]
+        })
+    );
+
     // GET /api/v1/locations golden shape for admin and reader (no extra keys).
     let (st, _, loc_admin) =
         json_call(&app, "GET", "/api/v1/locations", Some("admin-user"), None).await;
@@ -2419,7 +2631,7 @@ async fn compatibility_legacy_shapes_and_audit_without_next_before() {
         loc_admin,
         json!({
             "can_manage": true,
-            "revision": 3,
+            "revision": 9,
             "sites": [{"id": 1, "name": "Home"}],
             "rooms": [{"id": 1, "site_id": 1, "name": "Study"}],
             "placements": [
@@ -2728,7 +2940,7 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
         assert_eq!(body["code"], "forbidden");
     }
 
-    // 2. Bucket and point keys mixed -> 400; future `at` -> 400; non-ascending `at` -> 400.
+    // 2. Bucket and point keys mixed -> 400; future `at` -> 400; equal or descending `at` -> 400.
     for bad_q in [
         format!(
             "place=1&capabilities=0x0402/0x0000&from={}&to={}&at={t_past}",
@@ -2740,6 +2952,10 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
             now_ms + 3_600_000
         ),
         format!("place=1&capabilities=0x0402/0x0000&at={t_past},{t_past}"),
+        format!(
+            "place=1&capabilities=0x0402/0x0000&at={t_past},{}",
+            t_past - 60_000
+        ),
         "place=1&from=1000&to=2000".to_owned(),
     ] {
         let (st, _, body) = json_call(
@@ -2916,14 +3132,77 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
-    // 5b. Unreadable capability omitted completely from C2 post-read intersection.
+    // 5b. Finding #6d: Declare a genuinely non-readable capability (`readable: false`) on a
+    //     device in Core and verify it is omitted from C3, excluded from C2 allowed_active_caps,
+    //     and filtered out by C2 post-read intersection.
+    let write_only_cap = CapabilityId::extension("x.secret.write-only").unwrap();
+    let dev3_id = {
+        let mut c = core.lock().unwrap();
+        let dev3 = c
+            .declare(DeviceSpec {
+                plugin: "test".into(),
+                key: "ac3".into(),
+                name: "WriteOnly AC".into(),
+                vendor: None,
+                model: None,
+                endpoints: vec![EndpointSpec {
+                    number: 1,
+                    device_type: None,
+                    label: "ac".into(),
+                    capabilities: vec![
+                        schema(TEMPERATURE, Access::READ, Fidelity::Reported),
+                        schema(
+                            write_only_cap.clone(),
+                            Access {
+                                readable: false,
+                                writable: true,
+                                reportable: false,
+                                nullable: false,
+                            },
+                            Fidelity::Reported,
+                        ),
+                    ],
+                }],
+            })
+            .unwrap();
+        c.adopt(dev3).unwrap();
+        dev3
+    };
+    let dev3_temp_series = {
+        let c = core.lock().unwrap();
+        c.registry().device(dev3_id).unwrap().endpoints[0].capabilities[0].series
+    };
+    svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![MeasurementStats {
+        series: dev3_temp_series,
+        first_at: Some(t_past - 1_000),
+        last_at: Some(t_past),
+        samples: 3,
+    }]));
+    let (st, _, meas3) = json_call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/devices/{}/measurements?from={}&to={}",
+            dev3_id.0,
+            t_past - 3_600_000,
+            t_past
+        ),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let m3_list = meas3["measurements"].as_array().unwrap();
+    assert_eq!(m3_list.len(), 1);
+    assert_eq!(m3_list[0]["capability"], "0x0402/0x0000");
+
     svc.0.lock().unwrap().canned_points = Some(Ok(PlacePointsResult {
         place: "1/1".into(),
         max_age_ms: 900_000,
         moments: vec![penatia_app_http::PointMoment {
             at: t_past,
             devices: vec![penatia_app_http::PointMomentDevice {
-                device: DeviceId(1),
+                device: dev3_id,
                 retired: false,
                 inside: Some(true),
                 visit: Some(penatia_app_http::VisitBounds {
@@ -2945,7 +3224,7 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
                     penatia_app_http::PointReading {
                         kind: penatia_app_http::TelemetrySeriesKind::Capability,
                         endpoint: Some(1),
-                        capability: "x.secret.not-readable".into(),
+                        capability: "x.secret.write-only".into(),
                         unit: None,
                         value: Some(1.0),
                         sample_at: Some(t_past),
@@ -2962,7 +3241,7 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
         &app,
         "GET",
         &format!(
-            "/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000,x.secret.not-readable&at={t_past}"
+            "/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000,x.secret.write-only&at={t_past}"
         ),
         Some("view-user"),
         None,
@@ -2975,36 +3254,395 @@ async fn c1_c2_c3_authorization_matrix_pagination_and_revocation_recheck() {
     assert_eq!(readings.len(), 1);
     assert_eq!(readings[0]["capability"], "0x0402/0x0000");
 
-    // 6. Access revoked between the read and the response -> 403 on C1 and C2!
+    // 6. Finding #6g: Access revoked between the read and the response on C1, C2 bucket,
+    //    C2 point (all 403 forbidden), and C3 (404 not_found)!
+    svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![MeasurementStats {
+        series: SeriesId(2),
+        first_at: Some(t_past - 1_000),
+        last_at: Some(t_past),
+        samples: 5,
+    }]));
+    for (label, path, expected_status, expected_code) in [
+        (
+            "C1",
+            "/api/v1/locations/placements?place=1/1".to_owned(),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "C2-buckets",
+            format!(
+                "/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000&from={}&to={}&buckets=4",
+                t_past - 3_600_000,
+                t_past
+            ),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "C2-points",
+            format!("/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000&at={t_past}"),
+            StatusCode::FORBIDDEN,
+            "forbidden",
+        ),
+        (
+            "C3",
+            format!(
+                "/api/v1/devices/1/measurements?from={}&to={}",
+                t_past - 3_600_000,
+                t_past
+            ),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+    ] {
+        // Restore User(2) global View grant before each sub-case.
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(2)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(2), Scope::All, Privilege::View, None);
+        }
+        let stall = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st_lock = svc.0.lock().unwrap();
+            st_lock.stall = Some(stall.clone());
+            st_lock.entered_stall = Some(entered.clone());
+        }
+        let app_clone = app.clone();
+        let req_task = tokio::spawn(async move {
+            json_call(&app_clone, "GET", &path, Some("view-user"), None).await
+        });
+        entered.notified().await;
+        // Revoke view-user's grant while the store read is in flight!
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(2)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+        }
+        stall.notify_one();
+        let (st, _, body) = req_task.await.unwrap();
+        assert_eq!(st, expected_status, "revocation recheck {label}");
+        assert_eq!(body["code"], expected_code, "revocation recheck {label}");
+    }
+}
+
+#[tokio::test]
+async fn c3_range_limit_legacy_audit_errors_and_demotion_fail_closed() {
+    let (app, core, svc) = build_p21_fixture();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let t_past = now_ms - 60_000;
+    let span_31d: i64 = 31 * 24 * 60 * 60 * 1000;
+
+    // Finding #2: C3 rejects ranges longer than 31 days with exact error text; accepts exact 31 days.
+    let (st, _, err) = json_call(
+        &app,
+        "GET",
+        &format!("/api/v1/devices/1/measurements?from=0&to={}", span_31d + 1),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(err["code"], "bad_request");
+    assert_eq!(err["error"], "the range is longer than 31 days");
+
+    svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![MeasurementStats {
+        series: SeriesId(2),
+        first_at: Some(0),
+        last_at: Some(1_000),
+        samples: 1,
+    }]));
+    let (st, _, _) = json_call(
+        &app,
+        "GET",
+        &format!("/api/v1/devices/1/measurements?from=0&to={span_31d}"),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Finding #3: Legacy audit `?limit=` error texts match base parse_audit_limit exactly.
+    for (q, expected_err) in [
+        ("limit=0", "`limit` must be between 1 and 100"),
+        ("limit=101", "`limit` must be between 1 and 100"),
+        (
+            "limit=abc",
+            "`limit` must be a decimal integer between 1 and 100",
+        ),
+    ] {
+        let (st, _, err) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/locations/audit?{q}"),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{q}");
+        assert_eq!(err["code"], "bad_request", "{q}");
+        assert_eq!(err["error"], expected_err, "{q}");
+    }
+
+    // Astra #1 & Fable 7.1: Admin -> Reader demotion while C1, C2 bucket, or C2 point read is
+    // in flight MUST discard the Admin projection and recompute under the Reader projection:
+    //   a) Hidden place -> 404 not_found (all three routes!)
+    //   b) Visible place -> 200 OK with Reader-redacted `unknown` span, no revisions, place: null!
+    {
+        let mut st_lock = svc.0.lock().unwrap();
+        st_lock.canned_placements = Some(Ok(PlacementsResult {
+            known_since: 1_000,
+            from: 1_000,
+            to: t_past,
+            spans: vec![penatia_app_http::PlacementSpan {
+                device_id: DeviceId(1),
+                retired: false,
+                kind: penatia_app_http::PlacementSpanKind::Placed,
+                site_id: Some(SiteId(1)),
+                room_id: Some(RoomId(1)),
+                from: 2_000,
+                to: None,
+                since_at_least: false,
+                from_revision: Some(Some(1)),
+                to_revision: Some(None),
+            }],
+            place: Some(penatia_app_http::PlaceOccupancy {
+                ever_occupied: true,
+            }),
+            truncated: false,
+        }));
+        st_lock.reader_canned_placements = Some(Err(LocationServiceError::NotFound(
+            "place not found".into(),
+        )));
+        st_lock.canned_buckets = Some(Ok(PlaceBucketsResult {
+            place: "1/1".into(),
+            from: t_past - 3_600_000,
+            to: t_past,
+            bucket_ms: 900_000.0,
+            devices: vec![],
+            next_after_device: None,
+        }));
+        st_lock.reader_canned_buckets = Some(Err(LocationServiceError::NotFound(
+            "place not found".into(),
+        )));
+        st_lock.canned_points = Some(Ok(PlacePointsResult {
+            place: "1/1".into(),
+            max_age_ms: 900_000,
+            moments: vec![],
+            next_after_device: None,
+        }));
+        st_lock.reader_canned_points = Some(Err(LocationServiceError::NotFound(
+            "place not found".into(),
+        )));
+    }
+    for (label, path) in [
+        (
+            "C1-hidden",
+            "/api/v1/locations/placements?place=1/1".to_owned(),
+        ),
+        (
+            "C2-buckets-hidden",
+            format!(
+                "/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000&from={}&to={}&buckets=4",
+                t_past - 3_600_000,
+                t_past
+            ),
+        ),
+        (
+            "C2-points-hidden",
+            format!("/api/v1/locations/telemetry?place=1/1&capabilities=0x0402/0x0000&at={t_past}"),
+        ),
+    ] {
+        // Restore User(1) Admin before each sub-case.
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::Admin, None);
+        }
+        let stall = Arc::new(Notify::new());
+        let entered = Arc::new(Notify::new());
+        {
+            let mut st_lock = svc.0.lock().unwrap();
+            st_lock.stall = Some(stall.clone());
+            st_lock.entered_stall = Some(entered.clone());
+        }
+        let app_clone = app.clone();
+        let req_task = tokio::spawn(async move {
+            json_call(&app_clone, "GET", &path, Some("admin-user"), None).await
+        });
+        entered.notified().await;
+        {
+            let mut c = core.lock().unwrap();
+            let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+            for gid in ids {
+                c.grants_mut().revoke(gid);
+            }
+            c.grants_mut()
+                .grant(Principal::User(1), Scope::All, Privilege::View, None);
+        }
+        stall.notify_one();
+        let (st, _, err) = req_task.await.unwrap();
+        assert_eq!(st, StatusCode::NOT_FOUND, "demotion hidden {label}");
+        assert_eq!(err["code"], "not_found", "demotion hidden {label}");
+    }
+
+    // Now test Admin -> Reader demotion on a VISIBLE place: recomputed Reader result has
+    // `unknown` redacted span, no revisions, and `place: null` (Admin Study span discarded!).
+    {
+        let mut c = core.lock().unwrap();
+        let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
+        for gid in ids {
+            c.grants_mut().revoke(gid);
+        }
+        c.grants_mut()
+            .grant(Principal::User(1), Scope::All, Privilege::Admin, None);
+    }
     let stall = Arc::new(Notify::new());
     let entered = Arc::new(Notify::new());
     {
         let mut st_lock = svc.0.lock().unwrap();
         st_lock.stall = Some(stall.clone());
         st_lock.entered_stall = Some(entered.clone());
+        st_lock.reader_canned_placements = Some(Ok(PlacementsResult {
+            known_since: 1_000,
+            from: 1_000,
+            to: t_past,
+            spans: vec![penatia_app_http::PlacementSpan {
+                device_id: DeviceId(1),
+                retired: false,
+                kind: penatia_app_http::PlacementSpanKind::Unknown,
+                site_id: None,
+                room_id: None,
+                from: 2_000,
+                to: Some(3_000),
+                since_at_least: false,
+                from_revision: None,
+                to_revision: None,
+            }],
+            place: None,
+            truncated: false,
+        }));
     }
     let app_clone = app.clone();
     let req_task = tokio::spawn(async move {
         json_call(
             &app_clone,
             "GET",
-            "/api/v1/locations/placements?place=1/1",
-            Some("view-user"),
+            "/api/v1/locations/placements?device_id=1",
+            Some("admin-user"),
             None,
         )
         .await
     });
     entered.notified().await;
-    // Revoke view-user's grant while the store read is in flight!
     {
         let mut c = core.lock().unwrap();
-        let ids: Vec<_> = c.grants().of(&Principal::User(2)).map(|g| g.id).collect();
+        let ids: Vec<_> = c.grants().of(&Principal::User(1)).map(|g| g.id).collect();
         for gid in ids {
             c.grants_mut().revoke(gid);
         }
+        c.grants_mut()
+            .grant(Principal::User(1), Scope::All, Privilege::View, None);
     }
     stall.notify_one();
     let (st, _, body) = req_task.await.unwrap();
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(body["code"], "forbidden");
+    assert_eq!(st, StatusCode::OK, "demotion visible place: {body}");
+    assert!(body["place"].is_null());
+    assert_eq!(body["spans"][0]["kind"], "unknown");
+    assert!(body["spans"][0]["site_id"].is_null());
+    assert!(
+        body["spans"][0]
+            .as_object()
+            .unwrap()
+            .get("from_revision")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn astra_repro_legacy_audit_buckets_zero_and_c3_missing_stats() {
+    let (app, _core, svc) = build_p21_fixture();
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let t_past = now_ms - 60_000;
+
+    // Astra #7: Legacy audit unknown-key and duplicate-key error texts match base parse_audit_limit.
+    for q in ["foo=1", "limit=10&limit=20"] {
+        let (st, _, err) = json_call(
+            &app,
+            "GET",
+            &format!("/api/v1/locations/audit?{q}"),
+            Some("admin-user"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{q}");
+        assert_eq!(
+            err["error"], "only the `limit` query parameter is accepted",
+            "{q}"
+        );
+    }
+
+    // Astra #7: C2 bucket mode accepts buckets=0 and clamps to 1 (matching device telemetry).
+    svc.0.lock().unwrap().canned_buckets = Some(Ok(PlaceBucketsResult {
+        place: "1".into(),
+        from: t_past - 3_600_000,
+        to: t_past,
+        bucket_ms: 3_600_000.0,
+        devices: vec![],
+        next_after_device: None,
+    }));
+    let (st, _, body) = json_call(
+        &app,
+        "GET",
+        &format!(
+            "/api/v1/locations/telemetry?place=1&capabilities=0x0402/0x0000&from={}&to={}&buckets=0",
+            t_past - 3_600_000,
+            t_past
+        ),
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "buckets=0 should clamp to 1: {body}");
+    assert_eq!(
+        svc.0
+            .lock()
+            .unwrap()
+            .last_buckets_query
+            .as_ref()
+            .unwrap()
+            .buckets,
+        1
+    );
+
+    // Astra #12: C3 returns 503 unavailable when store omits stats for a requested reported series
+    // instead of silently fabricating 0 samples!
+    svc.0.lock().unwrap().canned_measurements = Some(Ok(vec![]));
+    let (st, _, err) = json_call(
+        &app,
+        "GET",
+        "/api/v1/devices/1/measurements?from=500&to=5000",
+        Some("admin-user"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(err["code"], "unavailable");
 }
