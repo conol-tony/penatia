@@ -689,6 +689,15 @@ async function openApp(browser, fixture, opts = {}) {
   return { context, page, assertClean };
 }
 
+/** The open page has its report and the source pill its answer; on a busy computer either can come first. */
+async function settled(page) {
+  await page.waitForFunction(() => {
+    const view = document.querySelector(".ins-page");
+    const pill = document.querySelector(".ins-sources-btn");
+    return view && view.getAttribute("aria-busy") !== "true" && pill && !pill.innerText.includes("Checking");
+  });
+}
+
 async function assertNoOverflow(page, label) {
   const { scrollWidth, clientWidth } = await page.evaluate(() => ({
     scrollWidth: document.documentElement.scrollWidth,
@@ -1230,6 +1239,7 @@ async function runPrivacySuite(browser) {
     ["wealth", "#/insights/wealth"],
   ]) {
     await page.evaluate((h) => { location.hash = h; }, hash);
+    await settled(page);
     await page.waitForTimeout(250);
     const bodyText = await page.locator("main").innerText();
     const ariaDump = await page.evaluate(() =>
@@ -1385,6 +1395,7 @@ async function runNavigationPlaceAndKeyboardSuite(browser) {
     const fix = makeFixture({ overlay: "base", catalogStatus: 500, expectedFailPaths: ["/api/v1/locations"] });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
+    await settled(page);
     await page.waitForTimeout(250);
     assert.equal(await page.locator('main a.ins-place-link, main a[href^="#/locations/"]').count(), 0, "catalog-fail must render zero place links");
     assert.ok((await page.locator(".ins-sources-btn").innerText()).includes("2 to check"));
@@ -1453,6 +1464,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     const fix = makeFixture(sc.opts);
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForSelector(".ins-page h1", { timeout: 5000 });
+    await settled(page);
     await page.waitForTimeout(300);
 
     const expectedCount = sc.expectedKeys.length;
@@ -1499,6 +1511,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     const fix = makeFixture({ overlay: "base" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 5000 });
+    await settled(page);
     const combinedSources = manifestLoader.lookup({
       overlay: "combined-insights",
       method: "GET",
@@ -1511,6 +1524,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog").getByRole("button", { name: "Refresh" }).click();
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("3 to check"), null, { timeout: 4000 });
+    await settled(page);
     await page.keyboard.press("Escape");
     await page.waitForFunction(() => !document.querySelector(".ins-dialog"), null, { timeout: 2000 });
     const attKeys = await page.evaluate(() =>
@@ -1538,6 +1552,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("Sources unavailable"), null, { timeout: 5000 });
+    await settled(page);
     const pill = await page.locator(".ins-sources-btn").innerText();
     assert.ok(!pill.includes("Checking"), `Failed /sources must not stay on Checking…: ${pill}`);
     failSources = false;
@@ -1545,6 +1560,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     await page.waitForSelector(".ins-dialog", { timeout: 3000 });
     await page.locator(".ins-dialog").getByRole("button", { name: "Retry" }).click();
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 4000 });
+    await settled(page);
     await assertClean("count:initial-sources-503");
     await context.close();
   }
@@ -1558,6 +1574,7 @@ async function runUnifiedCountAndBlockErrorSuite(browser) {
     });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900 });
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("1 to check"), null, { timeout: 5000 });
+    await settled(page);
     const mainText = await page.locator("main").innerText();
     assert.ok(mainText.includes("Gateway unreachable"), "Offline gateway must appear in Needs attention");
     assert.ok(!mainText.includes("Nothing needs you"), "Offline gateway must never show Nothing needs you");
@@ -1615,7 +1632,10 @@ async function runOverlaysSuite(browser) {
     const fix = makeFixture({ overlay: c.overlay });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: c.hash });
     await page.waitForSelector(".ins-page", { timeout: 5000 });
-    await page.waitForTimeout(250);
+    // Wait for the text itself: on a busy computer the detail requests can take longer than a fixed pause.
+    await page
+      .waitForFunction((all) => all.every((n) => document.querySelector("main").innerText.toLowerCase().includes(n)), c.mustInclude.map((n) => n.toLowerCase()), { timeout: 5000 })
+      .catch(() => {}); // the assertions below name what is missing
     const txt = await page.locator("main").innerText();
     for (const needle of c.mustInclude) {
       assert.ok(txt.toLowerCase().includes(needle.toLowerCase()), `overlay=${c.overlay}: expected "${needle}"`);
@@ -1704,6 +1724,7 @@ async function runOverlaysSuite(browser) {
     const fix = makeFixture({ overlay: "empty-db" });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1280, height: 850, hash: "#/insights" });
     await page.waitForFunction(() => document.querySelector(".ins-sources-btn")?.innerText.includes("10 to check"), null, { timeout: 5000 });
+    await settled(page);
     const todayTxt = await page.locator("main").innerText();
     assert.ok(!todayTxt.includes("S$298,179.55") && !todayTxt.includes("US$488.29") && !todayTxt.includes("Nothing needs you"));
     await page.evaluate(() => { location.hash = "#/insights/wealth"; });
@@ -2795,6 +2816,12 @@ async function searchExposure(page) {
   return `${shown}\n${ax}\n${main}`;
 }
 
+/** Wait for something the test process can see, then a little longer so that anything superfluous shows up too. */
+async function until(page, condition, extra = 300) {
+  for (let i = 0; i < 200 && !condition(); i++) await page.waitForTimeout(50);
+  await page.waitForTimeout(extra);
+}
+
 /** Hold File.arrayBuffer() per file name until the test releases it. */
 async function holdFileReads(page) {
   await page.evaluate(() => {
@@ -3739,7 +3766,7 @@ const regressionCases = [
       const count = () => fix.state.requests.filter((r) => r.pathname === detail).length;
       const n = count();
       await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
-      await page.waitForTimeout(400);
+      await until(page, () => count() >= n + 1, 400);
       assert.equal(count(), n + 1, "the open detail is read again, once");
       assert.equal(await page.evaluate(() => scrollY), before, `${hash}: the refresh scrolled the page`);
       assert.ok(await page.evaluate(() => document.activeElement?.classList.contains("ins-privacy-btn")), `${hash}: the refresh took the focus`);
@@ -3850,11 +3877,14 @@ const regressionCases = [
     const fix = makeFixture();
     const { context, page, assertClean } = await openApp(browser, fix, { width: 1440, height: 900, hash: "#/insights/activity?range=30d&repo=evil/unknown" });
     await waitText(page, "CI pass rate");
-    await page.waitForTimeout(250);
     const reads = () => fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/") && !r.pathname.endsWith("/sources")).map((r) => `${r.pathname.split("/insights/")[1]}?${r.rawQuery}`);
+    await until(page, () => reads().length >= 1);
     assert.deepEqual(reads(), ["activity?range=30d"], "unknown repository");
     fix.state.requests.length = 0;
-    for (const day of ["2026-12-27", "2026-12-24"]) await page.evaluate((d) => { location.hash = `#/insights/activity?range=30d&day=${d}&focus=events`; }, day).then(() => page.waitForTimeout(250));
+    for (const [i, day] of ["2026-12-27", "2026-12-24"].entries()) {
+      await page.evaluate((d) => { location.hash = `#/insights/activity?range=30d&day=${d}&focus=events`; }, day);
+      await until(page, () => reads().length >= i + 1);
+    }
     assert.deepEqual(reads(), ["activity/day?day=2026-12-27", "activity/day?day=2026-12-24"]);
     await page.evaluate(() => { location.hash = "#/insights/spending/personal"; });
     await waitText(page, "Bank data covered");
