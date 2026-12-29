@@ -5,7 +5,8 @@ use super::gaps::accept;
 use super::outcomes::{aws_toml, seed_history};
 use super::recovery::*;
 use super::*;
-use penatia_insights_collector::types::SourceId::{Aws, Github, OpenAi};
+use penatia_insights_collector::runner::run_loop;
+use penatia_insights_collector::types::SourceId::{Aws, Fx, Github, OpenAi};
 
 /// The part of the status rule of contract §2.2 that reads the three outcome times.
 async fn shown(rig: &Rig, source: SourceId) -> String {
@@ -456,6 +457,389 @@ async fn the_note_is_short_and_a_run_needs_the_synced_gaps() {
                     .contains("sync-config")
             );
         }
+    })
+    .await;
+}
+
+/// Every repository has one commit on 21 December. Its details have no line counts (mode 0), the
+/// commit lists of older days are no JSON (mode 1), or everything is whole (mode 2). Repositories
+/// in `whole` always answer in full.
+fn commits_without_counts(mode: Switch, whole: &'static [&'static str]) -> Router {
+    let details = mode.clone();
+    Router::new()
+        .route(
+            "/repos/fixture/{repo}/commits",
+            get(move |Query(q): Params| {
+                let at = "2026-12-21T10:00:00Z";
+                let asked = q["since"].as_str() <= at && at <= q["until"].as_str();
+                let garbled = mode.load(Ordering::SeqCst) == 1;
+                async move {
+                    match (asked, garbled) {
+                        (true, true) => "not json".to_owned(),
+                        (true, false) => format!(
+                            r#"[{{"sha":"c1","commit":{{"committer":{{"date":"{at}"}}}}}}]"#
+                        ),
+                        _ => "[]".to_owned(),
+                    }
+                }
+            }),
+        )
+        .route(
+            "/repos/fixture/{repo}/commits/c1",
+            get(
+                move |axum::extract::Path(repo): axum::extract::Path<String>| {
+                    let is_whole =
+                        details.load(Ordering::SeqCst) == 2 || whole.contains(&repo.as_str());
+                    async move {
+                        if is_whole {
+                            r#"{"sha":"c1","stats":{"additions":5,"deletions":1}}"#
+                        } else {
+                            r#"{"sha":"c1","stats":{}}"#
+                        }
+                    }
+                },
+            ),
+        )
+        .route("/repos/fixture/{repo}/pulls", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/{repo}/actions/runs",
+            get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+        )
+}
+
+/// GitHub with these repositories; everything before 21 December is accepted.
+fn from_21_december(dir: &TempDir, repos: &[String]) -> String {
+    let list: Vec<String> = repos.iter().map(|repo| format!("\"{repo}\"")).collect();
+    format!(
+        "{}{}",
+        github_toml(dir, &list.join(", ")),
+        accept("github", "2025-12-29", "2026-12-20")
+    )
+}
+
+/// The open day, its named repositories and the number of repositories that are only counted.
+async fn named(rig: &Rig) -> (Vec<String>, usize) {
+    let message = rig.status(Github, "last_error").await.unwrap();
+    assert!(message.chars().count() <= 300, "{message}");
+    let (_, after) = message
+        .split_once("day 2026-12-21 is uncertified for ")
+        .unwrap_or_else(|| panic!("the day and its repositories are missing: {message}"));
+    let mut more = 0;
+    let mut names = Vec::new();
+    for item in after.split(';').next().unwrap().split(", ") {
+        match item
+            .strip_suffix(" more")
+            .map(|rest| rest.trim_start_matches("and "))
+        {
+            Some(count) => more = count.parse().unwrap(),
+            None => names.push(item.strip_prefix("fixture/").expect(&message).to_owned()),
+        }
+    }
+    (names, more)
+}
+
+/// A new process: nothing is known but the database.
+async fn restart(rig: &mut Rig, db: &TestDb) {
+    rig.col = CollectorStore::connect(&db.collector_url(), fast_startup())
+        .await
+        .unwrap();
+}
+
+/// Names that do not fit into the status roll nothing back (Astra R6, new 1).
+#[tokio::test]
+async fn long_repository_names_do_not_roll_back_the_incomplete_day() {
+    with_test_db("longnames", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        // 98 characters each with the owner.
+        let repos: Vec<String> = ["a", "b", "c", "d"].map(|c| c.repeat(90)).to_vec();
+        let mut rig = Rig::new(&db, &github_toml(&dir, &format!("\"{}\"", repos[0]))).await;
+        rig.cfg = sync(
+            &mut rig.cfg_store,
+            &from_21_december(&dir, &repos),
+            "2026-12-28T00:30:00Z",
+        )
+        .await;
+        let mode = Switch::default();
+        rig.serve(Github, commits_without_counts(mode.clone(), &[]))
+            .await;
+        let verified =
+            "activity.observation WHERE metric = 'commits' AND day = '2026-12-21' AND value = 1";
+        for at in ["2026-12-28T01:05:00Z", "2026-12-28T02:05:00Z"] {
+            assert_eq!(
+                rig.run(Github, at).await.unwrap(),
+                RunOutcome::Incomplete,
+                "{at}"
+            );
+            assert_eq!(
+                rig.coverage(Github, "2026-12-21").await.as_deref(),
+                Some("incomplete")
+            );
+            assert_eq!(rig.count(verified).await, 4);
+            assert_eq!(rig.count("activity.coverage").await, 8);
+            let (names, more) = named(&rig).await;
+            assert_eq!(names[..], repos[..2], "whole names, as many as fit");
+            assert_eq!(more, 2);
+            assert_eq!(shown(&rig, Github).await, "incomplete");
+        }
+        // An error leaves room for the open day, and a new process still knows the number.
+        mode.store(1, Ordering::SeqCst);
+        restart(&mut rig, &db).await;
+        assert_eq!(
+            rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(),
+            RunOutcome::Failed
+        );
+        let message = rig.status(Github, "last_error").await.unwrap();
+        assert!(
+            message.starts_with("days 2026-12-21 to 2026-12-22: "),
+            "{message}"
+        );
+        let (names, more) = named(&rig).await;
+        assert_eq!((names.len() + more, &names[0]), (4, &repos[0]));
+        assert_eq!(shown(&rig, Github).await, "error");
+        restart(&mut rig, &db).await;
+        assert_eq!(
+            rig.run(Github, "2026-12-29T02:05:00Z").await.unwrap(),
+            RunOutcome::Incomplete
+        );
+        let (names, more) = named(&rig).await;
+        assert_eq!(names.len() + more, 4);
+
+        // Repositories added later: their long names do not roll back anything either.
+        mode.store(2, Ordering::SeqCst);
+        assert_eq!(
+            rig.run(Github, "2026-12-30T01:05:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+        let more: Vec<String> = ["a", "b", "c", "d", "e", "f", "g"]
+            .map(|c| c.repeat(90))
+            .to_vec();
+        rig.cfg = sync(
+            &mut rig.cfg_store,
+            &from_21_december(&dir, &more),
+            "2026-12-30T01:30:00Z",
+        )
+        .await;
+        assert_eq!(
+            rig.run(Github, "2026-12-30T02:05:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+    })
+    .await;
+}
+
+/// All repositories of the open day stay in the status until the day is whole, also when their
+/// number changes and after a restart (Astra R6, new 3).
+#[tokio::test]
+async fn every_incomplete_repository_stays_in_the_status() {
+    with_test_db("fourrepos", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let ids = |names: &str| -> Vec<String> { names.split(' ').map(str::to_owned).collect() };
+        let mut rig = Rig::new(&db, &github_toml(&dir, "\"r1\"")).await;
+        rig.cfg = sync(
+            &mut rig.cfg_store,
+            &from_21_december(&dir, &ids("ok r1 r2 r3 r4")),
+            "2026-12-28T00:30:00Z",
+        )
+        .await;
+        let mode = Switch::default();
+        rig.serve(Github, commits_without_counts(mode.clone(), &["ok"]))
+            .await;
+        let mut seen = Vec::new();
+        for at in [
+            "2026-12-28T01:05:00Z",
+            "2026-12-28T02:05:00Z",
+            "2026-12-28T03:05:00Z",
+        ] {
+            assert_eq!(rig.run(Github, at).await.unwrap(), RunOutcome::Incomplete);
+            seen.push(named(&rig).await);
+            restart(&mut rig, &db).await;
+        }
+        let counts: Vec<usize> = seen
+            .iter()
+            .map(|(names, more)| names.len() + more)
+            .collect();
+        assert_eq!(counts, [4, 4, 4], "no repository is lost between runs");
+        for found in seen {
+            assert_eq!(found, (ids("r1 r2 r3 r4"), 0));
+        }
+        // A fifth one is added and lacks the same day, then one is removed.
+        for (repos, open, synced, at) in [
+            (
+                "ok r1 r2 r3 r4 r5",
+                "r1 r2 r3 r4 r5",
+                "2026-12-28T03:30:00Z",
+                "2026-12-28T04:05:00Z",
+            ),
+            (
+                "ok r1 r2 r4 r5",
+                "r1 r2 r4 r5",
+                "2026-12-28T04:30:00Z",
+                "2026-12-28T05:05:00Z",
+            ),
+        ] {
+            rig.cfg = sync(
+                &mut rig.cfg_store,
+                &from_21_december(&dir, &ids(repos)),
+                synced,
+            )
+            .await;
+            assert_eq!(rig.run(Github, at).await.unwrap(), RunOutcome::Incomplete);
+            assert_eq!(named(&rig).await, (ids(open), 0), "{at}");
+        }
+        // The retry of the next day fails: the same four. Then the day is repaired.
+        mode.store(1, Ordering::SeqCst);
+        assert_eq!(
+            rig.run(Github, "2026-12-29T01:05:00Z").await.unwrap(),
+            RunOutcome::Failed
+        );
+        assert_eq!(named(&rig).await, (ids("r1 r2 r4 r5"), 0));
+        mode.store(2, Ordering::SeqCst);
+        assert_eq!(
+            rig.run(Github, "2026-12-30T01:05:00Z").await.unwrap(),
+            RunOutcome::Succeeded
+        );
+        assert_eq!(rig.status(Github, "last_error").await, None);
+        assert_eq!(
+            rig.coverage(Github, "2026-12-21").await.as_deref(),
+            Some("complete")
+        );
+    })
+    .await;
+}
+
+/// Every order of outcomes at one instant, and after the clock was set back: the status is the
+/// outcome of the latest run (Astra R6, new 2).
+#[tokio::test]
+async fn the_status_is_the_outcome_of_the_latest_run() {
+    with_test_db("sameinstant", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let mut rig = Rig::new(&db, &openai_toml(&dir)).await;
+        let mode: Switch = Arc::default();
+        let m = mode.clone();
+        rig.serve(
+            OpenAi,
+            openai_router(get(move |Query(q): Params| {
+                let mode = m.load(Ordering::SeqCst);
+                async move {
+                    match mode {
+                        0 => openai_costs(&q, "").into_response(),
+                        1 => status(StatusCode::UNAUTHORIZED),
+                        _ => openai_costs(&q, "2026-12-27").into_response(),
+                    }
+                }
+            })),
+        )
+        .await;
+        let same = "2026-12-28T01:02:00Z";
+        // 0 success, 1 failure, 2 incomplete; every outcome follows every other one.
+        let mut runs: Vec<(usize, &str)> = [0, 1, 2, 1, 2, 0, 2, 0, 1, 0, 0, 1, 1, 2, 2, 0]
+            .map(|mode| (mode, same))
+            .to_vec();
+        for mode in [1, 2, 0, 2, 1, 0] {
+            runs.push((mode, "2026-12-28T00:02:00Z"));
+        }
+        for (nth, (answer, at)) in runs.into_iter().enumerate() {
+            mode.store(answer, Ordering::SeqCst);
+            let (outcome, status) = [
+                (RunOutcome::Succeeded, "current"),
+                (RunOutcome::Failed, "error"),
+                (RunOutcome::Incomplete, "incomplete"),
+            ][answer];
+            assert_eq!(rig.run(OpenAi, at).await.unwrap(), outcome, "run {nth}");
+            assert_eq!(shown(&rig, OpenAi).await, status, "run {nth}");
+            let kind = rig.status(OpenAi, "last_error_kind").await;
+            assert_eq!(
+                kind.as_deref(),
+                (answer == 1).then_some("auth"),
+                "run {nth}"
+            );
+            assert_eq!(
+                rig.status(OpenAi, "last_error").await.is_some(),
+                answer != 0,
+                "run {nth}"
+            );
+            assert_eq!(
+                rig.time(OpenAi, "last_attempt_at").await.as_deref(),
+                Some(at)
+            );
+        }
+    })
+    .await;
+}
+
+/// A source whose file was edited runs again with the next pass after `sync-config`, also a
+/// daily one (Fable R6-1).
+#[tokio::test]
+async fn a_refused_source_runs_again_with_the_next_pass() {
+    with_test_db("refusedsoon", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let toml = "[fx]\nenabled = true\n";
+        let mut rig = Rig::new(&db, toml).await;
+        rig.serve(
+            Fx,
+            Router::new().route(
+                "/v1/{range}",
+                get(
+                    |axum::extract::Path(range): axum::extract::Path<String>| async move {
+                        fx_body(&range)
+                    },
+                ),
+            ),
+        )
+        .await;
+        let edited = format!("{toml}{}", accept("fx", "2026-03-10", "2026-03-10"));
+        let path = dir.path().join("insights.toml");
+        std::fs::write(&path, &edited).unwrap();
+        let at = "2026-12-27T22:30:00Z";
+        let clock = FixedClock(parse_rfc3339(at).unwrap());
+        let opts = RunnerOptions {
+            poll_interval: Duration::from_millis(50),
+            ..test_runner_opts()
+        };
+        let (stop, cancel) = (rig.stop.clone(), rig.cancel.clone());
+        let (owner, cfg_store) = (&rig.owner, &mut rig.cfg_store);
+        let last = |column: &'static str| async move {
+            text(
+                owner,
+                &format!("SELECT {column}::text FROM activity.source WHERE id = 'fx'"),
+            )
+            .await
+        };
+        let watch = async {
+            let mut refused = false;
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if !refused && last("last_failure_at").await.is_some() {
+                    assert!(last("last_error").await.unwrap().contains("sync-config"));
+                    refused = true;
+                    sync(cfg_store, &edited, at).await;
+                } else if refused && last("last_success_at").await.is_some() {
+                    break;
+                }
+            }
+            stop.send(true).unwrap();
+            refused
+        };
+        let (ran, refused) = tokio::join!(
+            run_loop(
+                &mut rig.col,
+                &rig.http,
+                &path,
+                &rig.ep,
+                &clock,
+                opts,
+                cancel
+            ),
+            watch
+        );
+        ran.unwrap();
+        assert!(refused);
+        assert_eq!(
+            rig.time(Fx, "last_success_at").await.as_deref(),
+            Some(at),
+            "a day later otherwise"
+        );
+        assert_eq!(rig.time(Fx, "last_failure_at").await, None);
     })
     .await;
 }
