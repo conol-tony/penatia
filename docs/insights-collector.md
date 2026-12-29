@@ -26,6 +26,8 @@ PENATIA_INSIGHTS_DIR=/srv/penatia-insights
 
 Generate each password on its own with `openssl rand -hex 24`. Use only letters and digits: the passwords become part of a database address. `PENATIA_INSIGHTS_DIR` is an absolute path **outside** the repository; step 4 creates it.
 
+**When you change `.env` later:** the line `set -a; . ./.env; set +a` in the steps below copies all values into your terminal, and Compose prefers the values of the terminal to those in the file. A terminal in which you ran that line before therefore keeps using the old passwords. Run the line again in every such terminal, or open a new one, **before** the next `docker compose` command. Then run `docker compose --profile insights up -d`, so that the containers get the new values.
+
 **2. Enable Insights in the gateway.** Add to `deploy/penatia.toml` (or remove the `#` when the lines are there already):
 
 ```toml
@@ -68,9 +70,12 @@ Edit `$PENATIA_INSIGHTS_DIR/insights.toml`:
 - Set `enabled = true` for the sources you want.
 - **Delete every example entry that is not yours** (`[[github.owner]]`, `pinned_repos`, `[[budget]]`, `[[bill]]`, `[[account]]`, `[[holding]]`, `[[position]]`). `sync-config` stores what it finds.
 
-Then create one file per secret. The name is the last part of `token_file` or `credentials_file`: `/run/secrets/insights/openai` in the file is `secrets/openai` here. Run the command, paste the token, press Enter and then Ctrl-D; in this way the token does not get into the history of the shell:
+Then create one file per secret. The name is the last part of `token_file` or `credentials_file`: `/run/secrets/insights/openai` in the file is `secrets/openai` here. Run the command, paste the token, press Enter and then Ctrl-D; in this way the token does not get into the history of the shell. The block works in any terminal, also when you add or replace a secret later:
 
 ```sh
+set -a; . ./.env; set +a
+uid=$(docker run --rm --entrypoint id penatia:dev -u)
+gid=$(docker run --rm --entrypoint id penatia:dev -g)
 sudo install -m 0400 -o "$uid" -g "$gid" /dev/stdin "$PENATIA_INSIGHTS_DIR/secrets/openai"
 ```
 
@@ -101,9 +106,9 @@ docker compose logs insights-collector
 docker compose exec postgres psql -U penatia -d penatia -c "SELECT id, configured, last_success_at, last_incomplete_at, last_failure_at, last_error FROM activity.source ORDER BY sort"
 ```
 
-Every source that you enabled must have `configured` = `t` and gets its first times within a few minutes. The first run fetches the whole history and can take longer.
+Every source that you enabled must have `configured` = `t`. A source gets its first times when its first request range is finished, usually within a few minutes; the whole history can take longer. **Exception:** `yahoo` and `coingecko` request nothing and keep empty times as long as no `[[holding]]` uses them as `price_source` (see *Price sources without a holding* below).
 
-**After every later change** of `insights.toml` or of a secret file run step 6 again. Some editors do not change a file but replace it by a new one. A running container then still sees the old file, and the status keeps saying that the configuration differs. Restart the collector in that case; it is safe at any time:
+**After every later change** of `insights.toml` or of a secret file run step 6 again; the commands of step 4 for a new secret come first. Some editors do not change a file but replace it by a new one. A running container then still sees the old file, and the status keeps saying that the configuration differs. Restart the collector in that case; it is safe at any time:
 
 ```sh
 docker compose --profile insights restart insights-collector
