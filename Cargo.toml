@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/penatia-core",
+    "crates/penatia-insights",
     "crates/penatia-plugin-host",
     "crates/penatia-app-http",
     "crates/penatia-store",
@@ -28,6 +29,7 @@ publish = false
 [workspace.dependencies]
 penatia-wire = { path = "crates/penatia-wire" }
 penatia-core = { path = "crates/penatia-core" }
+penatia-insights = { path = "crates/penatia-insights" }
 penatia-plugin-host = { path = "crates/penatia-plugin-host" }
 penatia-app-http = { path = "crates/penatia-app-http" }
 penatia-store = { path = "crates/penatia-store" }

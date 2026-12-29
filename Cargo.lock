@@ -1328,6 +1328,7 @@ dependencies = [
  "hex",
  "penatia-app-http",
  "penatia-core",
+ "penatia-insights",
  "penatia-plugin-host",
  "penatia-store",
  "penatia-wire",
@@ -1371,9 +1372,12 @@ version = "0.2.0"
 dependencies = [
  "axum",
  "ed25519-dalek",
+ "getrandom",
  "hex",
  "http-body-util",
  "penatia-core",
+ "penatia-insights",
+ "penatia-store",
  "penatia-wire",
  "serde",
  "serde_json",
@@ -1391,6 +1395,18 @@ dependencies = [
  "rand",
  "serde",
  "serde_json",
+ "thiserror",
+ "time",
+]
+
+[[package]]
+name = "penatia-insights"
+version = "0.2.0"
+dependencies = [
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "thiserror",
  "time",
 ]
@@ -1448,6 +1464,7 @@ dependencies = [
  "ed25519-dalek",
  "hex",
  "penatia-core",
+ "penatia-insights",
  "penatia-wire",
  "rand",
  "serde",
