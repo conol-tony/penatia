@@ -372,11 +372,21 @@ BEGIN
 END;
 $$;
 
-DROP TRIGGER IF EXISTS trg_devices_record_late_removal ON app.devices;
-CREATE TRIGGER trg_devices_record_late_removal
-AFTER INSERT ON app.devices
-FOR EACH ROW
-WHEN (NEW.lifecycle = 'removed')
-EXECUTE FUNCTION app.record_late_device_removal();
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1
+        FROM pg_trigger
+        WHERE tgname = 'trg_devices_record_late_removal'
+          AND tgrelid = 'app.devices'::regclass
+    ) THEN
+        CREATE TRIGGER trg_devices_record_late_removal
+        AFTER INSERT ON app.devices
+        FOR EACH ROW
+        WHEN (NEW.lifecycle = 'removed')
+        EXECUTE FUNCTION app.record_late_device_removal();
+    END IF;
+END
+$$;
 
 RESET ROLE;
