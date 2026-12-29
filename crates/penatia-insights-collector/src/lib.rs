@@ -8,5 +8,6 @@ pub mod redact;
 pub mod runner;
 pub mod schedule;
 pub mod secrets;
+pub mod smoke;
 pub mod store;
 pub mod types;

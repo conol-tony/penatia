@@ -1,10 +1,10 @@
 //! `penatia-insights-collector` — production CLI binary (Contract §6.2 step 7).
 //!
 //! Commands:
-//! - `run` (under `insights_collector`)
+//! - `run` (under `insights_collector`, reloads `insights.toml` on every run)
 //! - `once --source <id>` (under `insights_collector`)
 //! - `backfill --source <id> --from <day> [--to <day>]` (under `insights_collector`)
-//! - `rebuild-snapshots --from <day> --to <day>` (under `insights_collector`)
+//! - `rebuild-snapshots --from <day> --to <day>` (under `insights_collector`, no `--config` needed)
 //! - `check-config` (offline, reads no database and no token contents)
 //! - `sync-config` (under `insights_config`, reads config DB credentials only here)
 //!
@@ -16,13 +16,16 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
+use tokio::sync::watch;
 use tracing::error;
 
 use penatia_insights_collector::adapters::ProviderEndpoints;
 use penatia_insights_collector::clock::{Clock, SystemClock, parse_date};
 use penatia_insights_collector::config::InsightsConfig;
-use penatia_insights_collector::http::build_client;
-use penatia_insights_collector::runner::{RunnerOptions, run_backfill, run_loop, run_once};
+use penatia_insights_collector::http::build_production_client;
+use penatia_insights_collector::runner::{
+    RunOutcome, RunnerOptions, run_backfill, run_loop, run_once, source_today,
+};
 use penatia_insights_collector::store::{
     CollectorStore, ConfigStore, StartupOptions, resolve_database_url,
 };
@@ -66,11 +69,11 @@ enum Command {
         /// Inclusive start date (YYYY-MM-DD).
         #[arg(long)]
         from: String,
-        /// Inclusive end date (YYYY-MM-DD; defaults to today).
+        /// Inclusive end date (YYYY-MM-DD; defaults to today in the source's day basis).
         #[arg(long)]
         to: Option<String>,
     },
-    /// Rebuild wealth snapshots over an inclusive date range.
+    /// Rebuild wealth snapshots over an inclusive date range (does not require --config).
     RebuildSnapshots {
         /// Inclusive start date (YYYY-MM-DD).
         #[arg(long)]
@@ -95,44 +98,71 @@ fn require_config_path(raw: Option<&str>) -> Result<PathBuf, String> {
     }
 }
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
+fn spawn_shutdown_channel() -> watch::Receiver<bool> {
+    let (tx, rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
 
-    #[cfg(unix)]
-    let terminate = async {
-        if let Ok(mut sig) =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        {
-            sig.recv().await;
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            }
+        };
+
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => {},
+            _ = terminate => {},
         }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        _ = ctrl_c => {},
-        _ = terminate => {},
-    }
+        let _ = tx.send(true);
+    });
+    rx
 }
 
 async fn execute(cli: Cli) -> Result<(), String> {
     let clock = SystemClock;
-    let config_path = require_config_path(cli.config.as_deref())?;
 
     match cli.command {
+        Command::RebuildSnapshots { from, to } => {
+            let from_day = parse_date(&from)?;
+            let to_day = parse_date(&to)?;
+            if from_day > to_day {
+                return Err("--from must be on or before --to".to_owned());
+            }
+            let db_url = resolve_database_url(
+                COLLECTOR_DB_URL_ENV,
+                COLLECTOR_DB_URL_FILE_ENV,
+                "insights_collector",
+            )
+            .map_err(|e| e.to_string())?;
+            let store = CollectorStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            store
+                .rebuild_snapshots(from_day, to_day)
+                .await
+                .map_err(|e| e.to_string())
+        }
         Command::CheckConfig => {
+            let config_path = require_config_path(cli.config.as_deref())?;
             let (cfg, warnings) = InsightsConfig::load_file(&config_path)?;
             let report = cfg.check_report(clock.now_utc().date(), warnings)?;
             println!("{}", InsightsConfig::format_check_report(&report));
             Ok(())
         }
         Command::SyncConfig => {
+            let config_path = require_config_path(cli.config.as_deref())?;
             let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
-            let db_url = resolve_database_url(CONFIG_DB_URL_ENV, CONFIG_DB_URL_FILE_ENV)
-                .map_err(|e| e.to_string())?;
+            let db_url =
+                resolve_database_url(CONFIG_DB_URL_ENV, CONFIG_DB_URL_FILE_ENV, "insights_config")
+                    .map_err(|e| e.to_string())?;
             let mut store = ConfigStore::connect(&db_url, StartupOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
@@ -144,38 +174,51 @@ async fn execute(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Run => {
-            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
-            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
-                .map_err(|e| e.to_string())?;
+            let config_path = require_config_path(cli.config.as_deref())?;
+            // Validate at startup before connecting, then reload on every source run.
+            let _ = InsightsConfig::load_file(&config_path)?;
+            let db_url = resolve_database_url(
+                COLLECTOR_DB_URL_ENV,
+                COLLECTOR_DB_URL_FILE_ENV,
+                "insights_collector",
+            )
+            .map_err(|e| e.to_string())?;
             let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            let http = build_client(Duration::from_secs(30))
+            let http = build_production_client(Duration::from_secs(30))
                 .map_err(|e| format!("failed to build HTTP client: {e}"))?;
             let endpoints = ProviderEndpoints::production();
+            let cancel = spawn_shutdown_channel();
             run_loop(
                 &mut store,
                 &http,
-                &cfg,
+                &config_path,
                 &endpoints,
                 &clock,
                 RunnerOptions::default(),
-                shutdown_signal(),
+                cancel,
             )
             .await
             .map_err(|e| e.to_string())
         }
         Command::Once { source } => {
+            let config_path = require_config_path(cli.config.as_deref())?;
             let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
             let source_id = SourceId::parse(&source)?;
-            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
-                .map_err(|e| e.to_string())?;
+            let db_url = resolve_database_url(
+                COLLECTOR_DB_URL_ENV,
+                COLLECTOR_DB_URL_FILE_ENV,
+                "insights_collector",
+            )
+            .map_err(|e| e.to_string())?;
             let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            let http = build_client(Duration::from_secs(30))
+            let http = build_production_client(Duration::from_secs(30))
                 .map_err(|e| format!("failed to build HTTP client: {e}"))?;
             let endpoints = ProviderEndpoints::production();
+            let cancel = spawn_shutdown_channel();
             let outcome = run_once(
                 &mut store,
                 &http,
@@ -184,36 +227,41 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 &clock,
                 RunnerOptions::default(),
                 source_id,
+                &cancel,
             )
             .await
             .map_err(|e| e.to_string())?;
-            if matches!(
-                outcome,
-                penatia_insights_collector::runner::RunOutcome::Failed
-            ) {
+            if matches!(outcome, RunOutcome::Failed) {
                 return Err(format!("collection failed for source '{source}'"));
             }
             Ok(())
         }
         Command::Backfill { source, from, to } => {
+            let config_path = require_config_path(cli.config.as_deref())?;
             let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
             let source_id = SourceId::parse(&source)?;
             let from_day = parse_date(&from)?;
+            let offset = cfg.local_utc_offset_minutes()?;
             let to_day = match to {
                 Some(t) => parse_date(&t)?,
-                None => clock.now_utc().date(),
+                None => source_today(source_id, clock.now_utc(), offset),
             };
             if from_day > to_day {
                 return Err("backfill --from must be on or before --to".to_owned());
             }
-            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
-                .map_err(|e| e.to_string())?;
+            let db_url = resolve_database_url(
+                COLLECTOR_DB_URL_ENV,
+                COLLECTOR_DB_URL_FILE_ENV,
+                "insights_collector",
+            )
+            .map_err(|e| e.to_string())?;
             let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
                 .await
                 .map_err(|e| e.to_string())?;
-            let http = build_client(Duration::from_secs(30))
+            let http = build_production_client(Duration::from_secs(30))
                 .map_err(|e| format!("failed to build HTTP client: {e}"))?;
             let endpoints = ProviderEndpoints::production();
+            let cancel = spawn_shutdown_channel();
             run_backfill(
                 &mut store,
                 &http,
@@ -224,25 +272,10 @@ async fn execute(cli: Cli) -> Result<(), String> {
                 source_id,
                 from_day,
                 to_day,
+                &cancel,
             )
             .await
             .map_err(|e| e.to_string())
-        }
-        Command::RebuildSnapshots { from, to } => {
-            let from_day = parse_date(&from)?;
-            let to_day = parse_date(&to)?;
-            if from_day > to_day {
-                return Err("--from must be on or before --to".to_owned());
-            }
-            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
-                .map_err(|e| e.to_string())?;
-            let store = CollectorStore::connect(&db_url, StartupOptions::default())
-                .await
-                .map_err(|e| e.to_string())?;
-            store
-                .rebuild_snapshots(from_day, to_day)
-                .await
-                .map_err(|e| e.to_string())
         }
     }
 }

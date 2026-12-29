@@ -2,7 +2,8 @@
 //!
 //! Used by `check-config` to validate bill version sets and preview upcoming
 //! charge dates before anything is stored. Matches `activity.bill_due_dates`
-//! and `activity.bill_guard()` on every vector of `bill_vectors.json`.
+//! and `activity.bill_guard()` on every vector of `bill_vectors.json`, including
+//! nonadjacent versions separated by an empty version and distant future starts.
 
 use serde::{Deserialize, Serialize};
 use time::{Date, Month};
@@ -132,9 +133,9 @@ pub fn validate_version_fields(id: &str, v: &BillVersionSpec) -> Result<(), Stri
 /// - invalid fields on any version
 /// - overlapping `[starts_on, ends_on]` ranges
 /// - interval changes under one `id`
-/// - two versions due in the same period
+/// - any two versions (adjacent OR nonadjacent across an empty middle version) due in the same period
 ///
-/// Returns non-fatal warnings when a period between two versions has no charge at all.
+/// Returns non-fatal warnings when a period between versions has no charge from any version.
 pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Vec<String>, String> {
     if versions.is_empty() {
         return Ok(Vec::new());
@@ -155,12 +156,10 @@ pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Ve
     let mut sorted: Vec<&BillVersionSpec> = versions.iter().collect();
     sorted.sort_by_key(|v| v.starts_on);
 
-    let mut warnings = Vec::new();
+    // 1. Check range overlap on adjacent sorted versions.
     for pair in sorted.windows(2) {
         let a = pair[0];
         let b = pair[1];
-
-        // Check range overlap: [a.starts_on, a.ends_on] vs [b.starts_on, b.ends_on].
         match a.ends_on {
             None => {
                 return Err(format!(
@@ -175,101 +174,105 @@ pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Ve
                         a.starts_on, b.starts_on
                     ));
                 }
+            }
+        }
+    }
 
-                // Check same-period double charge at the boundary between a and b.
-                match first_interval {
-                    BillInterval::Monthly => {
-                        if a_end.year() == b.starts_on.year()
-                            && a_end.month() == b.starts_on.month()
-                        {
-                            let p_start = Date::from_calendar_date(a_end.year(), a_end.month(), 1)
-                                .expect("valid month start");
-                            let p_end = Date::from_calendar_date(
+    // 2. Check ALL pairs (i < j) for same-period double charges, including nonadjacent
+    //    versions separated by an empty intermediate version (Astra #13).
+    for i in 0..sorted.len() {
+        let a = sorted[i];
+        let Some(a_end) = a.ends_on else {
+            continue;
+        };
+        for b in &sorted[(i + 1)..] {
+            match first_interval {
+                BillInterval::Monthly => {
+                    if a_end.year() == b.starts_on.year() && a_end.month() == b.starts_on.month() {
+                        let p_start = Date::from_calendar_date(a_end.year(), a_end.month(), 1)
+                            .expect("valid month start");
+                        let p_end = Date::from_calendar_date(
+                            a_end.year(),
+                            a_end.month(),
+                            last_day_of_month(a_end.year(), a_end.month()),
+                        )
+                        .expect("valid month end");
+                        let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
+                        let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
+                        if a_due && b_due {
+                            return Err(format!(
+                                "bill '{id}': two versions are both due in {:04}-{:02}",
                                 a_end.year(),
-                                a_end.month(),
-                                last_day_of_month(a_end.year(), a_end.month()),
-                            )
-                            .expect("valid month end");
-                            let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
-                            let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
-                            if a_due && b_due {
-                                return Err(format!(
-                                    "bill '{id}': two versions are both due in {:04}-{:02}",
-                                    a_end.year(),
-                                    u8::from(a_end.month())
-                                ));
-                            }
-                            if !a_due && !b_due {
-                                warnings.push(format!(
-                                    "bill '{id}': no charge is due in {:04}-{:02} between versions",
-                                    a_end.year(),
-                                    u8::from(a_end.month())
-                                ));
-                            }
-                        } else {
-                            // Check if any whole month strictly between a_end and b.starts_on is skipped,
-                            // or if the boundary months themselves have no charge.
-                            let mut ym = (a_end.year(), u8::from(a_end.month()));
-                            let end_ym = (b.starts_on.year(), u8::from(b.starts_on.month()));
-                            while ym <= end_ym {
-                                let m = Month::try_from(ym.1).expect("valid month");
-                                let p_start =
-                                    Date::from_calendar_date(ym.0, m, 1).expect("valid start");
-                                let p_end =
-                                    Date::from_calendar_date(ym.0, m, last_day_of_month(ym.0, m))
-                                        .expect("valid end");
-                                let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
-                                let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
-                                if !a_due && !b_due {
-                                    warnings.push(format!(
-                                        "bill '{id}': no charge is due in {:04}-{:02} between versions",
-                                        ym.0, ym.1
-                                    ));
-                                    break;
-                                }
-                                if ym.1 == 12 {
-                                    ym = (ym.0 + 1, 1);
-                                } else {
-                                    ym = (ym.0, ym.1 + 1);
-                                }
-                            }
+                                u8::from(a_end.month())
+                            ));
                         }
                     }
-                    BillInterval::Yearly => {
-                        if a_end.year() == b.starts_on.year() {
-                            let y = a_end.year();
-                            let p_start =
-                                Date::from_calendar_date(y, Month::January, 1).expect("jan 1");
-                            let p_end =
-                                Date::from_calendar_date(y, Month::December, 31).expect("dec 31");
-                            let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
-                            let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
-                            if a_due && b_due {
-                                return Err(format!(
-                                    "bill '{id}': two versions are both due in {y}"
-                                ));
-                            }
-                            if !a_due && !b_due {
-                                warnings.push(format!(
-                                    "bill '{id}': no charge is due in {y} between versions"
-                                ));
-                            }
-                        } else {
-                            for y in a_end.year()..=b.starts_on.year() {
-                                let p_start =
-                                    Date::from_calendar_date(y, Month::January, 1).expect("jan 1");
-                                let p_end = Date::from_calendar_date(y, Month::December, 31)
-                                    .expect("dec 31");
-                                let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
-                                let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
-                                if !a_due && !b_due {
-                                    warnings.push(format!(
-                                        "bill '{id}': no charge is due in {y} between versions"
-                                    ));
-                                    break;
-                                }
-                            }
+                }
+                BillInterval::Yearly => {
+                    if a_end.year() == b.starts_on.year() {
+                        let y = a_end.year();
+                        let p_start =
+                            Date::from_calendar_date(y, Month::January, 1).expect("jan 1");
+                        let p_end =
+                            Date::from_calendar_date(y, Month::December, 31).expect("dec 31");
+                        let a_due = !bill_due_dates(a, p_start, p_end).is_empty();
+                        let b_due = !bill_due_dates(b, p_start, p_end).is_empty();
+                        if a_due && b_due {
+                            return Err(format!("bill '{id}': two versions are both due in {y}"));
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Collect non-fatal warnings when a period between adjacent versions has no charge
+    //    across the entire version set.
+    let mut warnings = Vec::new();
+    for pair in sorted.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let Some(a_end) = a.ends_on else {
+            continue;
+        };
+        match first_interval {
+            BillInterval::Monthly => {
+                let mut ym = (a_end.year(), u8::from(a_end.month()));
+                let end_ym = (b.starts_on.year(), u8::from(b.starts_on.month()));
+                while ym <= end_ym {
+                    let m = Month::try_from(ym.1).expect("valid month");
+                    let p_start = Date::from_calendar_date(ym.0, m, 1).expect("valid start");
+                    let p_end = Date::from_calendar_date(ym.0, m, last_day_of_month(ym.0, m))
+                        .expect("valid end");
+                    let any_due = sorted
+                        .iter()
+                        .any(|v| !bill_due_dates(v, p_start, p_end).is_empty());
+                    if !any_due {
+                        warnings.push(format!(
+                            "bill '{id}': no charge is due in {:04}-{:02} between versions",
+                            ym.0, ym.1
+                        ));
+                        break;
+                    }
+                    if ym.1 == 12 {
+                        ym = (ym.0 + 1, 1);
+                    } else {
+                        ym = (ym.0, ym.1 + 1);
+                    }
+                }
+            }
+            BillInterval::Yearly => {
+                for y in a_end.year()..=b.starts_on.year() {
+                    let p_start = Date::from_calendar_date(y, Month::January, 1).expect("jan 1");
+                    let p_end = Date::from_calendar_date(y, Month::December, 31).expect("dec 31");
+                    let any_due = sorted
+                        .iter()
+                        .any(|v| !bill_due_dates(v, p_start, p_end).is_empty());
+                    if !any_due {
+                        warnings.push(format!(
+                            "bill '{id}': no charge is due in {y} between versions"
+                        ));
+                        break;
                     }
                 }
             }
@@ -279,7 +282,9 @@ pub fn validate_version_set(id: &str, versions: &[BillVersionSpec]) -> Result<Ve
     Ok(warnings)
 }
 
-/// Preview the next `count` due dates (on or after `from_inclusive`) for a bill's versions.
+/// Preview the next `count` due dates (on or after `from_inclusive`) for a bill's versions,
+/// advancing from each version's actual `[starts_on, ends_on]` bounds so distant future
+/// start dates (e.g. 2035) are never hidden behind a fixed horizon.
 pub fn preview_next_due_dates(
     versions: &[BillVersionSpec],
     from_inclusive: Date,
@@ -288,17 +293,33 @@ pub fn preview_next_due_dates(
     if versions.is_empty() || count == 0 {
         return Vec::new();
     }
-    let horizon_years = match versions[0].interval {
-        BillInterval::Monthly => 5,
-        BillInterval::Yearly => (count as i32) + 5,
-    };
-    let horizon_end =
-        Date::from_calendar_date(from_inclusive.year() + horizon_years, Month::December, 31)
-            .expect("valid horizon date");
+    let mut sorted: Vec<&BillVersionSpec> = versions.iter().collect();
+    sorted.sort_by_key(|v| v.starts_on);
 
     let mut dates = Vec::new();
-    for v in versions {
-        dates.extend(bill_due_dates(v, from_inclusive, horizon_end));
+    for v in sorted {
+        if v.ends_on.is_some_and(|e| e < from_inclusive) {
+            continue;
+        }
+        let eff_from = v.starts_on.max(from_inclusive);
+        let needed = count.saturating_sub(dates.len());
+        if needed == 0 {
+            break;
+        }
+        let span_years = match v.interval {
+            BillInterval::Monthly => ((needed as i32) / 12) + 2,
+            BillInterval::Yearly => (needed as i32) + 2,
+        };
+        let end_year = (eff_from.year() + span_years).min(9999);
+        let local_horizon =
+            Date::from_calendar_date(end_year, Month::December, 31).expect("valid date");
+        let eff_to = match v.ends_on {
+            Some(e) => e.min(local_horizon),
+            None => local_horizon,
+        };
+        if eff_from <= eff_to {
+            dates.extend(bill_due_dates(v, eff_from, eff_to));
+        }
     }
     dates.sort();
     dates.dedup();
@@ -395,6 +416,77 @@ mod tests {
                 res
             );
         }
+    }
+
+    #[test]
+    fn rejects_nonadjacent_monthly_and_yearly_double_charges_across_empty_middle_version() {
+        // Monthly: Jan 1-10 (day 5), Jan 11-15 (day 1 -> no charge), Jan 16-31 (day 20).
+        let monthly_three = vec![
+            BillVersionSpec {
+                starts_on: parse_date("2026-01-01").unwrap(),
+                ends_on: Some(parse_date("2026-01-10").unwrap()),
+                interval: BillInterval::Monthly,
+                day_of_month: 5,
+                month_of_year: None,
+            },
+            BillVersionSpec {
+                starts_on: parse_date("2026-01-11").unwrap(),
+                ends_on: Some(parse_date("2026-01-15").unwrap()),
+                interval: BillInterval::Monthly,
+                day_of_month: 1,
+                month_of_year: None,
+            },
+            BillVersionSpec {
+                starts_on: parse_date("2026-01-16").unwrap(),
+                ends_on: Some(parse_date("2026-01-31").unwrap()),
+                interval: BillInterval::Monthly,
+                day_of_month: 20,
+                month_of_year: None,
+            },
+        ];
+        assert!(validate_version_set("m3", &monthly_three).is_err());
+
+        // Yearly: Jan-Mar (due Feb 1), Apr-Jun (due Jan 1 -> no charge), Jul-Dec (due Nov 1).
+        let yearly_three = vec![
+            BillVersionSpec {
+                starts_on: parse_date("2026-01-01").unwrap(),
+                ends_on: Some(parse_date("2026-03-31").unwrap()),
+                interval: BillInterval::Yearly,
+                day_of_month: 1,
+                month_of_year: Some(2),
+            },
+            BillVersionSpec {
+                starts_on: parse_date("2026-04-01").unwrap(),
+                ends_on: Some(parse_date("2026-06-30").unwrap()),
+                interval: BillInterval::Yearly,
+                day_of_month: 1,
+                month_of_year: Some(1),
+            },
+            BillVersionSpec {
+                starts_on: parse_date("2026-07-01").unwrap(),
+                ends_on: Some(parse_date("2026-12-31").unwrap()),
+                interval: BillInterval::Yearly,
+                day_of_month: 1,
+                month_of_year: Some(11),
+            },
+        ];
+        assert!(validate_version_set("y3", &yearly_three).is_err());
+    }
+
+    #[test]
+    fn previews_distant_future_start_dates() {
+        let specs = vec![BillVersionSpec {
+            starts_on: parse_date("2035-06-01").unwrap(),
+            ends_on: None,
+            interval: BillInterval::Monthly,
+            day_of_month: 15,
+            month_of_year: None,
+        }];
+        let got: Vec<String> = preview_next_due_dates(&specs, parse_date("2026-01-01").unwrap(), 3)
+            .into_iter()
+            .map(format_date)
+            .collect();
+        assert_eq!(got, vec!["2035-06-15", "2035-07-15", "2035-08-15"]);
     }
 
     #[test]
