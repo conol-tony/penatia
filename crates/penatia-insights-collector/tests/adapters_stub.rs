@@ -155,9 +155,9 @@ fn make_ctx<'a>(
         cancel,
         market_holdings,
         open_github_prs: Vec::new(),
-        open_prior_days: Vec::new(),
         github_repo_filter: None,
         commit_stats_cache: Arc::new(Mutex::new(HashMap::new())),
+        pr_reviews_cache: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -400,7 +400,8 @@ async fn stub_tests_all_eight_fetched_adapters_against_documented_shapes() {
         } if observations.is_empty()
     ));
 
-    // 3. Anthropic: cents converted once, nested cache_creation tokens summed, data_as_of = ending_at.
+    // 3. Anthropic: cents converted once, nested cache_creation tokens summed, data_as_of = the
+    //    cut-off the bucket declares (§8.2), never the end of the day.
     let ant = adapter_for(SourceId::Anthropic).unwrap();
     let ant_batch = ant
         .fetch(
@@ -418,7 +419,7 @@ async fn stub_tests_all_eight_fetched_adapters_against_documented_shapes() {
         .unwrap();
     assert_eq!(
         ant_batch.data_as_of,
-        Some(parse_rfc3339("2026-12-28T00:00:00Z").unwrap())
+        Some(parse_rfc3339("2026-12-27T21:00:00Z").unwrap())
     );
     match &ant_batch.days[0].1 {
         DayOutcome::Certified { observations, .. } => {
@@ -431,12 +432,11 @@ async fn stub_tests_all_eight_fetched_adapters_against_documented_shapes() {
         }
         _ => panic!("expected complete anthropic day"),
     }
+    // The answer has no bucket for 28 Dec: stored as `partial`/`settling`, but never over rows that
+    // an earlier answer certified (the first version replaced them with nothing).
     assert!(matches!(
         ant_batch.days[1].1,
-        DayOutcome::Certified {
-            coverage: CoverageState::Partial(PartialReason::Settling),
-            ..
-        }
+        DayOutcome::SettlingIfNotComplete
     ));
 
     // 4. OpenAI: fetches BOTH completions and embeddings usage, aligns line_item to model name.
@@ -558,17 +558,21 @@ repos = ["penatia", "conol", "homelab"]
     let (_tx, cancel) = watch::channel(false);
 
     // 1. HTTP 403 WITH x-ratelimit-remaining: 0 -> RateLimited (Fable #1).
+    //    `Retry-After: 0` would allow an inline retry; a 403 is still requested only once.
+    let limited_hits = Arc::new(AtomicUsize::new(0));
+    let lh_c = limited_hits.clone();
     let rl_router = Router::new().route(
         "/repos/fixture/{repo}/commits",
-        get(|| async {
-            (
-                StatusCode::FORBIDDEN,
-                [
-                    ("x-ratelimit-remaining", "0"),
-                    ("x-ratelimit-reset", "1900000000"),
-                ],
-                "API rate limit exceeded",
-            )
+        get(move || {
+            let h = lh_c.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::FORBIDDEN,
+                    [("x-ratelimit-remaining", "0"), ("Retry-After", "0")],
+                    "API rate limit exceeded",
+                )
+            }
         }),
     );
     let rl_base = spawn_stub(rl_router).await;
@@ -594,6 +598,7 @@ repos = ["penatia", "conol", "homelab"]
     assert_eq!(err.kind, ErrorKind::RateLimited);
     assert_eq!(err.http_status, Some(403));
     assert!(err.retry_after_s.is_some());
+    assert_eq!(limited_hits.load(Ordering::SeqCst), 1);
 
     // 2. Plain HTTP 403 WITHOUT rate-limit headers -> Auth, 1 attempt only.
     let plain_hits = Arc::new(AtomicUsize::new(0));
@@ -694,7 +699,8 @@ async fn redirects_never_forward_custom_credential_headers_and_offline_refuses_m
             get(move || async move { (StatusCode::FOUND, [("Location", loc1)]) }),
         )
         .route(
-            "/api/v3/simple/price",
+            // The window starts before today, so CoinGecko uses the range endpoint.
+            "/api/v3/coins/ethereum/market_chart/range",
             get(move || async move { (StatusCode::FOUND, [("Location", loc2)]) }),
         )
         .route(
@@ -794,6 +800,7 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
     //   one on 26 Dec, one on 27 Dec, plus one PENDING draft on 27 Dec (ignored).
     // - PR #190 (older open PR in open_github_prs) was NOT in the pulls list, refreshed via /pulls/190.
     // - Overnight CI run: started 26 Dec 23:55Z, finished (`updated_at`) 27 Dec 00:05Z -> counted on 27 Dec!
+    // - A run created on 1 Dec finished on 28 Dec: found, because the list starts 35 days earlier.
     // - 26 Dec has NO CI runs -> certified complete with 0 CI events.
     let router = Router::new()
         .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
@@ -847,15 +854,23 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         .route(
             "/repos/fixture/penatia/actions/runs",
             get(|Query(q): Query<HashMap<String, String>>| async move {
-                // Verify 2-day lookback before window.from (2026-12-26 -> 2026-12-24).
-                assert!(
-                    q.get("created").is_some_and(|c| c.starts_with("2026-12-24..")),
-                    "actions/runs must query with 2-day lookback for overnight runs"
+                // GitHub's longest run takes 35 days: 2026-12-26 -> 2026-11-21.
+                assert_eq!(
+                    q.get("created").map(String::as_str),
+                    Some("2026-11-21..2026-12-28"),
+                    "actions/runs must look back one maximal run duration"
                 );
                 serde_json::to_string(&json!({
-                    "total_count": 1,
-                    "incomplete_results": false,
+                    "total_count": 2,
                     "workflow_runs": [{
+                        "id": 7400000002u64,
+                        "run_number": 50002,
+                        "name": "soak",
+                        "display_title": "Long soak test",
+                        "conclusion": "success",
+                        "run_started_at": "2026-12-01T00:30:00Z",
+                        "updated_at": "2026-12-28T00:30:00Z"
+                    }, {
                         "id": 7400000001u64,
                         "run_number": 50001,
                         "name": "web",
@@ -931,12 +946,18 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
     }
     // 28 Dec: 0 reviews (later edit on 28 Dec did NOT move reviews to 28 Dec!).
     match &batch.days[2].1 {
-        DayOutcome::Certified { observations, .. } => {
+        DayOutcome::Certified {
+            observations,
+            events,
+            ..
+        } => {
             assert!(
                 observations
                     .iter()
                     .any(|o| o.metric == "reviews" && o.value == "0")
             );
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].external_id, "run:7400000002");
         }
         _ => panic!("expected open 28 Dec"),
     }
@@ -1615,6 +1636,34 @@ async fn retry_after_long_deadline_body_timeout_retry_and_cancellation() {
         "must not retry inline when Retry-After exceeds inline cap"
     );
 
+    // 1b. Only GitHub uses 403 for rate limits: OpenRouter's 403 is a credential error even with
+    //     `Retry-After`, and is requested once.
+    let forbidden_hits = Arc::new(AtomicUsize::new(0));
+    let fh_c = forbidden_hits.clone();
+    let forbidden_base = spawn_stub(Router::new().route(
+        "/api/v1/activity",
+        get(move || {
+            let h = fh_c.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::FORBIDDEN, [("Retry-After", "0")], "no")
+            }
+        }),
+    ))
+    .await;
+    let mut ep_forbidden = ProviderEndpoints::offline_unconfigured();
+    ep_forbidden
+        .set_loopback_override(SourceId::OpenRouter, &forbidden_base)
+        .unwrap();
+    let ctx_forbidden = make_ctx(&http, &cfg, &ep_forbidden, cancel.clone(), Vec::new());
+    let forbidden = adapter_for(SourceId::OpenRouter)
+        .unwrap()
+        .fetch(&ctx_forbidden, win, None)
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.kind, ErrorKind::Auth);
+    assert_eq!(forbidden_hits.load(Ordering::SeqCst), 1);
+
     // 2. Delayed body-read timeout on attempt 1 retries and succeeds on attempt 2 (Astra #12).
     let body_attempts = Arc::new(AtomicUsize::new(0));
     let ba_c = body_attempts.clone();
@@ -1754,7 +1803,7 @@ async fn smoke_probes_issue_exactly_one_request_per_enabled_source_and_fail_on_m
                 let c = c5.clone();
                 async move {
                     c.fetch_add(1, Ordering::SeqCst);
-                    r#"{"ResultsByTime":[]}"#
+                    r#"{"ResultsByTime":[{"TimePeriod":{"Start":"2026-12-27","End":"2026-12-28"}}]}"#
                 }
             }),
         )
@@ -1929,4 +1978,154 @@ credentials_file = "/run/secrets/aws"
 region = "ap-southeast-1"
 "#;
     assert!(InsightsConfig::parse_and_validate(bad_region).is_err());
+}
+
+/// A probe must read the answer, not just see an array: every malformed element fails it.
+#[tokio::test]
+async fn smoke_probes_reject_malformed_elements_of_every_provider() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "smoke-secret");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let good = [
+        ("/commits", "[]"),
+        ("/cost_report", r#"{"data":[]}"#),
+        ("/costs", r#"{"data":[]}"#),
+        ("/activity", r#"{"data":[]}"#),
+        (
+            "/",
+            r#"{"ResultsByTime":[{"TimePeriod":{"Start":"2026-12-27"}}]}"#,
+        ),
+        ("/v1/2", include_str!("fixtures/fx/rates.json")),
+        ("/D05.SI", include_str!("fixtures/yahoo/d05_si.json")),
+        (
+            "/simple/price",
+            include_str!("fixtures/coingecko/simple_price.json"),
+        ),
+    ];
+    let probe = async |bad: Option<(&'static str, &'static str)>| {
+        let router = Router::new().fallback(move |uri: axum::http::Uri| async move {
+            let path = uri.path().to_owned();
+            let matches = |key: &str| {
+                path == key || (key != "/" && (path.ends_with(key) || path.starts_with(key)))
+            };
+            bad.into_iter()
+                .chain(good)
+                .find(|(key, _)| matches(key))
+                .map_or("no such route", |(_, body)| body)
+        });
+        let base = spawn_stub(router).await;
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        for src in SourceId::ALL {
+            if src != SourceId::Fixed {
+                ep.set_loopback_override(src, &base).unwrap();
+            }
+        }
+        let now = parse_rfc3339("2026-12-28T01:05:00Z").unwrap();
+        run_smoke_probes(&http, &cfg, &ep, now, true, &cancel).await
+    };
+    assert_eq!(probe(None).await.unwrap().len(), 8);
+    for bad in [
+        ("/commits", "[null]"),
+        ("/commits", r#"[{"sha":"a"}]"#),
+        ("/cost_report", r#"{"data":[null]}"#),
+        ("/costs", r#"{"data":[null]}"#),
+        ("/activity", r#"{"data":[null]}"#),
+        ("/", r#"{"ResultsByTime":[null]}"#),
+        ("/", r#"{"ResultsByTime":[]}"#),
+        ("/v1/2", r#"{"base":"USD","rates":{"2026-12-24":null}}"#),
+        ("/D05.SI", r#"{"chart":{"result":[null]}}"#),
+        ("/simple/price", r#"{"ethereum":null}"#),
+    ] {
+        let err = probe(Some(bad)).await.expect_err(&format!("{bad:?}"));
+        assert_eq!(err.kind, ErrorKind::Parse, "{bad:?}");
+    }
+}
+
+/// Ambiguous GitHub answers leave the day open instead of storing a zero.
+#[tokio::test]
+async fn github_ambiguous_answers_are_never_certified() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "secret-gh-ambiguous");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+    let commit =
+        r#"{"sha":"s1","commit":{"committer":{"date":"2026-12-26T10:00:00Z"}},"stats":{}}"#;
+    let fetch = async |detail: &'static str, reviews: &'static str, runs: &'static str| {
+        let router = Router::new()
+            .route(
+                "/repos/fixture/penatia/commits",
+                get(move || async move { format!("[{commit}]") }),
+            )
+            .route(
+                "/repos/fixture/penatia/commits/s1",
+                get(move || async move { detail }),
+            )
+            .route(
+                "/repos/fixture/penatia/pulls",
+                get(|| async {
+                    r#"[{"number":7,"node_id":"PR_7","state":"open","created_at":"2026-12-26T09:00:00Z"}]"#
+                }),
+            )
+            .route(
+                "/repos/fixture/penatia/pulls/7/reviews",
+                get(move || async move { reviews }),
+            )
+            .route(
+                "/repos/fixture/penatia/actions/runs",
+                get(move || async move { runs }),
+            );
+        let base = spawn_stub(router).await;
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        ep.set_loopback_override(SourceId::Github, &base).unwrap();
+        let ctx = make_ctx(&http, &cfg, &ep, cancel.clone(), Vec::new());
+        let day = parse_date("2026-12-26").unwrap();
+        adapter_for(SourceId::Github)
+            .unwrap()
+            .fetch(
+                &ctx,
+                FetchWindow {
+                    from: day,
+                    to: day,
+                    now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+                    local_offset_minutes: 480,
+                    is_backfill: false,
+                },
+                None,
+            )
+            .await
+    };
+    let full = r#"{"sha":"s1","stats":{"additions":4,"deletions":0}}"#;
+    let no_runs = r#"{"total_count":0,"workflow_runs":[]}"#;
+    let stored = |batch: &penatia_insights_collector::types::FetchedBatch, metric: &str| {
+        let (DayOutcome::Certified { observations, .. }
+        | DayOutcome::Incomplete {
+            certified_observations: observations,
+            ..
+        }) = &batch.days[0].1
+        else {
+            panic!("unexpected outcome");
+        };
+        observations.iter().any(|o| o.metric == metric)
+    };
+
+    assert!(!fetch(full, "[]", no_runs).await.unwrap().incomplete);
+
+    // `stats: {}` in the list and in the detail: the commit counts, its lines do not.
+    let batch = fetch(r#"{"sha":"s1","stats":{}}"#, "[]", no_runs)
+        .await
+        .unwrap();
+    assert!(batch.incomplete);
+    assert!(stored(&batch, "commits"));
+    assert!(!stored(&batch, "additions") && !stored(&batch, "deletions"));
+
+    // A submitted review without a date cannot be assigned to a day.
+    let batch = fetch(full, r#"[{"id":1,"state":"APPROVED"}]"#, no_runs)
+        .await
+        .unwrap();
+    assert!(batch.incomplete);
+
+    // An empty object is not an empty list of runs.
+    let err = fetch(full, "[]", "{}").await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Parse);
 }

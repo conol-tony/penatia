@@ -366,6 +366,15 @@ pub fn anthropic_cents(day: Date) -> [i64; 3] {
     }
 }
 
+/// The bucket of 27 Dec declares the cut-off that §8.2 gives as Anthropic's `data_as_of`.
+fn anthropic_bucket_end(day: Date, next_day: Date) -> String {
+    if format_date(day) == "2026-12-27" {
+        "2026-12-27T21:00:00Z".to_owned()
+    } else {
+        format!("{}T00:00:00Z", format_date(next_day))
+    }
+}
+
 pub fn openai_cents(day: Date) -> [i64; 3] {
     let n = day_n(day);
     let dec28 = Date::from_calendar_date(2026, Month::December, 28).unwrap();
@@ -615,7 +624,6 @@ pub fn build_section8_router(ds: Arc<FixtureDataset>) -> Router {
                             .unwrap_or_default();
                         serde_json::to_string(&json!({
                             "total_count": matching.len(),
-                            "incomplete_results": false,
                             "workflow_runs": matching,
                         }))
                         .unwrap()
@@ -659,7 +667,7 @@ pub fn build_section8_router(ds: Arc<FixtureDataset>) -> Router {
                     let next_d = day.next_day().unwrap();
                     data.push(json!({
                         "starting_at": format!("{}T00:00:00Z", format_date(day)),
-                        "ending_at": format!("{}T00:00:00Z", format_date(next_d)),
+                        "ending_at": anthropic_bucket_end(day, next_d),
                         "results": [
                             { "amount": c[0].to_string(), "currency": "USD", "model": "claude-opus" },
                             { "amount": c[1].to_string(), "currency": "USD", "model": "claude-sonnet" },
@@ -696,7 +704,7 @@ pub fn build_section8_router(ds: Arc<FixtureDataset>) -> Router {
                     let rest_opus = opus_tok - cache_5m;
                     data.push(json!({
                         "starting_at": format!("{}T00:00:00Z", format_date(day)),
-                        "ending_at": format!("{}T00:00:00Z", format_date(next_d)),
+                        "ending_at": anthropic_bucket_end(day, next_d),
                         "results": [
                             {
                                 "model": "claude-opus",

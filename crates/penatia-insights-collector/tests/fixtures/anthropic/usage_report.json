@@ -2,7 +2,7 @@
   "data": [
     {
       "starting_at": "2026-12-27T00:00:00Z",
-      "ending_at": "2026-12-28T00:00:00Z",
+      "ending_at": "2026-12-27T21:00:00Z",
       "results": [
         {
           "model": "claude-opus",
