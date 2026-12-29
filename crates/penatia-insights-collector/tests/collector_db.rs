@@ -3339,31 +3339,73 @@ token_file = "{or_tok}"
             !stderr_str.contains("postgres://") && !stderr_str.contains(COLLECTOR_PW),
             "collector stderr must never contain DB URL or password"
         );
-
-        // Optional container image check when PENATIA_TEST_COLLECTOR_IMAGE is provided by CI/reviewer.
-        if let Ok(image) = std::env::var("PENATIA_TEST_COLLECTOR_IMAGE")
-            && !image.trim().is_empty()
-        {
-            let c_out = run_cmd(
-                "docker".into(),
-                vec![
-                    "run".to_owned(),
-                    "--rm".to_owned(),
-                    "-e".to_owned(),
-                    "PENATIA_INSIGHTS_DATABASE_URL=postgres://insights_collector:@127.0.0.1:5432/penatia".to_owned(),
-                    image,
-                    "run".to_owned(),
-                ],
-                Vec::new(),
-            )
-            .await;
-            assert!(
-                !c_out.status.success(),
-                "collector container must fail immediately on empty password"
-            );
-        } else {
-            eprintln!("skipped: container start-up check, PENATIA_TEST_COLLECTOR_IMAGE is not set");
-        }
     })
     .await;
+}
+
+/// The collector as the program of a container: it exits at once with a clear message when the
+/// database password is empty or the configuration is missing.
+///
+/// Runs the image named by `PENATIA_TEST_COLLECTOR_IMAGE`. Without it, the binary of this build is
+/// mounted into the stock `postgres:17` image; nothing is built or pulled.
+#[tokio::test]
+async fn container_exits_at_once_without_password_or_config() {
+    let image = std::env::var("PENATIA_TEST_COLLECTOR_IMAGE")
+        .ok()
+        .filter(|name| !name.trim().is_empty());
+    let mount = image.is_none();
+    let image = image.unwrap_or_else(|| "postgres:17".to_owned());
+    let wanted = image.clone();
+    let present = tokio::task::spawn_blocking(move || {
+        Command::new("docker")
+            .args(["image", "inspect", &wanted])
+            .output()
+            .is_ok_and(|out| out.status.success())
+    })
+    .await
+    .unwrap();
+    if !present {
+        eprintln!("skipped: container start-up check, no Docker or no local image {image}");
+        return;
+    }
+    let dir = TempDir::new().unwrap();
+    let config = write_secret(&dir, "insights.toml", "local_utc_offset = \"+08:00\"\n");
+    let run = async |config_in_container: &str| {
+        let mut args: Vec<String> = ["run", "--rm", "--network", "none", "-v"]
+            .map(str::to_owned)
+            .into();
+        args.push(format!("{config}:/insights.toml:ro"));
+        args.push("-e".to_owned());
+        args.push(
+            "PENATIA_INSIGHTS_DATABASE_URL=postgres://insights_collector:@127.0.0.1:5432/penatia"
+                .to_owned(),
+        );
+        if mount {
+            args.push("-v".to_owned());
+            args.push(format!(
+                "{}:/collector:ro",
+                env!("CARGO_BIN_EXE_penatia-insights-collector")
+            ));
+            args.push("--entrypoint".to_owned());
+            args.push("/collector".to_owned());
+        }
+        args.extend([
+            image.clone(),
+            "run".to_owned(),
+            "--config".to_owned(),
+            config_in_container.to_owned(),
+        ]);
+        let started = std::time::Instant::now();
+        let out = run_cmd("docker".into(), args, Vec::new()).await;
+        assert!(started.elapsed() < Duration::from_secs(60));
+        assert!(!out.status.success());
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    let empty_password = run("/insights.toml").await;
+    assert!(
+        empty_password.contains("password") && !empty_password.contains("postgres://"),
+        "{empty_password}"
+    );
+    let no_config = run("/missing.toml").await;
+    assert!(no_config.contains("config"), "{no_config}");
 }
