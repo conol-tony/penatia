@@ -85,9 +85,21 @@ fn allow_commit() -> CommitGate {
     Box::new(|| Box::pin(async { Ok(Box::new(NoopGuard) as Box<dyn OwnerHoldGuard>) }))
 }
 
+/// Takes the login away from the three Insights roles again, if they exist.
+const RESTORE_NOLOGIN: &str = "DO $$
+    DECLARE r text;
+    BEGIN
+      FOR r IN SELECT rolname FROM pg_roles
+               WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector')
+      LOOP
+        EXECUTE format('ALTER ROLE %I NOLOGIN PASSWORD NULL', r);
+      END LOOP;
+    END$$;";
+
 /// Session-scoped cluster advisory lock (`7310017`) on `postgres` DB (§3.2).
 struct RoleLock {
     client: tokio_postgres::Client,
+    url: String,
     released: bool,
 }
 
@@ -102,6 +114,7 @@ impl RoleLock {
             .unwrap();
         Self {
             client,
+            url: pg_url,
             released: false,
         }
     }
@@ -117,19 +130,8 @@ impl RoleLock {
             .unwrap();
     }
 
-    async fn restore_nologin(&self) {
-        self.client
-            .batch_execute(
-                "ALTER ROLE insights_web NOLOGIN PASSWORD NULL;
-                 ALTER ROLE insights_config NOLOGIN PASSWORD NULL;
-                 ALTER ROLE insights_collector NOLOGIN PASSWORD NULL;",
-            )
-            .await
-            .unwrap();
-    }
-
     async fn release(mut self) {
-        self.restore_nologin().await;
+        self.client.batch_execute(RESTORE_NOLOGIN).await.unwrap();
         let _ = self
             .client
             .execute("SELECT pg_advisory_unlock($1)", &[&ROLE_LOCK_KEY])
@@ -139,10 +141,32 @@ impl RoleLock {
 }
 
 impl Drop for RoleLock {
+    /// A panicking test never reaches `release`. Restore the roles from a
+    /// connection of its own while this session still holds the advisory lock;
+    /// closing the session afterwards releases it.
     fn drop(&mut self) {
-        // Dropping `self.client` closes the PostgreSQL session, which automatically
-        // releases the session-scoped advisory lock even on panic (Fable minor 27).
-        let _ = self.released;
+        if self.released {
+            return;
+        }
+        let url = self.url.clone();
+        let restore = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(async {
+                let (client, conn) = tokio_postgres::connect(&url, NoTls)
+                    .await
+                    .map_err(std::io::Error::other)?;
+                tokio::spawn(conn);
+                client
+                    .batch_execute(RESTORE_NOLOGIN)
+                    .await
+                    .map_err(std::io::Error::other)
+            })
+        });
+        if !matches!(restore.join(), Ok(Ok(()))) {
+            eprintln!("could not restore NOLOGIN after a failed test");
+        }
     }
 }
 
@@ -276,6 +300,25 @@ fn assert_perm_denied(res: Result<u64, tokio_postgres::Error>, context: &str) {
             );
         }
     }
+}
+
+/// Assert that PostgreSQL refused a statement with `code` and a message containing `text`.
+fn assert_refused<T: std::fmt::Debug>(
+    res: Result<T, tokio_postgres::Error>,
+    code: &str,
+    text: &str,
+    context: &str,
+) {
+    let err = res.expect_err(context);
+    let db = err
+        .as_db_error()
+        .unwrap_or_else(|| panic!("{context}: not a database error: {err:?}"));
+    assert!(
+        db.code().code() == code && db.message().contains(text),
+        "{context}: expected {code} \"{text}\", got {} \"{}\"",
+        db.code().code(),
+        db.message()
+    );
 }
 
 fn assert_query_perm_denied(
@@ -474,12 +517,14 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     )
     .await
     .expect("config insert budget");
-    cfg.execute(
-        "UPDATE activity.setting SET value = '480' WHERE key = 'local_utc_offset_minutes'",
-        &[],
-    )
-    .await
-    .expect("config update setting");
+    let changed = cfg
+        .execute(
+            "UPDATE activity.setting SET value = '480' WHERE key = 'local_utc_offset_minutes'",
+            &[],
+        )
+        .await
+        .expect("config update setting");
+    assert_eq!(changed, 1, "config update setting");
     cfg.execute(
         "UPDATE activity.source SET configured = true, interval_s = 3600, lag_s = 0, estimated = false, note = 'ok'
          WHERE id = 'github'",
@@ -527,12 +572,6 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     )
     .await
     .expect("collector insert observation");
-    col.execute(
-        "DELETE FROM activity.observation WHERE source = 'github' AND day = DATE '2026-12-27'",
-        &[],
-    )
-    .await
-    .expect("collector delete non-fixed observation");
     col.execute(
         "INSERT INTO activity.coverage (source, day, state, reason, fetched_at)
          VALUES ('github', DATE '2026-12-27', 'complete', NULL, TIMESTAMPTZ '2026-12-28T00:00:00Z')",
@@ -599,38 +638,53 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     .expect("collector event_link");
 
     // Exercise collector UPDATE on event/observation/coverage and DELETE on coverage (Fable 11)
-    col.execute(
+    let changed = col.execute(
         "UPDATE activity.event SET title = 'PR 1 updated' WHERE source = 'github' AND external_id = 'pr:F1'",
         &[],
     )
     .await
     .expect("collector update event");
-    col.execute(
-        "UPDATE activity.observation SET value = 3 WHERE source = 'github' AND metric = 'commits' AND entity = 'fixture/p' AND day = DATE '2026-12-27'",
+    assert_eq!(changed, 1, "collector update event");
+    let changed = col.execute(
+        "UPDATE activity.observation SET value = 4 WHERE source = 'github' AND metric = 'commits' AND entity = 'fixture/p' AND day = DATE '2026-12-27'",
         &[],
     )
     .await
     .expect("collector update observation");
-    col.execute(
+    assert_eq!(changed, 1, "collector update observation");
+    let changed = col
+        .execute(
+            "DELETE FROM activity.observation WHERE source = 'github' AND day = DATE '2026-12-27'",
+            &[],
+        )
+        .await
+        .expect("collector delete non-fixed observation");
+    assert_eq!(changed, 1, "collector delete non-fixed observation");
+    let changed = col.execute(
         "UPDATE activity.coverage SET state = 'partial', reason = 'incomplete' WHERE source = 'github' AND day = DATE '2026-12-27'",
         &[],
     )
     .await
     .expect("collector update coverage");
-    col.execute(
-        "DELETE FROM activity.coverage WHERE source = 'github' AND day = DATE '2026-12-27'",
-        &[],
-    )
-    .await
-    .expect("collector delete coverage");
+    assert_eq!(changed, 1, "collector update coverage");
+    let changed = col
+        .execute(
+            "DELETE FROM activity.coverage WHERE source = 'github' AND day = DATE '2026-12-27'",
+            &[],
+        )
+        .await
+        .expect("collector delete coverage");
+    assert_eq!(changed, 1, "collector delete coverage");
 
     // Exercise config UPDATE/upsert on repo, bill, budget, setting, wealth.account/holding/position (Fable 11)
-    cfg.execute(
-        "UPDATE activity.repo SET name = 'penatia-main' WHERE id = 'fixture/p'",
-        &[],
-    )
-    .await
-    .expect("config update repo");
+    let changed = cfg
+        .execute(
+            "UPDATE activity.repo SET name = 'penatia-main' WHERE id = 'fixture/p'",
+            &[],
+        )
+        .await
+        .expect("config update repo");
+    assert_eq!(changed, 1, "config update repo");
     cfg.execute(
         "INSERT INTO activity.bill (id, starts_on, name, amount, ccy, interval, day_of_month)
          VALUES ('b1', DATE '2026-01-01', 'Bill One Renamed', 10.00, 'USD', 'monthly', 15)
@@ -639,12 +693,13 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     )
     .await
     .expect("config upsert bill");
-    cfg.execute(
+    let changed = cfg.execute(
         "UPDATE activity.budget SET amount = 55.00 WHERE scope = 'anthropic' AND effective_from = DATE '2026-01-01'",
         &[],
     )
     .await
     .expect("config update budget");
+    assert_eq!(changed, 1, "config update budget");
     cfg.execute(
         "INSERT INTO activity.setting (key, value) VALUES ('test_key', 'test_val')
          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
@@ -652,24 +707,29 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
     )
     .await
     .expect("config insert/upsert setting");
-    cfg.execute(
-        "UPDATE wealth.account SET name = 'Account One' WHERE id = 'a1'",
-        &[],
-    )
-    .await
-    .expect("config update wealth.account");
-    cfg.execute(
-        "UPDATE wealth.holding SET name = 'Manual Holding' WHERE id = 'h_man'",
-        &[],
-    )
-    .await
-    .expect("config update wealth.holding");
-    cfg.execute(
-        "UPDATE wealth.position SET quantity = 11 WHERE holding_id = 'h_mkt' AND as_of = DATE '2025-12-23'",
+    let changed = cfg
+        .execute(
+            "UPDATE wealth.account SET name = 'Account One' WHERE id = 'a1'",
+            &[],
+        )
+        .await
+        .expect("config update wealth.account");
+    assert_eq!(changed, 1, "config update wealth.account");
+    let changed = cfg
+        .execute(
+            "UPDATE wealth.holding SET name = 'Manual Holding' WHERE id = 'h_man'",
+            &[],
+        )
+        .await
+        .expect("config update wealth.holding");
+    assert_eq!(changed, 1, "config update wealth.holding");
+    let changed = cfg.execute(
+        "UPDATE wealth.position SET quantity = 11 WHERE holding_id = 'h_mkt' AND as_of = DATE '2026-12-01'",
         &[],
     )
     .await
     .expect("config update wealth.position");
+    assert_eq!(changed, 1, "config update wealth.position");
 
     // put_price MUST refuse manual source (valid unprefixed symbol 'QQQ', varying ONE condition at a time!)
     // and bal: subject (valid 'yahoo' source) (Finding 17)
@@ -1258,6 +1318,24 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         "web nextval wealth.future_tbl",
     );
 
+    for (rname, cli) in [
+        ("insights_collector", &col),
+        ("insights_config", &cfg),
+        ("penatia_app", &app),
+    ] {
+        for schema in ["activity", "ledger", "wealth"] {
+            // By name: looking the sequence up would already need the schema.
+            assert_query_perm_denied(
+                cli.query(
+                    &format!("SELECT nextval('{schema}.future_tbl_id_seq')"),
+                    &[],
+                )
+                .await,
+                &format!("{rname} nextval {schema}.future_tbl"),
+            );
+        }
+    }
+
     // PUBLIC, collector, config, web, app cannot execute future functions in any schema
     for (rname, cli) in [
         ("insights_web", &web),
@@ -1428,6 +1506,13 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
                 )
                 .await;
             if res.is_err() {
+                let reason = match vs.name.as_str() {
+                    "two versions due in December" => "due in the same month",
+                    "overlapping ranges" => "overlapping bill versions",
+                    "frequency change under one id" => "cannot change interval",
+                    other => panic!("version_set {other} must be accepted: {res:?}"),
+                };
+                assert_refused(res, "P0001", reason, &vs.name);
                 ok = false;
                 break;
             }
@@ -1542,27 +1627,29 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
 
     // Guards: reject amount change of posted version, id change, deletion of posted version,
     // UPDATE/DELETE of fixed observation; accept name change, ends_on=2026-12-28, and successor from 2027-01-01
-    assert!(
+    assert_refused(
         owner
             .execute(
                 "UPDATE activity.bill SET amount = 12.00 WHERE id = 'test-30'",
                 &[],
             )
-            .await
-            .is_err(),
-        "amount edit of posted version must fail"
+            .await,
+        "P0001",
+        "cannot modify posted bill version",
+        "amount edit of posted version must fail",
     );
-    assert!(
+    assert_refused(
         owner
             .execute(
                 "UPDATE activity.bill SET id = 'test-30-renamed' WHERE id = 'test-30'",
                 &[],
             )
-            .await
-            .is_err(),
-        "id change must fail"
+            .await,
+        "P0001",
+        "cannot change bill id",
+        "id change must fail",
     );
-    assert!(
+    assert_refused(
         owner
             .batch_execute(
                 "BEGIN;
@@ -1570,30 +1657,33 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
                  DELETE FROM activity.bill WHERE id = 'test-30';
                  COMMIT;",
             )
-            .await
-            .is_err(),
-        "delete of posted version must fail"
+            .await,
+        "P0001",
+        "cannot delete posted bill version",
+        "delete of posted version must fail",
     );
     let _ = owner.batch_execute("ROLLBACK;").await;
-    assert!(
+    assert_refused(
         owner
             .execute(
                 "UPDATE activity.observation SET value = 99.00 WHERE source = 'fixed' AND entity = 'test-30' AND day = DATE '2026-01-30'",
                 &[],
             )
-            .await
-            .is_err(),
-        "update of fixed observation must fail"
+            .await,
+        "P0001",
+        "fixed observations cannot be updated",
+        "update of fixed observation must fail",
     );
-    assert!(
+    assert_refused(
         owner
             .execute(
                 "DELETE FROM activity.observation WHERE source = 'fixed' AND entity = 'test-30' AND day = DATE '2026-01-30'",
                 &[],
             )
-            .await
-            .is_err(),
-        "delete of fixed observation must fail"
+            .await,
+        "P0001",
+        "fixed observations cannot be deleted",
+        "delete of fixed observation must fail",
     );
     // Unposted started version cannot be deleted; unstarted version requires penatia.bill_today
     owner
@@ -1605,7 +1695,7 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
         )
         .await
         .unwrap();
-    assert!(
+    assert_refused(
         owner
             .batch_execute(
                 "BEGIN;
@@ -1613,20 +1703,22 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
                  DELETE FROM activity.bill WHERE id = 'unposted-started';
                  COMMIT;",
             )
-            .await
-            .is_err(),
-        "started unposted bill cannot be deleted"
+            .await,
+        "P0001",
+        "that has already started",
+        "started unposted bill cannot be deleted",
     );
     let _ = owner.batch_execute("ROLLBACK;").await;
-    assert!(
+    assert_refused(
         owner
             .execute(
                 "DELETE FROM activity.bill WHERE id = 'unposted-future'",
-                &[]
+                &[],
             )
-            .await
-            .is_err(),
-        "deletion without penatia.bill_today must fail"
+            .await,
+        "P0001",
+        "requires penatia.bill_today",
+        "deletion without penatia.bill_today must fail",
     );
     owner
         .batch_execute(
@@ -1716,9 +1808,11 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
 
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         tx1.commit().await.unwrap();
-        assert!(
-            edit_task.await.unwrap().is_err(),
-            "edit after posting commits must fail"
+        assert_refused(
+            edit_task.await.unwrap(),
+            "P0001",
+            "cannot modify posted bill version",
+            "edit after posting commits must fail",
         );
     }
 
@@ -1817,7 +1911,7 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
         "https://user@github.com/fixture/penatia/pull/12",
         "https://github.com/fixture/penatia/pull/999",
     ] {
-        assert!(
+        assert_refused(
             owner
                 .execute(
                     "INSERT INTO activity.event (source, external_id, kind, entity, occurred_at, title, url, attrs, fetched_at)
@@ -1825,9 +1919,10 @@ async fn bills_vectors_triggers_concurrency_and_event_links() {
                              'Bad', $1, '{\"number\":12}'::jsonb, TIMESTAMPTZ '2026-12-28T00:00:00Z')",
                     &[&bad_url],
                 )
-                .await
-                .is_err(),
-            "non-canonical url must be rejected: {bad_url}"
+                .await,
+            "23514",
+            "event",
+            &format!("non-canonical url must be rejected: {bad_url}"),
         );
     }
 
@@ -1879,6 +1974,20 @@ async fn base_seed_reproduces_contract_section_8() {
     assert_eq!(src_by_id("fx").status, Status::Current);
     assert_eq!(src_by_id("yahoo").status, Status::Current);
     assert_eq!(src_by_id("coingecko").status, Status::Current);
+    // The market is open, so the quote's day is the 28th while its data ends at the
+    // fetch at 23:00 UTC on the 27th.
+    assert_eq!(src_by_id("coingecko").data_as_of, Some(1_798_412_400_000));
+    let wealth_eth = idb
+        .get_wealth(T_MS, "12m", WealthCcy::Sgd, WealthScope::All)
+        .await
+        .unwrap();
+    let eth = wealth_eth
+        .accounts
+        .iter()
+        .flat_map(|a| &a.holdings)
+        .find(|h| h.id == "eth")
+        .unwrap();
+    assert_eq!(eth.price_day, Some(Day::parse("2026-12-28").unwrap()));
     assert_eq!(src_by_id("dbs_csv").status, Status::Current);
     assert_eq!(src_by_id("manual:cpf").status, Status::Stale);
     assert!(src_by_id("manual:cpf").flags.contains(&Flag::Overdue));
@@ -3712,6 +3821,39 @@ async fn review_round1_ledger_duplicates_versions_and_retries() {
         .unwrap();
     assert_eq!(both_res.kept.len(), 2);
     assert!(both_res.kept.iter().all(|t| t.duplicate_of.is_none()));
+    // Later edits that look for a partner again do not re-pair the two rows.
+    let mut kept_manual = both_res
+        .kept
+        .iter()
+        .find(|t| t.id == inc_id.to_string())
+        .unwrap()
+        .clone();
+    let day_before = kept_manual.day;
+    for day in [day_before.add_days(1), day_before] {
+        kept_manual = idb
+            .patch_transaction(
+                T_MS,
+                inc_id,
+                PatchTransactionRequest {
+                    day: Some(day.to_string()),
+                    ..no_patch(kept_manual.version)
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap()
+            .tx;
+        let december = idb
+            .get_spending_personal(T_MS, Some(Month::parse("2026-12").unwrap()))
+            .await
+            .unwrap();
+        let stored = december
+            .transactions
+            .iter()
+            .find(|t| t.id == kept_manual.id)
+            .unwrap();
+        assert_eq!(stored.duplicate_of, None, "re-paired after moving to {day}");
+    }
 
     // 2. Bank-first arrival: create manual row matching an already-imported bank row -> possible_duplicate == true
     let (_, bf_resp) = idb
@@ -4165,18 +4307,19 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
     );
 
     // 2. Wealth guards (Finding 15 & Fable 11):
-    //    - Moving opened_on forward + refresh_after_config purges prior snapshots!
+    //    - Moving opened_on forward + refresh_after_config purges prior snapshots, also when it
+    //      was the earliest holding and the first holding day moves with it.
     owner
         .batch_execute(
             "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, sort, opened_on)
-             VALUES ('move_open', 'dbs-savings', 'Move Open', 'cash', 'SGD', true, 'manual', 30, DATE '2026-12-01');
-             SELECT wealth.set_manual_balance('move_open', DATE '2026-12-01', 500.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-01T00:00:00Z');",
+             VALUES ('move_open', 'dbs-savings', 'Move Open', 'cash', 'SGD', true, 'manual', 30, DATE '2025-12-01');
+             SELECT wealth.set_manual_balance('move_open', DATE '2025-12-01', 500.00, DATE '2026-12-28', TIMESTAMPTZ '2025-12-01T00:00:00Z');",
         )
         .await
         .unwrap();
     let pre_cnt: i64 = owner
         .query_one(
-            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2026-12-20'",
+            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2025-12-20'",
             &[],
         )
         .await
@@ -4186,14 +4329,14 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
 
     owner
         .batch_execute(
-            "UPDATE wealth.holding SET opened_on = DATE '2026-12-20' WHERE id = 'move_open';
+            "UPDATE wealth.holding SET opened_on = DATE '2025-12-20' WHERE id = 'move_open';
              SELECT wealth.refresh_after_config(DATE '2026-12-28');",
         )
         .await
         .unwrap();
     let post_cnt: i64 = owner
         .query_one(
-            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2026-12-20'",
+            "SELECT count(*) FROM wealth.snapshot WHERE holding_id = 'move_open' AND day < DATE '2025-12-20'",
             &[],
         )
         .await
@@ -4241,21 +4384,27 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
         .unwrap_err();
     assert!(matches!(closed_mkt_err, InsightsError::NotFound(_)));
 
-    //    - Direct SQL setter boundary checks (over-limit, excess scale, NaN, Infinity, <= 0)
-    for bad_sql in [
-        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 100000000.00, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 'NaN'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_balance('sgd', DATE '2026-12-28', 'Infinity'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 100000000, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 1.123456789, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 'NaN'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 'Infinity'::numeric, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
-        "SELECT wealth.set_manual_price('qqq', DATE '2026-12-28', 0, DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')",
+    //    - Direct SQL setter boundary checks (over-limit, excess scale, NaN, Infinity, sign)
+    let balance = "amount must be between 0 and 99999999.00 with at most 2 decimals";
+    let price = "price must be positive, at most 99999999, with at most 8 decimals";
+    for (setter, holding, value, reason) in [
+        ("balance", "sgd", "100000000.00", balance),
+        ("balance", "sgd", "1.001", balance),
+        ("balance", "sgd", "-0.01", balance),
+        ("balance", "sgd", "'NaN'", balance),
+        ("balance", "sgd", "'Infinity'", balance),
+        ("price", "qqq", "100000000", price),
+        ("price", "qqq", "1.123456789", price),
+        ("price", "qqq", "'NaN'", price),
+        ("price", "qqq", "'Infinity'", price),
+        ("price", "qqq", "0", price),
+        ("price", "qqq", "-1", price),
     ] {
-        assert!(
-            owner.execute(bad_sql, &[]).await.is_err(),
-            "SQL setter should reject: {bad_sql}"
+        let sql = format!(
+            "SELECT wealth.set_manual_{setter}('{holding}', DATE '2026-12-28', {value}::numeric,
+                                               DATE '2026-12-28', TIMESTAMPTZ '2026-12-28T01:12:00Z')"
         );
+        assert_refused(owner.execute(&sql, &[]).await, "22023", reason, &sql);
     }
 
     //    - Verify px:QQQ row after set_manual_price has exact fetched_at == T, source='manual', ccy='USD'
@@ -4307,7 +4456,7 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
 
     //    3b. Ledger failure: revoke SELECT on ledger.transaction from insights_web ->
     //        Today nulls personal/review/pace/attention with errors, does NOT synthesize dbs_csv not_configured;
-    //        Sources sets review=None, errors["review"]=Unavailable, omits dbs_csv.
+    //        Sources cannot read its required catalogue entry dbs_csv, so the read fails.
     owner
         .batch_execute("SET ROLE penatia_insights_owner; REVOKE SELECT ON ledger.transaction FROM insights_web; RESET ROLE;")
         .await
@@ -4345,19 +4494,8 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
     assert!(today_led_fail.assets.is_some());
     assert!(today_led_fail.shipped.is_some());
 
-    let src_led_fail = idb.get_sources(T_MS).await.unwrap();
-    assert!(src_led_fail.review.is_none());
-    assert_eq!(
-        src_led_fail.envelope.errors.get("review"),
-        Some(&penatia_insights::types::BlockError::Unavailable)
-    );
-    assert!(
-        !src_led_fail
-            .envelope
-            .sources
-            .iter()
-            .any(|s| s.id == "dbs_csv")
-    );
+    let src_led_fail = idb.get_sources(T_MS).await.unwrap_err();
+    assert!(matches!(src_led_fail, InsightsError::Unavailable(_)));
 
     // Restore ledger.transaction SELECT, then revoke wealth.snapshot SELECT to test wealth failure
     owner
@@ -4561,6 +4699,18 @@ async fn review_round2_duplicate_pairs_survive_unrelated_writes() {
     db.load_base().await;
     let idb = db.connect_insights().await;
     let ledger = Ledger { idb: &idb };
+
+    // The seeded pair (24 and 25 December) survives an entry six days before it.
+    let seeded = ledger.december().await;
+    ledger.manual("Six Days Before", "2.00", "2026-12-18").await;
+    let after = ledger.december().await;
+    let row = after.transactions.iter().find(|t| t.id == "116").unwrap();
+    assert_eq!(row.duplicate_of.as_deref(), Some("117"));
+    assert_eq!(row.version, 1);
+    assert_eq!(
+        after.summary.spent.unwrap().cents() - seeded.summary.spent.unwrap().cents(),
+        200
+    );
 
     // An unrelated write on the 13th looks back as far as the 7th, and one on the
     // 1st looks forward as far as the 7th. Each case puts one row of a pair on the
@@ -5017,6 +5167,468 @@ async fn review_round2_ineligible_wealth_setters_are_not_found() {
 
     drop(idb);
     drop(owner);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_reads_compare_instants_and_ignore_later_records() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_asof").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    // Merges count by their instant, however it is written, for a pull request
+    // opened long before. December and the 7-day range start at midnight UTC.
+    let merged = |act: &penatia_insights::types::ActivityResponse| {
+        let prs = act.pull_requests.clone().unwrap();
+        (
+            prs.merged_in_range.unwrap(),
+            prs.merged_opened_earlier.unwrap(),
+        )
+    };
+    let denominator = || async {
+        let work = idb.get_spending_work(T_MS, "mtd", true).await.unwrap();
+        work.month.cost_per_merged_pr.merged_prs.unwrap()
+    };
+    let activity = || async { idb.get_activity(T_MS, "7d", None).await.unwrap() };
+    let (act_base, work_base) = (merged(&activity().await), denominator().await);
+    let (mut in_range, mut in_month) = (0, 0);
+    for (n, (merged_at, ranged, monthly)) in [
+        ("2026-12-01T00:00:00.500Z", 0, 1),
+        ("2026-11-30T20:00:00-05:00", 0, 1),
+        ("2026-12-01T05:00:00+08:00", 0, 0),
+        ("2026-11-30T23:59:59.999Z", 0, 0),
+        ("2026-12-22T00:00:00.500Z", 1, 1),
+        ("2026-12-21T22:00:00-05:00", 1, 1),
+        ("2026-12-22T05:00:00+08:00", 0, 1),
+        // Merged after the record was fetched: not a known merge.
+        ("2026-12-28T01:06:00Z", 0, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let number = 9_000 + n;
+        owner
+            .batch_execute(&format!(
+                "INSERT INTO activity.event (source, external_id, kind, entity, occurred_at, title, url, attrs, fetched_at)
+                 VALUES ('github', 'pr:R{number}', 'pull_request', 'fixture/penatia', TIMESTAMPTZ '2026-10-01T00:00:00Z',
+                         'Old PR', 'https://github.com/fixture/penatia/pull/{number}',
+                         '{{\"number\":{number},\"state\":\"merged\",\"reviewed\":true,\"closed_at\":null,\"opened_at\":\"2026-10-01T00:00:00Z\",\"merged_at\":\"{merged_at}\"}}'::jsonb,
+                         TIMESTAMPTZ '2026-12-28T01:05:00Z')"
+            ))
+            .await
+            .unwrap();
+        in_range += ranged;
+        in_month += monthly;
+        assert_eq!(
+            merged(&activity().await),
+            (act_base.0 + in_range, act_base.1 + in_range),
+            "activity after a merge at {merged_at}"
+        );
+        assert_eq!(
+            denominator().await,
+            work_base + in_month,
+            "work after a merge at {merged_at}"
+        );
+    }
+
+    // Wealth at T uses only what was recorded by T, in totals and quotes alike.
+    let wealth = |at: i64| {
+        let idb = &idb;
+        async move {
+            let mut all = Vec::new();
+            for (range, ccy, scope) in [
+                ("12m", WealthCcy::Sgd, WealthScope::All),
+                ("30d", WealthCcy::Usd, WealthScope::Liquid),
+            ] {
+                let got = idb.get_wealth(at, range, ccy, scope).await.unwrap();
+                all.push(serde_json::to_value(got).unwrap());
+            }
+            all
+        }
+    };
+    let later_ms = T_MS + 6 * 3_600_000;
+    let before = wealth(T_MS).await;
+    // A late record for something not held forces every day to be computed from
+    // its inputs, which must agree with the stored snapshots.
+    owner
+        .batch_execute(
+            "INSERT INTO wealth.valuation (subject, ccy, day, source, value, fetched_at)
+             VALUES ('px:NOTHELD', 'USD', DATE '2025-12-23', 'yahoo', 1.00, TIMESTAMPTZ '2026-12-28T05:00:00Z')",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        wealth(T_MS).await,
+        before,
+        "computed days differ from stored days"
+    );
+    for (what, sql) in [
+        ("price", "INSERT INTO wealth.valuation (subject, ccy, day, source, value, fetched_at)
+                   VALUES ('px:QQQ', 'USD', DATE '2026-12-28', 'manual', 9999.00, TIMESTAMPTZ '2026-12-28T05:00:00Z')"),
+        ("balance", "INSERT INTO wealth.valuation (subject, ccy, day, source, value, fetched_at)
+                     VALUES ('bal:sgd', 'SGD', DATE '2026-12-28', 'manual', 1.00, TIMESTAMPTZ '2026-12-28T05:00:00Z')"),
+        ("rate", "INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
+                  VALUES ('fx', 'rate', 'USD/SGD', DATE '2026-12-28', 2.00, 'SGD', false, TIMESTAMPTZ '2026-12-28T05:00:00Z')"),
+    ] {
+        let earlier_view = wealth(later_ms).await;
+        owner
+            .batch_execute(&format!(
+                "BEGIN; {sql}; SELECT wealth.rebuild_snapshots(DATE '2026-12-28', DATE '2026-12-28'); COMMIT;"
+            ))
+            .await
+            .unwrap();
+        assert_eq!(wealth(T_MS).await, before, "a later {what} changed the past");
+        assert_ne!(
+            wealth(later_ms).await,
+            earlier_view,
+            "the later {what} must count once it is recorded"
+        );
+    }
+
+    // Import batches and subscription decisions recorded after T.
+    let december = Some(Month::parse("2026-12").unwrap());
+    let personal = |at: i64| {
+        let idb = &idb;
+        async move {
+            let view = idb.get_spending_personal(at, december).await.unwrap();
+            serde_json::to_value(view).unwrap()
+        }
+    };
+    let (seen, sources) = (
+        personal(T_MS).await,
+        serde_json::to_value(idb.get_sources(T_MS).await.unwrap()).unwrap(),
+    );
+    owner
+        .batch_execute(
+            "INSERT INTO ledger.import_batch
+                 (account, file_sha256, parser, file_name, period_from, period_to, rows_from, rows_to,
+                  rows_new, rows_duplicate, rows_rejected, imported_at)
+             VALUES ('dbs-savings', decode(repeat('ab', 32), 'hex'), 'dbs', 'later.csv',
+                     DATE '2026-12-01', DATE '2026-12-28', DATE '2026-12-01', DATE '2026-12-28', 0, 1, 0,
+                     TIMESTAMPTZ '2026-12-28T05:00:00Z');
+             INSERT INTO ledger.subscription_decision (merchant_key, decision, decided_at)
+             VALUES ('NETFLIX', 'dismissed', TIMESTAMPTZ '2026-12-28T05:00:00Z');",
+        )
+        .await
+        .unwrap();
+    assert_eq!(personal(T_MS).await, seen);
+    assert_eq!(
+        serde_json::to_value(idb.get_sources(T_MS).await.unwrap()).unwrap(),
+        sources
+    );
+    let later = idb.get_spending_personal(later_ms, december).await.unwrap();
+    assert!(
+        later
+            .subscriptions
+            .items
+            .iter()
+            .all(|i| i.merchant_key != "NETFLIX")
+    );
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_today_allowance_covers_a_block_and_sources_keep_the_ledger() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_blk").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    // Two waits of 0.8 s each stay below any one statement's limit, but not below
+    // the allowance of the block that runs both.
+    let mut repo_cli = db.connect_owner().await;
+    let mut event_cli = db.connect_owner().await;
+    let repo_tx = repo_cli.transaction().await.unwrap();
+    repo_tx
+        .batch_execute("LOCK TABLE activity.repo IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let event_tx = event_cli.transaction().await.unwrap();
+    event_tx
+        .batch_execute("LOCK TABLE activity.event IN ACCESS EXCLUSIVE MODE")
+        .await
+        .unwrap();
+    let release = async {
+        loop {
+            let waiting: bool = owner
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_locks
+                     WHERE NOT granted AND relation = 'activity.repo'::regclass)",
+                    &[],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            if waiting {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        repo_tx.rollback().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        event_tx.rollback().await.unwrap();
+    };
+    let (today, ()) = tokio::join!(idb.get_today(T_MS), release);
+    let today = today.unwrap();
+    assert_eq!(
+        today.envelope.errors.get("shipped"),
+        Some(&penatia_insights::types::BlockError::Timeout)
+    );
+    assert!(today.shipped.is_none());
+    assert!(today.work.is_some());
+    assert!(today.personal.is_some());
+    assert!(today.assets.is_some());
+
+    // `/sources` loses only its review counts when just those cannot be read.
+    let web = db.connect_role("insights_web", WEB_PASSWORD).await;
+    let jit = web.query_one("SHOW jit", &[]).await.unwrap();
+    assert_eq!(
+        jit.get::<_, &str>(0),
+        "off",
+        "compiling costs more than a block has"
+    );
+    drop(web);
+    let healthy = idb.get_sources(T_MS).await.unwrap();
+    assert!(healthy.review.is_some());
+    owner
+        .batch_execute(
+            "DO $$
+             DECLARE cols text;
+             BEGIN
+               SELECT string_agg(quote_ident(attname), ', ') INTO cols
+               FROM pg_attribute
+               WHERE attrelid = 'ledger.transaction'::regclass AND attnum > 0
+                 AND NOT attisdropped AND attname <> 'category';
+               SET LOCAL ROLE penatia_insights_owner;
+               REVOKE SELECT ON ledger.transaction FROM insights_web;
+               EXECUTE format('GRANT SELECT (%s) ON ledger.transaction TO insights_web', cols);
+             END$$;",
+        )
+        .await
+        .unwrap();
+    let degraded = idb.get_sources(T_MS).await.unwrap();
+    assert_eq!(degraded.review, None);
+    assert_eq!(
+        degraded.envelope.errors.get("review"),
+        Some(&penatia_insights::types::BlockError::Unavailable)
+    );
+    let ledger_source = |r: &penatia_insights::types::SourcesResponse| {
+        let found = r.envelope.sources.iter().find(|s| s.id == "dbs_csv");
+        found.cloned().unwrap()
+    };
+    assert_eq!(ledger_source(&degraded), ledger_source(&healthy));
+    assert_eq!(degraded.issues, healthy.issues);
+    assert_eq!(degraded.worst, healthy.worst);
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_subscriptions_use_the_whole_history() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_subs").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    let charge = |merchant: &str, day: &str, amount: &str, category: &str| {
+        let fp = format!("subs-{merchant}-{day}-{amount}");
+        format!(
+            "INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, category, category_by, origin, fingerprint, created_at, updated_at)
+             VALUES ('dbs-savings', DATE '{day}', {amount}, '{merchant}', '{merchant}', '{category}', 'manual', 'csv', '{fp}',
+                     TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z');"
+        )
+    };
+    // "AAA Gym" sorts first. Its three charges ended in September, and one spelling
+    // differs. "Old News" had two consecutive months, then three charges in October.
+    let mut sql = String::new();
+    for (merchant, day, amount, category) in [
+        ("AAA Gym", "2026-07-05", "-30.00", "Health"),
+        ("aaa  gym", "2026-08-06", "-31.00", "Health"),
+        ("AAA Gym", "2026-09-05", "-30.00", "Health"),
+        ("Old News", "2026-08-02", "-7.00", "Subscriptions"),
+        ("Old News", "2026-09-02", "-7.00", "Subscriptions"),
+        ("Old News", "2026-10-02", "-7.00", "Subscriptions"),
+        ("Old News", "2026-10-03", "-7.50", "Subscriptions"),
+        ("Old News", "2026-10-04", "-8.00", "Subscriptions"),
+    ] {
+        sql.push_str(&charge(merchant, day, amount, category));
+    }
+    owner.batch_execute(&sql).await.unwrap();
+
+    let month = Month::parse("2026-12").unwrap();
+    let block = || async {
+        idb.get_spending_personal(T_MS, Some(month))
+            .await
+            .unwrap()
+            .subscriptions
+    };
+    let decide = |action: SubscriptionAction| {
+        idb.put_subscription(
+            T_MS,
+            "AAA GYM",
+            month,
+            PutSubscriptionRequest { decision: action },
+            allow_commit(),
+        )
+    };
+    let start = block().await;
+    let news = start
+        .items
+        .iter()
+        .find(|i| i.merchant_key == "OLD NEWS")
+        .unwrap();
+    assert_eq!((news.amount, news.delta), (Money(800), Some(Money(50))));
+    assert_eq!(news.last_charged, Day::parse("2026-10-04").unwrap());
+    let candidate = start.candidate.clone().unwrap();
+    assert_eq!(candidate.merchant_key, "AAA GYM");
+    assert_eq!(candidate.amount, Money(3000));
+    assert_eq!(
+        candidate.charges,
+        ["2026-07-05", "2026-08-06", "2026-09-05"].map(|d| Day::parse(d).unwrap())
+    );
+
+    for (action, listed) in [
+        (SubscriptionAction::Confirmed, true),
+        (SubscriptionAction::Dismissed, false),
+    ] {
+        let decided = decide(action).await.unwrap().subscriptions;
+        assert_eq!(block().await, decided, "a reload shows the same");
+        let item = decided.items.iter().find(|i| i.merchant_key == "AAA GYM");
+        assert_eq!(item.is_some(), listed);
+        if let Some(item) = item {
+            assert_eq!((item.amount, item.delta), (Money(3000), Some(Money(-100))));
+        }
+        assert_ne!(decided.candidate.unwrap().merchant_key, "AAA GYM");
+
+        let undone = decide(SubscriptionAction::Undo)
+            .await
+            .unwrap()
+            .subscriptions;
+        assert_eq!(undone.candidate, start.candidate);
+        assert_eq!(undone.items, start.items);
+        assert_eq!(block().await, start);
+    }
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+#[tokio::test]
+async fn review_round2_holdings_with_positions_stay_market_holdings() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r2_kind").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    let to_manual = "UPDATE wealth.holding SET kind = 'manual', symbol = NULL, price_source = NULL WHERE id = $1";
+    let add_position = "INSERT INTO wealth.position (holding_id, as_of, quantity) VALUES ($1, DATE '2026-12-20', 1)";
+    const STAYS: &str = "a holding with positions must stay a market holding";
+    const ONLY_MARKET: &str = "positions apply only to market holdings";
+    owner
+        .batch_execute(
+            "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, symbol, price_source, sort, opened_on)
+             VALUES ('k_free', 'brokerage', 'K1', 'equities', 'USD', true, 'market', 'K1', 'manual', 50, DATE '2025-12-23'),
+                    ('k_pos', 'brokerage', 'K2', 'equities', 'USD', true, 'market', 'K2', 'manual', 51, DATE '2025-12-23'),
+                    ('k_kind', 'brokerage', 'K3', 'equities', 'USD', true, 'market', 'K3', 'manual', 52, DATE '2025-12-23');",
+        )
+        .await
+        .unwrap();
+    let mut one = db.connect_role("insights_config", CONFIG_PASSWORD).await;
+    let two = db.connect_role("insights_config", CONFIG_PASSWORD).await;
+
+    assert_refused(
+        two.execute(to_manual, &[&"qqq"]).await,
+        "22023",
+        STAYS,
+        "qqq",
+    );
+    assert_eq!(two.execute(to_manual, &[&"k_free"]).await.unwrap(), 1);
+    assert_refused(
+        two.execute(add_position, &[&"k_free"]).await,
+        "22023",
+        ONLY_MARKET,
+        "k_free",
+    );
+
+    // Whichever of the two changes commits first, the other waits and is refused.
+    for (id, first, second, reason) in [
+        ("k_pos", add_position, to_manual, STAYS),
+        ("k_kind", to_manual, add_position, ONLY_MARKET),
+    ] {
+        let tx = one.transaction().await.unwrap();
+        assert_eq!(tx.execute(first, &[&id]).await.unwrap(), 1);
+        let commit_when_blocked = async {
+            for _ in 0..1_000 {
+                let blocked: bool = owner
+                    .query_one(
+                        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+                         WHERE datname = current_database() AND usename = 'insights_config'
+                           AND wait_event_type = 'Lock')",
+                        &[],
+                    )
+                    .await
+                    .unwrap()
+                    .get(0);
+                if blocked {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            tx.commit().await.unwrap();
+        };
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 1] = [&id];
+        let (refused, ()) = tokio::join!(two.execute(second, &params), commit_when_blocked);
+        assert_refused(refused, "22023", reason, id);
+    }
+    drop((one, two));
+
+    drop((owner, idb));
     lock.release().await;
     db.drop_db().await;
 }

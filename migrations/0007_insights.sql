@@ -27,6 +27,9 @@ $$;
 ALTER ROLE insights_web SET statement_timeout = '5s';
 ALTER ROLE insights_config SET statement_timeout = '30s';
 ALTER ROLE insights_collector SET statement_timeout = '30s';
+-- The gateway's reads touch few rows, but their estimated cost can pass the JIT
+-- threshold; compiling then takes hundreds of times longer than running them.
+ALTER ROLE insights_web SET jit = off;
 
 CREATE SCHEMA IF NOT EXISTS activity AUTHORIZATION penatia_insights_owner;
 CREATE SCHEMA IF NOT EXISTS ledger AUTHORIZATION penatia_insights_owner;
