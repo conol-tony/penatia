@@ -12,14 +12,14 @@ export interface InsightsStoreSnapshot {
   alive: boolean;
   hide: boolean;
   sources: SourcesResponse | undefined;
-  sourcesAt: number | undefined;
   sourcesError: unknown;
   sourcesDialogOpen: boolean;
   toast: string | null;
   spendingSegment: SpendingSegment;
   todayCache: TodayResponse | undefined;
-  todayCacheAt: number | undefined;
   todayNonce: number;
+  /** Bumped by a write that finished after its dialog or page was left; open reports read again. */
+  writeNonce: number;
 }
 
 class InsightsStore {
@@ -29,7 +29,6 @@ class InsightsStore {
   private prefsLoaded = false;
   private hide = false;
   private sources: SourcesResponse | undefined = undefined;
-  private sourcesAt: number | undefined = undefined;
   private sourcesError: unknown = undefined;
   private sourcesSeq = 0;
   private sourcesDialogOpen = false;
@@ -37,8 +36,8 @@ class InsightsStore {
   private toastTimer: ReturnType<typeof setTimeout> | null = null;
   private spendingSegment: SpendingSegment = "work";
   private todayCache: TodayResponse | undefined = undefined;
-  private todayCacheAt: number | undefined = undefined;
   private todayNonce = 0;
+  private writeNonce = 0;
 
   private remembered = new Map<string, string>();
   private listeners = new Set<() => void>();
@@ -59,14 +58,13 @@ class InsightsStore {
       alive: this.alive,
       hide: this.hide,
       sources: this.sources,
-      sourcesAt: this.sourcesAt,
       sourcesError: this.sourcesError,
       sourcesDialogOpen: this.sourcesDialogOpen,
       toast: this.toast,
       spendingSegment: this.spendingSegment,
       todayCache: this.todayCache,
-      todayCacheAt: this.todayCacheAt,
       todayNonce: this.todayNonce,
+      writeNonce: this.writeNonce,
     };
   }
 
@@ -188,7 +186,6 @@ class InsightsStore {
         return;
       }
       this.sources = data;
-      this.sourcesAt = Date.now();
       this.sourcesError = undefined;
       this.emit();
     } catch (error) {
@@ -274,7 +271,6 @@ class InsightsStore {
   setTodayCache(data: TodayResponse, gen: number) {
     if (!this.isCurrent(gen)) return;
     this.todayCache = data;
-    this.todayCacheAt = Date.now();
     this.emit();
   }
 
@@ -282,9 +278,19 @@ class InsightsStore {
   invalidateTodayCache(gen: number) {
     if (!this.isCurrent(gen)) return;
     this.todayCache = undefined;
-    this.todayCacheAt = undefined;
     this.todayNonce += 1;
     this.emit();
+  }
+
+  /**
+   * A write succeeded after its dialog was closed or its page left. Whatever report is now open reads again,
+   * and nothing navigates, toasts or moves focus.
+   */
+  noteLateWrite(gen: number) {
+    if (!this.isCurrent(gen)) return;
+    this.writeNonce += 1;
+    this.invalidateTodayCache(gen);
+    void this.refreshSources();
   }
 
   /**
@@ -301,7 +307,6 @@ class InsightsStore {
           .then((fresh) => {
             if (this.isCurrent(gen)) {
               this.todayCache = fresh;
-              this.todayCacheAt = Date.now();
               this.emit();
             }
           })
@@ -320,14 +325,13 @@ class InsightsStore {
       this.toastTimer = null;
     }
     this.sources = undefined;
-    this.sourcesAt = undefined;
     this.sourcesError = undefined;
     this.sourcesSeq += 1;
     this.sourcesDialogOpen = false;
     this.toast = null;
     this.todayCache = undefined;
-    this.todayCacheAt = undefined;
     this.todayNonce = 0;
+    this.writeNonce = 0;
     this.remembered.clear();
     if (clearHistory) clearAllViewMemory();
   }

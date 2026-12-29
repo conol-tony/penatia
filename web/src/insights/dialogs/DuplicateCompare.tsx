@@ -5,8 +5,9 @@ import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, MASK } from "../money";
 import { insightsStore } from "../store";
-import type { PersonalResponse, Tx } from "../types";
+import type { Tx } from "../types";
 import { Dialog } from "../ui";
+import { findDuplicatePair, type LatestPersonal, type SaveOutcome } from "./outcome";
 
 export function DuplicateCompareDialog({
   open,
@@ -22,16 +23,16 @@ export function DuplicateCompareDialog({
   pair: { tx: Tx; original: Tx } | null;
   hide: boolean;
   onClose: () => void;
-  onReloadNeeded: () => Promise<PersonalResponse | null | void>;
-  onSaved: (message: string, focusId?: string, initiatedHash?: string) => Promise<void>;
+  onReloadNeeded: () => Promise<LatestPersonal>;
+  onSaved: (message: string, outcome: SaveOutcome) => Promise<void>;
 }) {
   const openSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
 
   // Freeze BOTH rows (IDs and opening versions) when opening so background refreshes never silently advance versions.
   const [openingPair, setOpeningPair] = useState<{ tx: Tx; original: Tx } | null>(null);
-  const [conflictPair, setConflictPair] = useState<{ tx: Tx; original: Tx } | null | undefined>(undefined);
-  const [busy, setBusy] = useState(false);
+  const [conflictPair, setConflictPair] = useState<{ tx: Tx; original: Tx } | "gone" | "failed" | null>(null);
+  const [busy, setBusy] = useState<false | "loading" | "saving">(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -46,19 +47,56 @@ export function DuplicateCompareDialog({
     wasOpenRef.current = true;
     openSeqRef.current += 1;
     setOpeningPair(pair);
-    setConflictPair(undefined);
+    setConflictPair(null);
     setBusy(false);
     setError("");
   }, [open, pair]);
 
+  useEffect(
+    () => () => {
+      openSeqRef.current += 1;
+    },
+    [],
+  );
+
   const missingOnRefresh = Boolean(open && openingPair && !pair);
 
+  /** Read both rows again after a conflict. A failed read is not a resolved pair: it blocks saving and offers Retry. */
+  const loadLatest = async (base: { tx: Tx; original: Tx }, submitSeq: number, gen: number) => {
+    const latest = await onReloadNeeded();
+    if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+    if (latest.status === "failed") {
+      setConflictPair("failed");
+      setError("One of these entries changed, and the latest versions could not be loaded.");
+      return;
+    }
+    const fresh = findDuplicatePair(latest.data, base.tx.id);
+    if (fresh && fresh.original.id === base.original.id) {
+      setConflictPair(fresh);
+      setError(
+        `One of these entries changed (versions ${base.tx.version}/${base.original.version} → ${fresh.tx.version}/${fresh.original.version}). Review and confirm before retrying.`,
+      );
+    } else {
+      setConflictPair("gone");
+      setError("One of these entries was already resolved or removed.");
+    }
+  };
+
+  const retryLatest = async () => {
+    if (!openingPair) return;
+    const submitSeq = openSeqRef.current;
+    const gen = insightsStore.getGeneration();
+    setBusy("loading");
+    await loadLatest(openingPair, submitSeq, gen);
+    if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
+  };
+
   const resolve = async (resolution: "same" | "both") => {
-    if (!openingPair || missingOnRefresh || conflictPair !== undefined) return;
+    if (!openingPair || missingOnRefresh || conflictPair !== null) return;
     const gen = insightsStore.getGeneration();
     const submitSeq = openSeqRef.current;
     const initiatedHash = window.location.hash;
-    setBusy(true);
+    setBusy("saving");
     setError("");
     try {
       await insightsApi.resolveDuplicate(token, openingPair.tx.id, {
@@ -68,45 +106,19 @@ export function DuplicateCompareDialog({
       });
       if (!insightsStore.isCurrent(gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
       await onSaved(
         resolution === "same" ? "Purchase matched" : "Both purchases counted",
-        "ins-review",
-        initiatedHash,
+        { focusId: "ins-review", initiatedHash, isActive: () => openSeqRef.current === submitSeq },
       );
       if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       if (isApiError(err) && err.status === 409 && err.code === "conflict") {
-        try {
-          const fresh = await onReloadNeeded();
-          if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-          const freshTx =
-            fresh && "transactions" in fresh
-              ? fresh.transactions.find((t) => t.id === openingPair.tx.id && t.duplicate_of === openingPair.original.id) ?? null
-              : null;
-          const freshOrig =
-            fresh && "transactions" in fresh
-              ? fresh.transactions.find((t) => t.id === openingPair.original.id) ?? null
-              : null;
-          if (freshTx && freshOrig) {
-            setConflictPair({ tx: freshTx, original: freshOrig });
-            setError(
-              `One of these entries changed (versions ${openingPair.tx.version}/${openingPair.original.version} → ${freshTx.version}/${freshOrig.version}). Review and confirm before retrying.`,
-            );
-          } else {
-            setConflictPair(null);
-            setError("One of these entries was already resolved or removed.");
-          }
-        } catch {
-          if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-          setConflictPair(null);
-          setError("One of these entries changed and the latest list could not be loaded.");
-        }
+        await loadLatest(openingPair, submitSeq, gen);
       } else {
         setError(isApiError(err) ? err.message : "Could not resolve duplicate.");
       }
@@ -116,7 +128,7 @@ export function DuplicateCompareDialog({
   };
 
   return (
-    <Dialog open={open && Boolean(openingPair)} title="Possible duplicate" onClose={onClose}>
+    <Dialog open={open && Boolean(openingPair)} title="Possible duplicate" saving={busy === "saving"} onClose={onClose}>
       {openingPair ? (
         <div className="ins-form">
           <p>These entries count once until you decide.</p>
@@ -149,18 +161,24 @@ export function DuplicateCompareDialog({
           {error ? (
             <div className="ins-box ins-warn" role="alert">
               <p>{error}</p>
-              {conflictPair ? (
+              {conflictPair !== null && typeof conflictPair === "object" ? (
                 <div className="ins-actions ins-space-sm">
                   <button
                     type="button"
                     className="ins-btn ins-primary"
                     onClick={() => {
                       setOpeningPair(conflictPair);
-                      setConflictPair(undefined);
+                      setConflictPair(null);
                       setError("");
                     }}
                   >
                     Use latest versions (v{conflictPair.tx.version} / v{conflictPair.original.version})
+                  </button>
+                </div>
+              ) : conflictPair === "failed" ? (
+                <div className="ins-actions ins-space-sm">
+                  <button type="button" className="ins-btn" disabled={busy !== false} onClick={() => void retryLatest()}>
+                    {busy ? "Loading…" : "Retry"}
                   </button>
                 </div>
               ) : null}
@@ -171,7 +189,7 @@ export function DuplicateCompareDialog({
             <button
               type="button"
               className="ins-btn"
-              disabled={busy || missingOnRefresh || conflictPair !== undefined}
+              disabled={busy !== false || missingOnRefresh || conflictPair !== null}
               onClick={() => void resolve("both")}
             >
               Keep both
@@ -180,7 +198,7 @@ export function DuplicateCompareDialog({
               type="button"
               className="ins-btn ins-primary"
               data-autofocus
-              disabled={busy || missingOnRefresh || conflictPair !== undefined}
+              disabled={busy !== false || missingOnRefresh || conflictPair !== null}
               onClick={() => void resolve("same")}
             >
               {busy ? "Saving…" : "Same purchase"}

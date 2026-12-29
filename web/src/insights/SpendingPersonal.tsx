@@ -17,10 +17,18 @@ import { CategoriseDialog } from "./dialogs/Categorise";
 import { DuplicateCompareDialog } from "./dialogs/DuplicateCompare";
 import { ImportCsvDialog } from "./dialogs/ImportCsv";
 import {
+  findDuplicatePair,
+  findTransaction,
+  type LatestPersonal,
+  type SaveOutcome,
+} from "./dialogs/outcome";
+import {
   centsToPlotNumber,
   formatMoney,
   formatPercent,
+  looksLikeAmount,
   MASK,
+  matchesSearch,
   parseMoneyCents,
   spokenText,
   sumMoneyCents,
@@ -66,14 +74,14 @@ export function SpendingPersonal({
 }) {
   const store = useInsightsStore();
   const hide = store.hide;
-  const [loaded, setLoaded] = useState<{ key: string; data: PersonalResponse; at: number } | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; data: PersonalResponse } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
-  // Search text stays in memory only behind opaque history.state key; cleared when Hide amounts switches on.
-  const [search, setSearch] = useState<string>(() => (hide ? "" : readCurrentViewMemory().search ?? ""));
+  // Search text stays in memory only, behind an opaque history.state key; switching Hide amounts clears it.
+  const [search, setSearch] = useState<string>(() => readCurrentViewMemory().search ?? "");
 
   // Dialog states
   const [addEditState, setAddEditState] = useState<{ open: boolean; txId: string | null }>({
@@ -99,13 +107,21 @@ export function SpendingPersonal({
     };
   }, []);
 
+  const clearSearch = useCallback(() => {
+    setSearch("");
+    writeCurrentViewMemory({ search: undefined });
+  }, []);
+
+  const lastHideRef = useRef(hide);
   useEffect(() => {
-    if (hide) setSearch("");
-  }, [hide]);
+    if (lastHideRef.current === hide) return;
+    lastHideRef.current = hide;
+    clearSearch();
+  }, [hide, clearSearch]);
 
   // Restore in-memory search text on same-view Back/Forward or generation change.
   useEffect(() => {
-    const syncMemory = () => setSearch(hide ? "" : readCurrentViewMemory().search ?? "");
+    const syncMemory = () => setSearch(readCurrentViewMemory().search ?? "");
     syncMemory();
     window.addEventListener("popstate", syncMemory);
     window.addEventListener("hashchange", syncMemory);
@@ -113,10 +129,10 @@ export function SpendingPersonal({
       window.removeEventListener("popstate", syncMemory);
       window.removeEventListener("hashchange", syncMemory);
     };
-  }, [store.generation, hide, month, category, all]);
+  }, [store.generation, month, category, all]);
 
   const fetchPersonal = useCallback(
-    async (signal?: AbortSignal): Promise<PersonalResponse | null> => {
+    async (signal?: AbortSignal): Promise<LatestPersonal | { status: "superseded" }> => {
       const gen = genRef.current;
       const seq = ++reqSeqRef.current;
       const key = month ?? "";
@@ -124,7 +140,7 @@ export function SpendingPersonal({
       setError(null);
       try {
         const res = await insightsApi.spendingPersonal(token, { month }, signal);
-        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return null;
+        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return { status: "superseded" };
         if (
           !res ||
           typeof res !== "object" ||
@@ -138,69 +154,86 @@ export function SpendingPersonal({
         ) {
           throw new Error("Invalid personal spending response");
         }
-        setLoaded({ key, data: res, at: Date.now() });
+        if (!mountedRef.current) return { status: "superseded" };
+        setLoaded({ key, data: res });
         setLoading(false);
-        // Validate dynamic category filter against known categories and flows; strip invalid ones via replaceState.
-        if (category) {
-          const validCats = new Set<string>([
-            ...(res.category_options ?? []),
-            ...res.categories.map((c) => c.name),
-            "Uncategorised",
-            "refund",
-            "income",
-            "transfer",
-            "work",
-          ]);
-          if (!validCats.has(category)) {
-            onNavigate(
-              serializeInsightsRoute({
-                view: "personal",
-                month: res.month,
-                category: "",
-                all,
-                focus,
-              }),
-              true,
-            );
-          }
-        }
-        if (focus === "review") {
-          requestAnimationFrame(() => {
-            reviewRef.current?.focus({ preventScroll: true });
-            reviewRef.current?.scrollIntoView({ block: "nearest" });
-          });
-        }
-        return res;
+        return { status: "ok", data: res };
       } catch (err) {
-        if (signal?.aborted || reqSeqRef.current !== seq) return null;
-        if (insightsStore.handleError(err, gen)) return null;
+        if (signal?.aborted || reqSeqRef.current !== seq) return { status: "superseded" };
+        if (insightsStore.handleError(err, gen)) return { status: "superseded" };
         setError({ key, err });
         setLoading(false);
-        return null;
+        return { status: "failed" };
       }
     },
-    [token, month, category, all, focus, onNavigate],
+    [token, month],
   );
 
+  // Category, "Show all" and focus only change what is shown of the month, so they never read it again.
+  const loadedRef = useRef(loaded);
+  loadedRef.current = loaded;
+  const busyRef = useRef(false);
+  busyRef.current = loading;
+  const lastReadRef = useRef("");
   useEffect(() => {
+    const trigger = `${reloadNonce}|${store.writeNonce}`;
+    const current = loadedRef.current;
+    if (month && current && !busyRef.current && lastReadRef.current === trigger && current.data.month === month) {
+      // The current month has just been given its name in the URL: the report on screen is already the right one.
+      if (current.key !== month) setLoaded({ key: month, data: current.data });
+      return;
+    }
+    lastReadRef.current = trigger;
     const ctrl = new AbortController();
     void fetchPersonal(ctrl.signal);
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void fetchPersonal(ctrl.signal);
-    }, 300_000);
-    const onVis = () => {
-      if (!document.hidden) void fetchPersonal(ctrl.signal);
+    return () => ctrl.abort();
+  }, [fetchPersonal, month, reloadNonce, store.writeNonce]);
+
+  useEffect(() => {
+    const refresh = () => {
+      if (!document.hidden) setReloadNonce((n) => n + 1);
     };
-    document.addEventListener("visibilitychange", onVis);
+    const timer = window.setInterval(refresh, 300_000);
+    document.addEventListener("visibilitychange", refresh);
     return () => {
-      ctrl.abort();
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("visibilitychange", refresh);
     };
-  }, [fetchPersonal, reloadNonce]);
+  }, []);
+
+  // Validate the dynamic category filter against known categories and flows; strip an invalid one via replaceState.
+  useEffect(() => {
+    const res = loaded?.data;
+    if (!res || !category || loaded.key !== (month ?? "")) return;
+    const known = new Set<string>([
+      ...(res.category_options ?? []),
+      ...res.categories.map((c) => c.name),
+      "Uncategorised",
+      "refund",
+      "income",
+      "transfer",
+      "work",
+    ]);
+    if (known.has(category)) return;
+    onNavigate(serializeInsightsRoute({ view: "personal", month: res.month, category: "", all, focus }), true);
+  }, [loaded, month, category, all, focus, onNavigate]);
+
+  // Focus and scrolling follow a navigation to the review queue, never a refresh of the page already shown.
+  const reviewFocusPendingRef = useRef(false);
+  useEffect(() => {
+    reviewFocusPendingRef.current = focus === "review";
+  }, [focus]);
+  useEffect(() => {
+    if (!loaded || loaded.key !== (month ?? "") || !reviewFocusPendingRef.current) return;
+    reviewFocusPendingRef.current = false;
+    requestAnimationFrame(() => {
+      reviewRef.current?.focus({ preventScroll: true });
+      reviewRef.current?.scrollIntoView({ block: "nearest" });
+    });
+  }, [loaded, month, focus]);
 
   const data = loaded?.data ?? null;
-  const loadedAt = loaded?.at ?? null;
+  const dataAsOf = loaded?.data.as_of ?? null;
   const isStaleMonth = Boolean(loaded && month && loaded.data.month !== month);
 
   const updateRoute = (
@@ -217,37 +250,50 @@ export function SpendingPersonal({
     );
   };
 
-  const handleAfterWrite = async (
-    message: string,
-    focusId?: string,
-    initiatedHash?: string,
-    targetMonth?: Month,
-  ) => {
+  /** A new history entry starts empty; carry the search over when only the list around it changes. */
+  const updateRouteKeepingSearch = (patch: Parameters<typeof updateRoute>[0]) => {
+    updateRoute(patch);
+    if (search) writeCurrentViewMemory({ search });
+  };
+
+  /** Fresh rows for a dialog that hit a conflict. A read overtaken by another one is repeated, not reported lost. */
+  const reloadForDialog = async (): Promise<LatestPersonal> => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const result = await fetchPersonal();
+      if (result.status !== "superseded") return result;
+      if (!mountedRef.current || !insightsStore.isCurrent(genRef.current)) break;
+    }
+    return { status: "failed" };
+  };
+
+  const handleAfterWrite = async (message: string, outcome: SaveOutcome) => {
     const gen = genRef.current;
     if (!insightsStore.isCurrent(gen)) return;
-    const stillOnOrigin =
-      mountedRef.current && (!initiatedHash || window.location.hash === initiatedHash);
-    if (!stillOnOrigin) {
-      insightsStore.invalidateTodayCache(gen);
-      void insightsStore.refreshSources();
+    const stillHere = () =>
+      mountedRef.current &&
+      insightsStore.isCurrent(gen) &&
+      window.location.hash === outcome.initiatedHash &&
+      outcome.isActive();
+    if (!stillHere()) {
+      insightsStore.noteLateWrite(gen);
       return;
     }
     const activeMo = data?.month ?? month ?? null;
-    if (targetMonth && activeMo && targetMonth !== activeMo) {
+    if (outcome.targetMonth && activeMo && outcome.targetMonth !== activeMo) {
       // M11: Move to the saved transaction's month so a backdated entry is immediately visible.
-      updateRoute({ month: targetMonth, category: "", all: false, focus: null });
+      clearSearch();
+      updateRoute({ month: outcome.targetMonth, category: "", all: false, focus: null });
       void insightsStore.notifyAfterWrite(token, gen);
       insightsStore.showToast(message);
       return;
     }
     await Promise.all([fetchPersonal(), insightsStore.notifyAfterWrite(token, gen)]);
-    if (!mountedRef.current || !insightsStore.isCurrent(gen)) return;
-    if (initiatedHash && window.location.hash !== initiatedHash) return;
+    if (!stillHere()) return;
     insightsStore.showToast(message);
-    if (focusId === "ins-review") {
-      requestAnimationFrame(() => reviewRef.current?.focus({ preventScroll: true }));
-    } else if (focusId === "ins-transactions") {
-      requestAnimationFrame(() => txRef.current?.focus({ preventScroll: true }));
+    // The dialog closes right after this and returns focus to its opener first.
+    if (outcome.focusId) {
+      const target = outcome.focusId === "ins-review" ? reviewRef : txRef;
+      requestAnimationFrame(() => target.current?.focus({ preventScroll: true }));
     }
   };
 
@@ -264,8 +310,7 @@ export function SpendingPersonal({
       const res = await insightsApi.setSubscriptionDecision(token, merchantKey, data.month, decision);
       if (!insightsStore.isCurrent(gen)) return;
       if (!mountedRef.current || window.location.hash !== initiatedHash) {
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
       // Contract §3: response replaces subscriptions block; also re-read personal/today/sources.
@@ -378,26 +423,11 @@ export function SpendingPersonal({
   );
 
   // Lookup active dialog transactions from latest loaded `data`
-  const editTx = addEditState.txId ? data.transactions.find((t) => t.id === addEditState.txId) ?? null : null;
-  const categoriseTx = categoriseTxId
-    ? data.transactions.find((t) => t.id === categoriseTxId) ?? null
-    : null;
-  const duplicatePair = duplicateTxId
-    ? (() => {
-        const revItem = data.review.items.find(
-          (i): i is { kind: "duplicate"; tx: Tx; original: Tx } =>
-            i.kind === "duplicate" && i.tx.id === duplicateTxId,
-        );
-        if (revItem) return { tx: revItem.tx, original: revItem.original };
-        const t = data.transactions.find((x) => x.id === duplicateTxId);
-        if (!t || !t.duplicate_of) return null;
-        const o = data.transactions.find((x) => x.id === t.duplicate_of);
-        return o ? { tx: t, original: o } : null;
-      })()
-    : null;
+  const editTx = addEditState.txId ? findTransaction(data, addEditState.txId) : null;
+  const categoriseTx = categoriseTxId ? findTransaction(data, categoriseTxId) : null;
+  const duplicatePair = duplicateTxId ? findDuplicatePair(data, duplicateTxId) : null;
 
   // Filtered transactions
-  const qLower = search.trim().toLowerCase();
   const filteredTxs = data.transactions.filter((t) => {
     if (category) {
       const catMatch =
@@ -405,19 +435,14 @@ export function SpendingPersonal({
         t.flow === category;
       if (!catMatch) return false;
     }
-    if (qLower) {
-      const haystack = [
-        t.merchant,
-        t.note,
-        txFlowLabel(t),
-        hide ? "" : t.amount,
-      ]
-        .join(" ")
-        .toLowerCase();
-      if (!haystack.includes(qLower)) return false;
-    }
-    return true;
+    return matchesSearch(
+      { merchant: t.merchant, note: t.note, label: txFlowLabel(t), amount: t.amount },
+      search,
+      hide,
+    );
   });
+  // Hidden amounts stay hidden in the field too, and such a search says why it finds nothing.
+  const searchMasked = hide && looksLikeAmount(search);
 
   const visibleTxs = all ? filteredTxs : filteredTxs.slice(0, 12);
   const filteredSpendCents = sumMoneyCents(
@@ -556,12 +581,12 @@ export function SpendingPersonal({
               Loading {month ? formatMonthYear(month) : "selected month"}… Showing {formatMonthYear(activeMonth)}
             </StatusPill>
           </div>
-        ) : error && loadedAt ? (
+        ) : error && dataAsOf ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
               {isStaleMonth && month
-                ? `Could not load ${formatMonthYear(month)} · showing ${formatMonthYear(activeMonth)} from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`
-                : `Refresh failed · showing data from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`}
+                ? `Could not load ${formatMonthYear(month)} · showing ${formatMonthYear(activeMonth)} from ${formatTimeInOffset(dataAsOf, offset)} ${formatOffsetLabel(offset)}`
+                : `Refresh failed · showing data from ${formatTimeInOffset(dataAsOf, offset)} ${formatOffsetLabel(offset)}`}
             </StatusPill>
             <div className="ins-actions">
               {isStaleMonth ? (
@@ -593,8 +618,7 @@ export function SpendingPersonal({
               aria-label="Month"
               value={activeMonth}
               onChange={(e) => {
-                setSearch("");
-                writeCurrentViewMemory({ search: undefined });
+                clearSearch();
                 updateRoute({ month: e.target.value, category: "", all: false });
               }}
             >
@@ -977,7 +1001,7 @@ export function SpendingPersonal({
                 <select
                   aria-label="Category filter"
                   value={category}
-                  onChange={(e) => updateRoute({ category: e.target.value, all: false })}
+                  onChange={(e) => updateRouteKeepingSearch({ category: e.target.value, all: false })}
                 >
                   <option value="">All categories</option>
                   {data.category_options.map((c) => (
@@ -993,8 +1017,10 @@ export function SpendingPersonal({
                 </select>
 
                 <input
-                  type="search"
+                  type={searchMasked ? "password" : "search"}
+                  autoComplete="off"
                   className="ins-grow"
+                  aria-describedby={searchMasked ? "ins-search-hidden" : undefined}
                   aria-label="Search transactions"
                   placeholder="Search transactions"
                   value={search}
@@ -1010,8 +1036,7 @@ export function SpendingPersonal({
                     type="button"
                     className="ins-link"
                     onClick={() => {
-                      setSearch("");
-                      writeCurrentViewMemory({ search: undefined });
+                      clearSearch();
                       updateRoute({ category: "", all: false });
                     }}
                   >
@@ -1020,18 +1045,27 @@ export function SpendingPersonal({
                 ) : null}
               </div>
 
+              {searchMasked ? (
+                <p id="ins-search-hidden" className="quiet small ins-space-bottom" role="status">
+                  Amounts cannot be searched while they are hidden.
+                </p>
+              ) : null}
+
               {filteredTxs.length === 0 ? (
                 <EmptyState
                   title="No matching transactions"
-                  description="Try a different category or search term."
+                  description={
+                    searchMasked
+                      ? "Search by merchant or category, or show amounts first."
+                      : "Try a different category or search term."
+                  }
                   action={
                     category || search ? (
                       <button
                         type="button"
                         className="ins-btn"
                         onClick={() => {
-                          setSearch("");
-                          writeCurrentViewMemory({ search: undefined });
+                          clearSearch();
                           updateRoute({ category: "", all: false });
                         }}
                       >
@@ -1101,7 +1135,7 @@ export function SpendingPersonal({
                     <button
                       type="button"
                       className="ins-btn ins-space-sm"
-                      onClick={() => updateRoute({ all: !all })}
+                      onClick={() => updateRouteKeepingSearch({ all: !all })}
                     >
                       {all ? "Show fewer" : `Show all ${filteredTxs.length}`}
                     </button>
@@ -1125,7 +1159,7 @@ export function SpendingPersonal({
         accounts={data.accounts}
         hide={hide}
         onClose={() => setAddEditState({ open: false, txId: null })}
-        onReloadNeeded={() => fetchPersonal()}
+        onReloadNeeded={reloadForDialog}
         onSaved={handleAfterWrite}
       />
 
@@ -1136,7 +1170,7 @@ export function SpendingPersonal({
         categoryOptions={data.category_options}
         hide={hide}
         onClose={() => setCategoriseTxId(null)}
-        onReloadNeeded={() => fetchPersonal()}
+        onReloadNeeded={reloadForDialog}
         onSaved={handleAfterWrite}
       />
 
@@ -1146,7 +1180,7 @@ export function SpendingPersonal({
         pair={duplicatePair}
         hide={hide}
         onClose={() => setDuplicateTxId(null)}
-        onReloadNeeded={() => fetchPersonal()}
+        onReloadNeeded={reloadForDialog}
         onSaved={handleAfterWrite}
       />
 
@@ -1155,13 +1189,14 @@ export function SpendingPersonal({
         token={token}
         accounts={data.accounts}
         todayLocal={data.today.local}
+        offsetMinutes={offset}
         hide={hide}
         onClose={() => setImportOpen(false)}
-        onImported={async (msg, initiatedHash, rejectedRowsWarning) => {
-          if (mountedRef.current && window.location.hash === initiatedHash && rejectedRowsWarning) {
+        onImported={async (msg, rejectedRowsWarning, outcome) => {
+          if (rejectedRowsWarning && mountedRef.current && window.location.hash === outcome.initiatedHash) {
             setImportNotice(msg);
           }
-          await handleAfterWrite(msg, "ins-transactions", initiatedHash);
+          await handleAfterWrite(msg, outcome);
         }}
       />
     </div>

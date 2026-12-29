@@ -5,8 +5,14 @@ import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, MASK } from "../money";
 import { insightsStore } from "../store";
-import type { PersonalResponse, RulePreviewResponse, Tx } from "../types";
+import type { RulePreviewResponse, Tx } from "../types";
 import { Dialog } from "../ui";
+import { findTransaction, type LatestPersonal, type SaveOutcome } from "./outcome";
+
+/** A preview belongs to one draft: the row, the chosen category and the version it was opened or reconciled at. */
+function previewKey(txId: string, category: string, version: number): string {
+  return `${txId}|${category}|${version}`;
+}
 
 export function CategoriseDialog({
   open,
@@ -24,8 +30,8 @@ export function CategoriseDialog({
   categoryOptions: readonly string[];
   hide: boolean;
   onClose: () => void;
-  onReloadNeeded: () => Promise<PersonalResponse | null | void>;
-  onSaved: (message: string, focusId?: string, initiatedHash?: string) => Promise<void>;
+  onReloadNeeded: () => Promise<LatestPersonal>;
+  onSaved: (message: string, outcome: SaveOutcome) => Promise<void>;
 }) {
   const openSeqRef = useRef(0);
   const wasOpenRef = useRef(false);
@@ -40,11 +46,13 @@ export function CategoriseDialog({
     data: RulePreviewResponse;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<false | "loading" | "saving">(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [ruleConflict, setRuleConflict] = useState<string | null>(null);
-  const [conflictLatest, setConflictLatest] = useState<Tx | null | undefined>(undefined);
+  /** The changed row to reconcile with, or why it cannot be shown. */
+  const [conflict, setConflict] = useState<Tx | "gone" | "failed" | null>(null);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   // Freeze opening row & version on open transition; background refreshes never silently advance expectedVersion.
   useEffect(() => {
@@ -69,19 +77,19 @@ export function CategoriseDialog({
     setError("");
     setNotice("");
     setRuleConflict(null);
-    setConflictLatest(undefined);
+    setConflict(null);
     setBusy(false);
   }, [open, tx]);
 
-  const activePreviewKey = openingTx && makeRule && category ? `${openingTx.id}|${category}` : "";
+  const activePreviewKey = openingTx && makeRule && category ? previewKey(openingTx.id, category, expectedVersion) : "";
   const preview = previewState && previewState.key === activePreviewKey ? previewState.data : null;
   const rowMissing = Boolean(open && openingTx && tx === null);
 
   const loadPreview = useCallback(
-    async (txId: string, cat: string, opts?: { preserveNotice?: boolean; signal?: AbortSignal }) => {
+    async (txId: string, cat: string, version: number, opts?: { preserveNotice?: boolean; signal?: AbortSignal }) => {
       const gen = insightsStore.getGeneration();
       const seq = ++previewSeqRef.current;
-      const key = `${txId}|${cat}`;
+      const key = previewKey(txId, cat, version);
       setPreviewState(null);
       setPreviewLoading(true);
       setError("");
@@ -110,9 +118,32 @@ export function CategoriseDialog({
       return;
     }
     const ctrl = new AbortController();
-    void loadPreview(openingTx.id, category, { signal: ctrl.signal });
+    void loadPreview(openingTx.id, category, expectedVersion, { signal: ctrl.signal });
     return () => ctrl.abort();
-  }, [open, openingTx?.id, makeRule, category, loadPreview]);
+  }, [open, openingTx?.id, makeRule, category, expectedVersion, previewNonce, loadPreview]);
+
+  useEffect(
+    () => () => {
+      openSeqRef.current += 1;
+      previewSeqRef.current += 1;
+    },
+    [],
+  );
+
+  const loadLatest = async (base: Tx, submitSeq: number, gen: number) => {
+    const latest = await onReloadNeeded();
+    if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+    setConflict(latest.status === "failed" ? "failed" : findTransaction(latest.data, base.id) ?? "gone");
+  };
+
+  const retryLatest = async () => {
+    if (!openingTx) return;
+    const submitSeq = openSeqRef.current;
+    const gen = insightsStore.getGeneration();
+    setBusy("loading");
+    await loadLatest(openingTx, submitSeq, gen);
+    if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
+  };
 
   const submit = async (withRule: boolean) => {
     if (!openingTx) return;
@@ -120,7 +151,7 @@ export function CategoriseDialog({
       setError("This transaction is no longer present in the loaded month.");
       return;
     }
-    if (conflictLatest !== undefined) {
+    if (conflict) {
       setError("Confirm updating the latest version before saving.");
       return;
     }
@@ -136,7 +167,7 @@ export function CategoriseDialog({
     const gen = insightsStore.getGeneration();
     const submitSeq = openSeqRef.current;
     const initiatedHash = window.location.hash;
-    setBusy(true);
+    setBusy("saving");
     setError("");
     setNotice("");
     setRuleConflict(null);
@@ -150,11 +181,14 @@ export function CategoriseDialog({
       });
       if (!insightsStore.isCurrent(gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
-      await onSaved(`Category saved · ${res.review_total} left to review`, "ins-review", initiatedHash);
+      await onSaved(`Category saved · ${res.review_total} left to review`, {
+        focusId: "ins-review",
+        initiatedHash,
+        isActive: () => openSeqRef.current === submitSeq,
+      });
       if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
@@ -162,7 +196,7 @@ export function CategoriseDialog({
       if (isApiError(err) && err.status === 409) {
         if (err.code === "preview_changed") {
           setNotice("Matching transactions changed since preview. Review the updated preview below before saving.");
-          await loadPreview(openingTx.id, category, { preserveNotice: true });
+          await loadPreview(openingTx.id, category, expectedVersion, { preserveNotice: true });
         } else if (err.code === "rule_exists") {
           const existingCat = typeof err.details?.category === "string" ? err.details.category : null;
           const existingFlow = typeof err.details?.flow === "string" ? err.details.flow : null;
@@ -173,24 +207,7 @@ export function CategoriseDialog({
               : "another target";
           setRuleConflict(`A rule for this pattern already exists for ${target}.`);
         } else if (err.code === "conflict") {
-          try {
-            const fresh = await onReloadNeeded();
-            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-            const latestRow =
-              fresh && "transactions" in fresh
-                ? fresh.transactions.find((t) => t.id === openingTx.id) ?? null
-                : null;
-            setConflictLatest(latestRow);
-            setNotice(
-              latestRow
-                ? `This transaction changed elsewhere (version ${openingTx.version} → ${latestRow.version}, now ${latestRow.category ?? "Uncategorised"}). Your category choice is kept.`
-                : "This transaction changed elsewhere and is no longer present in the loaded month.",
-            );
-          } catch {
-            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-            setConflictLatest(null);
-            setNotice("This transaction changed elsewhere and the latest version could not be loaded.");
-          }
+          await loadLatest(openingTx, submitSeq, gen);
         } else {
           setError(err.message);
         }
@@ -203,7 +220,7 @@ export function CategoriseDialog({
   };
 
   return (
-    <Dialog open={open && Boolean(openingTx)} title="Choose category" onClose={onClose}>
+    <Dialog open={open && Boolean(openingTx)} title="Choose category" saving={busy === "saving"} onClose={onClose}>
       {openingTx ? (
         <form
           className="ins-form"
@@ -219,7 +236,7 @@ export function CategoriseDialog({
             </p>
           </div>
 
-          {rowMissing ? (
+          {rowMissing && conflict !== "gone" ? (
             <div className="ins-box ins-warn" role="alert">
               This transaction is no longer present in the loaded month.
             </div>
@@ -228,19 +245,37 @@ export function CategoriseDialog({
           {notice ? (
             <div className="ins-box ins-warn" role="alert">
               <p>{notice}</p>
-              {conflictLatest ? (
+            </div>
+          ) : null}
+
+          {/* Rendered from the conflict itself, so editing the draft can never take the way out away. */}
+          {conflict ? (
+            <div className="ins-box ins-warn" role="alert">
+              <p>
+                {conflict === "failed"
+                  ? "This transaction changed elsewhere, and the latest version could not be loaded. Your category choice is kept."
+                  : conflict === "gone"
+                    ? "This transaction changed elsewhere and is no longer present in the loaded month."
+                    : `This transaction changed elsewhere (version ${openingTx.version} → ${conflict.version}, now ${conflict.category ?? "Uncategorised"}). Your category choice is kept.`}
+              </p>
+              {conflict === "failed" ? (
+                <div className="ins-actions ins-space-sm">
+                  <button type="button" className="ins-btn" disabled={busy !== false} onClick={() => void retryLatest()}>
+                    {busy ? "Loading…" : "Retry"}
+                  </button>
+                </div>
+              ) : conflict !== "gone" ? (
                 <div className="ins-actions ins-space-sm">
                   <button
                     type="button"
                     className="ins-btn ins-primary"
                     onClick={() => {
-                      setOpeningTx(conflictLatest);
-                      setExpectedVersion(conflictLatest.version);
-                      setConflictLatest(undefined);
-                      setNotice("");
+                      setOpeningTx(conflict);
+                      setExpectedVersion(conflict.version);
+                      setConflict(null);
                     }}
                   >
-                    Apply choice to latest (v{conflictLatest.version})
+                    Apply choice to latest (v{conflict.version})
                   </button>
                 </div>
               ) : null}
@@ -254,7 +289,7 @@ export function CategoriseDialog({
                 <button
                   type="button"
                   className="ins-btn ins-primary"
-                  disabled={busy}
+                  disabled={busy !== false}
                   onClick={() => void submit(false)}
                 >
                   Save category without a rule
@@ -268,6 +303,7 @@ export function CategoriseDialog({
             <select
               name="category"
               data-autofocus
+              disabled={busy !== false}
               value={category}
               onChange={(e) => {
                 setCategory(e.target.value);
@@ -287,6 +323,7 @@ export function CategoriseDialog({
             <input
               type="checkbox"
               checked={makeRule}
+              disabled={busy !== false}
               onChange={(e) => {
                 setMakeRule(e.target.checked);
                 setRuleConflict(null);
@@ -328,7 +365,11 @@ export function CategoriseDialog({
                     Only uncategorised purchases and refunds match. Manual categories stay as entered.
                   </p>
                 </>
-              ) : null}
+              ) : (
+                <button type="button" className="ins-link" onClick={() => setPreviewNonce((n) => n + 1)}>
+                  Retry preview
+                </button>
+              )}
             </div>
           ) : null}
 
@@ -339,13 +380,13 @@ export function CategoriseDialog({
           ) : null}
 
           <div className="ins-actions ins-end">
-            <button type="button" className="ins-btn" onClick={onClose} disabled={busy}>
+            <button type="button" className="ins-btn" onClick={onClose} disabled={busy !== false}>
               Cancel
             </button>
             <button
               type="submit"
               className="ins-btn ins-primary"
-              disabled={busy || rowMissing || conflictLatest !== undefined || (makeRule && (!preview || previewLoading))}
+              disabled={busy !== false || rowMissing || conflict !== null || (makeRule && (!preview || previewLoading))}
             >
               {busy ? "Saving…" : makeRule ? "Save category and rule" : "Save category"}
             </button>

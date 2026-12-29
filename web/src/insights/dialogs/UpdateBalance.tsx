@@ -7,6 +7,7 @@ import { formatMoney, parseUserMoneyInput } from "../money";
 import { insightsStore } from "../store";
 import type { Day, WealthResponse } from "../types";
 import { Dialog } from "../ui";
+import type { SaveOutcome } from "./outcome";
 
 type ManualHoldingOption = WealthResponse["manual_holdings"][number];
 
@@ -27,7 +28,7 @@ export function UpdateBalanceDialog({
   todayLocal: Day;
   hide: boolean;
   onClose: () => void;
-  onSaved: (holdingId: string, message: string, initiatedHash: string) => Promise<void>;
+  onSaved: (holdingId: string, message: string, outcome: SaveOutcome) => Promise<void>;
 }) {
   const [holdingId, setHoldingId] = useState(initialHoldingId);
   const [amount, setAmount] = useState("");
@@ -59,6 +60,13 @@ export function UpdateBalanceDialog({
     setError("");
   }, [open, initialHoldingId, manualHoldings, todayLocal]);
 
+  useEffect(
+    () => () => {
+      openSeqRef.current += 1;
+    },
+    [],
+  );
+
   const selected = manualHoldings.find((h) => h.holding_id === holdingId) ?? null;
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -88,12 +96,13 @@ export function UpdateBalanceDialog({
       });
       if (!insightsStore.isCurrent(gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-        // User closed dialog or navigated away while write was in flight: invalidate caches without hijacking route.
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
-      await onSaved(selected.holding_id, `${selected.name} saved for ${formatDayShort(day)}`, initiatedHash);
+      await onSaved(selected.holding_id, `${selected.name} saved for ${formatDayShort(day)}`, {
+        initiatedHash,
+        isActive: () => openSeqRef.current === submitSeq,
+      });
       if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
@@ -105,7 +114,7 @@ export function UpdateBalanceDialog({
   };
 
   return (
-    <Dialog open={open && manualHoldings.length > 0} title="Update a balance" onClose={onClose}>
+    <Dialog open={open && manualHoldings.length > 0} title="Update a balance" saving={busy} onClose={onClose}>
       {selected ? (
         <form className="ins-form" onSubmit={handleSubmit}>
           <label className="ins-field">

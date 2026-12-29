@@ -5,8 +5,9 @@ import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, MASK, parseMoneyCents, parseUserMoneyInput } from "../money";
 import { insightsStore } from "../store";
-import type { Day, PersonalResponse, Tx, TxFlow } from "../types";
+import type { Day, Tx, TxFlow } from "../types";
 import { Dialog } from "../ui";
+import { findTransaction, type LatestPersonal, type SaveOutcome } from "./outcome";
 
 const FLOW_OPTIONS: readonly { value: TxFlow; label: string }[] = [
   { value: "spend", label: "Purchase" },
@@ -102,8 +103,8 @@ export function AddEditTxDialog({
   accounts: readonly string[];
   hide: boolean;
   onClose: () => void;
-  onReloadNeeded: () => Promise<PersonalResponse | null | void>;
-  onSaved: (message: string, focusId?: string, initiatedHash?: string, targetMonth?: string) => Promise<void>;
+  onReloadNeeded: () => Promise<LatestPersonal>;
+  onSaved: (message: string, outcome: SaveOutcome) => Promise<void>;
 }) {
   // Fresh client_id per dialog opening, reused on retry (TASK-20.md §3).
   const clientIdRef = useRef<string>("");
@@ -127,7 +128,7 @@ export function AddEditTxDialog({
   const [day, setDay] = useState(defaultDay);
   const [account, setAccount] = useState("");
   const [note, setNote] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<false | "loading" | "saving">(false);
   const [error, setError] = useState("");
   const [flowError, setFlowError] = useState("");
   const [conflictState, setConflictState] = useState<{
@@ -187,12 +188,59 @@ export function AddEditTxDialog({
     }
   }, [open, hide, mode, dirty.note, dirty.merchant, dirty.amount]);
 
+  useEffect(
+    () => () => {
+      openSeqRef.current += 1;
+    },
+    [],
+  );
+
   const isEdit = mode === "edit";
   const isManual = !isEdit || openingTx?.origin === "manual";
   const rowMissingOnRefresh = isEdit && openingTx !== null && tx === null;
   const categoryDisabled = flow !== "spend" && flow !== "refund";
   const noteConcealed = isEdit && hide && Boolean(openingTx?.note) && !replaceNote;
   const merchantConcealed = isEdit && isManual && hide && Boolean(openingTx?.merchant) && !replaceMerchant;
+
+  /** Read the row again after a conflict. A failed read keeps the draft, blocks saving and offers Retry. */
+  const loadLatest = async (base: Tx, submitSeq: number, gen: number) => {
+    const latest = await onReloadNeeded();
+    if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+    if (latest.status === "failed") {
+      setConflictState({
+        message: "This transaction changed elsewhere, and the latest version could not be loaded. Your draft is kept.",
+        latest: null,
+        changes: [],
+        loadFailed: true,
+      });
+      return;
+    }
+    const row = findTransaction(latest.data, base.id);
+    setConflictState(
+      row
+        ? {
+            message: `This transaction changed elsewhere (version ${base.version} → ${row.version}). Your draft is kept.`,
+            latest: row,
+            changes: describeTxChanges(base, row, hide),
+            loadFailed: false,
+          }
+        : {
+            message: "This transaction changed elsewhere and is no longer in the loaded month.",
+            latest: null,
+            changes: [],
+            loadFailed: false,
+          },
+    );
+  };
+
+  const retryLatest = async () => {
+    if (!openingTx) return;
+    const submitSeq = openSeqRef.current;
+    const gen = insightsStore.getGeneration();
+    setBusy("loading");
+    await loadLatest(openingTx, submitSeq, gen);
+    if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
+  };
 
   const reconcileConflict = () => {
     if (!conflictState?.latest) return;
@@ -249,7 +297,7 @@ export function AddEditTxDialog({
         return;
       }
 
-      setBusy(true);
+      setBusy("saving");
       try {
         const res = await insightsApi.addTransaction(token, {
           client_id: clientIdRef.current,
@@ -263,15 +311,17 @@ export function AddEditTxDialog({
         });
         if (!insightsStore.isCurrent(gen)) return;
         if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-          insightsStore.invalidateTodayCache(gen);
-          void insightsStore.refreshSources();
+          insightsStore.noteLateWrite(gen);
           return;
         }
         await onSaved(
           res.possible_duplicate ? "Possible duplicate · counted once" : "Transaction added",
-          res.possible_duplicate ? "ins-review" : "ins-transactions",
-          initiatedHash,
-          res.tx?.day?.slice(0, 7) ?? day.slice(0, 7),
+          {
+            focusId: res.possible_duplicate ? "ins-review" : "ins-transactions",
+            initiatedHash,
+            targetMonth: res.tx?.day?.slice(0, 7) ?? day.slice(0, 7),
+            isActive: () => openSeqRef.current === submitSeq,
+          },
         );
         if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
       } catch (err) {
@@ -347,20 +397,22 @@ export function AddEditTxDialog({
       }
     }
 
-    setBusy(true);
+    setBusy("saving");
     try {
       const res = await insightsApi.patchTransaction(token, openingTx.id, body);
       if (!insightsStore.isCurrent(gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
       await onSaved(
         res.possible_duplicate ? "Possible duplicate · counted once" : "Transaction updated",
-        res.possible_duplicate ? "ins-review" : "ins-transactions",
-        initiatedHash,
-        res.tx?.day?.slice(0, 7),
+        {
+          focusId: res.possible_duplicate ? "ins-review" : "ins-transactions",
+          initiatedHash,
+          targetMonth: res.tx?.day?.slice(0, 7),
+          isActive: () => openSeqRef.current === submitSeq,
+        },
       );
       if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
@@ -368,37 +420,7 @@ export function AddEditTxDialog({
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       if (isApiError(err)) {
         if (err.status === 409 && err.code === "conflict") {
-          try {
-            const fresh = await onReloadNeeded();
-            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-            const latestRow =
-              fresh && "transactions" in fresh
-                ? fresh.transactions.find((t) => t.id === openingTx.id) ?? null
-                : null;
-            if (!latestRow) {
-              setConflictState({
-                message: "This transaction changed elsewhere and is no longer in the loaded month.",
-                latest: null,
-                changes: [],
-                loadFailed: fresh === null,
-              });
-            } else {
-              setConflictState({
-                message: `This transaction changed elsewhere (version ${openingTx.version} → ${latestRow.version}). Your draft is kept.`,
-                latest: latestRow,
-                changes: describeTxChanges(openingTx, latestRow, hide),
-                loadFailed: false,
-              });
-            }
-          } catch {
-            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
-            setConflictState({
-              message: "This transaction changed elsewhere, and the latest version could not be loaded.",
-              latest: null,
-              changes: [],
-              loadFailed: true,
-            });
-          }
+          await loadLatest(openingTx, submitSeq, gen);
         } else if (err.status === 422 && err.code === "invalid_transition") {
           setFlowError(err.message);
         } else {
@@ -413,7 +435,7 @@ export function AddEditTxDialog({
   };
 
   return (
-    <Dialog open={open} title={isEdit ? "Edit transaction" : "Add transaction"} onClose={onClose}>
+    <Dialog open={open} title={isEdit ? "Edit transaction" : "Add transaction"} saving={busy === "saving"} onClose={onClose}>
       <form className="ins-form" onSubmit={handleSubmit}>
         {rowMissingOnRefresh ? (
           <div className="ins-box ins-warn" role="alert">
@@ -431,6 +453,12 @@ export function AddEditTxDialog({
               <div className="ins-actions ins-space-sm">
                 <button type="button" className="ins-btn ins-primary" onClick={reconcileConflict}>
                   Apply my draft to latest (v{conflictState.latest.version})
+                </button>
+              </div>
+            ) : conflictState.loadFailed ? (
+              <div className="ins-actions ins-space-sm">
+                <button type="button" className="ins-btn" disabled={busy !== false} onClick={() => void retryLatest()}>
+                  {busy ? "Loading…" : "Retry"}
                 </button>
               </div>
             ) : null}
@@ -634,13 +662,13 @@ export function AddEditTxDialog({
         ) : null}
 
         <div className="ins-actions ins-end">
-          <button type="button" className="ins-btn" onClick={onClose} disabled={busy}>
+          <button type="button" className="ins-btn" onClick={onClose} disabled={busy !== false}>
             Cancel
           </button>
           <button
             type="submit"
             className="ins-btn ins-primary"
-            disabled={busy || rowMissingOnRefresh || Boolean(conflictState)}
+            disabled={busy !== false || rowMissingOnRefresh || Boolean(conflictState)}
           >
             {busy ? "Saving…" : isEdit ? "Save changes" : "Save transaction"}
           </button>

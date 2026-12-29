@@ -7,6 +7,7 @@ import { formatUnitPrice, parseUserPriceInput } from "../money";
 import { insightsStore } from "../store";
 import type { Day, Holding } from "../types";
 import { Dialog } from "../ui";
+import type { SaveOutcome } from "./outcome";
 
 export function SetPriceDialog({
   open,
@@ -23,7 +24,7 @@ export function SetPriceDialog({
   todayLocal: Day;
   hide: boolean;
   onClose: () => void;
-  onSaved: (holdingId: string, message: string, initiatedHash: string) => Promise<void>;
+  onSaved: (holdingId: string, message: string, outcome: SaveOutcome) => Promise<void>;
 }) {
   const [price, setPrice] = useState("");
   const [day, setDay] = useState(todayLocal);
@@ -48,6 +49,13 @@ export function SetPriceDialog({
     setBusy(false);
     setError("");
   }, [open, holding?.id, todayLocal]);
+
+  useEffect(
+    () => () => {
+      openSeqRef.current += 1;
+    },
+    [],
+  );
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -76,11 +84,13 @@ export function SetPriceDialog({
       });
       if (!insightsStore.isCurrent(gen)) return;
       if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
-        insightsStore.invalidateTodayCache(gen);
-        void insightsStore.refreshSources();
+        insightsStore.noteLateWrite(gen);
         return;
       }
-      await onSaved(holding.id, `${holding.name} price saved for ${formatDayShort(day)}`, initiatedHash);
+      await onSaved(holding.id, `${holding.name} price saved for ${formatDayShort(day)}`, {
+        initiatedHash,
+        isActive: () => openSeqRef.current === submitSeq,
+      });
       if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
@@ -92,7 +102,7 @@ export function SetPriceDialog({
   };
 
   return (
-    <Dialog open={open && Boolean(holding)} title="Set price" onClose={onClose}>
+    <Dialog open={open && Boolean(holding)} title="Set price" saving={busy} onClose={onClose}>
       {holding ? (
         <form className="ins-form" onSubmit={handleSubmit}>
           <div>

@@ -15,6 +15,7 @@ import {
   parseDay,
 } from "./dates";
 import { SetPriceDialog } from "./dialogs/SetPrice";
+import type { SaveOutcome } from "./dialogs/outcome";
 import { UpdateBalanceDialog } from "./dialogs/UpdateBalance";
 import {
   centsToPlotNumber,
@@ -104,7 +105,6 @@ export function Wealth({
     ccy: WealthCcy;
     scope: WealthScope;
     data: WealthResponse;
-    at: number;
   } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
@@ -140,13 +140,13 @@ export function Wealth({
       setError(null);
       try {
         const res = await insightsApi.wealth(token, { range, ccy, scope }, signal);
-        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return;
+        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq || !mountedRef.current) return;
         if (!res || typeof res !== "object" || !res.today || !Array.isArray(res.accounts) || !Array.isArray(res.allocation)) {
           throw new Error("Invalid wealth response");
         }
         const resolvedCcy: WealthCcy = res.ccy === "USD" || res.ccy === "SGD" ? res.ccy : ccy;
         const resolvedScope: WealthScope = res.scope === "liquid" || res.scope === "all" ? res.scope : scope;
-        setLoaded({ key, range, ccy: resolvedCcy, scope: resolvedScope, data: res, at: Date.now() });
+        setLoaded({ key, range, ccy: resolvedCcy, scope: resolvedScope, data: res });
         setLoading(false);
         const curHolding = holdingRef.current;
         const allHoldings = res.accounts.flatMap((a) => a.holdings);
@@ -188,7 +188,7 @@ export function Wealth({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", onVis);
     };
-  }, [fetchWealth, reloadNonce]);
+  }, [fetchWealth, reloadNonce, store.writeNonce]);
 
   const updateRoute = (
     patch: Partial<{ range: WealthRange; ccy: WealthCcy; scope: WealthScope; holding: string }>,
@@ -204,28 +204,26 @@ export function Wealth({
     );
   };
 
-  const handleAfterWrite = async (holdingId: string, message: string, initiatedHash?: string) => {
+  const handleAfterWrite = async (holdingId: string, message: string, outcome: SaveOutcome) => {
     const gen = genRef.current;
     if (!insightsStore.isCurrent(gen)) return;
-    const stillOnOrigin =
+    const stillHere = () =>
       mountedRef.current &&
-      (!initiatedHash || window.location.hash === initiatedHash);
-    if (!stillOnOrigin) {
-      // User navigated away while write was in flight: refresh sources & invalidate /today
-      // so revisiting loads authoritative data, without hijacking navigation or toasting.
-      insightsStore.invalidateTodayCache(gen);
-      void insightsStore.refreshSources();
+      insightsStore.isCurrent(gen) &&
+      window.location.hash === outcome.initiatedHash &&
+      outcome.isActive();
+    if (!stillHere()) {
+      insightsStore.noteLateWrite(gen);
       return;
     }
     await Promise.all([fetchWealth(), insightsStore.notifyAfterWrite(token, gen)]);
-    if (!mountedRef.current || !insightsStore.isCurrent(gen)) return;
-    if (initiatedHash && window.location.hash !== initiatedHash) return;
+    if (!stillHere()) return;
     updateRoute({ holding: holdingId });
     insightsStore.showToast(message);
   };
 
   const data = loaded?.data ?? null;
-  const loadedAt = loaded?.at ?? null;
+  const dataAsOf = loaded?.data.as_of ?? null;
   const displayCcy: WealthCcy = loaded?.ccy ?? ccy;
   const displayScope: WealthScope = loaded?.scope ?? scope;
   const displayRange: WealthRange = loaded?.range ?? range;
@@ -452,15 +450,15 @@ export function Wealth({
           <div className="ins-box ins-between" role="status">
             <StatusPill tone="info">
               Loading {requestedLabel}… Showing {showingLabel}
-              {loadedAt ? ` from ${formatTimeInOffset(loadedAt, offset)} ${tz}` : ""}
+              {dataAsOf ? ` from ${formatTimeInOffset(dataAsOf, offset)} ${tz}` : ""}
             </StatusPill>
           </div>
-        ) : error && loadedAt ? (
+        ) : error && dataAsOf ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
               {isStaleFilter
-                ? `Could not load ${requestedLabel} · showing ${showingLabel} from ${formatTimeInOffset(loadedAt, offset)} ${tz}`
-                : `Refresh failed · showing ${showingLabel} from ${formatTimeInOffset(loadedAt, offset)} ${tz}`}
+                ? `Could not load ${requestedLabel} · showing ${showingLabel} from ${formatTimeInOffset(dataAsOf, offset)} ${tz}`
+                : `Refresh failed · showing ${showingLabel} from ${formatTimeInOffset(dataAsOf, offset)} ${tz}`}
             </StatusPill>
             <div className="ins-actions">
               {isStaleFilter ? (
