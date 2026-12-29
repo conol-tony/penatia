@@ -25,4 +25,46 @@ exceptions = [
     # normalisation (stringprep). There is no tokio-postgres without them.
     { crate = "unicode-normalization", allow = ["Unicode-3.0"] },
     { crate = "unicode-properties", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1). rustls cryptographic and certificate verification crates (ISC).
+    { crate = "ring", allow = ["ISC"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "rustls-webpki", allow = ["ISC"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "untrusted", allow = ["ISC"] },
+    # NOT YET RULED ON (penatia#19, §11 P1). ICU4X Unicode data tables pulled in by reqwest -> url -> idna.
+    { crate = "icu_collections", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_locale_core", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_normalizer", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_normalizer_data", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_properties", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_properties_data", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "icu_provider", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "litemap", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "potential_utf", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "tinystr", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "writeable", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "yoke", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "yoke-derive", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "zerofrom", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "zerofrom-derive", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "zerotrie", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "zerovec", allow = ["Unicode-3.0"] },
+    # NOT YET RULED ON (penatia#19, §11 P1).
+    { crate = "zerovec-derive", allow = ["Unicode-3.0"] },
 ]

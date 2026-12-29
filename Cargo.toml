@@ -9,6 +9,7 @@ members = [
     "crates/penatia",
     "crates/penatia-wire",
     "crates/penatia-agent",
+    "crates/penatia-insights-collector",
     "plugins/daikin-remote",
     "plugins/host",
     "plugins/test-fixture",
@@ -46,6 +47,7 @@ hex = "0.4"
 hmac = "0.13"
 proptest = { version = "1", default-features = false, features = ["std"] }
 rand = "0.10"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots"] }
 http-body-util = "0.1"
 # Serial ports: termios, poll, a custom ioctl. Not `serialport` (MPL-2.0).
 rustix = { version = "1", features = ["event", "fs", "pty", "termios"] }
@@ -61,6 +63,7 @@ toml = "1"
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "fmt"] }
+url = "2"
 # DR-0011: Wasmtime is not pinned. A plain major requirement, moved forward by
 # Dependabot; Cranelift is enabled because signed .wasm is JIT-compiled on the
 # device. No `=` pin, no .cwasm.

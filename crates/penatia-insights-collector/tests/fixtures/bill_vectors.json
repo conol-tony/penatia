@@ -1,0 +1,21 @@
+{"version":1,
+"due_dates":[
+{"name":"day 31, six months","starts_on":"2026-01-01","ends_on":null,"interval":"monthly","day_of_month":31,"month_of_year":null,"from":"2026-01-01","to":"2026-06-30","expect":["2026-01-31","2026-02-28","2026-03-31","2026-04-30","2026-05-31","2026-06-30"]},
+{"name":"day 29, leap February","starts_on":"2024-01-01","ends_on":null,"interval":"monthly","day_of_month":29,"month_of_year":null,"from":"2024-02-01","to":"2024-02-29","expect":["2024-02-29"]},
+{"name":"day 29, plain February","starts_on":"2024-01-01","ends_on":null,"interval":"monthly","day_of_month":29,"month_of_year":null,"from":"2026-02-01","to":"2026-02-28","expect":["2026-02-28"]},
+{"name":"day 30, plain February","starts_on":"2024-01-01","ends_on":null,"interval":"monthly","day_of_month":30,"month_of_year":null,"from":"2026-02-01","to":"2026-03-31","expect":["2026-02-28","2026-03-30"]},
+{"name":"yearly 29 February","starts_on":"2024-01-01","ends_on":null,"interval":"yearly","day_of_month":29,"month_of_year":2,"from":"2024-01-01","to":"2028-12-31","expect":["2024-02-29","2025-02-28","2026-02-28","2027-02-28","2028-02-29"]},
+{"name":"yearly 31 April","starts_on":"2026-01-01","ends_on":null,"interval":"yearly","day_of_month":31,"month_of_year":4,"from":"2026-01-01","to":"2027-12-31","expect":["2026-04-30","2027-04-30"]},
+{"name":"inclusive start and end","starts_on":"2026-12-15","ends_on":"2027-02-15","interval":"monthly","day_of_month":15,"month_of_year":null,"from":"2026-12-01","to":"2027-03-31","expect":["2026-12-15","2027-01-15","2027-02-15"]},
+{"name":"start and end inside a month","starts_on":"2026-12-16","ends_on":"2027-02-14","interval":"monthly","day_of_month":15,"month_of_year":null,"from":"2026-12-01","to":"2027-03-31","expect":["2027-01-15"]},
+{"name":"range of one day","starts_on":"2026-01-01","ends_on":null,"interval":"monthly","day_of_month":5,"month_of_year":null,"from":"2026-12-05","to":"2026-12-05","expect":["2026-12-05"]},
+{"name":"range between two due dates","starts_on":"2026-01-01","ends_on":null,"interval":"monthly","day_of_month":5,"month_of_year":null,"from":"2026-12-06","to":"2027-01-04","expect":[]},
+{"name":"future due date in the month","starts_on":"2026-01-01","ends_on":null,"interval":"monthly","day_of_month":30,"month_of_year":null,"from":"2026-12-01","to":"2026-12-31","expect":["2026-12-30"]},
+{"name":"future due date not yet due","starts_on":"2026-01-01","ends_on":null,"interval":"monthly","day_of_month":30,"month_of_year":null,"from":"2026-12-01","to":"2026-12-28","expect":[]}
+],
+"version_sets":[
+{"name":"two versions due in December","versions":[{"starts_on":"2026-01-01","ends_on":"2026-12-10","interval":"monthly","day_of_month":5,"month_of_year":null},{"starts_on":"2026-12-11","ends_on":null,"interval":"monthly","day_of_month":20,"month_of_year":null}],"accept":false},
+{"name":"second version from January","versions":[{"starts_on":"2026-01-01","ends_on":"2026-12-10","interval":"monthly","day_of_month":5,"month_of_year":null},{"starts_on":"2027-01-01","ends_on":null,"interval":"monthly","day_of_month":20,"month_of_year":null}],"accept":true},
+{"name":"overlapping ranges","versions":[{"starts_on":"2026-01-01","ends_on":"2026-12-31","interval":"monthly","day_of_month":5,"month_of_year":null},{"starts_on":"2026-12-01","ends_on":null,"interval":"monthly","day_of_month":5,"month_of_year":null}],"accept":false},
+{"name":"frequency change under one id","versions":[{"starts_on":"2026-01-01","ends_on":"2026-12-31","interval":"monthly","day_of_month":5,"month_of_year":null},{"starts_on":"2027-01-01","ends_on":null,"interval":"yearly","day_of_month":5,"month_of_year":1}],"accept":false}
+]}
