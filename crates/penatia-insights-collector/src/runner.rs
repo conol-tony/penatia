@@ -12,10 +12,10 @@ use reqwest::Client;
 use serde_json::json;
 use time::{Date, Duration as TimeDuration, OffsetDateTime};
 use tokio::sync::watch;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::adapters::{Adapter, AdapterContext, PrReviewsCache, ProviderEndpoints, adapter_for};
-use crate::clock::{Clock, format_date, local_date, parse_date, sub_days};
+use crate::clock::{Clock, date_range_inclusive, format_date, local_date, parse_date, sub_days};
 use crate::config::InsightsConfig;
 use crate::http::RetryPolicy;
 use crate::redact::redact_error;
@@ -60,6 +60,8 @@ impl Default for RunnerOptions {
 pub enum RunOutcome {
     SkippedUnconfigured,
     SkippedLocked,
+    /// A price source without a holding: nothing was asked and nothing was recorded.
+    SkippedNoHoldings,
     Succeeded,
     Incomplete,
     Failed,
@@ -217,6 +219,9 @@ pub async fn run_once(
     source: SourceId,
     cancel: &watch::Receiver<bool>,
 ) -> Result<RunOutcome, StoreError> {
+    config
+        .check_accepted_gaps(clock.now_utc())
+        .map_err(StoreError::Config)?;
     if !store.try_lock_source(source).await? {
         info!(
             source = source.as_str(),
@@ -248,13 +253,12 @@ struct RunScope<'a> {
 }
 
 impl RunScope<'_> {
-    /// Record a failed run (§3.3 #2) with the retry time that fits the error. `cursor` is given
-    /// only when the run has stored newer days before.
+    /// Record a failed run (§3.3 #2) with the retry time that fits the error. The cursor stays
+    /// as the last stored chunk left it.
     async fn fail(
         &self,
         store: &CollectorStore,
         err: &FetchError,
-        cursor: Option<&serde_json::Value>,
     ) -> Result<RunOutcome, StoreError> {
         let mut timed = err.clone();
         if let Some(deadline) = err.retry_deadline {
@@ -268,14 +272,13 @@ impl RunScope<'_> {
             self.local_offset,
             self.max_jitter_s,
         );
-        self.record_failure(store, err, cursor, next_try).await
+        self.record_failure(store, err, next_try).await
     }
 
     async fn record_failure(
         &self,
         store: &CollectorStore,
         err: &FetchError,
-        cursor: Option<&serde_json::Value>,
         next_attempt_at: OffsetDateTime,
     ) -> Result<RunOutcome, StoreError> {
         let status = RunStatus {
@@ -283,7 +286,7 @@ impl RunScope<'_> {
                 error: err,
                 secrets: self.secrets,
             },
-            cursor,
+            cursor: None,
             next_attempt_at,
             previous_incomplete_at: self.previous_incomplete_at,
         };
@@ -293,8 +296,10 @@ impl RunScope<'_> {
         Ok(RunOutcome::Failed)
     }
 
-    /// Commit one batch together with the outcome that `progress` has once it is stored. Returns
-    /// that outcome, or `None` when the write failed and the run must end.
+    /// Commit one batch together with the outcome that `progress` has once it is stored: complete,
+    /// or incomplete while a day is open. Returns that outcome, or `None` when the write failed
+    /// and the run must end. A range that failed before keeps its days open, so such a batch is
+    /// stored as incomplete, and the run records the failure once more at its end.
     ///
     /// A refused plan or a database write error is recorded in `activity.source`, so the source
     /// is not fetched again every 60 seconds.
@@ -306,16 +311,9 @@ impl RunScope<'_> {
     ) -> Result<Option<RunOutcome>, StoreError> {
         let cursor = progress.cursor();
         let gap = progress.gap();
-        let (outcome, result) = match (&progress.failure, &gap) {
-            (Some(error), _) => (
-                LiveOutcome::Failed {
-                    error,
-                    secrets: self.secrets,
-                },
-                RunOutcome::Failed,
-            ),
-            (None, Some(gap)) => (LiveOutcome::Incomplete { gap }, RunOutcome::Incomplete),
-            (None, None) => (
+        let (outcome, result) = match &gap {
+            Some(gap) => (LiveOutcome::Incomplete { gap }, RunOutcome::Incomplete),
+            None => (
                 LiveOutcome::Complete {
                     data_as_of: progress.data_as_of,
                 },
@@ -349,7 +347,7 @@ impl RunScope<'_> {
             }
             Err(StoreError::StaleConfig(msg)) => {
                 let _ = self
-                    .fail(store, &FetchError::upstream(None, msg.clone()), None)
+                    .fail(store, &FetchError::upstream(None, msg.clone()))
                     .await;
                 Err(StoreError::StaleConfig(msg))
             }
@@ -360,7 +358,7 @@ impl RunScope<'_> {
                     error = %redact_error(&err.message, self.secrets),
                     "collection write failed; recording failure to prevent tight retry loop"
                 );
-                self.fail(store, &err, None).await?;
+                self.fail(store, &err).await?;
                 Ok(None)
             }
         }
@@ -375,6 +373,8 @@ struct Progress {
     live_from: Date,
     /// Days before the live window that are neither complete nor accepted as a gap.
     open_days: BTreeSet<Date>,
+    /// Days before the live window that are not complete and accepted as a gap.
+    accepted: BTreeSet<Date>,
     /// First day of the live window without a whole answer.
     live_gap: Option<Date>,
     /// Days that lack repositories added later, with those repositories.
@@ -383,6 +383,8 @@ struct Progress {
     resume_from: Option<Date>,
     stale_retry_day: Option<Date>,
     stale_after: Option<Date>,
+    /// Last of the `stale` days that this run fetches.
+    stale_turn: Option<Date>,
     paged_day: Option<Date>,
     live_day: Option<Date>,
     /// Freshness of the live window; stored only when nothing is left open.
@@ -395,14 +397,17 @@ struct Progress {
 impl Progress {
     fn cursor(&self) -> serde_json::Value {
         let history_gap = self.open_days.first().copied();
+        // An accepted day is not collected either: the position stays before it, so that it is
+        // found again when it is no longer accepted.
         let last_day = history_gap
+            .into_iter()
+            .chain(self.accepted.first().copied())
+            .min()
             .or(self.live_gap)
             .map_or(self.today, |first_open| sub_days(first_open, 1));
         let mut cursor = json!({ "last_day": format_date(last_day) });
         let of_history = |day: Option<Date>| day.filter(|_| history_gap.is_some());
-        let of_stale = |day: Option<Date>| {
-            day.filter(|_| self.stale_after.is_some() && !self.stale.is_empty())
-        };
+        let of_stale = |day: Option<Date>| day.filter(|_| !self.stale.is_empty());
         for (key, day) in [
             ("retry_day", of_history(self.retry_day)),
             ("resume_from", of_history(self.resume_from)),
@@ -411,12 +416,22 @@ impl Progress {
                 "live_day",
                 of_history(self.live_day.filter(|_| self.paged_day.is_some())),
             ),
-            ("stale_retry_day", of_stale(self.stale_retry_day)),
+            (
+                "stale_retry_day",
+                of_stale(self.stale_retry_day.filter(|_| self.stale_after.is_some())),
+            ),
             ("stale_after", of_stale(self.stale_after)),
+            ("stale_turn", of_stale(self.stale_turn)),
         ] {
             if let Some(day) = day {
                 cursor[key] = json!(format_date(day));
             }
+        }
+        if !self.accepted.is_empty() {
+            cursor["accepted_gaps"] = day_ranges(self.accepted.iter().copied())
+                .into_iter()
+                .map(|(from, to)| json!([format_date(from), format_date(to)]))
+                .collect();
         }
         cursor
     }
@@ -437,21 +452,39 @@ impl Progress {
     }
 
     /// Take over an answer for `[from, to]`, which may reach from older days into the live window.
-    fn absorb(&mut self, batch: &FetchedBatch, from: Date, to: Date) {
-        let uncertified: BTreeSet<Date> = batch.uncertified_days().collect();
-        self.open_days
-            .retain(|day| *day < from || *day > to || uncertified.contains(day));
+    /// Only a day that the answer certifies is closed.
+    fn absorb(&mut self, batch: &FetchedBatch, to: Date) {
+        let certified: BTreeSet<Date> = batch.certified_days().collect();
+        self.open_days.retain(|day| !certified.contains(day));
+        self.stale.retain(|(day, _)| !certified.contains(day));
         if to >= self.live_from {
-            self.live_gap = uncertified
-                .range(self.live_from..)
-                .next()
-                .copied()
+            let names_no_day = batch.incomplete && batch.uncertified_days().next().is_none();
+            self.live_gap = date_range_inclusive(self.live_from, self.today)
+                .into_iter()
                 // An answer that calls itself incomplete without naming a day is never whole.
-                .or((batch.incomplete && uncertified.is_empty()).then_some(self.live_from));
+                .find(|day| names_no_day || !certified.contains(day));
             self.data_as_of = batch.data_as_of;
         }
-        self.stale
-            .retain(|(day, _)| *day < from || *day > to || uncertified.contains(day));
+    }
+
+    /// Choose the days that this run fetches for new repositories, bounded per run. The choice is
+    /// stored with the live window, before the first of these requests.
+    fn plan_stale_turn(&mut self) {
+        let has_later = self
+            .stale
+            .iter()
+            .any(|(day, _)| self.stale_after.is_some_and(|after| *day > after));
+        if !has_later && self.stale_retry_day != Some(self.today) {
+            // Everything behind the open days is done: try the open days again.
+            self.stale_after = None;
+        }
+        self.stale_turn = self
+            .stale
+            .iter()
+            .map(|(day, _)| *day)
+            .filter(|day| self.stale_after.is_none_or(|after| *day > after))
+            .take(MAX_STALE_GITHUB_DAYS_PER_RUN)
+            .last();
     }
 
     /// The window before `next` is done with, whether it could be stored or not. The pass over
@@ -515,6 +548,22 @@ async fn history_floor(
         .map_or(floor, |day| day.min(floor)))
 }
 
+/// GitHub days that lack repositories added later. An accepted day before the live window is left
+/// as it is.
+async fn load_stale_days(
+    store: &CollectorStore,
+    config: &InsightsConfig,
+    source: SourceId,
+    live_from: Date,
+) -> Result<Vec<(Date, Vec<String>)>, StoreError> {
+    if source != SourceId::Github {
+        return Ok(Vec::new());
+    }
+    let mut days = store.stale_github_days_with_new_repos().await?;
+    days.retain(|(day, _)| *day >= live_from || !config.is_gap_accepted(source, *day));
+    Ok(days)
+}
+
 /// Read what this run will vouch for: repositories, market holdings and the local day boundary.
 /// Every commit compares it again under the config lock.
 async fn capture_plan(
@@ -561,6 +610,29 @@ fn cursor_day(cursor: Option<&serde_json::Value>, key: &str) -> Option<Date> {
         .and_then(|text| parse_date(text).ok())
 }
 
+/// Consecutive days as inclusive ranges; `days` are in ascending order.
+fn day_ranges(days: impl Iterator<Item = Date>) -> Vec<(Date, Date)> {
+    let mut ranges: Vec<(Date, Date)> = Vec::new();
+    for day in days {
+        match ranges.last_mut() {
+            Some((_, end)) if end.next_day() == Some(day) => *end = day,
+            _ => ranges.push((day, day)),
+        }
+    }
+    ranges
+}
+
+/// The accepted ranges that the last stored chunk wrote into the cursor.
+fn cursor_accepted_gaps(cursor: Option<&serde_json::Value>) -> Vec<(Date, Date)> {
+    let day = |value: &serde_json::Value| value.as_str().and_then(|text| parse_date(text).ok());
+    cursor
+        .and_then(|cursor| cursor.get("accepted_gaps")?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|range| Some((day(range.get(0)?)?, day(range.get(1)?)?)))
+        .collect()
+}
+
 /// Group uncertified days into request windows of at most `chunk_days`, oldest first.
 ///
 /// With `with_neighbours` a gap is widened by one day on each side inside `[from, to]`: an answer
@@ -572,15 +644,8 @@ fn history_windows(
     chunk_days: i64,
     with_neighbours: bool,
 ) -> Vec<(Date, Date)> {
-    let mut groups: Vec<(Date, Date)> = Vec::new();
-    for &day in days {
-        match groups.last_mut() {
-            Some((_, end)) if end.next_day() == Some(day) => *end = day,
-            _ => groups.push((day, day)),
-        }
-    }
     let mut windows = Vec::new();
-    for (start, end) in groups {
+    for (start, end) in day_ranges(days.iter().copied()) {
         let (mut cur, end) = if with_neighbours {
             (
                 sub_days(start, 1).max(from),
@@ -610,15 +675,23 @@ fn history_windows(
 /// 3. Days fetched before a repository was added are fetched again for that repository.
 ///
 /// Every window is one transaction that holds its data, its coverage, the cursor and the outcome
-/// of the run so far: incomplete while anything is open, failed once a range has failed, and
-/// complete (with the new `data_as_of`) only in the transaction that closes the last open day.
-/// A run that is interrupted between two windows has therefore already said what is missing.
+/// of the run so far: incomplete while anything is open, and complete (with the new `data_as_of`)
+/// only in the transaction that closes the last open day. A run that is interrupted between two
+/// windows has therefore already said what is missing. A window that fails writes the failure
+/// columns only (§3.3 #2); when later windows of the run are stored, the failure is written again
+/// at the end, so that it is the outcome of the run.
 ///
-/// The cursor holds dates only: `last_day` before the first open day, plus
-/// `retry_day` (day of the last finished pass over older days), `resume_from` (where an
-/// unfinished pass continues), `paged_day` and `live_day` (AWS: day on which its long answer
-/// proved too long, and day of the last stored live window), and `stale_retry_day` /
-/// `stale_after` (the pass of step 3).
+/// The cursor moves only with a stored window or an explicitly incomplete answer. It holds dates
+/// only: `last_day` before the first day that is open or accepted as a gap, `accepted_gaps` (the
+/// ranges of accepted days that are not complete), `resume_from` (where a pass over older days
+/// continues), `retry_day` (day on which that pass was finished or, next to `resume_from`,
+/// continued), `paged_day` and `live_day` (AWS: day on which its long answer proved too long, and
+/// day of the last stored live window), and for step 3 `stale_after` / `stale_retry_day` (last
+/// day passed over, and when) and `stale_turn` (last day the run was about to fetch).
+///
+/// A failure cannot note which windows it has passed. The next run infers it: when the last run
+/// stored its live window and then ended with an unusable answer, it went through all windows
+/// that the cursor still names.
 #[allow(clippy::too_many_arguments)]
 async fn run_once_locked(
     store: &mut CollectorStore,
@@ -697,6 +770,15 @@ async fn run_once_locked(
         secrets: &secret_refs,
         max_jitter_s: opts.max_jitter_s,
     };
+    if plan.holdings.as_ref().is_some_and(Vec::is_empty) {
+        // No request, so no outcome: the first holding still gets the whole initial history.
+        // The next poll looks again.
+        debug!(
+            source = source.as_str(),
+            "no holding uses this price source; skipping without a request"
+        );
+        return Ok(RunOutcome::SkippedNoHoldings);
+    }
     let market_holdings = plan.holdings.clone().unwrap_or_default();
 
     let today = source_today(source, now_utc, local_offset);
@@ -756,7 +838,7 @@ async fn run_once_locked(
     let old_day = |key: &str| cursor_day(old_cursor.as_ref(), key);
     let history_end = sub_days(live_win.from, 1);
     let floor = history_floor(store, source, today).await?;
-    let open_days: BTreeSet<Date> = store
+    let (accepted, open_days): (BTreeSet<Date>, BTreeSet<Date>) = store
         .load_open_days(
             source,
             floor,
@@ -765,19 +847,49 @@ async fn run_once_locked(
         )
         .await?
         .into_iter()
-        .filter(|day| !config.is_gap_accepted(source, *day))
-        .collect();
-    let retried_today = old_day("retry_day") == Some(today);
+        .partition(|day| config.is_gap_accepted(source, *day));
+    if !accepted.is_empty() {
+        let ranges: Vec<String> = day_ranges(accepted.iter().copied())
+            .into_iter()
+            .map(|(from, to)| format!("{} to {}", format_date(from), format_date(to)))
+            .collect();
+        info!(
+            source = source.as_str(),
+            days = accepted.len(),
+            ranges = %ranges.join(", "),
+            "days skipped because of an accepted gap"
+        );
+    }
+    // An entry was removed: its days are due now, not with the next daily pass.
+    let is_reopened = cursor_accepted_gaps(old_cursor.as_ref())
+        .into_iter()
+        .any(|(from, to)| open_days.range(from..=to).next().is_some());
+
+    // Day of the last run if that run stored its live window and then ended with an unusable
+    // answer for older days. It has then gone through every window it still had to fetch.
+    let last_failure = row.last_failure_at.filter(|at| {
+        row.last_success_at.is_none_or(|t| t < *at)
+            && row.last_incomplete_at.is_none_or(|t| t < *at)
+            && matches!(row.last_error_kind.as_deref(), Some("parse" | "upstream"))
+    });
+    let passed_day = match last_failure.filter(|_| source != SourceId::Aws) {
+        Some(at) => {
+            let day = source_today(source, at, local_offset);
+            (store.day_fetched_at(source, day).await? == Some(at)).then_some(day)
+        }
+        None => None,
+    };
+    let old_resume = old_day("resume_from").filter(|_| !is_reopened);
+    let mut retry_day = old_day("retry_day").filter(|_| !is_reopened);
+    // `retry_day` next to `resume_from`: the pass was a continued one, which does not stop at an
+    // unusable answer.
+    let is_pass_over = old_resume.is_some() && passed_day.is_some() && passed_day == retry_day;
+    let old_resume = old_resume.filter(|_| !is_pass_over);
+    let retried_today = retry_day == Some(today);
     // A failed run leaves the cursor alone, so the status itself says that the last AWS answer
     // was unusable. Repeating the same billed request every day would never bring current data.
-    let unusable_at = row
-        .last_failure_at
-        .filter(|at| {
-            source == SourceId::Aws
-                && row.last_success_at.is_none_or(|t| t < *at)
-                && row.last_incomplete_at.is_none_or(|t| t < *at)
-                && matches!(row.last_error_kind.as_deref(), Some("parse" | "upstream"))
-        })
+    let unusable_at = last_failure
+        .filter(|_| source == SourceId::Aws)
         .map(|at| at.date());
 
     // Windows of the pass over older days: none once a pass has finished today.
@@ -788,7 +900,6 @@ async fn run_once_locked(
         live_chunk_days(source),
         matches!(source, SourceId::Anthropic | SourceId::OpenAi),
     );
-    let old_resume = old_day("resume_from");
     if let Some(day) = old_resume
         && todo.iter().any(|w| w.1 >= day)
     {
@@ -796,7 +907,6 @@ async fn run_once_locked(
     } else if retried_today {
         todo.clear();
     }
-    let mut retry_day = old_day("retry_day");
     if unusable_at.is_some() && unusable_at == old_day("live_day") && old_resume.is_some() {
         // The last run asked for the first of these windows in vain: go on behind it.
         todo.drain(..todo.len().min(1));
@@ -805,21 +915,23 @@ async fn run_once_locked(
         }
     }
     let pass_open = !todo.is_empty();
+    if pass_open && old_resume.is_some() && source != SourceId::Aws {
+        retry_day = Some(today);
+    }
 
+    let old_turn = old_day("stale_turn").filter(|_| passed_day.is_some());
     let mut progress = Progress {
         today,
         live_from: live_win.from,
         open_days,
+        accepted,
         live_gap: None,
-        stale: if source == SourceId::Github {
-            store.stale_github_days_with_new_repos().await?
-        } else {
-            Vec::new()
-        },
+        stale: load_stale_days(store, config, source, live_win.from).await?,
         retry_day,
         resume_from: todo.first().map(|w| w.0),
-        stale_retry_day: old_day("stale_retry_day"),
-        stale_after: old_day("stale_after"),
+        stale_retry_day: old_turn.and(passed_day).or(old_day("stale_retry_day")),
+        stale_after: old_turn.or(old_day("stale_after")),
+        stale_turn: None,
         paged_day: old_day("paged_day").or(unusable_at.map(|_| today)),
         live_day: old_day("live_day"),
         data_as_of: None,
@@ -834,13 +946,11 @@ async fn run_once_locked(
         && !retried_today
         && progress.paged_day.is_none()
     {
-        let batch = match adapter.fetch(&live_ctx, window(from, today), None).await {
+        let mut batch = match adapter.fetch(&live_ctx, window(from, today), None).await {
             Ok(batch) => batch,
             Err(err) if err.cancelled => return Ok(RunOutcome::Cancelled),
             Err(err) => {
-                return scope
-                    .fail(store, &name_days(err, "", from, today), None)
-                    .await;
+                return scope.fail(store, &name_days(err, "", from, today)).await;
             }
         };
         if source == SourceId::Aws && !batch.certifies_any_day() {
@@ -865,7 +975,9 @@ async fn run_once_locked(
                 .await?;
             return Ok(RunOutcome::Incomplete);
         }
-        progress.absorb(&batch, from, today);
+        // The request spans days that are verified or accepted already: they are left alone.
+        batch.keep_days(|day| day >= live_win.from || progress.open_days.contains(&day));
+        progress.absorb(&batch, today);
         // Days that stay open are part of tomorrow's request again.
         progress.resume_from = None;
         progress.retry_day = None;
@@ -903,11 +1015,12 @@ async fn run_once_locked(
                     "collection run failed; staged data discarded"
                 );
                 return scope
-                    .fail(store, &name_days(err, "", live_win.from, live_win.to), None)
+                    .fail(store, &name_days(err, "", live_win.from, live_win.to))
                     .await;
             }
         };
-        progress.absorb(&batch, live_win.from, live_win.to);
+        progress.absorb(&batch, live_win.to);
+        progress.plan_stale_turn();
         progress.live_day = progress.live_gap.is_none().then_some(today);
         if source == SourceId::Aws && pass_open && progress.live_gap.is_none() {
             progress.next_attempt = now_utc + AWS_FOLLOW_UP_DELAY;
@@ -921,13 +1034,13 @@ async fn run_once_locked(
         }
         if batch.incomplete && !progress.stale.is_empty() {
             // A day that was open before is stored with every repository now.
-            progress.stale = store.stale_github_days_with_new_repos().await?;
+            progress.stale = load_stale_days(store, config, source, live_win.from).await?;
         }
     }
 
     // Step 2: older days, oldest window first, continuing behind a window that stays open.
     let ctx = older_ctx(None);
-    let mut upstream_failed_at: Option<Date> = None;
+    let mut upstream_failed = false;
     for (nth, &(from, to)) in todo.iter().enumerate() {
         if *cancel.borrow() {
             return Ok(RunOutcome::Cancelled);
@@ -935,11 +1048,11 @@ async fn run_once_locked(
         let next = todo.get(nth + 1).map(|w| w.0);
         match adapter.fetch(&ctx, window(from, to), None).await {
             Ok(mut batch) => {
-                upstream_failed_at = None;
+                upstream_failed = false;
                 // Neighbours of a gap only prove that the provider answered.
                 batch.keep_days(|day| progress.open_days.contains(&day));
                 let open_before = progress.open_days.len();
-                progress.absorb(&batch, from, to);
+                progress.absorb(&batch, to);
                 progress.advance(next);
                 // A week without any answer ends the AWS day, so days AWS never answers cost at
                 // most one extra request per day.
@@ -965,25 +1078,23 @@ async fn run_once_locked(
                     "older days could not be fetched; the live window is already committed"
                 );
                 if source == SourceId::Aws {
-                    return scope.fail(store, &err, None).await;
+                    return scope.fail(store, &err).await;
                 }
                 // Two ranges in a row look like an outage: continue there in a few minutes. A
                 // pass that was continued goes on instead, so a range that always fails cannot
                 // hold back the ranges behind it.
-                let outage = upstream_failed_at
-                    .filter(|_| err.kind == ErrorKind::Upstream && old_resume.is_none());
-                if outage.is_some() || !is_window_specific(&err) {
-                    progress.resume_from = Some(outage.unwrap_or(from));
+                let is_outage =
+                    upstream_failed && err.kind == ErrorKind::Upstream && old_resume.is_none();
+                if is_outage || !is_window_specific(&err) {
+                    // The cursor still names the first window behind the last stored one.
                     let err = progress.stop_with(err);
-                    return scope.fail(store, &err, Some(&progress.cursor())).await;
+                    return scope.fail(store, &err).await;
                 }
-                upstream_failed_at = (err.kind == ErrorKind::Upstream).then_some(from);
+                upstream_failed = err.kind == ErrorKind::Upstream;
                 progress.advance(next);
                 // Only this range failed; it waits for the next daily pass.
                 let err = progress.failure.get_or_insert(err).clone();
-                outcome = scope
-                    .record_failure(store, &err, Some(&progress.cursor()), next_slot)
-                    .await?;
+                outcome = scope.record_failure(store, &err, next_slot).await?;
             }
         }
         if source == SourceId::Aws {
@@ -992,14 +1103,6 @@ async fn run_once_locked(
     }
 
     // Step 3: days fetched before a repository was added, bounded per run.
-    let has_later = progress
-        .stale
-        .iter()
-        .any(|(day, _)| progress.stale_after.is_some_and(|after| *day > after));
-    if !has_later && progress.stale_retry_day != Some(today) {
-        // Everything behind the open days is done: try the open days again.
-        progress.stale_after = None;
-    }
     // Neighbouring days that lack the same repositories share a request. A repository is never
     // requested for a day that has it already.
     let mut groups: Vec<(Vec<Date>, &Vec<String>)> = Vec::new();
@@ -1007,7 +1110,7 @@ async fn run_once_locked(
     for (day, repos) in stale
         .iter()
         .filter(|(day, _)| progress.stale_after.is_none_or(|after| *day > after))
-        .take(MAX_STALE_GITHUB_DAYS_PER_RUN)
+        .filter(|(day, _)| progress.stale_turn.is_some_and(|last| *day <= last))
     {
         match groups.last_mut() {
             Some((days, same)) if *same == repos => days.push(*day),
@@ -1023,8 +1126,7 @@ async fn run_once_locked(
         match adapter.fetch(&ctx, window(from, to), None).await {
             Ok(mut batch) => {
                 batch.keep_days(|day| days.contains(&day));
-                let certified: BTreeSet<Date> = batch.certified_days().collect();
-                progress.stale.retain(|(day, _)| !certified.contains(day));
+                progress.absorb(&batch, to);
                 if batch.incomplete {
                     progress.stale_after = Some(to);
                     progress.stale_retry_day = Some(today);
@@ -1044,16 +1146,20 @@ async fn run_once_locked(
                 );
                 if !is_window_specific(&err) {
                     let err = progress.stop_with(err);
-                    return scope.fail(store, &err, Some(&progress.cursor())).await;
+                    return scope.fail(store, &err).await;
                 }
                 progress.stale_after = Some(to);
                 progress.stale_retry_day = Some(today);
                 let err = progress.failure.get_or_insert(err).clone();
-                outcome = scope
-                    .record_failure(store, &err, Some(&progress.cursor()), next_slot)
-                    .await?;
+                outcome = scope.record_failure(store, &err, next_slot).await?;
             }
         }
+    }
+    if let Some(err) = &progress.failure
+        && outcome != RunOutcome::Failed
+    {
+        // Chunks were stored behind the range that failed: the run is a failure all the same.
+        return scope.record_failure(store, err, next_slot).await;
     }
     Ok(outcome)
 }
@@ -1082,6 +1188,9 @@ pub async fn run_backfill(
     to: Date,
     cancel: &watch::Receiver<bool>,
 ) -> Result<(), StoreError> {
+    config
+        .check_accepted_gaps(clock.now_utc())
+        .map_err(StoreError::Config)?;
     let row = store.load_source(source).await?;
     if !row.configured || !config.is_source_enabled(source) {
         return Err(StoreError::Config(format!(
@@ -1131,6 +1240,12 @@ pub async fn run_backfill(
     let mounted_secrets = config.collect_mounted_secrets();
 
     let plan = capture_plan(store, config, source, local_offset).await?;
+    if plan.holdings.as_ref().is_some_and(Vec::is_empty) {
+        return Err(StoreError::Config(format!(
+            "no holding uses the price source '{}'; there is nothing to backfill",
+            source.as_str()
+        )));
+    }
 
     let eff_from_s = format_date(eff_from);
     let eff_to_s = format_date(eff_to);

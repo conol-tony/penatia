@@ -157,6 +157,7 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::CheckConfig => {
             let config_path = require_config_path(cli.config.as_deref())?;
             let (cfg, warnings) = InsightsConfig::load_file(&config_path)?;
+            cfg.check_accepted_gaps(clock.now_utc())?;
             let report = cfg.check_report(clock.now_utc().date(), warnings)?;
             println!("{}", InsightsConfig::format_check_report(&report));
             Ok(())
@@ -180,7 +181,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
         Command::Run => {
             let config_path = require_config_path(cli.config.as_deref())?;
             // Validate at startup before connecting, then reload on every source run.
-            let _ = InsightsConfig::load_file(&config_path)?;
+            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
+            cfg.check_accepted_gaps(clock.now_utc())?;
             let db_url = resolve_database_url(
                 COLLECTOR_DB_URL_ENV,
                 COLLECTOR_DB_URL_FILE_ENV,
@@ -241,6 +243,9 @@ async fn execute(cli: Cli) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
             if matches!(outcome, RunOutcome::Failed) {
                 return Err(format!("collection failed for source '{source}'"));
+            }
+            if matches!(outcome, RunOutcome::SkippedNoHoldings) {
+                println!("No holding uses the price source '{source}'; nothing was requested.");
             }
             Ok(())
         }

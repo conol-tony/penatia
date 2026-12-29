@@ -383,7 +383,7 @@ async fn the_first_holding_gets_the_whole_initial_history() {
                     "{source}: {outcome:?} without a request"
                 );
             }
-            rig.backfill(source, "2026-12-27T23:00:00Z", "2026-12-01", "2026-12-27").await.unwrap_err();
+            rig.backfill(source, "2026-12-27T23:00:00Z", "2026-12-01", "2026-12-28").await.unwrap_err();
             assert_eq!(rig.status(source, state).await.as_deref(), Some(""), "{source}");
             assert_eq!(hits.load(Ordering::SeqCst), 0);
 

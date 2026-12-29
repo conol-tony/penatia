@@ -553,7 +553,7 @@ async fn the_error_that_stops_a_run_decides_the_next_attempt() {
                 rig.status(OpenAi, "cursor->>'resume_from'")
                     .await
                     .as_deref(),
-                Some("2025-12-29")
+                Some(format_date(parse_date(before_gap).unwrap().next_day().unwrap()).as_str())
             );
         }
     })

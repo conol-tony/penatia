@@ -567,10 +567,12 @@ impl FetchedBatch {
     }
 
     /// Drop the other days; only the days that are kept decide whether the batch is incomplete.
+    /// An answer that calls itself incomplete without naming a day stays incomplete.
     pub fn keep_days(&mut self, keep: impl Fn(Date) -> bool) {
+        let names_no_day = self.incomplete && self.uncertified_days().next().is_none();
         self.days.retain(|(day, _)| keep(*day));
         self.first_uncertified_day = self.uncertified_days().min();
-        self.incomplete = self.first_uncertified_day.is_some();
+        self.incomplete = names_no_day || self.first_uncertified_day.is_some();
     }
 }
 
