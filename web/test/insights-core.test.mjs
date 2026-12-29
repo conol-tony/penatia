@@ -32,6 +32,7 @@ import {
   addDays,
   daysBetween,
   daysInMonth,
+  daysOutside,
   formatDayFull,
   formatDayLong,
   formatDayRange,
@@ -39,7 +40,6 @@ import {
   formatDuration,
   formatOffsetLabel,
   formatTimeInOffset,
-  gapsBetween,
   isValidDay,
   mondayIndex,
   prevMonth,
@@ -249,12 +249,17 @@ test("dates: explicit UTC and server-offset formatting independent of browser zo
   assert.equal(formatDayRange("2026-12-27", "2026-12-28"), "27–28 Dec");
   assert.equal(formatDayRange("2026-11-29", "2026-12-28"), "29 Nov – 28 Dec");
   assert.equal(formatDayRange("2025-12-29", "2026-12-28"), "29 Dec 2025 – 28 Dec 2026");
-  // Gaps are the days between verified ranges, never the ranges and never the days around them.
+  // Gaps are all days outside the verified ranges: before the first, between them and after the last.
   const r = (from, to) => ({ from: `2026-12-${from}`, to: `2026-12-${to}` });
-  assert.deepEqual(gapsBetween([]), []);
-  assert.deepEqual(gapsBetween([r("05", "26")]), []);
-  assert.deepEqual(gapsBetween([r("01", "10"), r("13", "18"), r("20", "26")]), [r("11", "12"), r("19", "19")]);
-  assert.deepEqual(gapsBetween([r("01", "10"), r("11", "18")]), [], "adjacent ranges have no gap");
+  const gaps = (...ranges) => daysOutside(ranges, "2026-12-01", "2026-12-28");
+  assert.deepEqual(gaps(), [r("01", "28")]);
+  assert.deepEqual(gaps(r("01", "28")), []);
+  assert.deepEqual(gaps(r("05", "26")), [r("01", "04"), r("27", "28")]);
+  assert.deepEqual(gaps(r("01", "10"), r("13", "18"), r("20", "26")), [r("11", "12"), r("19", "19"), r("27", "28")]);
+  assert.deepEqual(gaps(r("20", "28"), r("02", "10")), [r("01", "01"), r("11", "19")], "the order of the ranges does not matter");
+  assert.deepEqual(gaps(r("01", "20"), r("05", "10"), r("21", "28")), [], "overlapping and adjacent ranges have no gap");
+  assert.deepEqual(gaps(r("01", "10"), r("30", "31")), [r("11", "28")], "a range past the end adds nothing");
+  assert.deepEqual(daysOutside([], "2027-01-01", "2026-12-28"), [], "a month still to come has no gap");
   assert.equal(addDays("2026-12-28", -364), "2025-12-29");
   assert.equal(daysBetween("2026-09-12", "2026-12-28"), 107);
   assert.equal(daysInMonth("2026-02"), 28);
@@ -668,6 +673,11 @@ test("issues: copy builders for all Status/Flag, Attention kinds, DayStates and 
     offsetMinutes: 480,
   });
   assert.ok(mixedIssue && mixedIssue.key === "device:9" && mixedIssue.detail.includes("Climate stale"));
+  // The warning of a device that has not reported says so first; its level and key stay the same.
+  const unknownIssue = evaluateDeviceIssue({ ...mixedClimateDevice, availability: "unknown" }, {
+    healthOf: () => undefined, catalog: undefined, catalogError: undefined, now: T, offsetMinutes: 480,
+  });
+  assert.deepEqual(unknownIssue, { ...mixedIssue, title: "Study sensor", detail: `Unknown · ${mixedIssue.detail}` });
 
   // Initial /sources failure and gateway disconnect never get stuck in "checking"
   const failedSources = combineUnifiedIssues(

@@ -3005,6 +3005,55 @@ function reviewQueue(browser) {
   return { SOURCES, TODAY, NONE, TWO, FOUR, report, reads, open, shows, two, four, unknown, refreshSources };
 }
 
+/** Personal's coverage line for each [month, verified periods, end of the prefix, expected text]. */
+async function coverageLines(browser, cases) {
+  const range = (month, from, to) => ({ from: `${month}-${from}`, to: `${month}-${to}` });
+  for (const [month, days, through, expected] of cases) {
+    const body = fixtureBody(PERSONAL, "month=2026-12");
+    body.month = month;
+    body.coverage = {
+      ranges: days.map(([from, to]) => range(month, from, to)),
+      through: through && `${month}-${through}`,
+      last_row: null,
+      accounts: [{ account: "dbs-savings", through: through && `${month}-${through}`, rows_only: false }],
+    };
+    body.state = through ? "covered" : "partial";
+    body.summary.compared = null;
+    const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body } : null) });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: `#/insights/spending/personal?month=${month}` });
+    const line = page.locator(".ins-heading p");
+    await page.waitForFunction(() => /covered|coverage/.test(document.querySelector(".ins-heading p")?.innerText ?? ""));
+    const text = await line.innerText();
+    assert.ok(text === expected || text.startsWith(`${expected} · `), `${text}\n  expected ${expected}`);
+    if (!expected.includes("gaps")) assert.ok(!text.includes("gaps"), text);
+    if (!expected.includes("last covered day")) assert.ok(!text.includes("last covered day"), text);
+    await assertClean("r6:gaps");
+    await context.close();
+  }
+}
+
+/** Machines on Today, and what Source status says about devices before and after a refresh. */
+const machines = (page) => page.locator('section[aria-label="Machines"]');
+// Source status says the same before and after a refresh, and names the unknown devices.
+const sourceStatus = async (page, summary, names) => {
+  await page.locator(".ins-sources-btn").click();
+  const dialog = page.locator(".ins-dialog");
+  for (const refresh of [false, true]) {
+    if (refresh) {
+      const answered = page.waitForResponse((res) => res.url().endsWith("/insights/sources"));
+      await dialog.getByRole("button", { name: "Refresh", exact: true }).click();
+      await answered;
+      await page.waitForTimeout(150);
+    }
+    const footer = (await dialog.locator(".ins-topline small").innerText()).trim();
+    assert.equal(footer, summary, refresh ? "after a refresh" : "when opened");
+    const rows = await dialog.locator(".ins-row", { hasText: "Unknown" }).allInnerTexts();
+    assert.deepEqual(rows.map((t) => t.split("\n")[0].trim()), names);
+  }
+  await page.keyboard.press("Escape");
+  await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+};
+
 const regressionCases = [
   ["new-1 search never shows or finds an amount while hidden", async (browser) => {
     const p = fixtureBody(PERSONAL, "month=2026-12");
@@ -4570,37 +4619,27 @@ const regressionCases = [
     }
   }],
 
-  ["r6-1 separate covered periods name the days between them as gaps", async (browser) => {
+  ["r6-1 every day outside the verified periods is named as a gap", async (browser) => {
     // CONTRACT.md 2.3: coverage.ranges are the verified days; through ends the verified prefix from day 1.
-    const range = (month, from, to) => ({ from: `${month}-${from}`, to: `${month}-${to}` });
+    // Today is 28 Dec: a past month is judged to its end, the current one to today, and no future day is a gap.
     const cases = [
-      ["2026-12", [["01", "10"], ["13", "18"], ["21", "26"]], "10", "Bank data covered through 10 Dec · gaps (11–12 Dec, 19–20 Dec) · last covered day 26 Dec"],
-      ["2026-11", [["01", "10"], ["12", "20"]], "10", "Bank data covered through 10 Nov · gaps (11 Nov) · last covered day 20 Nov"],
-      // One period, and periods that do not start on day 1, keep their wording.
-      ["2026-12", [["01", "26"]], "26", "Bank data covered through 26 Dec"],
-      ["2026-12", [["05", "08"], ["10", "12"]], null, "Partial bank coverage: 5–8 Dec, 10–12 Dec"],
+      ["2026-12", [["01", "10"], ["13", "18"], ["21", "26"]], "10", "Bank data covered through 10 Dec · gaps (11–12 Dec, 19–20 Dec, 27–28 Dec) · last covered day 26 Dec"],
+      ["2026-11", [["01", "10"], ["12", "20"]], "10", "Bank data covered through 10 Nov · gaps (11 Nov, 21–30 Nov) · last covered day 20 Nov"],
+      // After the only verified period.
+      ["2026-12", [["01", "26"]], "26", "Bank data covered through 26 Dec · gaps (27–28 Dec)"],
+      // Nothing is missing.
+      ["2026-12", [["01", "28"]], "28", "Bank data covered through 28 Dec"],
+      ["2026-11", [["01", "30"]], "30", "Bank data covered through 30 Nov"],
     ];
-    for (const [month, days, through, expected] of cases) {
-      const body = fixtureBody(PERSONAL, "month=2026-12");
-      body.month = month;
-      body.coverage = {
-        ranges: days.map(([from, to]) => range(month, from, to)),
-        through: through && `${month}-${through}`,
-        last_row: null,
-        accounts: [{ account: "dbs-savings", through: through && `${month}-${through}`, rows_only: false }],
-      };
-      body.state = through ? "covered" : "partial";
-      body.summary.compared = null;
-      const fix = makeFixture({ customInsightsHandler: ({ pathname }) => (pathname === PERSONAL ? { body } : null) });
-      const { context, page, assertClean } = await openApp(browser, fix, { hash: `#/insights/spending/personal?month=${month}` });
-      const line = page.locator(".ins-heading p");
-      await page.waitForFunction(() => /covered|coverage/.test(document.querySelector(".ins-heading p")?.innerText ?? ""));
-      const text = await line.innerText();
-      assert.ok(text === expected || text.startsWith(`${expected} · `), `${text}\n  expected ${expected}`);
-      if (!expected.includes("gaps")) assert.ok(!text.includes("gaps") && !text.includes("last covered day"), text);
-      await assertClean("r6:gaps");
-      await context.close();
-    }
+    await coverageLines(browser, cases);
+  }],
+
+  ["r7-1 a first verified period that starts after day 1 leaves a gap before it", async (browser) => {
+    await coverageLines(browser, [
+      ["2026-12", [["05", "08"], ["10", "12"]], null, "Partial bank coverage: 5–8 Dec, 10–12 Dec · gaps (1–4 Dec, 9 Dec, 13–28 Dec)"],
+      ["2026-11", [["05", "08"], ["10", "12"]], null, "Partial bank coverage: 5–8 Nov, 10–12 Nov · gaps (1–4 Nov, 9 Nov, 13–30 Nov)"],
+      ["2026-12", [["24", "28"]], null, "Partial bank coverage: 24–28 Dec · gaps (1–23 Dec)"],
+    ]);
   }],
 
   ["r6-2 a whole past month is compared with the whole month before it, however long", async (browser) => {
@@ -4635,7 +4674,7 @@ const regressionCases = [
     const box = page.locator(".ins-box", { hasText: "recurring?" });
     assert.ok((await box.innerText()).startsWith("Is SP Utilities recurring?"));
     const note = async () => (await box.locator("p").first().innerText()).replace(/\s+/g, " ");
-    assert.equal(await note(), "Latest charge S$93.20 on 22 Dec. Similar charges on 20 Oct and 20 Nov; their amounts can differ by about 10%.");
+    assert.equal(await note(), "Latest charge S$93.20 on 22 Dec. Similar charges on 20 Oct and 20 Nov. Each of the three is within 10% of their median amount.");
     await page.locator(".ins-privacy-btn").click();
     assert.ok(!(await note()).includes("93.20"));
     await assertClean("r6:candidate");
@@ -4656,7 +4695,6 @@ const regressionCases = [
       return app;
     };
     const total = makeBaseDevices().length;
-    const machines = (page) => page.locator('section[aria-label="Machines"]');
     {
       // As in the live check: two silent devices in one room.
       const { context, page, assertClean } = await open([1, 2], [1, 2]);
@@ -4672,6 +4710,7 @@ const regressionCases = [
       assert.ok(main.includes("2 devices have not reported yet"), main.slice(0, 600));
       // CONTRACT.md 5.2: an unknown device is not one of the counted issues.
       assert.ok((await page.locator(".ins-sources-btn").innerText()).includes("Sources current"));
+      await sourceStatus(page, "All sources are current. 2 devices are unknown.", ["Workstation", "Home server"]);
       await assertClean("r6:unknown-room");
       await context.close();
     }
@@ -4696,12 +4735,46 @@ const regressionCases = [
       const row = page.locator(".ins-drawer-list a", { hasText: "Workstation" });
       await row.waitFor();
       assert.ok((await row.innerText()).includes("Unknown"), await row.innerText());
+      await page.keyboard.press("Escape");
+      await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      await sourceStatus(page, "All sources are current. 1 device is unknown.", ["Workstation"]);
       await context.close();
     }
     {
       const { context, page } = await open([], null);
       const main = await page.locator("main").innerText();
       assert.ok(main.includes(`${total} online · all current`) && main.includes("Nothing needs you"));
+      await sourceStatus(page, "All sources and devices are current.", []);
+      await context.close();
+    }
+  }],
+
+  ["r7-2 a warning about stale data does not hide that the device is unknown", async (browser) => {
+    for (const width of [390, 1440]) {
+      // A warning about stale data does not take the place of Unknown.
+      const devices = makeBaseDevices({ staleClimate: true });
+      devices[2].availability = "unknown";
+      const fix = makeFixture({ overlay: "clear", devices });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights", width });
+      await waitText(page, "Browse locations");
+      await settled(page);
+      if (width === 390) {
+        await page.getByRole("button", { name: "Monitoring" }).click();
+        const entry = page.locator(".ins-drawer-list a", { hasText: "Living room sensor" });
+        assert.ok((await entry.innerText()).includes("Unknown · Attention"), await entry.innerText());
+        await assertNoOverflow(page, "drawer with an unknown device");
+        await page.keyboard.press("Escape");
+        await page.waitForFunction(() => !document.querySelector(".ins-dialog"));
+      }
+      const heading = await machines(page).innerText();
+      assert.ok(heading.includes(`${devices.length - 1} online · 1 unknown · 1 issue`), heading);
+      const said = [
+        ["Machines", await machines(page).locator(".ins-row", { hasText: "Living room sensor" }).innerText()],
+        ["Needs attention", await page.locator('[data-attention-key="device:3"]').innerText()],
+      ];
+      for (const [where, text] of said) assert.ok(text.includes("Unknown") && /stale/i.test(text), `${where}: ${text}`);
+      await sourceStatus(page, "1 item to check. 1 device is unknown.", ["Living room sensor"]);
+      await assertClean(`r7:unknown-stale-${width}`);
       await context.close();
     }
   }],
