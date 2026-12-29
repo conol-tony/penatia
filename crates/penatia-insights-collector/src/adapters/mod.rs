@@ -13,10 +13,11 @@ pub mod openai;
 pub mod openrouter;
 pub mod yahoo;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::net::IpAddr;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
 use serde_json::json;
@@ -393,6 +394,9 @@ pub fn build_daily_work_batch(
     Ok(batch)
 }
 
+/// Shared per-run cache of GitHub commit detail stats keyed by `"{repo_id}:{sha}"`.
+pub type CommitStatsCache = Arc<Mutex<HashMap<String, Option<(u64, u64)>>>>;
+
 /// Shared execution context passed into every adapter fetch.
 pub struct AdapterContext<'a> {
     pub http: &'a Client,
@@ -407,6 +411,8 @@ pub struct AdapterContext<'a> {
     /// When set for GitHub stale-day catch-up, fetch ONLY these newly added repo IDs
     /// and emit `MergeCertifiedEntities` / `MergeIncompleteEntities` outcomes.
     pub github_repo_filter: Option<BTreeSet<String>>,
+    /// Per-run in-memory cache of immutable GitHub commit detail `(additions, deletions)` by SHA.
+    pub commit_stats_cache: CommitStatsCache,
 }
 
 impl<'a> AdapterContext<'a> {

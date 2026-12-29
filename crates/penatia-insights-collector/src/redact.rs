@@ -4,6 +4,7 @@
 //! Authorization header, or raw response body may ever appear in logs, stored
 //! errors, cursors, or persisted observation/event fields.
 
+use tracing::warn;
 use url::Url;
 
 use crate::types::FetchError;
@@ -12,7 +13,7 @@ use crate::types::FetchError;
 pub const MAX_ERROR_CHARS: usize = 300;
 
 /// Redact an error message for storage or logging:
-/// - strips any embedded URLs (removing userinfo, query strings including `[]`, and fragments);
+/// - strips any embedded URLs (removing userinfo, query strings including `[]` and `,`, and fragments);
 /// - removes every explicitly supplied secret value (including opaque values);
 /// - redacts bearer/authorization/key-value credential fragments;
 /// - collapses whitespace and truncates to at most 300 UTF-8 characters.
@@ -41,27 +42,57 @@ pub fn redact_error(raw: &str, secrets: &[&str]) -> String {
     out
 }
 
-/// Return true if `text` contains any mounted secret value or looks like a known credential.
-pub fn contains_secret_echo(text: &str, secrets: &[&str]) -> bool {
-    if secrets.iter().any(|s| !s.is_empty() && text.contains(s)) {
-        return true;
-    }
+/// Return true if `text` contains any actual mounted secret value of this run.
+pub fn contains_mounted_secret(text: &str, secrets: &[&str]) -> bool {
+    secrets.iter().any(|s| !s.is_empty() && text.contains(s))
+}
+
+/// Return true if any whitespace-delimited token in `text` matches a realistic API credential format.
+pub fn contains_secret_pattern(text: &str) -> bool {
     text.split_whitespace().any(looks_like_secret_token)
 }
 
-/// Reject any provider-supplied persisted string (model/service entity, event title, etc.)
-/// that echoes a mounted secret or credential token.
+/// Reject any provider-supplied persisted string (model/service entity, workflow name, etc.)
+/// that echoes an actual mounted secret value of this run.
 pub fn reject_credential_echo(
     value: &str,
     secrets: &[&str],
     field_label: &str,
 ) -> Result<(), FetchError> {
-    if contains_secret_echo(value, secrets) {
+    if contains_mounted_secret(value, secrets) {
         return Err(FetchError::parse(format!(
-            "provider response echoed a credential in {field_label}"
+            "provider response echoed a mounted credential in {field_label}"
         )));
     }
     Ok(())
+}
+
+/// Validate and sanitize an optional provider event title (e.g. GitHub PR title or CI display title):
+/// - If it echoes an actual mounted secret of this run -> fail the run (`FetchError::parse`).
+/// - If it only matches a realistic unmounted credential token pattern -> omit the title (`Ok(None)`)
+///   and log a warning instead of failing the whole run (Fable R2-2).
+/// - Ordinary prose (e.g. "CG-142: fix ...", "Bump sk-learn", "Add ASIA region") passes unchanged.
+pub fn sanitize_provider_title(
+    title: Option<String>,
+    secrets: &[&str],
+    field_label: &str,
+) -> Result<Option<String>, FetchError> {
+    let Some(t) = title else {
+        return Ok(None);
+    };
+    if contains_mounted_secret(&t, secrets) {
+        return Err(FetchError::parse(format!(
+            "provider response echoed a mounted credential in {field_label}"
+        )));
+    }
+    if contains_secret_pattern(&t) {
+        warn!(
+            field = field_label,
+            "omitting provider title that matches a credential token pattern"
+        );
+        return Ok(None);
+    }
+    Ok(Some(t))
 }
 
 fn scrub_urls(input: &str) -> String {
@@ -158,24 +189,57 @@ fn scrub_credential_tokens(input: &str) -> String {
     tokens.join(" ")
 }
 
-/// Detect common API token prefixes so they are never echoed even if not in the known-secret list.
+/// Detect realistic API credential formats (prefix + token-like remainder & length)
+/// without false positives on ordinary prose such as `"ASIA"`, `"AKIA"`, `"CG-142:"`,
+/// `"CG-build"`, `"sk-learn"`, or `"sk-proj"`.
 pub fn looks_like_secret_token(s: &str) -> bool {
-    let trimmed = s.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-');
-    let prefixes = [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "sk-ant-",
-        "sk-or-",
-        "sk-proj-",
-        "sk-",
-        "AKIA",
-        "ASIA",
-        "CG-",
-    ];
-    prefixes.iter().any(|p| trimmed.starts_with(p))
+    let trimmed = s.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | ',' | ';' | ':' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>'
+        )
+    });
+
+    // AWS access key IDs: AKIA/ASIA followed by exactly 16 uppercase alphanumeric chars (total 20).
+    if let Some(rest) = trimmed
+        .strip_prefix("AKIA")
+        .or_else(|| trimmed.strip_prefix("ASIA"))
+    {
+        return rest.len() == 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    }
+
+    // GitHub tokens: prefix + at least 20 [A-Za-z0-9_] characters.
+    for p in ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_"] {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            return rest.len() >= 20
+                && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        }
+    }
+
+    // Anthropic / OpenAI / OpenRouter / CoinGecko tokens: prefix + >= 20 token chars.
+    for p in ["sk-ant-", "sk-proj-", "sk-or-", "CG-"] {
+        if let Some(rest) = trimmed.strip_prefix(p) {
+            return rest.len() >= 20
+                && rest
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        }
+    }
+
+    // Legacy `sk-` keys: at least 20 chars with at least 16 alphanumerics (never matches "sk-learn").
+    if let Some(rest) = trimmed.strip_prefix("sk-") {
+        let alnum = rest.bytes().filter(u8::is_ascii_alphanumeric).count();
+        return rest.len() >= 20
+            && alnum >= 16
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    }
+
+    false
 }
 
 #[cfg(test)]
@@ -204,10 +268,54 @@ mod tests {
     }
 
     #[test]
-    fn rejects_credential_echo_in_persisted_fields() {
-        let opaque = "my_opaque_secret_value_7711";
-        assert!(reject_credential_echo(&format!("model-{opaque}"), &[opaque], "model").is_err());
-        assert!(reject_credential_echo("claude-opus", &[opaque], "model").is_ok());
+    fn ordinary_titles_and_names_pass_while_real_and_mounted_secrets_are_caught() {
+        let mounted = "my_opaque_secret_value_7711";
+        // Mounted secret in persisted entity or title -> hard error.
+        assert!(reject_credential_echo(&format!("model-{mounted}"), &[mounted], "model").is_err());
+        assert!(
+            sanitize_provider_title(Some(format!("PR leaking {mounted}")), &[mounted], "title")
+                .is_err()
+        );
+
+        // Ordinary prose titles must NEVER be rejected or omitted (Fable R2-2).
+        for ordinary in [
+            "Bump sk-learn to 1.5",
+            "CG-142: fix login redirect",
+            "Add ASIA region to deploy matrix",
+            "Rotate AKIA key docs",
+            "Use sk-proj style ids in fixtures",
+            "CG-build",
+            "ASIA Brokerage",
+            "sk-learn cloud",
+        ] {
+            assert!(
+                !looks_like_secret_token(ordinary),
+                "false positive on '{ordinary}'"
+            );
+            assert!(
+                !contains_secret_pattern(ordinary),
+                "false positive pattern on '{ordinary}'"
+            );
+            assert_eq!(
+                sanitize_provider_title(Some(ordinary.to_owned()), &[mounted], "title").unwrap(),
+                Some(ordinary.to_owned())
+            );
+        }
+
+        // Unmounted realistic token pattern in title -> omitted (None) without failing run.
+        let unmounted_gh = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456";
+        assert!(looks_like_secret_token(unmounted_gh));
+        assert_eq!(
+            sanitize_provider_title(Some(format!("oops {unmounted_gh}")), &[mounted], "title")
+                .unwrap(),
+            None
+        );
+
+        // Real 20-char AWS access key ID is detected.
+        assert!(looks_like_secret_token("AKIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_secret_token("ASIAIOSFODNN7EXAMPLE"));
+        assert!(looks_like_secret_token("sk-ant-api03-1234567890abcdefghij"));
+        assert!(looks_like_secret_token("CG-abcdefghijklmnopqrstuvwx"));
     }
 
     #[test]

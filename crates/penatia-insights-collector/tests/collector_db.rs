@@ -31,7 +31,7 @@ use axum::Router;
 use axum::extract::Query;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde::Deserialize;
 use tempfile::TempDir;
 use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
@@ -1409,6 +1409,21 @@ async fn run_outcomes_redaction_stale_config_write_errors_and_incomplete_protect
             matches!(fetch_res, Err(StoreError::StaleConfig(_))),
             "concurrent repo addition must abort commit with StaleConfig, got {fetch_res:?}"
         );
+        // StaleConfig refusal must also be visibly recorded in activity.source (R2-4).
+        let stale_row = col_store.load_source(SourceId::Github).await.unwrap();
+        assert!(
+            stale_row.last_failure_at.is_some(),
+            "StaleConfig refusal must record last_failure_at in activity.source"
+        );
+        let stale_last_err: Option<String> = owner
+            .query_one("SELECT last_error FROM activity.source WHERE id = 'github'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert!(
+            stale_last_err.as_deref().is_some_and(|e| e.contains("changed")),
+            "StaleConfig refusal must record a clear last_error in activity.source, got: {stale_last_err:?}"
+        );
 
         // Stale v1 config invoked AFTER v2 sync must also be refused before fetching!
         let stale_err = run_once(
@@ -2318,6 +2333,723 @@ async fn fresh_install_depths_and_testbed_binary_section8_replay() {
             assert_eq!(val, exp_native, "wealth snapshot native mismatch for {hid}");
             assert_eq!(fx, "1.30025");
             assert_eq!(fx_d, "2026-12-24");
+        }
+    })
+    .await;
+}
+
+/// R2-1 (Fable Round 2 experiment): a single old uncertified day (2026-03-10) must NEVER
+/// stop newer collection (including today), must NOT promote `last_success_at`, must record
+/// the gap in source status (`last_incomplete_at` + `last_error`), must throttle retries of
+/// the stuck historical chunk to at most once per day, and must complete + promote
+/// `last_success_at` once the gap heals.
+#[tokio::test]
+async fn old_uncertified_day_never_blocks_current_collection_and_throttles_daily_retry() {
+    with_test_db("r2_gap", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let oai_tok = write_secret(&dir, "openai", "opaque_oai_r2_gap_secret");
+        let cfg_toml = format!(
+            r#"
+local_utc_offset = "+08:00"
+[openai]
+enabled = true
+token_file = "{oai_tok}"
+"#
+        );
+        let cfg = InsightsConfig::parse_and_validate(&cfg_toml).unwrap().0;
+
+        let mut cfg_store = ConfigStore::connect(&db.config_url(), fast_startup())
+            .await
+            .unwrap();
+        cfg_store
+            .sync_config(&cfg, parse_rfc3339("2026-01-01T00:00:00Z").unwrap())
+            .await
+            .unwrap();
+        let mut col_store = CollectorStore::connect(&db.collector_url(), fast_startup())
+            .await
+            .unwrap();
+        let owner = db.connect_owner().await;
+
+        let heal_gap = Arc::new(AtomicBool::new(false));
+        let hg_c = heal_gap.clone();
+        let march_hits = Arc::new(AtomicUsize::new(0));
+        let mh_c = march_hits.clone();
+        let stub = spawn_stub(
+            Router::new()
+                .route(
+                    "/v1/organization/costs",
+                    get(move |Query(q): Query<HashMap<String, String>>| {
+                        let heal = hg_c.load(Ordering::SeqCst);
+                        let mh = mh_c.clone();
+                        async move {
+                            let st: i64 = q.get("start_time").unwrap().parse().unwrap();
+                            let en: i64 = q.get("end_time").unwrap().parse().unwrap();
+                            let start = time::OffsetDateTime::from_unix_timestamp(st)
+                                .unwrap()
+                                .date();
+                            let end = penatia_insights_collector::clock::sub_days(
+                                time::OffsetDateTime::from_unix_timestamp(en)
+                                    .unwrap()
+                                    .date(),
+                                1,
+                            );
+                            let bad_day = parse_date("2026-03-10").unwrap();
+                            if start <= bad_day && bad_day <= end {
+                                mh.fetch_add(1, Ordering::SeqCst);
+                            }
+                            let mut data = Vec::new();
+                            for d in
+                                penatia_insights_collector::clock::date_range_inclusive(start, end)
+                            {
+                                if d == bad_day && !heal {
+                                    // Deliberately omit 2026-03-10 bucket!
+                                    continue;
+                                }
+                                data.push(serde_json::json!({
+                                    "start_time": start_of_utc_day(d).unix_timestamp(),
+                                    "results": [{"amount":{"value":1.50,"currency":"usd"},"line_item":"gpt-5, input"}]
+                                }));
+                            }
+                            (
+                                StatusCode::OK,
+                                serde_json::to_string(
+                                    &serde_json::json!({"data": data, "has_more": false}),
+                                )
+                                .unwrap(),
+                            )
+                        }
+                    }),
+                )
+                .route(
+                    "/v1/organization/usage/completions",
+                    get(|| async { r#"{"data":[],"has_more":false}"# }),
+                )
+                .route(
+                    "/v1/organization/usage/embeddings",
+                    get(|| async { r#"{"data":[],"has_more":false}"# }),
+                ),
+        )
+        .await;
+
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        ep.set_loopback_override(SourceId::OpenAi, &stub).unwrap();
+        let http = build_offline_client(Duration::from_secs(5)).unwrap();
+        let (_tx, cancel) = watch::channel(false);
+
+        // Five runs spread across 18 days (2026-12-28 through 2027-01-15), reproducing Fable's experiment!
+        let run_instants = [
+            ("2026-12-28T01:02:00Z", "2026-12-28", "2026-12-27"),
+            ("2026-12-29T01:02:00Z", "2026-12-29", "2026-12-28"),
+            ("2027-01-03T01:02:00Z", "2027-01-03", "2027-01-02"),
+            ("2027-01-09T01:02:00Z", "2027-01-09", "2027-01-08"),
+            ("2027-01-15T01:02:00Z", "2027-01-15", "2027-01-14"),
+        ];
+
+        for (idx, (at_str, today_str, yesterday_str)) in run_instants.iter().enumerate() {
+            let at = parse_rfc3339(at_str).unwrap();
+            let outcome = run_once(
+                &mut col_store,
+                &http,
+                &cfg,
+                &ep,
+                &FixedClock(at),
+                test_runner_opts(),
+                SourceId::OpenAi,
+                &cancel,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                RunOutcome::Incomplete,
+                "run {idx} at {at_str} must report Incomplete while 2026-03-10 is uncertified"
+            );
+
+            // Today's coverage row and yesterday's complete cost MUST be stored!
+            let today_state: String = owner
+                .query_one(
+                    "SELECT state FROM activity.coverage WHERE source = 'openai' AND day = $1::text::date",
+                    &[today_str],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(today_state, "partial");
+
+            let yest_cost: String = owner
+                .query_one(
+                    "SELECT value::text FROM activity.observation WHERE source = 'openai' AND metric = 'cost' AND day = $1::text::date",
+                    &[yesterday_str],
+                )
+                .await
+                .unwrap()
+                .get(0);
+            assert_eq!(yest_cost, "1.50");
+
+            // 2026-03-10 must be recorded honestly as partial/incomplete.
+            let gap_row = owner
+                .query_one(
+                    "SELECT state, reason FROM activity.coverage WHERE source = 'openai' AND day = '2026-03-10'",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let gap_state: String = gap_row.get(0);
+            let gap_reason: Option<String> = gap_row.get(1);
+            assert_eq!(gap_state, "partial");
+            assert_eq!(gap_reason.as_deref(), Some("incomplete"));
+
+            // Source status: last_incomplete_at updated, last_error explains gap, last_success_at stays NULL!
+            let src = col_store.load_source(SourceId::OpenAi).await.unwrap();
+            assert_eq!(src.last_incomplete_at, Some(at));
+            assert_eq!(
+                src.last_success_at, None,
+                "last_success_at must NOT advance when overall run ends incomplete"
+            );
+            let oai_last_err: Option<String> = owner
+                .query_one("SELECT last_error FROM activity.source WHERE id = 'openai'", &[])
+                .await
+                .unwrap()
+                .get(0);
+            assert!(
+                oai_last_err.as_deref().is_some_and(|e| e.contains("uncertified")),
+                "source status must report open gap in last_error, got: {oai_last_err:?}"
+            );
+            assert_eq!(src.covered_through.map(format_date).as_deref(), Some(*today_str));
+
+            // After run 0, run a SECOND hourly pass on the SAME UTC day (2026-12-28T02:02:00Z):
+            // it MUST refresh today's live window WITHOUT re-fetching the stuck March chunk!
+            if idx == 0 {
+                let hits_before = march_hits.load(Ordering::SeqCst);
+                let at_same_day = parse_rfc3339("2026-12-28T02:02:00Z").unwrap();
+                let outcome2 = run_once(
+                    &mut col_store,
+                    &http,
+                    &cfg,
+                    &ep,
+                    &FixedClock(at_same_day),
+                    test_runner_opts(),
+                    SourceId::OpenAi,
+                    &cancel,
+                )
+                .await
+                .unwrap();
+                assert_eq!(outcome2, RunOutcome::Incomplete);
+                assert_eq!(
+                    march_hits.load(Ordering::SeqCst),
+                    hits_before,
+                    "hourly run on same UTC day must NOT re-fetch stuck historical March chunk"
+                );
+                assert_eq!(
+                    col_store
+                        .load_source(SourceId::OpenAi)
+                        .await
+                        .unwrap()
+                        .last_success_at,
+                    None
+                );
+            }
+        }
+
+        // Now heal 2026-03-10 on the next day (2027-01-16): catch-up finishes and promotes last_success_at!
+        heal_gap.store(true, Ordering::SeqCst);
+        let at_heal = parse_rfc3339("2027-01-16T01:02:00Z").unwrap();
+        let healed = run_once(
+            &mut col_store,
+            &http,
+            &cfg,
+            &ep,
+            &FixedClock(at_heal),
+            test_runner_opts(),
+            SourceId::OpenAi,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(healed, RunOutcome::Succeeded);
+        let gap_fixed: String = owner
+            .query_one(
+                "SELECT state FROM activity.coverage WHERE source = 'openai' AND day = '2026-03-10'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(gap_fixed, "complete");
+        let src_done = col_store.load_source(SourceId::OpenAi).await.unwrap();
+        assert_eq!(src_done.last_success_at, Some(at_heal));
+        let done_last_err: Option<String> = owner
+            .query_one("SELECT last_error FROM activity.source WHERE id = 'openai'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(done_last_err, None);
+    })
+    .await;
+}
+
+/// R2-1 (item 4): when a fresh 90-day AWS Cost Explorer response is paged (`NextPageToken`),
+/// fall back to the 7-day live window so recent days are stored immediately, without following
+/// `NextPageToken` and without advancing `last_success_at`.
+#[tokio::test]
+async fn aws_fresh_paged_90d_falls_back_to_7d_live_window_without_promoting_last_success() {
+    with_test_db("r2_aws90", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let aws_creds = write_secret(
+            &dir,
+            "aws",
+            "access_key_id = AKIAEXAMPLE123456789\nsecret_access_key = OPAQUE_AWS_R2_SECRET_99\n",
+        );
+        let cfg_toml = format!(
+            r#"
+local_utc_offset = "+08:00"
+[aws]
+enabled = true
+credentials_file = "{aws_creds}"
+region = "us-east-1"
+"#
+        );
+        let cfg = InsightsConfig::parse_and_validate(&cfg_toml).unwrap().0;
+        let mut cfg_store = ConfigStore::connect(&db.config_url(), fast_startup())
+            .await
+            .unwrap();
+        cfg_store
+            .sync_config(&cfg, parse_rfc3339("2026-01-01T00:00:00Z").unwrap())
+            .await
+            .unwrap();
+        let mut col_store = CollectorStore::connect(&db.collector_url(), fast_startup())
+            .await
+            .unwrap();
+        let owner = db.connect_owner().await;
+
+        let aws_hits = Arc::new(AtomicUsize::new(0));
+        let ah_c = aws_hits.clone();
+        let aws_stub = spawn_stub(Router::new().route(
+            "/",
+            post(move |body: String| {
+                let ah = ah_c.clone();
+                async move {
+                    ah.fetch_add(1, Ordering::SeqCst);
+                    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let start = parse_date(parsed["TimePeriod"]["Start"].as_str().unwrap()).unwrap();
+                    let end_excl = parse_date(parsed["TimePeriod"]["End"].as_str().unwrap()).unwrap();
+                    let span_days = (end_excl - start).whole_days();
+                    if span_days > 10 {
+                        // 90-day request is paged (returns first page + NextPageToken)!
+                        let next_d = start.next_day().unwrap();
+                        return serde_json::to_string(&serde_json::json!({
+                            "NextPageToken": "page2",
+                            "ResultsByTime": [{
+                                "TimePeriod": {"Start": format_date(start), "End": format_date(next_d)},
+                                "Estimated": false,
+                                "Groups": []
+                            }]
+                        }))
+                        .unwrap();
+                    }
+                    // 7-day fallback returns clean unpaged buckets!
+                    let end_incl = penatia_insights_collector::clock::sub_days(end_excl, 1);
+                    let results: Vec<serde_json::Value> =
+                        penatia_insights_collector::clock::date_range_inclusive(start, end_incl)
+                            .into_iter()
+                            .map(|d| {
+                                let next_d = d.next_day().unwrap();
+                                serde_json::json!({
+                                    "TimePeriod": {"Start": format_date(d), "End": format_date(next_d)},
+                                    "Estimated": false,
+                                    "Groups": [{
+                                        "Keys": ["Amazon S3"],
+                                        "Metrics": {"UnblendedCost": {"Amount": "2.50", "Unit": "USD"}}
+                                    }]
+                                })
+                            })
+                            .collect();
+                    serde_json::to_string(&serde_json::json!({"ResultsByTime": results})).unwrap()
+                }
+            }),
+        ))
+        .await;
+
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        ep.set_loopback_override(SourceId::Aws, &aws_stub).unwrap();
+        let http = build_offline_client(Duration::from_secs(5)).unwrap();
+        let (_tx, cancel) = watch::channel(false);
+        let at = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
+
+        let outcome = run_once(
+            &mut col_store,
+            &http,
+            &cfg,
+            &ep,
+            &FixedClock(at),
+            test_runner_opts(),
+            SourceId::Aws,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, RunOutcome::Incomplete);
+        assert_eq!(
+            aws_hits.load(Ordering::SeqCst),
+            2,
+            "fresh AWS must issue 1 90-day probe + 1 7-day live fallback (never follow NextPageToken)"
+        );
+
+        let cov_cnt: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM activity.coverage WHERE source = 'aws' AND day BETWEEN '2026-12-22' AND '2026-12-28'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(cov_cnt, 7, "all 7 recent live days must be stored immediately");
+
+        let src = col_store.load_source(SourceId::Aws).await.unwrap();
+        assert_eq!(src.covered_through.map(format_date).as_deref(), Some("2026-12-28"));
+        assert_eq!(src.last_incomplete_at, Some(at));
+        assert_eq!(src.last_success_at, None);
+    })
+    .await;
+}
+
+/// R2-4: non-blocking advisory lock skip (`RunOutcome::SkippedLocked`),
+/// `MergeIncompleteEntities` preserving existing `complete` coverage, and real
+/// `penatia-insights-collector run` binary startup + SIGTERM lifecycle test
+/// (with optional Docker image verification when `PENATIA_TEST_COLLECTOR_IMAGE` is set).
+#[tokio::test]
+async fn advisory_lock_skip_merge_coverage_preservation_and_collector_startup_lifecycle() {
+    with_test_db("r2_ops", true, |db, _ctl| async move {
+        let dir = TempDir::new().unwrap();
+        let gh_tok = write_secret(&dir, "gh", "opaque_gh_r2_ops_secret");
+        let or_tok = write_secret(&dir, "or", "opaque_or_r2_ops_secret");
+        let cfg_v1_toml = format!(
+            r#"
+local_utc_offset = "+08:00"
+[github]
+enabled = true
+actor = "fixture"
+[[github.owner]]
+login = "fixture"
+token_file = "{gh_tok}"
+repos = ["penatia"]
+[openrouter]
+enabled = true
+token_file = "{or_tok}"
+"#
+        );
+        let cfg_v1 = InsightsConfig::parse_and_validate(&cfg_v1_toml).unwrap().0;
+        let cfg_path = dir.path().join("insights.toml");
+        fs::write(&cfg_path, &cfg_v1_toml).unwrap();
+
+        let mut cfg_store = ConfigStore::connect(&db.config_url(), fast_startup())
+            .await
+            .unwrap();
+        cfg_store
+            .sync_config(&cfg_v1, parse_rfc3339("2026-01-01T00:00:00Z").unwrap())
+            .await
+            .unwrap();
+        let mut col_store = CollectorStore::connect(&db.collector_url(), fast_startup())
+            .await
+            .unwrap();
+        let owner = db.connect_owner().await;
+
+        // 1. Non-blocking advisory lock skip (R2-4).
+        let locker = pg_connect(&db.collector_url()).await;
+        let got_lock: bool = locker
+            .query_one(
+                "SELECT pg_try_advisory_lock($1)",
+                &[&SourceId::OpenRouter.advisory_lock_key()],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert!(got_lock);
+
+        let or_hits = Arc::new(AtomicUsize::new(0));
+        let oh_c = or_hits.clone();
+        let or_stub = spawn_stub(Router::new().route(
+            "/api/v1/activity",
+            get(move || {
+                let h = oh_c.clone();
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    r#"{"data":[]}"#
+                }
+            }),
+        ))
+        .await;
+        let mut ep = ProviderEndpoints::offline_unconfigured();
+        ep.set_loopback_override(SourceId::OpenRouter, &or_stub)
+            .unwrap();
+        let http = build_offline_client(Duration::from_secs(5)).unwrap();
+        let (_tx, cancel) = watch::channel(false);
+
+        let locked_outcome = run_once(
+            &mut col_store,
+            &http,
+            &cfg_v1,
+            &ep,
+            &FixedClock(parse_rfc3339("2026-12-28T01:00:00Z").unwrap()),
+            test_runner_opts(),
+            SourceId::OpenRouter,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(locked_outcome, RunOutcome::SkippedLocked);
+        assert_eq!(or_hits.load(Ordering::SeqCst), 0);
+        locker
+            .execute(
+                "SELECT pg_advisory_unlock($1)",
+                &[&SourceId::OpenRouter.advisory_lock_key()],
+            )
+            .await
+            .unwrap();
+
+        // 2. MergeIncompleteEntities preserves existing `complete` coverage row on stale day
+        //    and throttles stuck stale-repo retries to once per day (R2-4).
+        owner
+            .batch_execute(
+                "INSERT INTO activity.coverage (source, day, state, reason, fetched_at)
+                 VALUES ('github', '2026-12-10', 'complete', NULL, '2026-12-15T01:05:00Z');
+                 INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
+                 VALUES ('github', 'commits', 'fixture/penatia', '2026-12-10', 3, 'count', false, '2026-12-15T01:05:00Z');
+                 UPDATE activity.source SET last_success_at = '2026-12-27T01:05:00Z', cursor = '{\"last_day\":\"2026-12-27\"}', covered_through = '2026-12-27' WHERE id = 'github';",
+            )
+            .await
+            .unwrap();
+
+        let cfg_v2_toml = format!(
+            r#"
+local_utc_offset = "+08:00"
+[github]
+enabled = true
+actor = "fixture"
+[[github.owner]]
+login = "fixture"
+token_file = "{gh_tok}"
+repos = ["penatia", "newrepo"]
+[openrouter]
+enabled = true
+token_file = "{or_tok}"
+"#
+        );
+        let cfg_v2 = InsightsConfig::parse_and_validate(&cfg_v2_toml).unwrap().0;
+        cfg_store
+            .sync_config(&cfg_v2, parse_rfc3339("2026-12-28T01:00:00Z").unwrap())
+            .await
+            .unwrap();
+
+        let newrepo_stale_hits = Arc::new(AtomicUsize::new(0));
+        let nsh_c = newrepo_stale_hits.clone();
+        let gh_stub = spawn_stub(
+            Router::new()
+                .route("/repos/fixture/{repo}/commits", get(|| async { "[]" }))
+                .route("/repos/fixture/{repo}/pulls", get(|| async { "[]" }))
+                .route(
+                    "/repos/fixture/penatia/actions/runs",
+                    get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+                )
+                .route(
+                    "/repos/fixture/newrepo/actions/runs",
+                    get(move |Query(q): Query<HashMap<String, String>>| {
+                        let nsh = nsh_c.clone();
+                        async move {
+                            let created = q.get("created").cloned().unwrap_or_default();
+                            if created.contains("2026-12-10") {
+                                nsh.fetch_add(1, Ordering::SeqCst);
+                                // Overflowing CI runs on the old stale day -> Incomplete!
+                                r#"{"total_count":1500,"workflow_runs":[]}"#
+                            } else {
+                                r#"{"total_count":0,"workflow_runs":[]}"#
+                            }
+                        }
+                    }),
+                ),
+        )
+        .await;
+        ep.set_loopback_override(SourceId::Github, &gh_stub)
+            .unwrap();
+
+        let at1 = parse_rfc3339("2026-12-28T01:05:00Z").unwrap();
+        let res1 = run_once(
+            &mut col_store,
+            &http,
+            &cfg_v2,
+            &ep,
+            &FixedClock(at1),
+            test_runner_opts(),
+            SourceId::Github,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res1, RunOutcome::Incomplete);
+
+        // 2026-12-10 MUST retain `complete` coverage and `fixture/penatia` commits = 3!
+        let cov10: String = owner
+            .query_one(
+                "SELECT state FROM activity.coverage WHERE source = 'github' AND day = '2026-12-10'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(
+            cov10, "complete",
+            "incomplete new-repo merge must NOT downgrade existing complete coverage row"
+        );
+        let pen_commits: String = owner
+            .query_one(
+                "SELECT value::text FROM activity.observation WHERE source = 'github' AND metric = 'commits' AND entity = 'fixture/penatia' AND day = '2026-12-10'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(pen_commits, "3");
+
+        // Second run same UTC day skips retrying the stuck stale repo day!
+        let hits_after_first = newrepo_stale_hits.load(Ordering::SeqCst);
+        let at2 = parse_rfc3339("2026-12-28T02:05:00Z").unwrap();
+        let res2 = run_once(
+            &mut col_store,
+            &http,
+            &cfg_v2,
+            &ep,
+            &FixedClock(at2),
+            test_runner_opts(),
+            SourceId::Github,
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res2, RunOutcome::Incomplete);
+        assert_eq!(
+            newrepo_stale_hits.load(Ordering::SeqCst),
+            hits_after_first,
+            "stuck stale-repo day must be throttled to at most once per UTC day"
+        );
+
+        // 3. Real `penatia-insights-collector run` binary startup + SIGTERM lifecycle test (Fable R1-12a).
+        let bin = env!("CARGO_BIN_EXE_penatia-insights-collector");
+
+        // (a) Empty DB password -> exits non-zero immediately.
+        let empty_pw_out = run_cmd(
+            bin.into(),
+            vec![
+                "run".to_owned(),
+                "--config".to_owned(),
+                cfg_path.to_string_lossy().into_owned(),
+            ],
+            vec![(
+                "PENATIA_INSIGHTS_DATABASE_URL".to_owned(),
+                "postgres://insights_collector:@127.0.0.1:15439/postgres".to_owned(),
+            )],
+        )
+        .await;
+        assert!(!empty_pw_out.status.success());
+
+        // (b) Missing config file -> exits non-zero immediately.
+        let missing_cfg_out = run_cmd(
+            bin.into(),
+            vec![
+                "run".to_owned(),
+                "--config".to_owned(),
+                dir.path()
+                    .join("does-not-exist.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            ],
+            vec![("PENATIA_INSIGHTS_DATABASE_URL".to_owned(), db.collector_url())],
+        )
+        .await;
+        assert!(!missing_cfg_out.status.success());
+
+        // (c) Owner database URL -> exits non-zero immediately (refused before connect).
+        let owner_url_out = run_cmd(
+            bin.into(),
+            vec![
+                "run".to_owned(),
+                "--config".to_owned(),
+                cfg_path.to_string_lossy().into_owned(),
+            ],
+            vec![("PENATIA_INSIGHTS_DATABASE_URL".to_owned(), db.owner_url.clone())],
+        )
+        .await;
+        assert!(!owner_url_out.status.success());
+        let owner_stderr = String::from_utf8_lossy(&owner_url_out.stderr);
+        assert!(
+            !owner_stderr.contains("postgres://"),
+            "startup error must never log DB URL"
+        );
+
+        // (d) Valid collector URL + disabled sources (so no outbound network) -> starts cleanly
+        //     and exits with code 0 upon SIGTERM!
+        let idle_cfg_path = dir.path().join("idle.toml");
+        fs::write(&idle_cfg_path, "local_utc_offset = \"+08:00\"\n").unwrap();
+        // Set all sources unconfigured so the scheduler sleeps cleanly on the poll loop.
+        owner
+            .execute("UPDATE activity.source SET configured = false", &[])
+            .await
+            .unwrap();
+        let bin_owned = std::path::PathBuf::from(bin);
+        let idle_cfg_str = idle_cfg_path.to_string_lossy().into_owned();
+        let col_url_for_bin = db.collector_url();
+        let (exit_ok, stderr_str) = tokio::task::spawn_blocking(move || {
+            let mut child = Command::new(&bin_owned)
+                .args(["run", "--config", &idle_cfg_str])
+                .env("PENATIA_INSIGHTS_DATABASE_URL", &col_url_for_bin)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "collector run should stay alive until SIGTERM"
+            );
+            let pid = child.id().to_string();
+            let _ = Command::new("kill").args(["-TERM", &pid]).status();
+            let output = child.wait_with_output().unwrap();
+            (
+                output.status.success(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            exit_ok,
+            "collector run must exit 0 cleanly on SIGTERM; stderr: {stderr_str}"
+        );
+        assert!(
+            !stderr_str.contains("postgres://") && !stderr_str.contains(COLLECTOR_PW),
+            "collector stderr must never contain DB URL or password"
+        );
+
+        // Optional container image check when PENATIA_TEST_COLLECTOR_IMAGE is provided by CI/reviewer.
+        if let Ok(image) = std::env::var("PENATIA_TEST_COLLECTOR_IMAGE")
+            && !image.trim().is_empty()
+        {
+            let c_out = run_cmd(
+                "docker".into(),
+                vec![
+                    "run".to_owned(),
+                    "--rm".to_owned(),
+                    "-e".to_owned(),
+                    "PENATIA_INSIGHTS_DATABASE_URL=postgres://insights_collector:@127.0.0.1:5432/penatia".to_owned(),
+                    image,
+                    "run".to_owned(),
+                ],
+                Vec::new(),
+            )
+            .await;
+            assert!(
+                !c_out.status.success(),
+                "collector container must fail immediately on empty password"
+            );
         }
     })
     .await;

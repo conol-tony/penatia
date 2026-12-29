@@ -353,7 +353,7 @@ pub fn build_aws_batch(
     let eff_to = window.to.min(utc_today);
     let requested_days = date_range_inclusive(window.from, eff_to);
     let any_seen = requested_days.iter().any(|d| seen_days.contains_key(d));
-    if !requested_days.is_empty() && !any_seen {
+    if !truncated_by_budget && !requested_days.is_empty() && !any_seen {
         return Err(FetchError::parse(
             "aws Cost Explorer returned no TimePeriod entries for requested window",
         ));

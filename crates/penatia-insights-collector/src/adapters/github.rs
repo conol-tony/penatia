@@ -3,12 +3,16 @@
 //! - Uses one fine-grained read-only token per configured `[[github.owner]]`.
 //! - Uses core REST endpoints (`/commits`, `/pulls`, `/pulls/{n}/reviews`, `/actions/runs`)
 //!   rather than the 30 req/min Search API so multi-repo hourly runs never burst search limits.
+//! - Follows GitHub's pagination rule for lists without `total_count`: continue only while
+//!   `Link: rel="next"` is present (a full last page of 100 without `rel="next"` is complete).
+//! - Splits multi-day chunks by UTC day when `/actions/runs` exceeds 1,000 results or `/commits`
+//!   reaches the page cap so high-volume repositories still certify every day.
+//! - Caches immutable per-SHA commit stats across chunks and skips review lookups for PRs
+//!   created strictly after the chunk window.
 //! - Derives `attrs.reviewed` and daily `reviews` counts from real submitted PR review records
 //!   (`/pulls/{n}/reviews`), keyed by review `id` and `submitted_at` UTC day.
-//! - Tracks slice certification (`commits`, `stats`, `prs`, `reviews`, `ci_runs`) independently
-//!   per `(day, repo)` so partial truncation preserves verified sibling slices and never turns
-//!   uncertified slices into measured zeros.
-//! - Rejects credential echoes in persisted titles/workflow names and future timestamps.
+//! - Rejects actual mounted secret echoes in persisted fields; omits unmounted token-like
+//!   titles with a warning rather than failing ordinary prose titles.
 //! - Never stores any provider-supplied URL; builds canonical links via `crate::links::event_link`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +33,7 @@ use crate::clock::{
 use crate::config::ResolvedRepo;
 use crate::http::send_with_retry;
 use crate::links::event_link;
-use crate::redact::reject_credential_echo;
+use crate::redact::{reject_credential_echo, sanitize_provider_title};
 use crate::secrets::read_token_file;
 use crate::store::missing_credential_error;
 use crate::types::{
@@ -148,9 +152,7 @@ pub fn build_pr_event(
     now_utc: OffsetDateTime,
     secrets: &[&str],
 ) -> Result<EventRow, FetchError> {
-    if let Some(ref t) = title {
-        reject_credential_echo(t, secrets, "github PR title")?;
-    }
+    let clean_title = sanitize_provider_title(title, secrets, "github PR title")?;
     let opened_at = parse_rfc3339(opened_at_str)
         .map_err(|_| FetchError::parse("invalid github PR created_at timestamp"))?;
     if opened_at > now_utc {
@@ -204,7 +206,7 @@ pub fn build_pr_event(
         kind: "pull_request".to_owned(),
         entity: repo_id.to_owned(),
         occurred_at: opened_at,
-        title,
+        title: clean_title,
         url,
         attrs,
     })
@@ -257,11 +259,9 @@ pub fn build_ci_run_event(
     };
 
     let workflow = run.name.as_deref().unwrap_or("ci").to_owned();
-    let title = run.display_title.clone().or_else(|| run.name.clone());
     reject_credential_echo(&workflow, secrets, "github workflow name")?;
-    if let Some(ref t) = title {
-        reject_credential_echo(t, secrets, "github workflow title")?;
-    }
+    let raw_title = run.display_title.clone().or_else(|| run.name.clone());
+    let title = sanitize_provider_title(raw_title, secrets, "github workflow title")?;
 
     let external_id = format!("run:{}", run.id);
     let attrs = json!({
@@ -352,8 +352,183 @@ impl RepoDayState {
     }
 }
 
+/// Fetch commit list for `[from_day, to_day]`.
+///
+/// Follows GitHub's pagination rule: stop when `Link: rel="next"` is absent (even on a full
+/// page of 100!). Returns `(items, hit_page_cap)`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_commits_range(
+    ctx: &AdapterContext<'_>,
+    base: &str,
+    repo: &ResolvedRepo,
+    token: &str,
+    from_day: Date,
+    to_day: Date,
+    now_utc: OffsetDateTime,
+) -> Result<(Vec<(Date, String, Option<(u64, u64)>)>, bool), FetchError> {
+    let from_str = format_date(from_day);
+    let to_str = format_date(to_day);
+    let mut page = 1usize;
+    let mut hit_cap = false;
+    let mut out = Vec::new();
+    let mut seen_shas: BTreeSet<String> = BTreeSet::new();
+
+    loop {
+        let url = format!(
+            "{base}/repos/{}/{}/commits?since={from_str}T00:00:00Z&until={to_str}T23:59:59Z&per_page={PER_PAGE}&page={page}",
+            repo.owner, repo.name
+        );
+        let resp = github_get(ctx, &url, "github/commits", token).await?;
+        let items: Vec<CommitListItem> = serde_json::from_str(&resp.body)
+            .map_err(|_| FetchError::parse("invalid github commits JSON"))?;
+        for item in items {
+            if !seen_shas.insert(item.sha.clone()) {
+                continue;
+            }
+            let ts_str = item
+                .commit
+                .as_ref()
+                .and_then(|c| {
+                    c.committer
+                        .as_ref()
+                        .and_then(|s| s.date.as_deref())
+                        .or_else(|| c.author.as_ref().and_then(|s| s.date.as_deref()))
+                })
+                .ok_or_else(|| FetchError::parse("github commit item missing commit date"))?;
+            let dt = parse_rfc3339(ts_str)
+                .map_err(|_| FetchError::parse("invalid github commit timestamp"))?;
+            if dt > now_utc {
+                return Err(FetchError::parse(
+                    "github commit timestamp is in the future",
+                ));
+            }
+            let day = dt.date();
+            if day >= from_day && day <= to_day {
+                let stats = item.stats.map(|s| (s.additions, s.deletions));
+                out.push((day, item.sha, stats));
+            }
+        }
+        let has_next = has_next_link(resp.link_header.as_deref());
+        if !has_next {
+            break;
+        }
+        if page >= MAX_PAGES {
+            hit_cap = true;
+            break;
+        }
+        page += 1;
+    }
+
+    Ok((out, hit_cap))
+}
+
+/// Resolve commit stats `(additions, deletions)`, consulting `ctx.commit_stats_cache` first
+/// and falling back to `GET /repos/{owner}/{repo}/commits/{sha}`.
+async fn resolve_commit_stats(
+    ctx: &AdapterContext<'_>,
+    base: &str,
+    repo: &ResolvedRepo,
+    token: &str,
+    sha: &str,
+    inline: Option<(u64, u64)>,
+) -> Result<Option<(u64, u64)>, FetchError> {
+    if let Some(s) = inline {
+        return Ok(Some(s));
+    }
+    let cache_key = format!("{}:{sha}", repo.id);
+    if let Some(cached) = ctx
+        .commit_stats_cache
+        .lock()
+        .unwrap()
+        .get(&cache_key)
+        .copied()
+    {
+        return Ok(cached);
+    }
+    let detail_url = format!("{base}/repos/{}/{}/commits/{sha}", repo.owner, repo.name);
+    let detail_resp = github_get(ctx, &detail_url, "github/commit_detail", token).await?;
+    let detail: CommitListItem = serde_json::from_str(&detail_resp.body)
+        .map_err(|_| FetchError::parse("invalid github commit detail JSON"))?;
+    let stats = detail.stats.map(|s| (s.additions, s.deletions));
+    ctx.commit_stats_cache
+        .lock()
+        .unwrap()
+        .insert(cache_key, stats);
+    Ok(stats)
+}
+
+/// Fetch completed workflow runs for `created={created_from}..{created_to}`.
+///
+/// Returns `(events, truncated)`.
+#[allow(clippy::too_many_arguments)]
+async fn fetch_ci_runs_range(
+    ctx: &AdapterContext<'_>,
+    base: &str,
+    repo: &ResolvedRepo,
+    token: &str,
+    created_from: Date,
+    created_to: Date,
+    now_utc: OffsetDateTime,
+    secrets: &[&str],
+) -> Result<(Vec<EventRow>, bool), FetchError> {
+    let from_str = format_date(created_from);
+    let to_str = format_date(created_to);
+    let mut truncated = false;
+    let mut fetched_total = 0u64;
+    let mut advertised_total: Option<u64> = None;
+    let mut seen_run_ids: BTreeSet<u64> = BTreeSet::new();
+    let mut events = Vec::new();
+    let mut page = 1usize;
+
+    loop {
+        let url = format!(
+            "{base}/repos/{}/{}/actions/runs?created={from_str}..{to_str}&status=completed&per_page={PER_PAGE}&page={page}",
+            repo.owner, repo.name
+        );
+        let resp = github_get(ctx, &url, "github/actions_runs", token).await?;
+        let wr: WorkflowRunsResponse = serde_json::from_str(&resp.body)
+            .map_err(|_| FetchError::parse("invalid github workflow runs JSON"))?;
+        if wr.incomplete_results || wr.total_count > MAX_WORKFLOW_ITEMS {
+            truncated = true;
+            // Short-circuit immediately when >1,000 so caller can split by day cleanly.
+            break;
+        }
+        advertised_total = Some(advertised_total.map_or(wr.total_count, |p| p.max(wr.total_count)));
+        let count = wr.workflow_runs.len();
+        fetched_total += count as u64;
+
+        for run in &wr.workflow_runs {
+            if !seen_run_ids.insert(run.id) {
+                continue;
+            }
+            if let Some(ev) = build_ci_run_event(&repo.id, run, now_utc, secrets)? {
+                events.push(ev);
+            }
+        }
+
+        let has_next = has_next_link(resp.link_header.as_deref());
+        if !has_next {
+            break;
+        }
+        if page >= MAX_PAGES {
+            truncated = true;
+            break;
+        }
+        page += 1;
+    }
+
+    if let Some(tot) = advertised_total
+        && fetched_total < tot
+    {
+        truncated = true;
+    }
+
+    Ok((events, truncated))
+}
+
 /// Fetch all reviews for one PR and record actor review counts + whether any submitted review exists.
 ///
+/// Follows GitHub's pagination rule: stop when `Link: rel="next"` is absent.
 /// Returns `(has_submitted_review, reviews_complete)`.
 #[allow(clippy::too_many_arguments)]
 async fn fetch_pr_reviews(
@@ -381,7 +556,6 @@ async fn fetch_pr_reviews(
         let resp = github_get(ctx, &url, "github/pull_reviews", token).await?;
         let reviews: Vec<PullRequestReview> = serde_json::from_str(&resp.body)
             .map_err(|_| FetchError::parse("invalid github PR reviews JSON"))?;
-        let count = reviews.len();
 
         for rev in &reviews {
             let is_pending = rev
@@ -421,12 +595,7 @@ async fn fetch_pr_reviews(
         }
 
         let has_next = has_next_link(resp.link_header.as_deref());
-        if count < PER_PAGE {
-            break;
-        }
         if !has_next {
-            // Full page returned without rel="next": cannot certify end of pagination.
-            complete = false;
             break;
         }
         if page >= MAX_PAGES {
@@ -462,88 +631,55 @@ async fn fetch_repo_window(
     let Some(&window_to) = days.last() else {
         return Ok(repo_days);
     };
-    let from_str = format_date(window_from);
-    let to_str = format_date(window_to);
     let window_start_ts = start_of_utc_day(window_from);
     let secrets = ctx.secret_refs(&[token]);
 
-    // 1. Default-branch commits over the window (one paginated series per repo).
-    let mut page = 1usize;
-    let mut commits_truncated = false;
-    let mut commit_shas_by_day: Vec<(Date, String, Option<CommitStats>)> = Vec::new();
-    let mut seen_shas: BTreeSet<String> = BTreeSet::new();
-    loop {
-        let url = format!(
-            "{base}/repos/{}/{}/commits?since={from_str}T00:00:00Z&until={to_str}T23:59:59Z&per_page={PER_PAGE}&page={page}",
-            repo.owner, repo.name
-        );
-        let resp = github_get(ctx, &url, "github/commits", token).await?;
-        let items: Vec<CommitListItem> = serde_json::from_str(&resp.body)
-            .map_err(|_| FetchError::parse("invalid github commits JSON"))?;
-        let count = items.len();
-        for item in items {
-            if !seen_shas.insert(item.sha.clone()) {
-                continue;
-            }
-            let ts_str = item
-                .commit
-                .as_ref()
-                .and_then(|c| {
-                    c.committer
-                        .as_ref()
-                        .and_then(|s| s.date.as_deref())
-                        .or_else(|| c.author.as_ref().and_then(|s| s.date.as_deref()))
-                })
-                .ok_or_else(|| FetchError::parse("github commit item missing commit date"))?;
-            let dt = parse_rfc3339(ts_str)
-                .map_err(|_| FetchError::parse("invalid github commit timestamp"))?;
-            if dt > now_utc {
-                return Err(FetchError::parse(
-                    "github commit timestamp is in the future",
-                ));
-            }
-            let day = dt.date();
-            if repo_days.contains_key(&day) {
-                commit_shas_by_day.push((day, item.sha, item.stats));
-            }
-        }
-        let has_next = has_next_link(resp.link_header.as_deref());
-        if count < PER_PAGE {
-            break;
-        }
-        if !has_next || page >= MAX_PAGES {
-            commits_truncated = true;
-            break;
-        }
-        page += 1;
-    }
+    // 1. Default-branch commits over the window; if the chunk hits MAX_PAGES with rel="next"
+    //    and spans multiple days, split day-by-day (Fable R2-1 item 3).
+    let (chunk_commits, chunk_commits_capped) =
+        fetch_commits_range(ctx, base, repo, token, window_from, window_to, now_utc).await?;
 
-    if commits_truncated {
+    if chunk_commits_capped && days.len() > 1 {
+        for &day in days {
+            let (day_commits, day_capped) =
+                fetch_commits_range(ctx, base, repo, token, day, day, now_utc).await?;
+            if day_capped {
+                if let Some(st) = repo_days.get_mut(&day) {
+                    st.commits_certified = false;
+                    st.stats_certified = false;
+                }
+            } else {
+                for (c_day, sha, stats_opt) in day_commits {
+                    if let Some(st) = repo_days.get_mut(&c_day) {
+                        st.commits += 1;
+                        if let Some((add, del)) =
+                            resolve_commit_stats(ctx, base, repo, token, &sha, stats_opt).await?
+                        {
+                            st.additions += add;
+                            st.deletions += del;
+                        } else {
+                            st.stats_certified = false;
+                        }
+                    }
+                }
+            }
+        }
+    } else if chunk_commits_capped {
         for st in repo_days.values_mut() {
             st.commits_certified = false;
             st.stats_certified = false;
         }
     } else {
-        for (day, sha, stats_opt) in commit_shas_by_day {
+        for (day, sha, stats_opt) in chunk_commits {
             if let Some(st) = repo_days.get_mut(&day) {
                 st.commits += 1;
-                if let Some(stats) = stats_opt {
-                    st.additions += stats.additions;
-                    st.deletions += stats.deletions;
+                if let Some((add, del)) =
+                    resolve_commit_stats(ctx, base, repo, token, &sha, stats_opt).await?
+                {
+                    st.additions += add;
+                    st.deletions += del;
                 } else {
-                    let detail_url =
-                        format!("{base}/repos/{}/{}/commits/{sha}", repo.owner, repo.name);
-                    let detail_resp =
-                        github_get(ctx, &detail_url, "github/commit_detail", token).await?;
-                    let detail: CommitListItem = serde_json::from_str(&detail_resp.body)
-                        .map_err(|_| FetchError::parse("invalid github commit detail JSON"))?;
-                    if let Some(stats) = detail.stats {
-                        st.additions += stats.additions;
-                        st.deletions += stats.deletions;
-                    } else {
-                        // Missing stats on commit detail: additions/deletions cannot be certified!
-                        st.stats_certified = false;
-                    }
+                    st.stats_certified = false;
                 }
             }
         }
@@ -565,7 +701,6 @@ async fn fetch_repo_window(
         let resp = github_get(ctx, &url, "github/pulls", token).await?;
         let items: Vec<PullRequestItem> = serde_json::from_str(&resp.body)
             .map_err(|_| FetchError::parse("invalid github pulls JSON"))?;
-        let count = items.len();
         let mut reached_before_window = false;
 
         for pr in items {
@@ -581,16 +716,26 @@ async fn fetch_repo_window(
                 reached_before_window = true;
                 continue;
             }
+            // Skip PRs opened strictly after this chunk's end date: they cannot have been opened
+            // or reviewed inside `[window_from, window_to]` (Fable R2-4).
+            let created_dt = parse_rfc3339(&pr.created_at)
+                .map_err(|_| FetchError::parse("invalid github PR created_at timestamp"))?;
+            if created_dt.date() > window_to {
+                continue;
+            }
             if seen_pr_numbers.insert(pr.number) {
                 touched_prs.push(pr);
             }
         }
 
-        if reached_before_window || count < PER_PAGE {
+        if reached_before_window {
             break;
         }
         let has_next = has_next_link(resp.link_header.as_deref());
-        if !has_next || page >= MAX_PAGES {
+        if !has_next {
+            break;
+        }
+        if page >= MAX_PAGES {
             prs_truncated = true;
             reviews_truncated = true;
             break;
@@ -698,67 +843,59 @@ async fn fetch_repo_window(
     }
 
     // 3. Completed CI workflow runs (2-day lookback on `created` so overnight runs finishing
-    //    in `[window_from, window_to]` are captured; bucketed by `updated_at` UTC day).
-    let ci_created_from = format_date(sub_days(window_from, 2));
-    let mut ci_truncated = false;
-    let mut fetched_ci_total = 0u64;
-    let mut advertised_ci_total: Option<u64> = None;
-    let mut seen_run_ids: BTreeSet<u64> = BTreeSet::new();
-    let mut page = 1usize;
+    //    in `[window_from, window_to]` are captured; if `total_count > 1000` on a multi-day
+    //    chunk, split day-by-day per Fable R2-1 item 3!).
+    let (chunk_ci_events, chunk_ci_truncated) = fetch_ci_runs_range(
+        ctx,
+        base,
+        repo,
+        token,
+        sub_days(window_from, 2),
+        window_to,
+        now_utc,
+        &secrets,
+    )
+    .await?;
 
-    loop {
-        let url = format!(
-            "{base}/repos/{}/{}/actions/runs?created={ci_created_from}..{to_str}&status=completed&per_page={PER_PAGE}&page={page}",
-            repo.owner, repo.name
-        );
-        let resp = github_get(ctx, &url, "github/actions_runs", token).await?;
-        let wr: WorkflowRunsResponse = serde_json::from_str(&resp.body)
-            .map_err(|_| FetchError::parse("invalid github workflow runs JSON"))?;
-        if wr.incomplete_results || wr.total_count > MAX_WORKFLOW_ITEMS {
-            ci_truncated = true;
-        }
-        advertised_ci_total =
-            Some(advertised_ci_total.map_or(wr.total_count, |p| p.max(wr.total_count)));
-        let count = wr.workflow_runs.len();
-        fetched_ci_total += count as u64;
-
-        for run in &wr.workflow_runs {
-            if !seen_run_ids.insert(run.id) {
-                continue;
-            }
-            if let Some(ev) = build_ci_run_event(&repo.id, run, now_utc, &secrets)? {
-                let fin_day = ev.occurred_at.date();
-                if let Some(st) = repo_days.get_mut(&fin_day) {
-                    st.ci_events.push(ev);
+    if chunk_ci_truncated && days.len() > 1 {
+        let mut seen_ids = BTreeSet::new();
+        for &day in days {
+            let (day_events, day_trunc) = fetch_ci_runs_range(
+                ctx,
+                base,
+                repo,
+                token,
+                sub_days(day, 1),
+                day,
+                now_utc,
+                &secrets,
+            )
+            .await?;
+            if day_trunc {
+                if let Some(st) = repo_days.get_mut(&day) {
+                    st.ci_certified = false;
+                }
+            } else {
+                for ev in day_events {
+                    if ev.occurred_at.date() == day
+                        && seen_ids.insert(ev.external_id.clone())
+                        && let Some(st) = repo_days.get_mut(&day)
+                    {
+                        st.ci_events.push(ev);
+                    }
                 }
             }
         }
-
-        let has_next = has_next_link(resp.link_header.as_deref());
-        if count < PER_PAGE {
-            break;
-        }
-        if !has_next {
-            if advertised_ci_total.is_none_or(|tot| fetched_ci_total < tot) {
-                ci_truncated = true;
-            }
-            break;
-        }
-        if page >= MAX_PAGES {
-            ci_truncated = true;
-            break;
-        }
-        page += 1;
-    }
-
-    if let Some(tot) = advertised_ci_total
-        && fetched_ci_total < tot
-    {
-        ci_truncated = true;
-    }
-    if ci_truncated {
+    } else if chunk_ci_truncated {
         for st in repo_days.values_mut() {
             st.ci_certified = false;
+        }
+    } else {
+        for ev in chunk_ci_events {
+            let fin_day = ev.occurred_at.date();
+            if let Some(st) = repo_days.get_mut(&fin_day) {
+                st.ci_events.push(ev);
+            }
         }
     }
 
@@ -993,13 +1130,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pr_and_run_events_build_canonical_links_and_reject_future_or_secret_echo() {
+    fn pr_and_run_events_build_canonical_links_allow_ordinary_titles_and_reject_mounted_secret() {
         let now = parse_rfc3339("2026-12-28T01:05:00Z").unwrap();
         let pr = build_pr_event(
             "fixture/penatia",
             "F101",
             101,
-            Some("Fixture PR 101".to_owned()),
+            Some("CG-142: Bump sk-learn to 1.5 for ASIA deploy".to_owned()),
             "closed",
             "2026-12-27T10:00:00Z",
             Some("2026-12-27T15:00:00Z"),
@@ -1011,13 +1148,17 @@ mod tests {
         .unwrap();
         assert_eq!(pr.external_id, "pr:F101");
         assert_eq!(
+            pr.title.as_deref(),
+            Some("CG-142: Bump sk-learn to 1.5 for ASIA deploy")
+        );
+        assert_eq!(
             pr.url.as_deref(),
             Some("https://github.com/fixture/penatia/pull/101")
         );
         assert_eq!(pr.attrs["state"], "merged");
         assert_eq!(pr.attrs["reviewed"], true);
 
-        // Secret echo in title must be rejected.
+        // Mounted secret echo in title MUST fail the run.
         assert!(
             build_pr_event(
                 "fixture/penatia",
@@ -1034,6 +1175,23 @@ mod tests {
             )
             .is_err()
         );
+
+        // Unmounted realistic token pattern in title -> omitted (None), does NOT fail the run.
+        let pr_omitted = build_pr_event(
+            "fixture/penatia",
+            "F104",
+            104,
+            Some("oops ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ123456".to_owned()),
+            "open",
+            "2026-12-27T10:00:00Z",
+            None,
+            None,
+            false,
+            now,
+            &["opaque_secret_xyz"],
+        )
+        .unwrap();
+        assert!(pr_omitted.title.is_none());
 
         // Future timestamp rejected.
         assert!(
@@ -1056,16 +1214,17 @@ mod tests {
         let run = WorkflowRunItem {
             id: 7300000000,
             run_number: 41000,
-            name: Some("web".to_owned()),
-            display_title: Some("web".to_owned()),
+            name: Some("CG-build".to_owned()),
+            display_title: Some("Rotate AKIA key docs".to_owned()),
             conclusion: Some("success".to_owned()),
             run_started_at: Some("2026-12-27T05:56:48Z".to_owned()),
             updated_at: Some("2026-12-27T06:00:00Z".to_owned()),
         };
-        let ev = build_ci_run_event("fixture/penatia", &run, now, &[])
+        let ev = build_ci_run_event("fixture/penatia", &run, now, &["opaque_secret_xyz"])
             .unwrap()
             .unwrap();
         assert_eq!(ev.external_id, "run:7300000000");
+        assert_eq!(ev.title.as_deref(), Some("Rotate AKIA key docs"));
         assert_eq!(
             ev.url.as_deref(),
             Some("https://github.com/fixture/penatia/actions/runs/7300000000")

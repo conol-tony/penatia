@@ -9,8 +9,8 @@ mod common {
 use std::collections::HashMap;
 use std::fs;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -157,6 +157,7 @@ fn make_ctx<'a>(
         open_github_prs: Vec::new(),
         open_prior_days: Vec::new(),
         github_repo_filter: None,
+        commit_stats_cache: Arc::new(Mutex::new(HashMap::new())),
     }
 }
 
@@ -955,8 +956,8 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
                 && e.attrs["state"] == "merged")
     );
 
-    // Scenario B: Capped commits (100 items, no Link: rel="next") + valid reviews:
-    // Commits/stats are NOT certified (never published as 100!), while verified reviews ARE kept!
+    // Scenario B (R2-3): Exactly 100 commits with NO `Link: rel="next"` header MUST be
+    // certified complete (GitHub's pagination guide: follow only Link rel="next").
     let full_page_commits: Vec<serde_json::Value> = (0..100)
         .map(|i| {
             json!({
@@ -967,7 +968,7 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         })
         .collect();
     let full_json = serde_json::to_string(&full_page_commits).unwrap();
-    let cap_router = Router::new()
+    let exact100_router = Router::new()
         .route(
             "/repos/fixture/penatia/commits",
             get(move || async move { full_json }),
@@ -982,7 +983,95 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         )
         .route(
             "/repos/fixture/penatia/actions/runs",
-            get(|| async { r#"{"total_count":0,"incomplete_results":false,"workflow_runs":[]}"# }),
+            get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+        );
+    let exact100_base = spawn_stub(exact100_router).await;
+    let mut ep_exact = ProviderEndpoints::offline_unconfigured();
+    ep_exact
+        .set_loopback_override(SourceId::Github, &exact100_base)
+        .unwrap();
+    let ctx_exact = make_ctx(&http, &cfg, &ep_exact, cancel.clone(), Vec::new());
+    let exact_batch = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(
+            &ctx_exact,
+            FetchWindow {
+                from: parse_date("2026-12-27").unwrap(),
+                to: parse_date("2026-12-27").unwrap(),
+                now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+                local_offset_minutes: 480,
+                is_backfill: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        !exact_batch.incomplete,
+        "a full page of 100 commits without Link: rel=\"next\" is the end of the list, not truncated"
+    );
+    match &exact_batch.days[0].1 {
+        DayOutcome::Certified {
+            coverage,
+            observations,
+            ..
+        } => {
+            assert_eq!(*coverage, CoverageState::Complete);
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "commits" && o.value == "100")
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "additions" && o.value == "1000")
+            );
+        }
+        _ => panic!("expected Certified day for exact 100 commits without Link rel=next"),
+    }
+
+    // Scenario C: Single-day commits hitting MAX_PAGES (10) WITH `Link: rel="next"` + valid reviews:
+    // Commits/stats are NOT certified (never published as capped), while verified reviews ARE kept!
+    let page_commit_json = serde_json::to_string(&vec![json!({
+        "sha": "shacap01",
+        "commit": {"committer": {"date": "2026-12-27T10:00:00Z"}},
+        "stats": {"additions": 10, "deletions": 2}
+    })])
+    .unwrap();
+    let cap_router = Router::new()
+        .route(
+            "/repos/fixture/penatia/commits",
+            get(move |Query(q): Query<HashMap<String, String>>| {
+                let body = page_commit_json.clone();
+                async move {
+                    let next_p = q
+                        .get("page")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        + 1;
+                    (
+                        StatusCode::OK,
+                        [(
+                            "Link",
+                            format!("<http://127.0.0.1/commits?page={next_p}>; rel=\"next\""),
+                        )],
+                        body,
+                    )
+                }
+            }),
+        )
+        .route(
+            "/repos/fixture/penatia/pulls",
+            get(|| async { include_str!("fixtures/github/pulls.json") }),
+        )
+        .route(
+            "/repos/fixture/penatia/pulls/101/reviews",
+            get(|| async { include_str!("fixtures/github/reviews.json") }),
+        )
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
         );
     let cap_base = spawn_stub(cap_router).await;
     let mut ep_cap = ProviderEndpoints::offline_unconfigured();
@@ -1024,6 +1113,381 @@ async fn github_multiple_reviews_later_edits_overnight_ci_empty_ci_and_slice_cer
         }
         _ => panic!("expected Incomplete day for capped commits"),
     }
+}
+
+#[tokio::test]
+async fn github_splits_multi_day_overflow_and_fetches_cached_per_commit_stats() {
+    let dir = TempDir::new().unwrap();
+    let cfg = build_all_sources_config(&dir, "opaque-split-secret-991");
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+
+    // 1. Multi-day chunk (26..=27 Dec) where `/actions/runs` returns total_count=1500 on the
+    //    multi-day query, and `/commits` returns infinite Link: rel="next" on the multi-day query,
+    //    while single-day queries return clean paginated answers with NO inline `stats` on `/commits`
+    //    so per-commit `GET /commits/{sha}` is exercised and cached!
+    let detail_hits = Arc::new(AtomicUsize::new(0));
+    let dh_c = detail_hits.clone();
+    let router = Router::new()
+        .route(
+            "/repos/fixture/penatia/commits",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let since = q.get("since").cloned().unwrap_or_default();
+                let until = q.get("until").cloned().unwrap_or_default();
+                // Multi-day query spans 26..27 -> simulate >MAX_PAGES with Link: rel="next".
+                if since.starts_with("2026-12-26") && until.starts_with("2026-12-27") {
+                    let next_p = q
+                        .get("page")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(1)
+                        + 1;
+                    return (
+                        StatusCode::OK,
+                        [(
+                            "Link",
+                            format!("<http://127.0.0.1/commits?page={next_p}>; rel=\"next\""),
+                        )],
+                        serde_json::to_string(&vec![json!({
+                            "sha": "multiday_dummy",
+                            "commit": {"committer": {"date": "2026-12-26T10:00:00Z"}}
+                        })])
+                        .unwrap(),
+                    );
+                }
+                // Single-day queries: omit `stats` so adapter MUST fetch `/commits/{sha}`!
+                let body = if since.starts_with("2026-12-26") {
+                    serde_json::to_string(&vec![json!({
+                        "sha": "sha_dec26_a",
+                        "commit": {"committer": {"date": "2026-12-26T12:00:00Z"}}
+                    })])
+                    .unwrap()
+                } else {
+                    serde_json::to_string(&vec![json!({
+                        "sha": "sha_dec27_b",
+                        "commit": {"committer": {"date": "2026-12-27T14:00:00Z"}}
+                    })])
+                    .unwrap()
+                };
+                (StatusCode::OK, [("Link", String::new())], body)
+            }),
+        )
+        .route(
+            "/repos/fixture/penatia/commits/{sha}",
+            get(move |AxumPath(sha): AxumPath<String>| {
+                let dh = dh_c.clone();
+                async move {
+                    dh.fetch_add(1, Ordering::SeqCst);
+                    match sha.as_str() {
+                        "sha_dec26_a" => {
+                            r#"{"sha":"sha_dec26_a","stats":{"additions":40,"deletions":7}}"#
+                        }
+                        "sha_dec27_b" => {
+                            r#"{"sha":"sha_dec27_b","stats":{"additions":15,"deletions":3}}"#
+                        }
+                        _ => r#"{"sha":"other","stats":{"additions":0,"deletions":0}}"#,
+                    }
+                }
+            }),
+        )
+        .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(|Query(q): Query<HashMap<String, String>>| async move {
+                let created = q.get("created").cloned().unwrap_or_default();
+                // Multi-day query (2026-12-24..2026-12-27) overflows 1000 cap -> forces day split!
+                if created == "2026-12-24..2026-12-27" {
+                    return r#"{"total_count":1500,"workflow_runs":[]}"#.to_owned();
+                }
+                // Per-day query returns 1 run on 2026-12-27.
+                if created.ends_with("..2026-12-27") {
+                    serde_json::to_string(&json!({
+                        "total_count": 1,
+                        "workflow_runs": [{
+                            "id": 7500000001u64,
+                            "run_number": 60001,
+                            "name": "CG-build",
+                            "display_title": "CG-142: fix login redirect",
+                            "conclusion": "success",
+                            "run_started_at": "2026-12-27T08:00:00Z",
+                            "updated_at": "2026-12-27T08:04:00Z"
+                        }]
+                    }))
+                    .unwrap()
+                } else {
+                    r#"{"total_count":0,"workflow_runs":[]}"#.to_owned()
+                }
+            }),
+        );
+
+    let base = spawn_stub(router).await;
+    let mut ep = ProviderEndpoints::offline_unconfigured();
+    ep.set_loopback_override(SourceId::Github, &base).unwrap();
+    let ctx = make_ctx(&http, &cfg, &ep, cancel.clone(), Vec::new());
+    let win = FetchWindow {
+        from: parse_date("2026-12-26").unwrap(),
+        to: parse_date("2026-12-27").unwrap(),
+        now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+        local_offset_minutes: 480,
+        is_backfill: false,
+    };
+
+    let batch = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(&ctx, win, None)
+        .await
+        .unwrap();
+    assert!(
+        !batch.incomplete,
+        "day-splitting overflowed commits and actions/runs must certify both days"
+    );
+    assert_eq!(
+        detail_hits.load(Ordering::SeqCst),
+        2,
+        "must fetch /commits/{{sha}} once for each commit lacking inline stats"
+    );
+    match &batch.days[0].1 {
+        DayOutcome::Certified { observations, .. } => {
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "commits" && o.value == "1")
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "additions" && o.value == "40")
+            );
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "deletions" && o.value == "7")
+            );
+        }
+        _ => panic!("expected certified 26 Dec after day split"),
+    }
+    match &batch.days[1].1 {
+        DayOutcome::Certified {
+            observations,
+            events,
+            ..
+        } => {
+            assert!(
+                observations
+                    .iter()
+                    .any(|o| o.metric == "additions" && o.value == "15")
+            );
+            assert!(
+                events.iter().any(|e| e.kind == "ci_run"
+                    && e.title.as_deref() == Some("CG-142: fix login redirect"))
+            );
+        }
+        _ => panic!("expected certified 27 Dec after day split"),
+    }
+
+    // Re-running with the same AdapterContext MUST reuse cached per-SHA commit stats (0 extra detail calls)!
+    let _batch2 = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(&ctx, win, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        detail_hits.load(Ordering::SeqCst),
+        2,
+        "immutable per-SHA commit stats must be cached across runs"
+    );
+
+    // 2. When `/commits/{sha}` ALSO omits `stats`, `commits` IS certified while `additions`/`deletions`
+    //    are NOT emitted and the day is marked `Incomplete` (never zero!).
+    let missing_stats_router = Router::new()
+        .route(
+            "/repos/fixture/penatia/commits",
+            get(|| async {
+                r#"[{"sha":"nostats1","commit":{"committer":{"date":"2026-12-27T10:00:00Z"}}}]"#
+            }),
+        )
+        .route(
+            "/repos/fixture/penatia/commits/nostats1",
+            get(|| async { r#"{"sha":"nostats1"}"# }),
+        )
+        .route("/repos/fixture/penatia/pulls", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+        );
+    let ms_base = spawn_stub(missing_stats_router).await;
+    let mut ep_ms = ProviderEndpoints::offline_unconfigured();
+    ep_ms
+        .set_loopback_override(SourceId::Github, &ms_base)
+        .unwrap();
+    let ctx_ms = make_ctx(&http, &cfg, &ep_ms, cancel, Vec::new());
+    let ms_batch = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(
+            &ctx_ms,
+            FetchWindow {
+                from: parse_date("2026-12-27").unwrap(),
+                to: parse_date("2026-12-27").unwrap(),
+                now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+                local_offset_minutes: 480,
+                is_backfill: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(ms_batch.incomplete);
+    match &ms_batch.days[0].1 {
+        DayOutcome::Incomplete {
+            certified_observations,
+            ..
+        } => {
+            assert!(
+                certified_observations
+                    .iter()
+                    .any(|o| o.metric == "commits" && o.value == "1"),
+                "commits count is still certified when detail stats are absent"
+            );
+            assert!(
+                !certified_observations
+                    .iter()
+                    .any(|o| o.metric == "additions" || o.metric == "deletions"),
+                "missing commit stats must NEVER be stored as zero"
+            );
+        }
+        _ => panic!("expected Incomplete day when commit detail lacks stats"),
+    }
+}
+
+#[tokio::test]
+async fn secret_check_allows_ordinary_titles_rejects_mounted_secret_and_omits_unmounted_token() {
+    let dir = TempDir::new().unwrap();
+    let mounted = "ghp_MountedSecretForThisRun123456";
+    let cfg = build_all_sources_config(&dir, mounted);
+    let http = build_offline_client(Duration::from_secs(5)).unwrap();
+    let (_tx, cancel) = watch::channel(false);
+
+    // 1. All five ordinary titles from Fable Round 2 + workflow "CG-build" + an unmounted
+    //    real-looking token in PR #306 (omitted as title = None without failing the run!).
+    let ok_router = Router::new()
+        .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/pulls",
+            get(|| async {
+                serde_json::to_string(&json!([
+                    {"number": 301, "node_id": "PR_301", "title": "Bump sk-learn to 1.5", "state": "open", "created_at": "2026-12-27T01:00:00Z", "updated_at": "2026-12-27T01:00:00Z"},
+                    {"number": 302, "node_id": "PR_302", "title": "CG-142: fix login redirect", "state": "open", "created_at": "2026-12-27T02:00:00Z", "updated_at": "2026-12-27T02:00:00Z"},
+                    {"number": 303, "node_id": "PR_303", "title": "Add ASIA region to deploy matrix", "state": "open", "created_at": "2026-12-27T03:00:00Z", "updated_at": "2026-12-27T03:00:00Z"},
+                    {"number": 304, "node_id": "PR_304", "title": "Rotate AKIA key docs", "state": "open", "created_at": "2026-12-27T04:00:00Z", "updated_at": "2026-12-27T04:00:00Z"},
+                    {"number": 305, "node_id": "PR_305", "title": "Use sk-proj style ids in fixtures", "state": "open", "created_at": "2026-12-27T05:00:00Z", "updated_at": "2026-12-27T05:00:00Z"},
+                    {"number": 306, "node_id": "PR_306", "title": "Accidentally pasted ghp_UnmountedRealLookingToken123456", "state": "open", "created_at": "2026-12-27T06:00:00Z", "updated_at": "2026-12-27T06:00:00Z"}
+                ]))
+                .unwrap()
+            }),
+        )
+        .route("/repos/fixture/penatia/pulls/{n}/reviews", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(|| async {
+                serde_json::to_string(&json!({
+                    "total_count": 1,
+                    "workflow_runs": [{
+                        "id": 7600000001u64,
+                        "run_number": 70001,
+                        "name": "CG-build",
+                        "display_title": "Bump sk-learn to 1.5",
+                        "conclusion": "success",
+                        "run_started_at": "2026-12-27T09:00:00Z",
+                        "updated_at": "2026-12-27T09:02:00Z"
+                    }]
+                }))
+                .unwrap()
+            }),
+        );
+    let ok_base = spawn_stub(ok_router).await;
+    let mut ep_ok = ProviderEndpoints::offline_unconfigured();
+    ep_ok
+        .set_loopback_override(SourceId::Github, &ok_base)
+        .unwrap();
+    let ctx_ok = make_ctx(&http, &cfg, &ep_ok, cancel.clone(), Vec::new());
+    let win = FetchWindow {
+        from: parse_date("2026-12-27").unwrap(),
+        to: parse_date("2026-12-27").unwrap(),
+        now_utc: parse_rfc3339("2026-12-28T01:05:00Z").unwrap(),
+        local_offset_minutes: 480,
+        is_backfill: false,
+    };
+    let batch = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(&ctx_ok, win, None)
+        .await
+        .unwrap();
+    assert!(!batch.incomplete);
+    let events = match &batch.days[0].1 {
+        DayOutcome::Certified { events, .. } => events,
+        _ => panic!("expected certified day"),
+    };
+    for (ext, expected_title) in [
+        ("pr:PR_301", Some("Bump sk-learn to 1.5")),
+        ("pr:PR_302", Some("CG-142: fix login redirect")),
+        ("pr:PR_303", Some("Add ASIA region to deploy matrix")),
+        ("pr:PR_304", Some("Rotate AKIA key docs")),
+        ("pr:PR_305", Some("Use sk-proj style ids in fixtures")),
+        ("pr:PR_306", None), // unmounted strict token pattern -> omitted, run succeeds!
+        ("run:7600000001", Some("Bump sk-learn to 1.5")),
+    ] {
+        let ev = events
+            .iter()
+            .find(|e| e.external_id == ext)
+            .unwrap_or_else(|| panic!("missing event {ext}"));
+        assert_eq!(
+            ev.title.as_deref(),
+            expected_title,
+            "title mismatch for {ext}"
+        );
+    }
+
+    // 2. Real mounted secret echoed in a PR title MUST fail the run with ErrorKind::Parse!
+    let leaked_title = format!("oops {mounted} leaked");
+    let leak_router = Router::new()
+        .route("/repos/fixture/penatia/commits", get(|| async { "[]" }))
+        .route(
+            "/repos/fixture/penatia/pulls",
+            get(move || {
+                let t = leaked_title.clone();
+                async move {
+                    serde_json::to_string(&json!([{
+                        "number": 399,
+                        "node_id": "PR_399",
+                        "title": t,
+                        "state": "open",
+                        "created_at": "2026-12-27T01:00:00Z",
+                        "updated_at": "2026-12-27T01:00:00Z"
+                    }]))
+                    .unwrap()
+                }
+            }),
+        )
+        .route(
+            "/repos/fixture/penatia/pulls/399/reviews",
+            get(|| async { "[]" }),
+        )
+        .route(
+            "/repos/fixture/penatia/actions/runs",
+            get(|| async { r#"{"total_count":0,"workflow_runs":[]}"# }),
+        );
+    let leak_base = spawn_stub(leak_router).await;
+    let mut ep_leak = ProviderEndpoints::offline_unconfigured();
+    ep_leak
+        .set_loopback_override(SourceId::Github, &leak_base)
+        .unwrap();
+    let ctx_leak = make_ctx(&http, &cfg, &ep_leak, cancel, Vec::new());
+    let err = adapter_for(SourceId::Github)
+        .unwrap()
+        .fetch(&ctx_leak, win, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Parse);
+    assert!(!err.message.contains(mounted));
 }
 
 #[tokio::test]
@@ -1376,15 +1840,19 @@ async fn smoke_probes_issue_exactly_one_request_per_enabled_source_and_fail_on_m
 
 #[test]
 fn config_errors_never_echo_values_and_reject_secret_in_actor_or_duplicate_owner() {
-    // 1. Wrong type with secret string: value must NOT be echoed! (Fable #8)
+    // 1. Wrong type with secret string: names offending key path, does NOT echo value! (Fable #8, R2-4)
     let bad_type = r#"
 [github]
 enabled = "ghp_DO_NOT_ECHO_THIS_VALUE_999"
 "#;
     let err = InsightsConfig::parse_and_validate(bad_type).unwrap_err();
     assert!(!err.contains("ghp_DO_NOT_ECHO_THIS_VALUE_999"));
+    assert!(
+        err.contains("github.enabled"),
+        "expected offending key path in error, got: {err}"
+    );
 
-    // 2. Unknown enum variant: offending value must NOT be echoed! (Fable #8)
+    // 2. Unknown enum variant: names offending key path, does NOT echo value! (Fable #8, R2-4)
     let bad_enum = r#"
 [[bill]]
 id = "b"
@@ -1397,6 +1865,33 @@ day_of_month = 5
 "#;
     let err2 = InsightsConfig::parse_and_validate(bad_enum).unwrap_err();
     assert!(!err2.contains("secret_enum_value_777"));
+    assert!(
+        err2.contains("bill.interval"),
+        "expected offending key path in error, got: {err2}"
+    );
+
+    // 2b. Ordinary human names containing prefixes ("ASIA Brokerage", "sk-learn cloud") MUST be accepted! (R2-2)
+    let ordinary_names = r#"
+[[account]]
+id = "asia"
+name = "ASIA Brokerage"
+sort = 1
+
+[[holding]]
+id = "skl"
+account_id = "asia"
+name = "sk-learn cloud"
+class = "equities"
+ccy = "USD"
+liquid = true
+kind = "manual"
+sort = 1
+opened_on = "2026-01-01"
+"#;
+    assert!(
+        InsightsConfig::parse_and_validate(ordinary_names).is_ok(),
+        "ordinary account/holding names like 'ASIA Brokerage' and 'sk-learn cloud' must be accepted"
+    );
 
     // 3. Token pasted in github.actor: rejected with key name only (Fable #8).
     let bad_actor = r#"

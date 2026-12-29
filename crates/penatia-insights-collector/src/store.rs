@@ -328,6 +328,20 @@ pub struct ActiveRepoRow {
     pub added_at: OffsetDateTime,
 }
 
+/// Controls which `activity.source` metadata columns `write_fetched_run` updates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriteMode {
+    /// Complete live run (or final catch-up chunk): promotes `last_success_at` and clears
+    /// error columns when `!batch.incomplete`.
+    LiveFinal,
+    /// Intermediate live/catch-up chunk while older history still remains unresolved:
+    /// commits days, coverage, `covered_through`, `data_as_of`, and `cursor`, but NEVER
+    /// advances `last_success_at` (so an overall incomplete run never moves `last_success_at`).
+    LiveDeferred,
+    /// Explicit `backfill` command: owns ONLY `backfill_cursor` (§3.3 #5).
+    Backfill,
+}
+
 /// Snapshot of the GitHub repository plan captured before fetching, re-checked
 /// under `CONFIG_SYNC_LOCK_KEY` before committing so concurrent `sync-config`
 /// cannot cause omitted repositories to be stamped as complete.
@@ -785,11 +799,12 @@ impl CollectorStore {
         at_utc: OffsetDateTime,
         local_offset_minutes: i32,
         next_attempt_at: OffsetDateTime,
-        is_backfill: bool,
+        mode: WriteMode,
         backfill_span: Option<(Date, Date)>,
         expected_repo_plan: Option<&ExpectedRepoPlan>,
         override_cursor: Option<Option<&serde_json::Value>>,
     ) -> Result<(), StoreError> {
+        let is_backfill = mode == WriteMode::Backfill;
         let source_str = source.as_str();
         let at_str = format_rfc3339(at_utc);
         let next_str = format_rfc3339(next_attempt_at);
@@ -970,15 +985,31 @@ impl CollectorStore {
                     for ev in certified_events {
                         upsert_event_tx(&tx, source_str, ev, &at_str).await?;
                     }
-                    tx.execute(
-                        "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
-                         VALUES ($1, $2::text::date, 'partial', 'incomplete', $3::text::timestamptz) \
-                         ON CONFLICT (source, day) DO UPDATE \
-                         SET state = 'partial', reason = 'incomplete', fetched_at = EXCLUDED.fetched_at",
-                        &[&source_str, &day_str, &at_str],
-                    )
-                    .await
-                    .map_err(StoreError::from_pg)?;
+                    // Preserve any already-`complete` coverage row (and its older `fetched_at`)
+                    // so a failed catch-up for a newly added repository never downgrades
+                    // previously certified repositories to `partial`/`incomplete` (Fable R2-4).
+                    let existing = tx
+                        .query_opt(
+                            "SELECT state FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
+                            &[&source_str, &day_str],
+                        )
+                        .await
+                        .map_err(StoreError::from_pg)?;
+                    let is_already_complete = existing
+                        .as_ref()
+                        .map(|r| r.get::<_, String>(0) == "complete")
+                        .unwrap_or(false);
+                    if !is_already_complete {
+                        tx.execute(
+                            "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
+                             VALUES ($1, $2::text::date, 'partial', 'incomplete', $3::text::timestamptz) \
+                             ON CONFLICT (source, day) DO UPDATE \
+                             SET state = 'partial', reason = 'incomplete', fetched_at = EXCLUDED.fetched_at",
+                            &[&source_str, &day_str, &at_str],
+                        )
+                        .await
+                        .map_err(StoreError::from_pg)?;
+                    }
                 }
                 DayOutcome::Incomplete {
                     certified_observations,
@@ -1080,7 +1111,7 @@ impl CollectorStore {
             .transpose()
             .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
 
-        if is_backfill {
+        if mode == WriteMode::Backfill {
             // Backfill owns ONLY backfill_cursor (§3.3 #5).
             tx.execute(
                 "UPDATE activity.source SET backfill_cursor = $2::text::jsonb WHERE id = $1",
@@ -1088,8 +1119,8 @@ impl CollectorStore {
             )
             .await
             .map_err(StoreError::from_pg)?;
-        } else if !batch.incomplete {
-            // Outcome 3: Complete.
+        } else if mode == WriteMode::LiveFinal && !batch.incomplete {
+            // Outcome 3: Complete live run.
             let data_as_of_str = batch.data_as_of.map(format_rfc3339);
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
@@ -1120,13 +1151,46 @@ impl CollectorStore {
             )
             .await
             .map_err(StoreError::from_pg)?;
-        } else {
-            // Outcome 4: Incomplete.
+        } else if mode == WriteMode::LiveDeferred && !batch.incomplete {
+            // Intermediate live/catch-up chunk: commits data & progress without moving `last_success_at`.
+            let data_as_of_str = batch.data_as_of.map(format_rfc3339);
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
                  SET last_attempt_at = $2::text::timestamptz, \
+                     next_attempt_at = $3::text::timestamptz, \
+                     data_as_of = COALESCE($4::text::timestamptz, data_as_of), \
+                     covered_through = CASE \
+                         WHEN $5::text::date IS NULL THEN covered_through \
+                         WHEN covered_through IS NULL THEN $5::text::date \
+                         ELSE GREATEST(covered_through, $5::text::date) \
+                     END, \
+                     cursor = COALESCE($6::text::jsonb, cursor) \
+                 WHERE id = $1",
+                &[
+                    &source_str,
+                    &at_str,
+                    &next_str,
+                    &data_as_of_str,
+                    &covered_str,
+                    &cursor_json,
+                ],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
+        } else {
+            // Outcome 4: Incomplete (never advances `last_success_at` or `data_as_of`).
+            // Record the uncertified gap visibly in `last_error` alongside `last_incomplete_at`.
+            let covered_str = latest_covered_day.map(format_date);
+            let gap_msg = match batch.first_uncertified_day {
+                Some(d) => format!("day {} could not be certified complete (uncertified gap)", format_date(d)),
+                None => "one or more days could not be certified complete (uncertified gap)".to_owned(),
+            };
+            tx.execute(
+                "UPDATE activity.source \
+                 SET last_attempt_at = $2::text::timestamptz, \
                      last_incomplete_at = $2::text::timestamptz, \
+                     last_error = $6, \
                      next_attempt_at = $3::text::timestamptz, \
                      covered_through = CASE \
                          WHEN $4::text::date IS NULL THEN covered_through \
@@ -1135,13 +1199,71 @@ impl CollectorStore {
                      END, \
                      cursor = COALESCE($5::text::jsonb, cursor) \
                  WHERE id = $1",
-                &[&source_str, &at_str, &next_str, &covered_str, &cursor_json],
+                &[
+                    &source_str,
+                    &at_str,
+                    &next_str,
+                    &covered_str,
+                    &cursor_json,
+                    &gap_msg,
+                ],
             )
             .await
             .map_err(StoreError::from_pg)?;
         }
 
         tx.commit().await.map_err(StoreError::from_pg)?;
+        Ok(())
+    }
+
+    /// Record an incomplete live outcome without modifying `last_success_at` or `data_as_of`.
+    pub async fn record_incomplete_status(
+        &mut self,
+        source: SourceId,
+        at_utc: OffsetDateTime,
+        next_attempt_at: OffsetDateTime,
+        cursor: Option<&serde_json::Value>,
+    ) -> Result<(), StoreError> {
+        let source_str = source.as_str();
+        let at_str = format_rfc3339(at_utc);
+        let next_str = format_rfc3339(next_attempt_at);
+        let cursor_json = cursor
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
+        let gap_msg = "one or more historical days remain uncertified (retried daily)";
+        self.client
+            .execute(
+                "UPDATE activity.source \
+                 SET last_attempt_at = $2::text::timestamptz, \
+                     last_incomplete_at = $2::text::timestamptz, \
+                     last_error = COALESCE(last_error, $5), \
+                     next_attempt_at = $3::text::timestamptz, \
+                     cursor = COALESCE($4::text::jsonb, cursor) \
+                 WHERE id = $1",
+                &[&source_str, &at_str, &next_str, &cursor_json, &gap_msg],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
+        Ok(())
+    }
+
+    /// Update only `activity.source.cursor` (used to record daily retry throttling on a failed old catch-up chunk).
+    pub async fn update_live_cursor(
+        &mut self,
+        source: SourceId,
+        cursor: &serde_json::Value,
+    ) -> Result<(), StoreError> {
+        let source_str = source.as_str();
+        let cursor_json = serde_json::to_string(cursor)
+            .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
+        self.client
+            .execute(
+                "UPDATE activity.source SET cursor = $2::text::jsonb WHERE id = $1",
+                &[&source_str, &cursor_json],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
         Ok(())
     }
 
