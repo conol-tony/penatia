@@ -274,6 +274,17 @@ function assertMomentRow(h, place, index, deviceId, capability, rowText, label) 
   assert.ok(text.includes(when), `${label} ${index}: expected "${when}" in ${text}`);
 }
 
+/** Hash navigation stays in one document, so wait for the views themselves: nothing on screen may still be loading. */
+async function contentLoaded(page) {
+  await page.waitForTimeout(100); // let the new view mount and start its requests
+  await page.waitForFunction(
+    () =>
+      !document.querySelector('[data-state="loading"], [data-tile-state="loading"]') &&
+      !/Loading|Checking/.test(document.querySelector("main")?.innerText ?? "") &&
+      !/Loading|Checking/.test(document.querySelector("dialog[open]")?.innerText ?? ""),
+  );
+}
+
 /** Visible interactive elements inside `root` that are smaller than 44 x 44 CSS px (half a pixel of rounding allowed). */
 async function smallTargets(page, root) {
   return page.locator(root).first().evaluate((el) => {
@@ -1662,10 +1673,13 @@ async function runSuite() {
       await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
       const made = h.world.handleCatalogWrite({ op: "create_room", revision: 12, site_id: 1, name: "Attic" }, "admin");
       assert.equal(made.json.id, 5);
+      // The new page's own first reads must be answered before the room goes away, or they truthfully get a 404.
+      const firstReads = ["placements", "audit"].map((name) =>
+        page.waitForResponse((res) => res.url().includes(`/locations/${name}`) && res.url().includes("1%2F5")),
+      );
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Attic" }).waitFor();
-      // The page's own first reads must be answered before the place goes away, or they truthfully get a 404.
-      await page.waitForLoadState("networkidle");
+      await Promise.all(firstReads);
       h.world.handleCatalogWrite({ op: "delete_room", revision: 13, room_id: 5 }, "admin");
       await page.clock.fastForward(31_000);
       await page.locator("h1", { hasText: "Place unavailable" }).waitFor();
@@ -1790,7 +1804,7 @@ async function runSuite() {
         for (const hash of ["#/locations", "#/locations/1", "#/locations/1/2", "#/locations/1/3", "#/locations/1/4", "#/locations/unassigned", "#/locations?manage=1", "#/locations?audit=1", "#/locations/1/99"]) {
           await page.goto(`${FIXTURE_ORIGIN}/${hash}`);
           await page.locator("main h1").waitFor();
-          await page.waitForLoadState("networkidle");
+          await contentLoaded(page);
           for (const t of await smallTargets(page, "main")) problems.push(`${width} ${hash} ${t}`);
         }
         await page.goto(`${FIXTURE_ORIGIN}/#/devices`);
@@ -1810,7 +1824,7 @@ async function runSuite() {
         for (const [name, exact] of [["Compare readings", true], ["Manage", true], ["Move for NAS", true], ["Move devices", true], ["Find a place or device", true]]) {
           await page.getByRole("button", { name, exact }).first().click();
           await page.getByRole("dialog").waitFor();
-          await page.waitForLoadState("networkidle");
+          await contentLoaded(page);
           for (const t of await smallTargets(page, "dialog[open]")) problems.push(`${width} dialog ${name} ${t}`);
           await page.keyboard.press("Escape");
           await page.getByRole("dialog").waitFor({ state: "hidden" });
