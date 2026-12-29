@@ -1,0 +1,64 @@
+{
+  "can_manage": true,
+  "revision": 22,
+  "sites": [
+    {
+      "id": 1,
+      "name": "Home"
+    }
+  ],
+  "rooms": [
+    {
+      "id": 1,
+      "site_id": 1,
+      "name": "Studio Annex"
+    },
+    {
+      "id": 2,
+      "site_id": 1,
+      "name": "Studio"
+    },
+    {
+      "id": 3,
+      "site_id": 1,
+      "name": "Living room"
+    }
+  ],
+  "placements": [
+    {
+      "device_id": 1,
+      "site_id": 1,
+      "room_id": 1
+    },
+    {
+      "device_id": 2,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 3,
+      "site_id": null,
+      "room_id": null
+    },
+    {
+      "device_id": 4,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 5,
+      "site_id": 1,
+      "room_id": 2
+    },
+    {
+      "device_id": 6,
+      "site_id": 1,
+      "room_id": 1
+    },
+    {
+      "device_id": 7,
+      "site_id": 1,
+      "room_id": 3
+    }
+  ]
+}

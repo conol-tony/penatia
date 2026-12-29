@@ -23,6 +23,7 @@ const M1 = Array.from({ length: 13 }, (_, i) => T - (12 - i) * 300_000);
 
 const ALL_POINT_CAPS = "x.host.cpu-percent,x.host.memory-percent,0x0402/0x0000,0x0405/0x0000";
 const ALL_POINT_RATIOS = "x.host.disk-used:x.host.disk-total";
+const PLACE_CPU_CLIM_CAPS = "x.host.cpu-percent,0x0402/0x0000,0x0405/0x0000";
 
 const entries = [];
 const seenFiles = new Set();
@@ -50,6 +51,44 @@ function record({ overlay, role, method, path: reqPath, queryObj = {}, step = ""
   });
 }
 
+function recordPlaceSnapshot(w, { overlay, role, places, step = "", include1h = false, includeMapTiles = false, includePoints = false, deviceIds = [] }) {
+  for (const place of places) {
+    const windows = include1h
+      ? [
+          [W24_FROM, W24_TO, 24],
+          [W1_FROM, W1_TO, 12],
+        ]
+      : [[W24_FROM, W24_TO, 24]];
+    for (const [from, to, buckets] of windows) {
+      const qPl = { place, from, to };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: qPl, step, ...w.handlePlacements(qPl, role) });
+      const qCpu = { place, capabilities: PLACE_CPU_CLIM_CAPS, from, to, buckets };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpu, step, ...w.handleTelemetry(qCpu, role) });
+      if (includeMapTiles) {
+        const qCpuOnly = { place, capabilities: "x.host.cpu-percent", from, to, buckets };
+        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpuOnly, step, ...w.handleTelemetry(qCpuOnly, role) });
+        const qClimOnly = { place, capabilities: "0x0402/0x0000,0x0405/0x0000", from, to, buckets };
+        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qClimOnly, step, ...w.handleTelemetry(qClimOnly, role) });
+      }
+    }
+    if (includePoints) {
+      const p24 = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M24.join(","), max_age_ms: 900_000 };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: p24, step, ...w.handleTelemetry(p24, role) });
+      if (include1h) {
+        const p1 = { place, capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M1.join(","), max_age_ms: 900_000 };
+        record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: p1, step, ...w.handleTelemetry(p1, role) });
+      }
+    }
+    if (role === "admin") {
+      const qa = { limit: 4, place };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/audit", queryObj: qa, step, ...w.handleAudit(qa, role) });
+    }
+  }
+  for (const id of deviceIds) {
+    record({ overlay, role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: {}, step, ...w.handleMeasurements(id, {}) });
+  }
+}
+
 // 1. Base standalone GETs for admin and reader (replayed by #22 against live.sql!)
 for (const role of ["admin", "reader"]) {
   const w = createWorld("base", role);
@@ -63,7 +102,7 @@ for (const role of ["admin", "reader"]) {
     ? ["1", "1/1", "1/2", "1/3", "1/4", "1/direct", "unassigned"]
     : ["1", "1/1", "1/2", "1/3", "unassigned"]; // reader projection hides empty Bedroom (1/4)
 
-  // C1 placements by place (24h and 1h windows) & by device
+  // C1 placements by place (24h and 1h windows) & by device (materialize default once!)
   for (const place of places) {
     for (const [from, to] of [
       [W24_FROM, W24_TO],
@@ -75,20 +114,23 @@ for (const role of ["admin", "reader"]) {
     }
   }
   for (let id = 1; id <= 7; id++) {
-    const q = { device_id: id, from: KNOWN_SINCE, to: T };
-    const res = w.handlePlacements(q, role);
-    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, status: res.status, json: res.json });
-
-    // Also record no-window C1 device_id query (used directly by DeviceLocation).
     const qDefault = { device_id: id };
     const resDefault = w.handlePlacements(qDefault, role);
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: qDefault, status: resDefault.status, json: resDefault.json });
   }
-  // Window starting 25 Dec (before history began) -> unknown span!
+  // Pre-history window starting 25 Dec (before history began) -> unknown span!
   const dec25 = SGT(25, 0, 0);
   const preHistQ = { device_id: 4, from: dec25, to: T };
   const preHistRes = w.handlePlacements(preHistQ, role);
   record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: preHistQ, status: preHistRes.status, json: preHistRes.json });
+
+  // Natural 24h pre-history window when clock is at SGT(26, 15, 12) (no harness window rewriting!)
+  if (role === "admin") {
+    const preTo = SGT(26, 16, 0);
+    const preFrom = preTo - 24 * 3_600_000;
+    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/placements", queryObj: { place: "1/2", from: preFrom, to: preTo }, ...w.handlePlacements({ place: "1/2", from: preFrom, to: preTo }, role) });
+    record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: PLACE_CPU_CLIM_CAPS, from: preFrom, to: preTo, buckets: 24 }, ...w.handleTelemetry({ place: "1/2", capabilities: PLACE_CPU_CLIM_CAPS, from: preFrom, to: preTo, buckets: 24 }, role) });
+  }
 
   // C2 bucket mode (24h and 1h, CPU / RAM / Disk / Host-only / Climate-only tile calls)
   for (const place of places) {
@@ -96,7 +138,7 @@ for (const role of ["admin", "reader"]) {
       [W24_FROM, W24_TO, 24],
       [W1_FROM, W1_TO, 12],
     ]) {
-      const qCpu = { place, capabilities: "x.host.cpu-percent,0x0402/0x0000,0x0405/0x0000", from, to, buckets };
+      const qCpu = { place, capabilities: PLACE_CPU_CLIM_CAPS, from, to, buckets };
       record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qCpu, ...w.handleTelemetry(qCpu, role) });
 
       const qCpuOnly = { place, capabilities: "x.host.cpu-percent", from, to, buckets };
@@ -136,10 +178,8 @@ for (const role of ["admin", "reader"]) {
     record({ overlay: "base", role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: pq, ...w.handleTelemetry(pq, role) });
   }
 
-  // C3 device measurements (both windowed and default no-query form)
+  // C3 device measurements (default representation materialized once per device, A15)
   for (let id = 1; id <= 7; id++) {
-    const q = { from: T - 24 * 3_600_000, to: T };
-    record({ overlay: "base", role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: q, ...w.handleMeasurements(id, q) });
     record({ overlay: "base", role, method: "GET", path: `/api/v1/devices/${id}/measurements`, queryObj: {}, ...w.handleMeasurements(id, {}) });
   }
 
@@ -158,7 +198,7 @@ for (const role of ["admin", "reader"]) {
   }
 }
 
-// Self-assertions against Contract §8.8 exact numbers!
+// Self-assertions against Contract §8.8 & A15 exact numbers!
 {
   const w = createWorld("base", "admin");
   // Living room 24h temperature: 14 of 24 buckets, 156 samples
@@ -173,22 +213,47 @@ for (const role of ["admin", "reader"]) {
   assert.equal(insideMoments.length, 13, "Living room sensor must be inside at 13 of 25 moments");
   assert.equal(insideMoments[0].devices[0].readings[0].reason, "unsupported", "Daikin remote CPU must be unsupported");
 
-  // Mac mini not listed in Study 24h
+  // Mac mini not listed in Study 24h buckets OR in Study point mode at [25 Dec noon, T] (A15)
   const study24 = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", from: W24_FROM, to: W24_TO, buckets: 24 }).json;
   assert.equal(study24.devices.some((d) => d.device === 4), false, "Mac mini must not appear in Study 24h");
+  const studyPreNoon = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", at: `${SGT(25, 12, 0)},${T}`, max_age_ms: 900_000 }).json;
+  assert.equal(studyPreNoon.moments[0].devices.some((d) => d.device === 4), false, "Study at [25 Dec noon, T] must NOT return non-current Mac mini (A15)");
+  assert.equal(studyPreNoon.moments[1].devices.some((d) => d.device === 4), false, "Study at [25 Dec noon, T] must NOT return non-current Mac mini (A15)");
 }
 
-// 2. Scripted move-nas scenario (steps move-nas/001..004 per Contract §8.1!)
+// 2. Scripted move-nas scenario (complete manifest-backed replay: initial -> move-nas/001 -> move-nas/002 -> move-nas/003 -> move-nas/004!)
 {
   const w = createWorld("move-nas", "admin");
+  // Initial state (step "") before move
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/devices", ...w.getDevices() });
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", ...w.getLocations("admin") });
+  recordPlaceSnapshot(w, {
+    overlay: "move-nas",
+    role: "admin",
+    places: ["1/2"],
+    step: "",
+    includePoints: false,
+    deviceIds: [1, 2, 4, 5, 6],
+  });
+
+  // Step move-nas/001: Move NAS Studio (1/2) -> Study (1/1)
   const moveReq = { op: "place_many", revision: 12, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
   const moveRes = w.handleCatalogWrite(moveReq, "admin");
   assert.equal(moveRes.status, 200);
   assert.equal(moveRes.json.revision, 13);
   record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "move-nas/001", requestBody: moveReq, ...moveRes });
 
-  const c1AfterMoveQ = { device_id: 5, from: KNOWN_SINCE, to: T };
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: c1AfterMoveQ, step: "move-nas/002", ...w.handlePlacements(c1AfterMoveQ, "admin") });
+  // Step move-nas/002: All post-move GETs (catalogue rev 13 + Studio/Study/Home C1/C2/C3/C5 + Device 5 C1)
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", step: "move-nas/002", ...w.getLocations("admin") });
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 5 }, step: "move-nas/002", ...w.handlePlacements({ device_id: 5 }, "admin") });
+  recordPlaceSnapshot(w, {
+    overlay: "move-nas",
+    role: "admin",
+    places: ["1/2", "1/1", "1"],
+    step: "move-nas/002",
+    includePoints: true,
+    deviceIds: [1, 2, 4, 5, 6],
+  });
 
   // Verify §8.8 move-nas exact numbers!
   const studioPts = w.handleTelemetry({ place: "1/2", capabilities: "x.host.cpu-percent", at: M24.join(","), max_age_ms: 900_000 }).json;
@@ -211,21 +276,35 @@ for (const role of ["admin", "reader"]) {
   assert.equal(studyBuckets.devices.find((d) => d.device === 5).series[0].samples, 1);
   assert.equal(homeBuckets.devices.find((d) => d.device === 5).series[0].samples, 279);
 
-  // Undo (move-nas/003) and C1 (move-nas/004)
+  // Step move-nas/003: Undo POST (Study -> Studio, rev 13 -> 14)
   const undoReq = { op: "place_many", revision: 13, placements: [{ device_id: 5, site_id: 1, room_id: 2 }] };
   const undoRes = w.handleCatalogWrite(undoReq, "admin");
   assert.equal(undoRes.status, 200);
   assert.equal(undoRes.json.revision, 14);
   record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "move-nas/003", requestBody: undoReq, ...undoRes });
 
-  const c1AfterUndoQ = { device_id: 5, from: KNOWN_SINCE, to: T + 10 };
-  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: c1AfterUndoQ, step: "move-nas/004", ...w.handlePlacements(c1AfterUndoQ, "admin") });
+  // Step move-nas/004: Post-Undo GETs (catalogue rev 14 + Studio/Study/Home C1/C2/C3/C5 + Device 5 C1)
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations", step: "move-nas/004", ...w.getLocations("admin") });
+  record({ overlay: "move-nas", role: "admin", method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 5 }, step: "move-nas/004", ...w.handlePlacements({ device_id: 5 }, "admin") });
+  recordPlaceSnapshot(w, {
+    overlay: "move-nas",
+    role: "admin",
+    places: ["1/2", "1/1", "1"],
+    step: "move-nas/004",
+    includePoints: true,
+    deviceIds: [1, 2, 4, 5, 6],
+  });
 
   // After Undo, the 09:12 reading stays in Study!
   const studyBucketsAfterUndo = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", from: W24_FROM, to: W24_TO, buckets: 24 }).json;
   assert.equal(studyBucketsAfterUndo.devices.find((d) => d.device === 5).series[0].samples, 1);
+  const studyPtsAfterUndo = w.handleTelemetry({ place: "1/1", capabilities: "x.host.cpu-percent", at: M24.join(","), max_age_ms: 900_000 }).json;
+  const studyLatestAfterUndo = studyPtsAfterUndo.moments[24].devices.find((d) => d.device === 5).readings[0];
+  assert.equal(studyLatestAfterUndo.value, 6);
+  assert.equal(studyLatestAfterUndo.sample_at, T);
+  assert.equal(studyLatestAfterUndo.age_ms, 0);
 
-  // Also record 409 stale_revision conflict + changed-body retry and repeat-POST with different status (§8.1 / A15).
+  // Conflict steps: 409 stale_revision + changed-body retry + repeat-POST with different status (§8.1 / A15)
   const wConflict = createWorld("base", "admin");
   const staleReq = { op: "place_many", revision: 11, placements: [{ device_id: 5, site_id: 1, room_id: 1 }] };
   const staleRes = wConflict.handleCatalogWrite(staleReq, "admin");
@@ -237,13 +316,52 @@ for (const role of ["admin", "reader"]) {
   assert.equal(retryRes.status, 200);
   record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/002", requestBody: retryReq, ...retryRes });
 
-  // Repeat same POST body after revision advanced -> 409 (different status for same request body).
   const repeatRes = wConflict.handleCatalogWrite(retryReq, "admin");
   assert.equal(repeatRes.status, 409);
   record({ overlay: "move-nas", role: "admin", method: "POST", path: "/api/v1/locations", step: "conflict/003", requestBody: retryReq, ...repeatRes });
 }
 
-// 3. Overlays from §8.8 and §8.9
+// 2b. Scripted manage-flow scenario: every bulk move, Undo, rename and delete the browser suite performs.
+// Odd steps are the writes; the following even step holds the reads of the state each write leaves behind.
+{
+  const overlay = "manage-flow";
+  const role = "admin";
+  const w = createWorld(overlay, role);
+  const many = (revision, ...rows) => ({
+    op: "place_many",
+    revision,
+    placements: rows.map(([device_id, site_id, room_id]) => ({ device_id, site_id, room_id })),
+  });
+  const script = [
+    { places: ["1/4"] },
+    { write: many(12, [3, 1, 4]), places: ["1/4"] },
+    { write: many(13, [3, null, null]), places: ["1/4", "1"] },
+    { write: many(14, [3, 1, null]), places: ["1"] },
+    { write: many(15, [3, null, null]), places: ["1", "1/2"] },
+    { write: many(16, [4, 1, 4], [5, 1, 4]), places: ["1/2"] },
+    { write: many(18, [4, 1, 2], [5, 1, 2]), places: ["1/2", "1/1"] },
+    { write: { op: "rename_room", revision: 20, room_id: 1, name: "Studio Annex" }, places: ["1/1", "1/2"], deletePlace: "1/4" },
+    { write: { op: "delete_room", revision: 21, room_id: 4 }, places: [] },
+  ];
+  record({ overlay, role, method: "GET", path: "/api/v1/devices", ...w.getDevices() });
+  script.forEach(({ write, places, deletePlace }, i) => {
+    const stepName = (n) => `manage-flow/${String(n).padStart(3, "0")}`;
+    if (write) {
+      const res = w.handleCatalogWrite(write, role);
+      assert.equal(res.status, 200, `manage-flow write ${i} must succeed: ${JSON.stringify(res.json)}`);
+      record({ overlay, role, method: "POST", path: "/api/v1/locations", step: stepName(2 * i - 1), requestBody: write, ...res });
+    }
+    const step = write ? stepName(2 * i) : "";
+    record({ overlay, role, method: "GET", path: "/api/v1/locations", step, ...w.getLocations(role) });
+    recordPlaceSnapshot(w, { overlay, role, places, step, deviceIds: [1, 2, 3, 4, 5, 6] });
+    if (deletePlace) {
+      const q = { place: deletePlace };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: q, step, ...w.handlePlacements(q, role) });
+    }
+  });
+}
+
+// 3. Overlays from §8.8 and §8.9 (all recorded completely for strict §8.1 manifest replay!)
 for (const [overlay, role] of [
   ["offline-nas", "admin"],
   ["nodata-nas", "admin"],
@@ -259,32 +377,103 @@ for (const [overlay, role] of [
 ]) {
   const w = createWorld(overlay, role);
   record({ overlay, role, method: "GET", path: "/api/v1/devices", ...w.getDevices() });
+  if (overlay === "catalog-fail") {
+    // Explicit step for catalogue failure (A15)
+    record({ overlay, role, method: "GET", path: "/api/v1/locations", step: "catalog-fail/001", ...w.getLocations(role) });
+    continue;
+  }
   record({ overlay, role, method: "GET", path: "/api/v1/locations", ...w.getLocations(role) });
 
   if (overlay === "offline-nas") {
-    const b24 = w.handleTelemetry({ place: "1/2", capabilities: "x.host.cpu-percent,0x0402/0x0000,0x0405/0x0000", from: W24_FROM, to: W24_TO, buckets: 24 }, role);
+    // Map tiles + Studio 24h & 1h buckets & points
+    for (const mapPlace of ["1/1", "1/2", "1/3", "unassigned"]) {
+      const qTile = mapPlace === "1/3"
+        ? { place: mapPlace, capabilities: "0x0402/0x0000,0x0405/0x0000", from: W24_FROM, to: W24_TO, buckets: 24 }
+        : { place: mapPlace, capabilities: "x.host.cpu-percent", from: W24_FROM, to: W24_TO, buckets: 24 };
+      record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qTile, ...w.handleTelemetry(qTile, role) });
+    }
+    recordPlaceSnapshot(w, {
+      overlay,
+      role,
+      places: ["1/2"],
+      include1h: true,
+      includePoints: true,
+      deviceIds: [2, 4, 5],
+    });
+    const b24 = w.handleTelemetry({ place: "1/2", capabilities: PLACE_CPU_CLIM_CAPS, from: W24_FROM, to: W24_TO, buckets: 24 }, role);
     assert.equal(b24.json.devices.find((d) => d.device === 5).series[0].points.length, 21, "offline-nas must have 21 of 24 buckets");
-    record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: "x.host.cpu-percent,0x0402/0x0000,0x0405/0x0000", from: W24_FROM, to: W24_TO, buckets: 24 }, ...b24 });
-
     const p24 = w.handleTelemetry({ place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M24.join(","), max_age_ms: 900_000 }, role);
-    const freshNas24 = p24.json.moments.filter((m) => m.devices.find((d) => d.device === 5).readings[0].fresh).length;
-    assert.equal(freshNas24, 22, "offline-nas must have 22 of 25 fresh moments");
-    record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M24.join(","), max_age_ms: 900_000 }, ...p24 });
-
+    assert.equal(p24.json.moments.filter((m) => m.devices.find((d) => d.device === 5).readings[0].fresh).length, 22, "offline-nas must have 22 of 25 fresh moments");
     const p1 = w.handleTelemetry({ place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M1.join(","), max_age_ms: 900_000 }, role);
-    const freshNas1 = p1.json.moments.filter((m) => m.devices.find((d) => d.device === 5).readings[0].fresh).length;
-    assert.equal(freshNas1, 0, "offline-nas must have 0 of 13 fresh moments in 1h");
-    record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M1.join(","), max_age_ms: 900_000 }, ...p1 });
+    assert.equal(p1.json.moments.filter((m) => m.devices.find((d) => d.device === 5).readings[0].fresh).length, 0, "offline-nas must have 0 of 13 fresh moments in 1h");
+  }
+
+  if (overlay === "nodata-nas" || overlay === "readonly" || overlay === "same-name" || overlay === "two-climate-endpoints" || overlay === "mixed-units") {
+    recordPlaceSnapshot(w, {
+      overlay,
+      role,
+      places: ["1/2"],
+      includePoints: overlay === "two-climate-endpoints" || overlay === "mixed-units",
+      deviceIds: [2, 4, 5],
+    });
+  }
+
+  if (overlay === "stale-daikin") {
+    recordPlaceSnapshot(w, {
+      overlay,
+      role,
+      places: ["1/3"],
+      include1h: true,
+      includePoints: false,
+      deviceIds: [],
+    });
+  }
+
+  if (overlay === "combined-devices") {
+    recordPlaceSnapshot(w, {
+      overlay,
+      role,
+      places: ["1/1"],
+      includePoints: false,
+      deviceIds: [1, 5, 6],
+    });
+  }
+
+  if (overlay === "empty-catalog") {
+    // Map only shows Unassigned tile (7 devices: 6 hosts + 1 climate sensor)
+    const qUn = { place: "unassigned", capabilities: PLACE_CPU_CLIM_CAPS, from: W24_FROM, to: W24_TO, buckets: 24 };
+    record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: qUn, ...w.handleTelemetry(qUn, role) });
   }
 
   if (overlay === "reader-hidden") {
+    // Device 4 default C1 shows hidden 26 Dec Study visit as unknown; Studio 24h at normal T shows real time-specific unknown -> inside transitions for devices 1 & 6!
+    const c1Dev4Default = w.handlePlacements({ device_id: 4 }, "reader");
+    assert.ok(c1Dev4Default.json.spans.some((s) => s.kind === "unknown"), "reader-hidden device 4 default C1 must show unknown for hidden Study visit");
+    record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 4 }, ...c1Dev4Default });
+
+    recordPlaceSnapshot(w, {
+      overlay,
+      role,
+      places: ["1/2"],
+      includePoints: true,
+      deviceIds: [1, 2, 4, 5, 6],
+    });
+
+    // Verify real time-specific moments in Studio 24h: 09:12..20:12 (12 moments) have 2 unknown (1 & 6), 21:12..09:12 (13 moments) have 5 inside!
+    const pStudio24 = w.handleTelemetry({ place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: M24.join(","), max_age_ms: 900_000 }, "reader").json;
+    const unknownMoments = pStudio24.moments.filter((m) => m.devices.filter((d) => d.inside === null).length === 2);
+    const fullInsideMoments = pStudio24.moments.filter((m) => m.devices.filter((d) => d.inside === true).length === 5);
+    assert.equal(unknownMoments.length, 12, "reader-hidden Studio 24h must have 12 moments with 2 unknown devices (1 & 6 in hidden Study)");
+    assert.equal(fullInsideMoments.length, 13, "reader-hidden Studio 24h must have 13 moments with all 5 devices inside");
+
+    // Also keep §8.8 26 Dec assertions & explicit 26 Dec manifest records
     const from26 = SGT(26, 11, 0);
     const c1Dev4 = w.handlePlacements({ device_id: 4, from: from26, to: T }, "reader");
-    assert.ok(c1Dev4.json.spans.some((s) => s.kind === "unknown"), "reader-hidden device 4 must show unknown for hidden Study visit");
+    assert.ok(c1Dev4.json.spans.some((s) => s.kind === "unknown"));
     record({ overlay, role, method: "GET", path: "/api/v1/locations/placements", queryObj: { device_id: 4, from: from26, to: T }, ...c1Dev4 });
 
     const bStudio = w.handleTelemetry({ place: "1/2", capabilities: "x.host.cpu-percent", from: from26, to: T, buckets: 46 }, "reader");
-    assert.ok(bStudio.json.devices.find((d) => d.device === 4).unknown.length > 0, "reader-hidden Studio bucket mode must include unknown[]");
+    assert.ok(bStudio.json.devices.find((d) => d.device === 4).unknown.length > 0);
     record({ overlay, role, method: "GET", path: "/api/v1/locations/telemetry", queryObj: { place: "1/2", capabilities: "x.host.cpu-percent", from: from26, to: T, buckets: 46 }, ...bStudio });
 
     const pNoon = w.handleTelemetry({ place: "1/2", capabilities: ALL_POINT_CAPS, ratios: ALL_POINT_RATIOS, at: String(SGT(26, 12, 0)), max_age_ms: 900_000 }, "reader");

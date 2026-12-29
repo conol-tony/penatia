@@ -1,0 +1,60 @@
+{
+  "mode": "buckets",
+  "format": "compact-v1",
+  "place": "1/2",
+  "from": 1798185600000,
+  "to": 1798272000000,
+  "bucket_ms": 3600000,
+  "devices": [
+    {
+      "device": 2,
+      "current": true,
+      "retired": false,
+      "visits": [
+        {
+          "from": 1798255860000,
+          "to": null
+        }
+      ],
+      "unknown": [
+        {
+          "from": 1798185600000,
+          "to": 1798254000000
+        }
+      ],
+      "series": []
+    },
+    {
+      "device": 4,
+      "current": true,
+      "retired": false,
+      "visits": [],
+      "unknown": [
+        {
+          "from": 1798185600000,
+          "to": 1798254000000
+        }
+      ],
+      "series": []
+    },
+    {
+      "device": 5,
+      "current": true,
+      "retired": false,
+      "visits": [
+        {
+          "from": 1798256040000,
+          "to": null
+        }
+      ],
+      "unknown": [
+        {
+          "from": 1798185600000,
+          "to": 1798254000000
+        }
+      ],
+      "series": []
+    }
+  ],
+  "next_after_device": null
+}

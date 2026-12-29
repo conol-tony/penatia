@@ -1,0 +1,83 @@
+{
+  "events": [
+    {
+      "seq": 15,
+      "at": 1798420320001,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 14,
+      "target": {
+        "kind": "device",
+        "id": 3
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "after": {
+        "site": null,
+        "room": null
+      },
+      "reason": null
+    },
+    {
+      "seq": 14,
+      "at": 1798420320000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 13,
+      "target": {
+        "kind": "device",
+        "id": 3
+      },
+      "before": {
+        "site": null,
+        "room": null
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 5,
+      "at": 1798254540000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "create_room",
+      "revision": 5,
+      "target": {
+        "kind": "room",
+        "id": 4
+      },
+      "before": null,
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    }
+  ],
+  "next_before": null
+}

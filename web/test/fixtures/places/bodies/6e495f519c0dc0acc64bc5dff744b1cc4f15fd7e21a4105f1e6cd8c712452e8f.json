@@ -1,0 +1,137 @@
+{
+  "events": [
+    {
+      "seq": 21,
+      "at": 1798420320001,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 20,
+      "target": {
+        "kind": "device",
+        "id": 5
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 2,
+          "name": "Studio"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 20,
+      "at": 1798420320001,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 19,
+      "target": {
+        "kind": "device",
+        "id": 4
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 2,
+          "name": "Studio"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 19,
+      "at": 1798420320000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 18,
+      "target": {
+        "kind": "device",
+        "id": 5
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 2,
+          "name": "Studio"
+        }
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 18,
+      "at": 1798420320000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 17,
+      "target": {
+        "kind": "device",
+        "id": 4
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 2,
+          "name": "Studio"
+        }
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    }
+  ],
+  "next_before": 18
+}

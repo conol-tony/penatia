@@ -672,8 +672,7 @@ function createWorld(overlay = "base", role = "admin") {
       const minAt = Math.min(...instants);
       const maxAt = Math.max(...instants);
 
-      // Determine eligible devices per Contract §4.2: currently in place, OR had a visit covering any
-      // requested instant, OR had an unknown interval covering an instant alongside a visit in [minAt, maxAt].
+      // Determine eligible devices per Contract §4.2: currently in place, OR had a visit covering any requested instant.
       const eligible = [];
       for (let id = 1; id <= 7; id++) {
         const cur = currentPlacement(id);
@@ -683,9 +682,7 @@ function createWorld(overlay = "base", role = "admin") {
         const isCurrent = spanMatchesPlace(curSpan, sel);
         const { visits, unknown } = mergedVisitsForPlace(id, sel, Math.min(minAt, KNOWN_SINCE), maxAt + 1, reqRole);
         const anyAtInside = instants.some((at) => visits.some((v) => at >= v.from && (v.to === null || at < v.to)));
-        const anyAtUnknown = instants.some((at) => unknown.some((u) => at >= u.from && at < u.to));
-        const anyVisitInQueryRange = visits.some((v) => v.from <= maxAt && (v.to === null || v.to > minAt));
-        if (isCurrent || anyAtInside || (anyAtUnknown && anyVisitInQueryRange)) {
+        if (isCurrent || anyAtInside) {
           eligible.push({ id, visits, unknown });
         }
       }

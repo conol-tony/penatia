@@ -1,0 +1,119 @@
+{
+  "events": [
+    {
+      "seq": 15,
+      "at": 1798420320001,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 14,
+      "target": {
+        "kind": "device",
+        "id": 3
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "after": {
+        "site": null,
+        "room": null
+      },
+      "reason": null
+    },
+    {
+      "seq": 14,
+      "at": 1798420320000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 13,
+      "target": {
+        "kind": "device",
+        "id": 3
+      },
+      "before": {
+        "site": null,
+        "room": null
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 13,
+      "at": 1798373640000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 12,
+      "target": {
+        "kind": "device",
+        "id": 7
+      },
+      "before": {
+        "site": null,
+        "room": null
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 3,
+          "name": "Living room"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 11,
+      "at": 1798279200000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 11,
+      "target": {
+        "kind": "device",
+        "id": 4
+      },
+      "before": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 1,
+          "name": "Study"
+        }
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 2,
+          "name": "Studio"
+        }
+      },
+      "reason": null
+    }
+  ],
+  "next_before": 11
+}

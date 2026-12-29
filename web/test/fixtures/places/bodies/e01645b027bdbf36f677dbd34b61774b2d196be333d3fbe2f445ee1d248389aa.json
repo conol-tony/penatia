@@ -1,0 +1,15 @@
+{
+  "revision": 16,
+  "changed": true,
+  "id": 3,
+  "moved": [
+    {
+      "device_id": 3,
+      "from": {
+        "site_id": 1,
+        "room_id": null
+      }
+    }
+  ],
+  "unchanged": []
+}

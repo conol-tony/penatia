@@ -1,0 +1,45 @@
+{
+  "mode": "buckets",
+  "format": "compact-v1",
+  "place": "1/4",
+  "from": 1798336800000,
+  "to": 1798423200000,
+  "bucket_ms": 3600000,
+  "devices": [
+    {
+      "device": 3,
+      "current": true,
+      "retired": false,
+      "visits": [
+        {
+          "from": 1798420320000,
+          "to": null
+        }
+      ],
+      "unknown": [],
+      "series": [
+        {
+          "kind": "capability",
+          "endpoint": 1,
+          "capability": "x.host.cpu-percent",
+          "unit": "%",
+          "samples": 1,
+          "last_at": 1798420320000,
+          "points": [
+            [
+              23,
+              17,
+              17,
+              17,
+              1
+            ]
+          ],
+          "peak_at": [
+            1798420320000
+          ]
+        }
+      ]
+    }
+  ],
+  "next_after_device": null
+}

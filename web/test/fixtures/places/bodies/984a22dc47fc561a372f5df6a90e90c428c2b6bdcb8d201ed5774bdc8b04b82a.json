@@ -1,0 +1,56 @@
+{
+  "events": [
+    {
+      "seq": 13,
+      "at": 1798373640000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "place",
+      "revision": 12,
+      "target": {
+        "kind": "device",
+        "id": 7
+      },
+      "before": {
+        "site": null,
+        "room": null
+      },
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 3,
+          "name": "Living room"
+        }
+      },
+      "reason": null
+    },
+    {
+      "seq": 4,
+      "at": 1798254480000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "create_room",
+      "revision": 4,
+      "target": {
+        "kind": "room",
+        "id": 3
+      },
+      "before": null,
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 3,
+          "name": "Living room"
+        }
+      },
+      "reason": null
+    }
+  ],
+  "next_before": null
+}

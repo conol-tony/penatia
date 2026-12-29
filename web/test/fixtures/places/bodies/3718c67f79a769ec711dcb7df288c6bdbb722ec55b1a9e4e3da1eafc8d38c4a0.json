@@ -1,0 +1,22 @@
+{
+  "revision": 18,
+  "changed": true,
+  "id": 4,
+  "moved": [
+    {
+      "device_id": 4,
+      "from": {
+        "site_id": 1,
+        "room_id": 2
+      }
+    },
+    {
+      "device_id": 5,
+      "from": {
+        "site_id": 1,
+        "room_id": 2
+      }
+    }
+  ],
+  "unchanged": []
+}

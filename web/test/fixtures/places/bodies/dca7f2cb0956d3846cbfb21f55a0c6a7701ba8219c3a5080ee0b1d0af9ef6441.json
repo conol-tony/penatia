@@ -1,0 +1,29 @@
+{
+  "events": [
+    {
+      "seq": 5,
+      "at": 1798254540000,
+      "principal": "owner",
+      "outcome": "changed",
+      "op": "create_room",
+      "revision": 5,
+      "target": {
+        "kind": "room",
+        "id": 4
+      },
+      "before": null,
+      "after": {
+        "site": {
+          "id": 1,
+          "name": "Home"
+        },
+        "room": {
+          "id": 4,
+          "name": "Bedroom"
+        }
+      },
+      "reason": null
+    }
+  ],
+  "next_before": null
+}
