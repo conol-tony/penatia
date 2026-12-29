@@ -1622,7 +1622,6 @@ dependencies = [
 name = "penatia-insights-collector"
 version = "0.2.0"
 dependencies = [
- "anyhow",
  "axum",
  "clap",
  "hex",
