@@ -89,7 +89,7 @@ function RailSlot(props: RailSlotProps) {
             !
           </span>
         ) : reviewTotal > 0 ? (
-          <span className="ins-count" aria-label={`${reviewTotal} transactions to review`}>
+          <span className="ins-count" aria-label={`${reviewTotal} ${reviewTotal === 1 ? "transaction" : "transactions"} to review`}>
             {reviewTotal}
           </span>
         ) : null}
