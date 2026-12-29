@@ -368,6 +368,11 @@ export function SpendingPersonal({
   const activeMonth = data.month;
   const monthName = formatMonthName(activeMonth);
   const currentMonth = data.today.local.slice(0, 7);
+  // The server lists months with rows or a verified period (§2.3); a link can open any other month. Without an option of
+  // its own the picker would name another month than the report, and that month could not be chosen.
+  const monthOptions = data.months.includes(activeMonth)
+    ? data.months
+    : [...data.months, activeMonth].sort((a, b) => b.localeCompare(a));
   const isCurrentMonth = activeMonth === currentMonth;
 
   // Build coverage subtitle line per TASK-20.md §5.5.5 — always disclose separated ranges/gaps & later entries!
@@ -618,11 +623,13 @@ export function SpendingPersonal({
               aria-label="Month"
               value={activeMonth}
               onChange={(e) => {
+                // The address already names this month when its report failed to load; choosing it again reads it again.
+                if (e.target.value === month && !loading) return setReloadNonce((n) => n + 1);
                 clearSearch();
                 updateRoute({ month: e.target.value, category: "", all: false });
               }}
             >
-              {data.months.map((m) => (
+              {monthOptions.map((m) => (
                 <option key={m} value={m}>
                   {formatMonthYear(m)}
                 </option>
