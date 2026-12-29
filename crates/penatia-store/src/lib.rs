@@ -32,7 +32,7 @@ pub use crate::locations::{
 
 /// SQL migrations, embedded so the binary can always say what schema it
 /// expects. Applied in name order.
-pub const MIGRATIONS: [(&str, &str); 7] = [
+pub const MIGRATIONS: [(&str, &str); 8] = [
     (
         "0001_roles_and_schemas.sql",
         include_str!("../../../migrations/0001_roles_and_schemas.sql"),
@@ -60,6 +60,10 @@ pub const MIGRATIONS: [(&str, &str); 7] = [
     (
         "0007_insights.sql",
         include_str!("../../../migrations/0007_insights.sql"),
+    ),
+    (
+        "0008_placement_history.sql",
+        include_str!("../../../migrations/0008_placement_history.sql"),
     ),
 ];
 
