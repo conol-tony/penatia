@@ -3129,11 +3129,21 @@ async function runGpu(browser) {
   console.log("GPU browser fixture suite (11 hosts, PDH degraded gap, 4-GPU 12-chart soak, hysteresis, a11y, 360px): PASS");
 }
 
+async function launchBrowser() {
+  const channel = process.env.PLAYWRIGHT_CHANNEL;
+  if (channel) return [channel, await chromium.launch({ channel, headless: true })];
+  try {
+    return ["Chrome", await chromium.launch({ channel: "chrome", headless: true })];
+  } catch {
+    return ["bundled Chromium", await chromium.launch({ headless: true })];
+  }
+}
+
 (async () => {
   assertAnchoredFixtures();
-  const browser = await chromium.launch({ channel: "chrome", headless: true });
+  const [browserName, browser] = await launchBrowser();
   try {
-    console.log("Chrome", browser.version());
+    console.log(`Browser: ${browserName} ${browser.version()}`);
     // PENATIA_FIXTURE_SUITE=conol, =dashboard, =tail, =bytes, =drives, or =gpu runs one suite; unset runs all.
     const suite = process.env.PENATIA_FIXTURE_SUITE;
     if (!suite || suite === "tail") await runTail(browser);
