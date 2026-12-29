@@ -489,16 +489,54 @@
   font-size: clamp(20px, 2vw, 25px);
 }
 
-.ins-tile {
-  text-decoration: none;
-  color: inherit;
-  overflow: hidden;
+/* The link covers the card, so the whole tile opens its page; the chart table below it stays its own control. */
+.ins-tile-card {
+  position: relative;
   transition: border-color 0.18s var(--ease), background 0.18s var(--ease);
 }
 
-.ins-tile:hover {
+.ins-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  text-decoration: none;
+  color: inherit;
+}
+
+.ins-tile::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+}
+
+.ins-tile:focus-visible {
+  outline: none;
+}
+
+.ins-tile:focus-visible::after {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: var(--radius);
+}
+
+.ins-tile-card:has(.ins-tile:hover) {
   border-color: var(--accent);
   background: color-mix(in oklch, var(--surface) 86%, var(--raised));
+}
+
+.ins-tile-card .ins-chartfoot {
+  margin-top: 0;
+}
+
+.ins-tile-card .ins-disclosure {
+  position: relative;
+  z-index: 1;
+}
+
+.ins-tile-card .ins-table-region {
+  max-height: 220px;
+  overflow: auto;
 }
 
 .ins-tile-note {
@@ -659,55 +697,21 @@
   padding-top: 16px;
 }
 
-.ins-seven {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+.ins-week {
   margin-top: 10px;
 }
 
-.ins-seven a {
-  display: grid;
-  gap: 5px;
-  justify-items: center;
-  padding: 5px 0;
-  font-size: var(--fs-12);
-  color: var(--muted);
-  border-radius: 6px;
-  text-decoration: none;
+.ins-week svg {
+  cursor: pointer;
 }
 
-.ins-seven a b {
-  color: var(--text);
+.ins-week .ins-week-count {
+  fill: var(--text);
   font-weight: 560;
 }
 
-.ins-seven a > span:nth-child(2) {
-  display: flex;
-  align-items: flex-end;
-  height: 40px;
-  width: 55%;
-  max-width: 36px;
-}
-
-.ins-seven i {
-  background: var(--s1);
-  width: 100%;
-  border-radius: 3px 3px 0 0;
-}
-
-.ins-seven i.ins-bar-hatched {
-  background-image: repeating-linear-gradient(-45deg, transparent 0 4px, var(--line) 4px 5px);
-}
-
-.ins-seven i.ins-bar-missing {
-  background: transparent;
-  border: 1px dashed var(--muted);
-  background-image: repeating-linear-gradient(-45deg, transparent 0 4px, color-mix(in oklch, var(--muted) 32%, transparent) 4px 5px);
-}
-
-.ins-seven a:hover {
-  background: var(--raised);
-  color: var(--accent);
+.ins-week-readout {
+  margin-top: 6px;
 }
 
 /* Swatches, tracks, fragments (M13: inline trailing middot never wraps onto the start of the next line or floats off-edge) */
@@ -770,6 +774,10 @@
   position: relative;
   background: var(--raised-hover);
   width: 100%;
+}
+
+.ins-track-unknown {
+  background: repeating-linear-gradient(-45deg, transparent 0 4px, var(--muted) 4px 5px);
 }
 
 .ins-track > i {
@@ -840,7 +848,22 @@
   font-size: var(--fs-13);
 }
 
-/* Floating readout for mouse/keyboard avoids layout shift on hover (Fable #15); touch keeps fixed in-flow bar. */
+/* The readout never takes part in the page flow: it floats for mouse and keyboard, and is fixed to the screen on touch. */
+.ins-readout-fixed {
+  position: fixed;
+  z-index: 13;
+  inset: auto 12px 16px;
+  margin: 0;
+  max-height: 45dvh;
+  overflow: hidden;
+  pointer-events: none;
+  box-shadow: var(--ins-shadow);
+}
+
+.ins-readout-fixed.ins-readout-top {
+  inset: 12px 12px auto;
+}
+
 .ins-readout-float {
   position: absolute;
   top: 8px;
@@ -1202,6 +1225,10 @@
 }
 
 /* Dialogs & drawer */
+.ins-dialog:focus {
+  outline: none;
+}
+
 .ins-dialog {
   background: var(--surface);
   color: var(--text);
@@ -1394,6 +1421,10 @@
   .ins-toast {
     bottom: calc(74px + env(safe-area-inset-bottom, 0px));
   }
+
+  .ins-readout-fixed:not(.ins-readout-top) {
+    bottom: calc(74px + env(safe-area-inset-bottom, 0px));
+  }
 }
 
 @media (max-width: 1020px) {
@@ -1462,6 +1493,9 @@
   .ins-expand,
   .ins-page select,
   .ins-page input:not([type="checkbox"]),
+  .ins-dialog select,
+  .ins-dialog input:not([type="checkbox"]):not([type="file"]),
+  .ins-dialog input[type="file"],
   .ins-category,
   .ins-arcs button,
   .ins-drawer-nav a {
@@ -1476,6 +1510,13 @@
     display: inline-flex;
     align-items: center;
   }
+
+  .ins-seg button,
+  .ins-seg a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
 }
 
 @media (max-width: 680px) {
@@ -1488,8 +1529,13 @@
   }
 
   .ins-top-tools {
-    gap: 2px;
+    gap: 0;
     min-width: 0;
+  }
+
+  /* The 44px target reaches into the empty gap beside it instead of widening the bar. */
+  .ins-privacy-btn {
+    margin-right: -10px;
   }
 
   .ins-sources-btn,
@@ -1497,15 +1543,16 @@
     padding: 0;
     border: 0;
     gap: 2px;
-    min-height: 36px;
-    min-width: 0;
   }
 
+  /* A long label such as "Sources unavailable" takes two lines rather than widening the bar. */
   .ins-sources-btn .ins-status {
-    padding: 2px 4px;
+    padding: 2px;
     font-size: 11px;
-    gap: 3px;
-    white-space: nowrap;
+    line-height: 1.2;
+    text-align: left;
+    gap: 2px;
+    white-space: normal;
   }
 
   .ins-trio,
@@ -1607,5 +1654,17 @@
   .ins-page *,
   .ins-dialog * {
     transition: none !important;
+  }
+}
+
+/* With "Gateway offline" spelled out there is no room left for the word beside the logo; it stays readable to assistive technology. */
+@media (max-width: 400px) {
+  .top:has(.ins-top-tools):has(.link-offline) .brand-name {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 }

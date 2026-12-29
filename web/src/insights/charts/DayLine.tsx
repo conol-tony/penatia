@@ -1,10 +1,11 @@
 // Hand-built accessible line chart (Today pace, Activity CI pass rate, Wealth trend).
 // Lines break cleanly at every null; gaps are hatched and never interpolated.
 
-import { type ReactNode, useId, useRef, useState } from "react";
+import { type ReactNode, useId, useRef } from "react";
 import { useWidth } from "../../hooks";
 import { spokenText } from "../money";
 import { EmptyState, Swatch, TableDisclosure } from "../ui";
+import { ChartReadout, useChartInspection } from "./ChartReadout";
 import { niceTicks, regularTicks } from "./scale";
 
 export interface LineSeries {
@@ -61,8 +62,9 @@ export function DayLine({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const measuredW = useWidth(wrapRef);
-  const [inspectIdx, setInspectIdx] = useState<number | null>(null);
-  const [isTouchReadout, setIsTouchReadout] = useState(false);
+  const chartRef = useRef<HTMLDivElement | null>(null);
+  const inspection = useChartInspection(chartRef);
+  const inspectIdx = inspection.index;
 
   const n = labels.length;
   const allNums = series.flatMap((s) => s.values.filter((v): v is number => v !== null && Number.isFinite(v)));
@@ -146,7 +148,7 @@ export function DayLine({
       {!hasAny || n === 0 ? (
         <EmptyState title={emptyTitle} description={emptyDescription} />
       ) : (
-        <div className="ins-charts">
+        <div className="ins-charts" ref={chartRef}>
           <svg
             tabIndex={0}
             role="application"
@@ -154,41 +156,39 @@ export function DayLine({
             aria-roledescription="interactive chart"
             viewBox={`0 0 ${W} ${H}`}
             height={H}
+            onPointerDown={inspection.onPointerDown}
             onPointerMove={(e) => {
               if (e.pointerType === "mouse") {
-                setIsTouchReadout(false);
-                setInspectIdx(hitIndex(e.clientX, e.currentTarget));
+                inspection.inspect(hitIndex(e.clientX, e.currentTarget));
               }
             }}
             onPointerLeave={(e) => {
-              if (e.pointerType === "mouse") setInspectIdx(null);
+              if (e.pointerType === "mouse") inspection.dismiss();
             }}
-            onFocus={() => setInspectIdx(n - 1)}
+            onFocus={() => inspection.inspect(n - 1)}
             onBlur={() => {
-              if (!isTouchReadout) setInspectIdx(null);
+              if (!inspection.touch) inspection.dismiss();
             }}
             onClick={(e) => {
-              setInspectIdx(hitIndex(e.clientX, e.currentTarget));
-              setIsTouchReadout(true);
+              inspection.inspectFromClick(hitIndex(e.clientX, e.currentTarget));
             }}
             onKeyDown={(e) => {
               const cur = inspectIdx ?? n - 1;
               if (e.key === "ArrowLeft") {
                 e.preventDefault();
-                setInspectIdx(Math.max(0, cur - 1));
+                inspection.inspect(Math.max(0, cur - 1));
               } else if (e.key === "ArrowRight") {
                 e.preventDefault();
-                setInspectIdx(Math.min(n - 1, cur + 1));
+                inspection.inspect(Math.min(n - 1, cur + 1));
               } else if (e.key === "Home") {
                 e.preventDefault();
-                setInspectIdx(0);
+                inspection.inspect(0);
               } else if (e.key === "End") {
                 e.preventDefault();
-                setInspectIdx(n - 1);
+                inspection.inspect(n - 1);
               } else if (e.key === "Escape") {
                 e.preventDefault();
-                setInspectIdx(null);
-                setIsTouchReadout(false);
+                inspection.dismiss();
               }
             }}
           >
@@ -350,11 +350,7 @@ export function DayLine({
           </svg>
 
           {activeK !== null ? (
-            <div
-              className={`ins-readout ${isTouchReadout ? "ins-readout-touch" : "ins-readout-float"}`}
-              role="status"
-              aria-live="polite"
-            >
+            <ChartReadout chartRef={chartRef} touch={inspection.touch}>
               <div className="ins-between">
                 <strong>{labels[activeK]}</strong>
                 <small>
@@ -373,7 +369,7 @@ export function DayLine({
                   </div>
                 ))}
               </div>
-            </div>
+            </ChartReadout>
           ) : null}
         </div>
       )}

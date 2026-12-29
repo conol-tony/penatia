@@ -1,12 +1,13 @@
 // Hand-built accessible stacked vertical bar chart (Work daily cost, Activity daily commits & CI runs).
 
-import { type ReactNode, useId, useRef, useState } from "react";
+import { type ReactNode, useId, useRef } from "react";
 import { useWidth } from "../../hooks";
 import { formatDayFull, formatDayShort } from "../dates";
 import { dayStateMark } from "../issues";
 import { spokenText } from "../money";
 import type { Day, DayState } from "../types";
 import { EmptyState, Swatch, TableDisclosure } from "../ui";
+import { ChartReadout, useChartInspection } from "./ChartReadout";
 import { niceTicks, regularTicks } from "./scale";
 
 export interface BarSeries {
@@ -56,8 +57,9 @@ export function DayBars({
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const measuredW = useWidth(wrapRef);
-  const [inspectIdx, setInspectIdx] = useState<number | null>(null);
-  const [isTouchReadout, setIsTouchReadout] = useState(false);
+  const chartRef = useRef<HTMLDivElement | null>(null);
+  const inspection = useChartInspection(chartRef);
+  const inspectIdx = inspection.index;
 
   const n = days.length;
   const hasAny = series.some((s) => s.values.some((v) => v !== null && Number.isFinite(v)));
@@ -162,7 +164,7 @@ export function DayBars({
       {!hasAny || n === 0 ? (
         <EmptyState title={emptyTitle} description={emptyDescription} />
       ) : (
-        <div className="ins-charts">
+        <div className="ins-charts" ref={chartRef}>
           <svg
             tabIndex={0}
             role="application"
@@ -170,46 +172,44 @@ export function DayBars({
             aria-roledescription="interactive chart"
             viewBox={`0 0 ${W} ${H}`}
             height={H}
+            onPointerDown={inspection.onPointerDown}
             onPointerMove={(e) => {
               if (e.pointerType === "mouse") {
-                setIsTouchReadout(false);
-                setInspectIdx(hitIndex(e.clientX, e.currentTarget));
+                inspection.inspect(hitIndex(e.clientX, e.currentTarget));
               }
             }}
             onPointerLeave={(e) => {
-              if (e.pointerType === "mouse") setInspectIdx(null);
+              if (e.pointerType === "mouse") inspection.dismiss();
             }}
             onFocus={() => {
               const selIdx = selectedDay ? days.indexOf(selectedDay) : -1;
-              setInspectIdx(selIdx >= 0 ? selIdx : n - 1);
+              inspection.inspect(selIdx >= 0 ? selIdx : n - 1);
             }}
             onBlur={() => {
-              if (!isTouchReadout) setInspectIdx(null);
+              if (!inspection.touch) inspection.dismiss();
             }}
             onClick={(e) => {
               const k = hitIndex(e.clientX, e.currentTarget);
-              setInspectIdx(k);
-              setIsTouchReadout(true);
+              inspection.inspectFromClick(k);
               if (onSelectDay && days[k]) onSelectDay(days[k]!);
             }}
             onKeyDown={(e) => {
               const cur = inspectIdx ?? n - 1;
               if (e.key === "ArrowLeft") {
                 e.preventDefault();
-                setInspectIdx(Math.max(0, cur - 1));
+                inspection.inspect(Math.max(0, cur - 1));
               } else if (e.key === "ArrowRight") {
                 e.preventDefault();
-                setInspectIdx(Math.min(n - 1, cur + 1));
+                inspection.inspect(Math.min(n - 1, cur + 1));
               } else if (e.key === "Home") {
                 e.preventDefault();
-                setInspectIdx(0);
+                inspection.inspect(0);
               } else if (e.key === "End") {
                 e.preventDefault();
-                setInspectIdx(n - 1);
+                inspection.inspect(n - 1);
               } else if (e.key === "Escape") {
                 e.preventDefault();
-                setInspectIdx(null);
-                setIsTouchReadout(false);
+                inspection.dismiss();
               } else if ((e.key === "Enter" || e.key === " ") && onSelectDay && days[cur]) {
                 e.preventDefault();
                 onSelectDay(days[cur]!);
@@ -336,11 +336,7 @@ export function DayBars({
           </svg>
 
           {activeK !== null ? (
-            <div
-              className={`ins-readout ${isTouchReadout ? "ins-readout-touch" : "ins-readout-float"}`}
-              role="status"
-              aria-live="polite"
-            >
+            <ChartReadout chartRef={chartRef} touch={inspection.touch}>
               <div className="ins-between">
                 <strong>{formatDayFull(days[activeK]!)}</strong>
                 <small>
@@ -365,7 +361,7 @@ export function DayBars({
                   </div>
                 ) : null}
               </div>
-            </div>
+            </ChartReadout>
           ) : null}
         </div>
       )}

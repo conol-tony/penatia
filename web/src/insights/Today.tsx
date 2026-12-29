@@ -7,9 +7,10 @@ import { insightsApi } from "./api";
 import { AttentionPanel } from "./Attention";
 import { DayLine } from "./charts/DayLine";
 import { Spark } from "./charts/Spark";
+import { WeekBars } from "./charts/WeekBars";
 import {
   addDays,
-  formatDayFull,
+  daysInMonth,
   formatDayLong,
   formatDayRange,
   formatDayShort,
@@ -18,7 +19,7 @@ import {
   formatOffsetLabel,
   formatOffsetZoneName,
   formatTimeInOffset,
-  weekdayShort,
+  prevMonth,
 } from "./dates";
 import { formatCoverageQualifications } from "./issues";
 import { Machines } from "./Machines";
@@ -43,7 +44,6 @@ import {
   SkeletonBlock,
   StatusPill,
   Swatch,
-  TableDisclosure,
   ValueText,
 } from "./ui";
 
@@ -75,7 +75,6 @@ export function Today({
   const store = useInsightsStore();
   const hide = store.hide;
   const [data, setData] = useState<TodayResponse | null>(() => store.todayCache ?? null);
-  const [loadedAt, setLoadedAt] = useState<number | null>(() => store.todayCacheAt ?? null);
   const [loading, setLoading] = useState(!store.todayCache);
   const [error, setError] = useState<unknown>(null);
   const [paceTab, setPaceTab] = useState<"personal" | "work">("personal");
@@ -97,7 +96,6 @@ export function Today({
           throw new Error("Invalid today response");
         }
         setData(res);
-        setLoadedAt(Date.now());
         setLoading(false);
         insightsStore.setTodayCache(res, gen);
       } catch (err) {
@@ -245,6 +243,7 @@ export function Today({
     if (paceQual.excludesText) noteParts.push(paceQual.excludesText);
     if (paceQual.pendingText) noteParts.push(paceQual.pendingText);
     if (paceQual.provisionalText) noteParts.push(paceQual.provisionalText);
+    if (paceQual.estimatedText) noteParts.push(paceQual.estimatedText);
     if (paceTab === "personal") {
       noteParts.push(`Through day ${activePace.limit}${activePace.later_excluded ? " · later entries excluded" : ""}`);
     }
@@ -265,7 +264,7 @@ export function Today({
           </div>
           <p className="quiet small">
             {activePace.delta !== null
-              ? `${formatMoney(activePace.delta, activePace.ccy, { signed: true, hide })} vs 1–${activePace.limit} ${prevShort}`
+              ? `${formatMoney(activePace.delta, activePace.ccy, { signed: true, hide })} vs 1–${Math.min(activePace.limit, daysInMonth(activePace.previous.month))} ${prevShort}`
               : "No comparable delta"}
           </p>
         </div>
@@ -372,66 +371,11 @@ export function Today({
                     {formatDayRange(sh.daily[0]!.day, sh.daily[sh.daily.length - 1]!.day)} · Today so far
                   </small>
                 </div>
-                <div className="ins-seven">
-                  {(() => {
-                    const peak = Math.max(1, ...sh.daily.map((d) => d.commits ?? 0));
-                    return sh.daily.map((d) => {
-                      const pctH = d.commits !== null ? Math.round((100 * d.commits) / peak) : 24;
-                      const isMissing = d.commits === null || d.state === "missing" || d.state === "pending";
-                      const isHatched = d.state !== "complete" && d.state !== "estimated";
-                      const spokenCount =
-                        d.commits === null
-                          ? "unknown commits (no coverage)"
-                          : d.state === "incomplete"
-                            ? `at least ${d.commits} ${d.commits === 1 ? "commit" : "commits"} (incomplete)`
-                            : `${d.commits} ${d.commits === 1 ? "commit" : "commits"}`;
-                      return (
-                        <a
-                          key={d.day}
-                          href={`${INSIGHTS_BASE}/activity?range=7d&day=${d.day}&focus=events`}
-                          aria-label={`${formatDayFull(d.day)} · ${spokenCount}, see events`}
-                        >
-                          <b>{d.commits === null ? "—" : d.state === "incomplete" ? `≥${d.commits}` : d.commits}</b>
-                          <span>
-                            <i
-                              className={
-                                isMissing
-                                  ? "ins-bar-missing"
-                                  : isHatched
-                                    ? "ins-bar-hatched"
-                                    : undefined
-                              }
-                              style={{ height: `${pctH}%` }}
-                            />
-                          </span>
-                          <span>{weekdayShort(d.day)}</span>
-                        </a>
-                      );
-                    });
-                  })()}
-                </div>
-                <TableDisclosure name="Daily commits (last 7 days)">
-                  <table className="ins-table ins-numbers" aria-label="Daily commits (last 7 days)">
-                    <thead>
-                      <tr>
-                        <th scope="col">Date</th>
-                        <th scope="col">Commits</th>
-                        <th scope="col">State</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {sh.daily.map((d) => (
-                        <tr key={d.day}>
-                          <td>{formatDayFull(d.day)}</td>
-                          <td className="num">
-                            {d.commits === null ? "—" : d.state === "incomplete" ? `≥${d.commits}` : d.commits}
-                          </td>
-                          <td>{d.state}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </TableDisclosure>
+                <WeekBars
+                  name="Daily commits (last 7 days)"
+                  days={sh.daily}
+                  hrefFor={(d) => `${INSIGHTS_BASE}/activity?range=7d&day=${d}&focus=events`}
+                />
               </div>
             ) : null}
           </>
@@ -453,10 +397,10 @@ export function Today({
       </div>
 
       <div className="ins-stack">
-        {error && loadedAt ? (
+        {error ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
-              Refresh failed · showing data from {formatTimeInOffset(loadedAt, offset)} {formatOffsetLabel(offset)}
+              Refresh failed · showing data from {formatTimeInOffset(data.as_of, offset)} {formatOffsetLabel(offset)}
             </StatusPill>
             <button type="button" className="ins-link" onClick={retry}>
               Retry
@@ -470,200 +414,217 @@ export function Today({
           {data.errors.assets ? (
             <BlockErrorCard title="Total assets" onRetry={retry} />
           ) : (
-            <a className="ins-panel ins-metric ins-tile" href={`${INSIGHTS_BASE}/wealth`}>
-              <div className="ins-between ins-label">
-                <span className="ins-inline">
-                  <Icon name="wealth" size={17} />
-                  <span>Total assets</span>
-                </span>
-                <Icon name="up" size={17} className="ins-action" />
-              </div>
+            <div className="ins-panel ins-metric ins-tile-card">
+              <a className="ins-tile" href={`${INSIGHTS_BASE}/wealth`}>
+                <div className="ins-between ins-label">
+                  <span className="ins-inline">
+                    <Icon name="wealth" size={17} />
+                    <span>Total assets</span>
+                  </span>
+                  <Icon name="up" size={17} className="ins-action" />
+                </div>
+                {data.assets ? (
+                  <>
+                    <ValueText>{formatMoney(data.assets.total, data.assets.ccy, { hide })}</ValueText>
+                    <p className="ins-tile-note">
+                      {data.assets.partial ? (
+                        <Fragments
+                          items={[
+                            <StatusPill key="p" tone="warn">
+                              Partial · excludes {data.assets.excludes.map((e) => e.name).join(", ")}
+                            </StatusPill>,
+                            "Changes unavailable",
+                          ]}
+                        />
+                      ) : (
+                        (() => {
+                          const yesterdayLocal = addDays(data.today.local, -1);
+                          const prevMonthEndLocal = addDays(`${data.today.local.slice(0, 7)}-01`, -1);
+                          const dayAnchor = data.assets.change_day?.since
+                            ? data.assets.change_day.since === yesterdayLocal
+                              ? "today"
+                              : `since ${formatDayShort(data.assets.change_day.since)}`
+                            : "today";
+                          const monthAnchor = data.assets.change_month?.since
+                            ? data.assets.change_month.since === prevMonthEndLocal
+                              ? "MTD"
+                              : `since ${formatDayShort(data.assets.change_month.since)}`
+                            : "MTD";
+                          return (
+                            <Fragments
+                              items={[
+                                data.assets.change_day
+                                  ? `${formatMoney(data.assets.change_day.amount, data.assets.ccy, { signed: true, hide })} ${dayAnchor}`
+                                  : null,
+                                data.assets.change_month
+                                  ? `${formatMoney(data.assets.change_month.amount, data.assets.ccy, { signed: true, hide })} ${monthAnchor}`
+                                  : null,
+                              ]}
+                            />
+                          );
+                        })()
+                      )}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <ValueText>—</ValueText>
+                    <p className="ins-tile-note">No holdings configured</p>
+                  </>
+                )}
+              </a>
               {data.assets ? (
-                <>
-                  <ValueText>{formatMoney(data.assets.total, data.assets.ccy, { hide })}</ValueText>
-                  <p className="ins-tile-note">
-                    {data.assets.partial ? (
-                      <Fragments
-                        items={[
-                          <StatusPill key="p" tone="warn">
-                            Partial · excludes {data.assets.excludes.map((e) => e.name).join(", ")}
-                          </StatusPill>,
-                          "Changes unavailable",
-                        ]}
-                      />
-                    ) : (
-                      (() => {
-                        const yesterdayLocal = addDays(data.today.local, -1);
-                        const prevMonthEndLocal = addDays(`${data.today.local.slice(0, 7)}-01`, -1);
-                        const dayAnchor = data.assets.change_day?.since
-                          ? data.assets.change_day.since === yesterdayLocal
-                            ? "today"
-                            : `since ${formatDayShort(data.assets.change_day.since)}`
-                          : "today";
-                        const monthAnchor = data.assets.change_month?.since
-                          ? data.assets.change_month.since === prevMonthEndLocal
-                            ? "MTD"
-                            : `since ${formatDayShort(data.assets.change_month.since)}`
-                          : "MTD";
-                        return (
-                          <Fragments
-                            items={[
-                              data.assets.change_day
-                                ? `${formatMoney(data.assets.change_day.amount, data.assets.ccy, { signed: true, hide })} ${dayAnchor}`
-                                : null,
-                              data.assets.change_month
-                                ? `${formatMoney(data.assets.change_month.amount, data.assets.ccy, { signed: true, hide })} ${monthAnchor}`
-                                : null,
-                            ]}
-                          />
-                        );
-                      })()
-                    )}
-                  </p>
-                  <Spark
-                    label="Total assets trend"
-                    values={moneySeriesToNumbers(data.assets.trend.values)}
-                    hide={hide}
-                  />
-                </>
-              ) : (
-                <>
-                  <ValueText>—</ValueText>
-                  <p className="ins-tile-note">No holdings configured</p>
-                </>
-              )}
-            </a>
+                <Spark
+                  label="Total assets trend"
+                  values={data.assets.trend.values}
+                  from={data.assets.trend.from}
+                  ccy={data.assets.ccy}
+                  hide={hide}
+                />
+              ) : null}
+            </div>
           )}
 
           {/* Work spend tile */}
           {data.errors.work ? (
             <BlockErrorCard title="Work spend MTD" onRetry={retry} />
           ) : (
-            <a className="ins-panel ins-metric ins-tile" href={`${INSIGHTS_BASE}/spending/work`}>
-              <div className="ins-between ins-label">
-                <span className="ins-inline">
-                  <Icon name="work" size={17} />
-                  <span>Work spend MTD</span>
-                </span>
-                <Icon name="up" size={17} className="ins-action" />
-              </div>
+            <div className="ins-panel ins-metric ins-tile-card">
+              <a className="ins-tile" href={`${INSIGHTS_BASE}/spending/work`}>
+                <div className="ins-between ins-label">
+                  <span className="ins-inline">
+                    <Icon name="work" size={17} />
+                    <span>Work spend MTD</span>
+                  </span>
+                  <Icon name="up" size={17} className="ins-action" />
+                </div>
+                {data.work ? (
+                  (() => {
+                    const wq = formatCoverageQualifications(data.work.coverage);
+                    return (
+                      <>
+                        <ValueText>{formatMoney(data.work.spent, data.work.ccy, { hide })}</ValueText>
+                        <p className="ins-tile-note">
+                          <Fragments
+                            items={[
+                              data.work.budget !== null
+                                ? `${formatPercent(data.work.percent, { hide })} of ${formatMoney(data.work.budget, data.work.ccy, { decimals: 0, hide })}`
+                                : null,
+                              wq.excludesText ? (
+                                <StatusPill key="ex" tone="warn">
+                                  {wq.excludesText}
+                                </StatusPill>
+                              ) : null,
+                              wq.pendingText,
+                              wq.provisionalText,
+                              wq.estimatedText,
+                              wq.provisionalOnly ? "recorded to date" : null,
+                            ]}
+                          />
+                        </p>
+                      </>
+                    );
+                  })()
+                ) : (
+                  <>
+                    <ValueText>—</ValueText>
+                    <p className="ins-tile-note">No work providers configured</p>
+                  </>
+                )}
+              </a>
               {data.work ? (
-                (() => {
-                  const wq = formatCoverageQualifications(data.work.coverage);
-                  return (
-                    <>
-                      <ValueText>{formatMoney(data.work.spent, data.work.ccy, { hide })}</ValueText>
-                      <p className="ins-tile-note">
-                        <Fragments
-                          items={[
-                            data.work.budget !== null
-                              ? `${formatPercent(data.work.percent, { hide })} of ${formatMoney(data.work.budget, data.work.ccy, { decimals: 0, hide })}`
-                              : null,
-                            wq.excludesText ? (
-                              <StatusPill key="ex" tone="warn">
-                                {wq.excludesText}
-                              </StatusPill>
-                            ) : null,
-                            wq.pendingText,
-                            wq.provisionalText,
-                            wq.provisionalOnly ? "recorded to date" : null,
-                          ]}
-                        />
-                      </p>
-                      <Spark
-                        label="Work spend trend"
-                        values={moneySeriesToNumbers(data.work.trend.values)}
-                        hide={hide}
-                      />
-                    </>
-                  );
-                })()
-              ) : (
-                <>
-                  <ValueText>—</ValueText>
-                  <p className="ins-tile-note">No work providers configured</p>
-                </>
-              )}
-            </a>
+                <Spark
+                  label="Work spend trend"
+                  values={data.work.trend.values}
+                  from={data.work.trend.from}
+                  ccy={data.work.ccy}
+                  hide={hide}
+                />
+              ) : null}
+            </div>
           )}
 
           {/* Personal spend tile */}
           {data.errors.personal ? (
             <BlockErrorCard title="Personal spend MTD" onRetry={retry} />
           ) : (
-            <a
-              className="ins-panel ins-metric ins-tile"
-              href={
-                data.personal
-                  ? `${INSIGHTS_BASE}/spending/personal?month=${encodeURIComponent(data.personal.month)}`
-                  : `${INSIGHTS_BASE}/spending/personal`
-              }
-            >
-              <div className="ins-between ins-label">
-                <span className="ins-inline">
-                  <Icon name="spending" size={17} />
-                  <span>Personal spend MTD</span>
-                </span>
-                <Icon name="up" size={17} className="ins-action" />
-              </div>
-              {data.personal ? (
-                <>
-                  <ValueText>
-                    {data.personal.state === "empty"
-                      ? "—"
-                      : formatMoney(data.personal.spent, data.personal.ccy, { hide })}
-                  </ValueText>
-                  <p className="ins-tile-note">
-                    {data.personal.state === "empty" ? (
-                      "Unknown · Import a DBS CSV"
-                    ) : data.personal.compared ? (
-                      (() => {
-                        const cur = parseMoneyCents(data.personal.compared.current);
-                        const prev = parseMoneyCents(data.personal.compared.previous);
-                        const diff = cur !== null && prev !== null ? cur - prev : null;
-                        const laterCents = parseMoneyCents(data.personal.later);
-                        const prevMonthIso = addDays(`${data.personal.month}-01`, -1).slice(0, 7);
-                        const prevMoShort = formatMonthShort(prevMonthIso);
-                        return (
-                          <Fragments
-                            items={[
-                              data.personal.budget !== null
-                                ? `${formatPercent(data.personal.percent, { hide })} of ${formatMoney(data.personal.budget, data.personal.ccy, { decimals: 0, hide })}`
-                                : null,
-                              diff !== null
-                                ? `${formatMoney(diff, data.personal.ccy, { signed: true, hide })} vs 1–${data.personal.compared.days} ${prevMoShort}`
-                                : null,
-                              laterCents !== null && laterCents !== 0n
-                                ? `${formatMoney(laterCents, data.personal.ccy, { signed: true, hide })} later`
-                                : null,
-                            ]}
-                          />
-                        );
-                      })()
-                    ) : data.personal.state === "partial" ? (
-                      "Partial bank coverage"
-                    ) : data.personal.state === "manual_only" ? (
-                      "Manual entries only"
-                    ) : (
-                      data.personal.through ? `Through ${formatDayShort(data.personal.through)}` : "Recorded"
-                    )}
-                  </p>
-                  {data.personal.state !== "empty" ? (
-                    <Spark
-                      label="Personal daily spending"
-                      values={moneySeriesToNumbers(data.personal.daily.values)}
-                      bars
-                      hide={hide}
-                    />
-                  ) : null}
-                </>
-              ) : (
-                <>
-                  <ValueText>—</ValueText>
-                  <p className="ins-tile-note">Unknown · Import a DBS CSV</p>
-                </>
-              )}
-            </a>
+            <div className="ins-panel ins-metric ins-tile-card">
+              <a
+                className="ins-tile"
+                href={
+                  data.personal
+                    ? `${INSIGHTS_BASE}/spending/personal?month=${encodeURIComponent(data.personal.month)}`
+                    : `${INSIGHTS_BASE}/spending/personal`
+                }
+              >
+                <div className="ins-between ins-label">
+                  <span className="ins-inline">
+                    <Icon name="spending" size={17} />
+                    <span>Personal spend MTD</span>
+                  </span>
+                  <Icon name="up" size={17} className="ins-action" />
+                </div>
+                {data.personal ? (
+                  <>
+                    <ValueText>
+                      {data.personal.state === "empty"
+                        ? "—"
+                        : formatMoney(data.personal.spent, data.personal.ccy, { hide })}
+                    </ValueText>
+                    <p className="ins-tile-note">
+                      {data.personal.state === "empty" ? (
+                        "Unknown · Import a DBS CSV"
+                      ) : data.personal.compared ? (
+                        (() => {
+                          const cur = parseMoneyCents(data.personal.compared.current);
+                          const prev = parseMoneyCents(data.personal.compared.previous);
+                          const diff = cur !== null && prev !== null ? cur - prev : null;
+                          const laterCents = parseMoneyCents(data.personal.later);
+                          const prevMonthIso = prevMonth(data.personal.month);
+                          const prevMoShort = formatMonthShort(prevMonthIso);
+                          return (
+                            <Fragments
+                              items={[
+                                data.personal.budget !== null
+                                  ? `${formatPercent(data.personal.percent, { hide })} of ${formatMoney(data.personal.budget, data.personal.ccy, { decimals: 0, hide })}`
+                                  : null,
+                                diff !== null
+                                  ? `${formatMoney(diff, data.personal.ccy, { signed: true, hide })} vs 1–${Math.min(data.personal.compared.days, daysInMonth(prevMonthIso))} ${prevMoShort}`
+                                  : null,
+                                laterCents !== null && laterCents !== 0n
+                                  ? `${formatMoney(laterCents, data.personal.ccy, { signed: true, hide })} later`
+                                  : null,
+                              ]}
+                            />
+                          );
+                        })()
+                      ) : data.personal.state === "partial" ? (
+                        "Partial bank coverage"
+                      ) : data.personal.state === "manual_only" ? (
+                        "Manual entries only"
+                      ) : (
+                        data.personal.through ? `Through ${formatDayShort(data.personal.through)}` : "Recorded"
+                      )}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <ValueText>—</ValueText>
+                    <p className="ins-tile-note">Unknown · Import a DBS CSV</p>
+                  </>
+                )}
+              </a>
+              {data.personal && data.personal.state !== "empty" ? (
+                <Spark
+                  label="Personal daily spending"
+                  values={data.personal.daily.values}
+                  from={data.personal.daily.from}
+                  ccy={data.personal.ccy}
+                  bars
+                  hide={hide}
+                />
+              ) : null}
+            </div>
           )}
         </div>
 

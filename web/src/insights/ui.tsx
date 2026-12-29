@@ -1,7 +1,7 @@
 // Shared UI primitives for the private Insights module (CONTRACT.md §5.2).
 // All classes use the `ins-` prefix and rely strictly on untouched styles.css tokens.
 
-import { type ReactNode, useEffect, useId, useRef } from "react";
+import { type ReactNode, useEffect, useId, useLayoutEffect, useRef } from "react";
 import { createPortal } from "react-dom";
 import { spokenText } from "./money";
 
@@ -104,14 +104,15 @@ export function TrackBar({
   color = "var(--other)",
   marks = [],
 }: {
-  value: number;
+  /** null = unknown: the track is hatched instead of empty, because empty reads as zero. */
+  value: number | null;
   max?: number;
   color?: string;
   marks?: number[];
 }) {
-  const pct = max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
+  const pct = value !== null && max > 0 ? Math.max(0, Math.min(100, (value / max) * 100)) : 0;
   return (
-    <span className="ins-track" aria-hidden="true">
+    <span className={`ins-track${value === null ? " ins-track-unknown" : ""}`} aria-hidden="true">
       <i style={{ width: `${pct}%`, background: color }} />
       {marks.map((m, i) => {
         const left = max > 0 ? Math.min(99.5, Math.max(0, (m / max) * 100)) : 0;
@@ -246,6 +247,7 @@ export function Dialog({
   title,
   wide = false,
   drawer = false,
+  saving = false,
   onClose,
   children,
 }: {
@@ -253,20 +255,26 @@ export function Dialog({
   title: string;
   wide?: boolean;
   drawer?: boolean;
+  /** A write is in flight: the dialog stays until it is answered, so its result is always shown. */
+  saving?: boolean;
   onClose: () => void;
   children: ReactNode;
 }) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const openerRef = useRef<HTMLElement | null>(null);
+  const openerRef = useRef<HTMLElement | SVGElement | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const savingRef = useRef(saving);
+  savingRef.current = saving;
   const titleId = useId();
 
   useEffect(() => {
     const el = dialogRef.current;
     if (!open || !el) return;
 
-    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // Charts are focusable SVG elements, so an opener is not always an HTMLElement.
+    const opened = document.activeElement;
+    openerRef.current = opened instanceof HTMLElement || opened instanceof SVGElement ? opened : null;
 
     if (!el.open) {
       try {
@@ -288,14 +296,22 @@ export function Dialog({
     focusFirst();
 
     const onCancel = (e: Event) => {
+      // A cancelled file picker sends its own bubbling `cancel`; only the dialog's own one may close it.
+      if (e.target !== el) return;
       e.preventDefault();
-      onCloseRef.current();
+      if (!savingRef.current) onCloseRef.current();
+    };
+    // The browser may close a dialog on its own (a second Escape, the Android back gesture).
+    const onNativeClose = () => {
+      if (el.open) return;
+      if (savingRef.current) el.showModal();
+      else onCloseRef.current();
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        onCloseRef.current();
+        if (!savingRef.current) onCloseRef.current();
         return;
       }
       if (e.key !== "Tab" || e.ctrlKey || e.altKey || e.metaKey) return;
@@ -315,10 +331,12 @@ export function Dialog({
     };
 
     el.addEventListener("cancel", onCancel);
+    el.addEventListener("close", onNativeClose);
     el.addEventListener("keydown", onKeyDown);
 
     return () => {
       el.removeEventListener("cancel", onCancel);
+      el.removeEventListener("close", onNativeClose);
       el.removeEventListener("keydown", onKeyDown);
       if (el.open) el.close();
       const opener = openerRef.current;
@@ -328,6 +346,23 @@ export function Dialog({
     };
   }, [open]);
 
+  // The submit button is disabled while saving: hold keyboard focus on the dialog, and give it back after a failure.
+  const savingFocusRef = useRef<HTMLElement | null>(null);
+  useLayoutEffect(() => {
+    const el = dialogRef.current;
+    if (!open || !el) return;
+    const active = document.activeElement;
+    if (saving) {
+      savingFocusRef.current = active instanceof HTMLElement && el.contains(active) ? active : null;
+      if (!savingFocusRef.current || active?.matches(":disabled")) el.focus({ preventScroll: true });
+      return;
+    }
+    const before = savingFocusRef.current;
+    savingFocusRef.current = null;
+    if (active !== el || !before) return;
+    if (before.isConnected && !before.matches(":disabled")) before.focus({ preventScroll: true });
+  }, [open, saving]);
+
   if (!open || typeof document === "undefined") return null;
 
   return createPortal(
@@ -335,8 +370,10 @@ export function Dialog({
       ref={dialogRef}
       className={`ins-dialog${wide ? " ins-dialog-wide" : ""}${drawer ? " ins-drawer" : ""}`}
       aria-labelledby={titleId}
+      aria-busy={saving || undefined}
+      tabIndex={-1}
       onClick={(e) => {
-        if (e.target !== dialogRef.current) return;
+        if (saving || e.target !== dialogRef.current) return;
         const rect = dialogRef.current.getBoundingClientRect();
         if (
           e.clientX < rect.left ||
@@ -354,6 +391,7 @@ export function Dialog({
           type="button"
           className="ins-iconbtn"
           aria-label="Close dialog"
+          disabled={saving}
           onClick={onClose}
         >
           <Icon name="close" size={17} />

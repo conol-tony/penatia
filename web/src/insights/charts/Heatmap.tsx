@@ -172,6 +172,9 @@ export function Heatmap({
     );
   };
 
+  // Uncovered days include incomplete ones whose known commits are in the total, so the total is a lower bound.
+  const uncoveredText = `${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without complete coverage`;
+
   return (
     <div ref={wrapRef}>
       <div className="ins-head">
@@ -180,7 +183,7 @@ export function Heatmap({
           <p>
             {total !== null
               ? uncoveredDays > 0
-                ? `${formatInteger(total)} default-branch commits across covered days (${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without coverage)`
+                ? `At least ${formatInteger(total)} default-branch commits known so far (${uncoveredText})`
                 : `${formatInteger(total)} default-branch commits`
               : "Commit total unavailable"}{" "}
             · 53 calendar weeks from {formatDayShort(from)} {from.slice(0, 4)}
@@ -209,7 +212,7 @@ export function Heatmap({
         aria-label={`Contribution calendar, ${
           total !== null
             ? uncoveredDays > 0
-              ? `${formatInteger(total)} commits across covered days, ${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without coverage`
+              ? `at least ${formatInteger(total)} commits known so far, ${uncoveredText}`
               : `${formatInteger(total)} commits`
             : "unknown total"
         }. Left and right move by week, up and down move by day, Enter selects a day.`}
@@ -287,7 +290,7 @@ export function Heatmap({
         name="Daily contributions"
         note={
           uncoveredDays > 0
-            ? `${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without coverage`
+            ? uncoveredText
             : "Complete coverage"
         }
       >

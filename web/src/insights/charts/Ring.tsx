@@ -1,6 +1,6 @@
 // Asset allocation donut ring with single-tab-stop keyboard model, readout and table (Wealth).
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { centsToPlotNumber, formatMoney, formatShare, parseMoneyCents, spokenText } from "../money";
 import { seriesColor, Swatch, TableDisclosure } from "../ui";
 
@@ -24,6 +24,8 @@ export function Ring({
   onSelect: (index: number) => void;
 }) {
   const [active, setActive] = useState<number | null>(null);
+  // The slice last reached by keyboard or opened. Focus coming back from the details dialog lands on it again.
+  const lastRef = useRef(0);
 
   if (slices.length === 0) return null;
 
@@ -62,27 +64,32 @@ export function Ring({
           role="application"
           aria-label={summaryLabel}
           onFocus={() => {
-            if (active === null) setActive(0);
+            if (active === null) setActive(Math.min(lastRef.current, slices.length - 1));
           }}
           onBlur={() => setActive(null)}
           onKeyDown={(e) => {
             const n = slices.length;
             if (n === 0) return;
-            const cur = active ?? 0;
+            const cur = active ?? Math.min(lastRef.current, n - 1);
+            const moveTo = (idx: number) => {
+              lastRef.current = idx;
+              setActive(idx);
+            };
             if (e.key === "ArrowRight" || e.key === "ArrowDown") {
               e.preventDefault();
-              setActive((cur + 1) % n);
+              moveTo((cur + 1) % n);
             } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
               e.preventDefault();
-              setActive((cur - 1 + n) % n);
+              moveTo((cur - 1 + n) % n);
             } else if (e.key === "Home") {
               e.preventDefault();
-              setActive(0);
+              moveTo(0);
             } else if (e.key === "End") {
               e.preventDefault();
-              setActive(n - 1);
+              moveTo(n - 1);
             } else if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
+              lastRef.current = cur;
               onSelect(cur);
             } else if (e.key === "Escape") {
               e.preventDefault();
@@ -106,7 +113,10 @@ export function Ring({
               opacity={active === null || active === a.idx ? 1 : 0.36}
               onPointerEnter={() => setActive(a.idx)}
               onPointerLeave={() => setActive(null)}
-              onClick={() => onSelect(a.idx)}
+              onClick={() => {
+                lastRef.current = a.idx;
+                onSelect(a.idx);
+              }}
             />
           ))}
           <text x="90" y="86" textAnchor="middle" fill="var(--text)" className="ins-ring-pct">
