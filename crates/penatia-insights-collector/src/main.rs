@@ -1,3 +1,263 @@
-fn main() {
-    println!("penatia-insights-collector");
+//! `penatia-insights-collector` — production CLI binary (Contract §6.2 step 7).
+//!
+//! Commands:
+//! - `run` (under `insights_collector`)
+//! - `once --source <id>` (under `insights_collector`)
+//! - `backfill --source <id> --from <day> [--to <day>]` (under `insights_collector`)
+//! - `rebuild-snapshots --from <day> --to <day>` (under `insights_collector`)
+//! - `check-config` (offline, reads no database and no token contents)
+//! - `sync-config` (under `insights_config`, reads config DB credentials only here)
+//!
+//! There is intentionally NO option or environment variable in this binary to
+//! override provider URLs or the clock.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand};
+use tracing::error;
+
+use penatia_insights_collector::adapters::ProviderEndpoints;
+use penatia_insights_collector::clock::{Clock, SystemClock, parse_date};
+use penatia_insights_collector::config::InsightsConfig;
+use penatia_insights_collector::http::build_client;
+use penatia_insights_collector::runner::{RunnerOptions, run_backfill, run_loop, run_once};
+use penatia_insights_collector::store::{
+    CollectorStore, ConfigStore, StartupOptions, resolve_database_url,
+};
+use penatia_insights_collector::types::SourceId;
+
+const COLLECTOR_DB_URL_ENV: &str = "PENATIA_INSIGHTS_DATABASE_URL";
+const COLLECTOR_DB_URL_FILE_ENV: &str = "PENATIA_INSIGHTS_DATABASE_URL_FILE";
+const CONFIG_DB_URL_ENV: &str = "PENATIA_INSIGHTS_CONFIG_DATABASE_URL";
+const CONFIG_DB_URL_FILE_ENV: &str = "PENATIA_INSIGHTS_CONFIG_DATABASE_URL_FILE";
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "penatia-insights-collector",
+    about = "Insights collector process for Penatia: fetches configured provider data into PostgreSQL.",
+    version
+)]
+struct Cli {
+    /// Path to insights.toml (or set PENATIA_INSIGHTS_CONFIG).
+    #[arg(long, env = "PENATIA_INSIGHTS_CONFIG", global = true)]
+    config: Option<String>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Run the continuous scheduling loop until SIGTERM/SIGINT.
+    Run,
+    /// Run a single live collection pass for one source.
+    Once {
+        /// Source identifier (github, anthropic, openai, openrouter, aws, fixed, fx, yahoo, coingecko).
+        #[arg(long)]
+        source: String,
+    },
+    /// Backfill historical data oldest-window-first for one source.
+    Backfill {
+        /// Source identifier.
+        #[arg(long)]
+        source: String,
+        /// Inclusive start date (YYYY-MM-DD).
+        #[arg(long)]
+        from: String,
+        /// Inclusive end date (YYYY-MM-DD; defaults to today).
+        #[arg(long)]
+        to: Option<String>,
+    },
+    /// Rebuild wealth snapshots over an inclusive date range.
+    RebuildSnapshots {
+        /// Inclusive start date (YYYY-MM-DD).
+        #[arg(long)]
+        from: String,
+        /// Inclusive end date (YYYY-MM-DD).
+        #[arg(long)]
+        to: String,
+    },
+    /// Validate insights.toml offline and preview upcoming bill charges without reading tokens.
+    CheckConfig,
+    /// Synchronise insights.toml into PostgreSQL under role `insights_config`.
+    SyncConfig,
+}
+
+fn require_config_path(raw: Option<&str>) -> Result<PathBuf, String> {
+    match raw.map(str::trim) {
+        Some(p) if !p.is_empty() => Ok(PathBuf::from(p)),
+        _ => Err(
+            "configuration path is empty or unset: pass --config or set PENATIA_INSIGHTS_CONFIG"
+                .to_owned(),
+        ),
+    }
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sig.recv().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
+async fn execute(cli: Cli) -> Result<(), String> {
+    let clock = SystemClock;
+    let config_path = require_config_path(cli.config.as_deref())?;
+
+    match cli.command {
+        Command::CheckConfig => {
+            let (cfg, warnings) = InsightsConfig::load_file(&config_path)?;
+            let report = cfg.check_report(clock.now_utc().date(), warnings)?;
+            println!("{}", InsightsConfig::format_check_report(&report));
+            Ok(())
+        }
+        Command::SyncConfig => {
+            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
+            let db_url = resolve_database_url(CONFIG_DB_URL_ENV, CONFIG_DB_URL_FILE_ENV)
+                .map_err(|e| e.to_string())?;
+            let mut store = ConfigStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            store
+                .sync_config(&cfg, clock.now_utc())
+                .await
+                .map_err(|e| e.to_string())?;
+            println!("Configuration synced.");
+            Ok(())
+        }
+        Command::Run => {
+            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
+            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
+                .map_err(|e| e.to_string())?;
+            let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let http = build_client(Duration::from_secs(30))
+                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+            let endpoints = ProviderEndpoints::production();
+            run_loop(
+                &mut store,
+                &http,
+                &cfg,
+                &endpoints,
+                &clock,
+                RunnerOptions::default(),
+                shutdown_signal(),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        Command::Once { source } => {
+            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
+            let source_id = SourceId::parse(&source)?;
+            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
+                .map_err(|e| e.to_string())?;
+            let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let http = build_client(Duration::from_secs(30))
+                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+            let endpoints = ProviderEndpoints::production();
+            let outcome = run_once(
+                &mut store,
+                &http,
+                &cfg,
+                &endpoints,
+                &clock,
+                RunnerOptions::default(),
+                source_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if matches!(outcome, penatia_insights_collector::runner::RunOutcome::Failed) {
+                return Err(format!("collection failed for source '{source}'"));
+            }
+            Ok(())
+        }
+        Command::Backfill { source, from, to } => {
+            let (cfg, _warnings) = InsightsConfig::load_file(&config_path)?;
+            let source_id = SourceId::parse(&source)?;
+            let from_day = parse_date(&from)?;
+            let to_day = match to {
+                Some(t) => parse_date(&t)?,
+                None => clock.now_utc().date(),
+            };
+            if from_day > to_day {
+                return Err("backfill --from must be on or before --to".to_owned());
+            }
+            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
+                .map_err(|e| e.to_string())?;
+            let mut store = CollectorStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            let http = build_client(Duration::from_secs(30))
+                .map_err(|e| format!("failed to build HTTP client: {e}"))?;
+            let endpoints = ProviderEndpoints::production();
+            run_backfill(
+                &mut store,
+                &http,
+                &cfg,
+                &endpoints,
+                &clock,
+                RunnerOptions::default(),
+                source_id,
+                from_day,
+                to_day,
+            )
+            .await
+            .map_err(|e| e.to_string())
+        }
+        Command::RebuildSnapshots { from, to } => {
+            let from_day = parse_date(&from)?;
+            let to_day = parse_date(&to)?;
+            if from_day > to_day {
+                return Err("--from must be on or before --to".to_owned());
+            }
+            let db_url = resolve_database_url(COLLECTOR_DB_URL_ENV, COLLECTOR_DB_URL_FILE_ENV)
+                .map_err(|e| e.to_string())?;
+            let store = CollectorStore::connect(&db_url, StartupOptions::default())
+                .await
+                .map_err(|e| e.to_string())?;
+            store
+                .rebuild_snapshots(from_day, to_day)
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .without_time()
+        .init();
+
+    let cli = Cli::parse();
+    match execute(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            error!("{msg}");
+            eprintln!("error: {msg}");
+            ExitCode::FAILURE
+        }
+    }
 }

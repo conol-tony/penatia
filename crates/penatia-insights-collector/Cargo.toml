@@ -14,7 +14,6 @@ default = []
 live = []
 
 [dependencies]
-anyhow.workspace = true
 clap.workspace = true
 hex.workspace = true
 hmac.workspace = true
