@@ -1,0 +1,96 @@
+# Penatia Insights UI
+
+Owner-only Insights interface for Penatia (`web/src/insights/`), loaded dynamically through the generic public shell module loader (`web/src/shell/`).
+
+## Build outputs and installation
+
+`npm run build` in `web/` runs `tsc --noEmit` and produces two independent outputs:
+
+1. **Public web root (`web/dist/`)** — the public monitoring application and the generic module loader (`web/src/shell/`). It contains **no** Insights components, routes, CSS, labels, or fixture data. Unauthenticated and non-owner browsers download only this tree.
+2. **Private module directory (`web/dist-private/`)** — built by `web/vite.insights.config.ts` and containing **only** two files:
+   - `module.js` — single ESM bundle with zero remaining `import` statements; React, `react-dom`, and shell helpers (`request`, `useLocations`) are accessed through the host object published by the public shell before import.
+   - `module.css` — private Insights styles prefixed with `ins-`, reusing the design tokens from `web/src/styles.css` unchanged.
+
+### Deployment path
+
+Install the contents of `web/dist-private/` in a sibling directory named **the web root's name plus `-private`** (for example, if the public web root is `/var/lib/penatia/web`, install the private output at `/var/lib/penatia/web-private/`). The gateway discovers and serves `module.js` and `module.css` strictly to authenticated owner sessions via M1 (`GET /api/v1/modules`) and ticketed M2 paths (`/api/v1/modules/a/<ticket>/module.{js,css}`). Neither file is served from the public web root.
+
+## Routes
+
+When an owner session loads the private module, empty hashes (`""` or `"#"`) redirect via `location.replace` to `#/insights` (Today), and the brand link points to `#/insights`. Without the module, the app remains on Overview (`#/`) and makes zero requests to `/api/v1/insights/*` or M2 assets.
+
+| Route | View | Query parameters (defaults omitted on serialize) |
+|---|---|---|
+| `#/insights` | Today | — |
+| `#/insights/activity` | Activity | `range` (`mtd` \| `7d` \| `30d` [default] \| `90d`), `repo`, `day` (`YYYY-MM-DD`), `focus=events` |
+| `#/insights/spending/work` | Spending · Work | `range` (`mtd` [default] \| `7d` \| `30d` \| `90d`), `provider`, `fixed` (`1` [default] \| `0`) |
+| `#/insights/spending/personal` | Spending · Personal | `month` (`YYYY-MM`), `category`, `all=1`, `focus=review` |
+| `#/insights/wealth` | Wealth | `range` (`7d` \| `30d` \| `90d` \| `12m` [default]), `ccy` (`SGD` [default] \| `USD`), `scope` (`all` [default] \| `liquid`), `holding` |
+
+- `#/insights/spending` redirects to the last visited Spending segment (`work` by default).
+- Invalid or unknown Insights query values are stripped and normalised via `history.replaceState` without sending invalid tokens to the API.
+- Rail links resume the last visited query string for each view (in memory only, per module generation).
+- On phone widths (`<= 720px`), a bottom tab bar provides quick switching between Today, Activity, Spending, Wealth, and a **Monitoring** drawer listing Overview (resuming the last validated `penatia.overview.at` scope), Locations, Updates (when enabled by the shell), and all devices with live status. The shell's narrow `.switcher-row` is hidden **only** when `.ins-page` is mounted.
+- Place links on Today's **Machines** card use final Locations hashes: `#/locations`, `#/locations/rooms/<id>`, `#/locations/sites/<id>`, `#/locations/unassigned`, and `#/devices?at=<scope>`. When the Locations catalogue fails to load, machine names render as plain text without place links.
+
+## States and data honesty
+
+- **Unknown is never zero.** Every `null` numeric or monetary field renders as `—` (em-dash), never `0` or `$0.00`. Certified empty periods (`0.00`) render genuine zero with context.
+- **Status pills always carry a shape and a word.** Periwinkle (`--accent`) marks interactive controls only; `ok`, `warn`, and `crit` tones always pair an icon/shape with explicit text.
+- **Coverage & provisionality labels:**
+  - *Partial / excludes*: names every missing, stale, errored, awaiting, or unconfigured source and date range excluded from a total.
+  - *Provisional / recorded to date*: marks open, settling, or pending UTC days (e.g., OpenRouter pending day, Anthropic settling window).
+  - *Estimated*: labels AWS invoiced estimates and Work month-end projections (with an inline explainer dialog).
+  - *Awaiting*: renders `"Waiting for the first run"` with `—` values (including expanded Fixed bills rows).
+  - *Incomplete / partial search*: warns on partial GitHub or CI runs and distinguishes `"No runs"` from `"No coverage"`.
+  - *Stale / overdue*: shows last known date, next attempt time, and overdue banners (`reason: "no_balance"` displays `"no balance entered yet"`).
+  - *Missing prices & FX*: shows `"No price"` (with last good price and `"Set price"` eligibility per Contract §3.3), `"No rate"` for `fx_missing`, and omits the indicative FX footer on Work when `fx` is `null`.
+  - *Unverified income*: labels Personal income `"Income recorded"` until the month's bank coverage is verified.
+- **Unified issue count:** the top-bar `Sources · N to check` pill, the Source status dialog, and Today's **Needs attention** card share one deduplicated issue list combining server `/api/v1/insights/sources` issues with browser-side gateway, Locations catalogue, and device health issues (using `evaluateHostHealth`). `"Nothing needs you"` appears **only** when every input has loaded cleanly and zero issues exist.
+- **Block errors & retries:** per-block `errors` on `/api/v1/insights/today` (e.g., `{ "shipped": "unavailable" }`) isolate the error and `Retry` button to that block alone while other blocks render normally.
+- **Writes & conflicts:** every ledger and wealth write validates inputs, preserves user drafts on `409 conflict`, refreshes previews on `409 preview_changed`, identifies the conflicting category or flow on `409 rule_exists` (offering save without rule), surfaces `422 invalid_transition` beside the flow selector, reuses `client_id` across retries of Add transaction, notes when CSV imports have `rejected_rows` (period not recorded), and lists found columns on `422 unknown_layout`.
+
+## Keyboard map
+
+| Surface | Keys | Action |
+|---|---|---|
+| Activity heatmap (`svg[tabindex="0"]`) | `ArrowLeft` / `ArrowRight` | Move ±1 day |
+| Activity heatmap | `ArrowUp` / `ArrowDown` | Move ±7 days (1 week) |
+| Activity heatmap | `Home` / `End` | Jump to first / last day in grid |
+| Activity heatmap | `Enter` / `Space` | Select focused day and load day events |
+| SVG charts (`DayLine`, `DayBars`, `Ring`) | `ArrowLeft` / `ArrowRight` | Step active data point / slice |
+| SVG charts | `Home` / `End` | Jump to first / last point |
+| SVG charts | `Enter` | Select / open detail (where applicable) |
+| SVG charts | `Escape` | Clear active readout / tooltip |
+| Every chart panel | **View as table** button | Toggle an accessible HTML data table for the series |
+| Dialogs & Monitoring drawer | `Tab` / `Shift+Tab` | Focus stays trapped within the dialog |
+| Dialogs & Monitoring drawer | `Escape` | Close dialog and restore focus to the triggering element |
+
+All transitions respect `prefers-reduced-motion: reduce`. Touch interactions use a fixed readout bar rather than hover-only tooltips.
+
+## Privacy and access-loss boundary
+
+- **Hide amounts** (top bar): masks every monetary amount, budget percentage, FX rate, chart axis/readout, transaction description/note, and `aria-label` / spoken text across all views (`••••`), and clears in-memory transaction search text immediately. State stays in memory only.
+- **No sensitive storage:** nothing from Insights is written to `localStorage`, `sessionStorage`, or `IndexedDB`. Per-route in-memory UI state (such as Personal search text or expanded repo) is indexed only by an opaque `{ ins: "<id>" }` key in `history.state`; the map is wiped on sign-out, token change, `gone`, or Hide amounts.
+- **Access loss & `gone`:** a `404` without an error `code` on any Insights endpoint, sign-out, or token replacement to a non-owner synchronously disposes the module (`dispose()`), cancels timers/polls, clears caches and view memory, removes the private `<link>` stylesheet, and returns the shell to Overview. Late responses from previous generations or previous routes are discarded.
+
+## What is not built
+
+- Direct bank OAuth / Open Banking connections (Personal ledger uses CSV statement import and manual entry).
+- Multi-user accounts, shared workspaces, or role-based Insights sub-permissions (Insights is strictly owner-only).
+- Client-side data export (CSV/JSON downloads) or offline client caching.
+- Any runtime dependencies beyond the existing `web/package.json` packages, or any external network/font/CDN requests.
+
+## Decisions taken
+
+1. **React StrictMode discovery coalescing (`web/src/shell/index.ts`):** `web/src/main.tsx` wraps `<App />` in `<StrictMode>`. To ensure `GET /api/v1/modules` runs once per token rather than double-firing and racing in development/StrictMode while still cancelling immediately on token change or `onGone`, the shell loader defers effect-cleanup disposal by one microtask (`queueMicrotask`) and re-attaches synchronously on StrictMode's immediate re-mount.
+2. **Exact integer minor-unit arithmetic (`web/src/insights/money.ts`):** All client-side sums, differences, and formatting parse decimal wire strings into `BigInt` minor units so IEEE-754 floating-point drift cannot occur; percentage and share strings from the server pass through untouched.
+3. **Host-shim private build (`web/vite.insights.config.ts` & `web/src/insights/host/`):** Vite resolves `react`, `react/jsx-runtime`, `react-dom`, and `react-dom/client` to thin shims that read from the single host symbol published by the public shell immediately before dynamic `import()`. This guarantees `web/dist-private/module.js` bundles zero copies of React and contains zero bare `import` statements.
+4. **Explicit timezone handling (`web/src/insights/dates.ts`):** All date/time labels derive exclusively from `today.utc_offset_minutes` in the API envelope (or UTC for GitHub/Work UTC buckets), never from the browser's local timezone.
+5. **Scoped `.switcher-row` hiding (`web/src/insights/insights.css`):** Uses `.workspace:has(.ins-page) .switcher-row { display: none; }` inside the private stylesheet so `.switcher-row` is untouched for non-owners, untouched when the private module fails to load, and immediately restored on Overview/Locations/Updates routes.
+
+## For integration
+
+Suggested dashboard paragraph for the repository `README.md`:
+
+> **Insights (owner-only).** When the gateway serves the private Insights bundle (`<web-root>-private/module.js` and `module.css`) to an authenticated owner session, the web app opens on **Today** and adds the **Money & work** navigation group (**Today**, **Activity**, **Spending** for Work and Personal, and **Wealth**), the top-bar **Sources** status summary, and **Hide amounts**. Non-owner and unauthenticated browsers receive only the public monitoring shell and download no Insights code or styles.
