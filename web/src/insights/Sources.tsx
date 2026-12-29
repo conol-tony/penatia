@@ -69,7 +69,7 @@ export function TopBarControls(props: {
     : summary.checking
       ? "Checking…"
       : summary.count > 0
-        ? `${summary.count} to check`
+        ? `${summary.count} to check${summary.staleRefresh ? " · refresh failed" : ""}`
         : summary.staleRefresh
           ? "Refresh failed"
           : "Sources current";
@@ -112,10 +112,19 @@ export function TopBarControls(props: {
         {store.sourcesError ? (
           <div className="ins-box ins-warn ins-between">
             <StatusPill tone="warn">
-              {store.sources && store.sourcesAt
-                ? `Could not refresh sources · showing data from ${formatTimeInOffset(store.sourcesAt, offset)} ${formatOffsetLabel(offset)}`
+              {store.sources
+                ? `Could not refresh sources · showing data from ${formatTimeInOffset(store.sources.as_of, offset)} ${formatOffsetLabel(offset)}`
                 : "Could not load source status"}
             </StatusPill>
+            <button type="button" className="ins-link" onClick={() => void insightsStore.refreshSources()}>
+              Retry
+            </button>
+          </div>
+        ) : null}
+
+        {store.sources && (store.sources.errors.review || store.sources.review === null) ? (
+          <div className="ins-box ins-warn ins-between ins-space-sm" role="alert">
+            <StatusPill tone="warn">Review queue unavailable</StatusPill>
             <button type="button" className="ins-link" onClick={() => void insightsStore.refreshSources()}>
               Retry
             </button>

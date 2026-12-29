@@ -115,6 +115,7 @@ export function Machines({
       siteLabel: string | null;
       label: string;
       isUnassigned: boolean;
+      groupKey: string;
       items: Device[];
     }
   >();
@@ -129,6 +130,7 @@ export function Machines({
         siteLabel: info.siteLabel,
         label: info.label,
         isUnassigned: info.isUnassigned,
+        groupKey: info.groupKey,
         items: [],
       };
       groups.set(info.groupKey, g);
@@ -170,7 +172,7 @@ export function Machines({
             .filter((x): x is { device: Device; issue: NonNullable<typeof x.issue> } => Boolean(x.issue));
 
           return (
-            <div key={g.label} className="ins-row ins-row-col">
+            <div key={g.groupKey} className="ins-row ins-row-col">
               <div className="ins-between ins-machine-heading">
                 <span className="ins-place-crumbs">
                   {g.siteHref && g.siteLabel ? (

@@ -148,7 +148,6 @@ export function SpendingWork({
   const store = useInsightsStore();
   const hide = store.hide;
   const [data, setData] = useState<WorkResponse | null>(null);
-  const [loadedAt, setLoadedAt] = useState<number | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<unknown>(null);
   const [forecastOpen, setForecastOpen] = useState(false);
@@ -172,7 +171,6 @@ export function SpendingWork({
           throw new Error("Invalid work spending response");
         }
         setData(res);
-        setLoadedAt(Date.now());
         setLoading(false);
         const curProvider = providerRef.current;
         if (curProvider && !res.providers.some((p) => p.id === curProvider)) {
@@ -314,10 +312,10 @@ export function SpendingWork({
       <SpendingHeader segment="work" subtitle="Provider usage and fixed bills · USD · UTC days" />
 
       <div className="ins-stack">
-        {error && loadedAt ? (
+        {error ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
-              Refresh failed · showing data from {formatTimeInOffset(loadedAt, offset)} {formatOffsetLabel(offset)}
+              Refresh failed · showing data from {formatTimeInOffset(data.as_of, offset)} {formatOffsetLabel(offset)}
             </StatusPill>
             <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
               Retry
