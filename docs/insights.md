@@ -58,7 +58,7 @@ Migration [`migrations/0007_insights.sql`](../migrations/0007_insights.sql) crea
   - the owner's decision (`same` or `both`) about two rows that were both known at `T`;
   - the current pattern of a rule, the list of categories and the personal budget, which carry no record time (a budget has the month it is effective from);
   - a subscription decision that was changed or undone after `T`: only the current decision is kept, with its time. The earlier one is gone, so the merchant is shown as undecided at `T`.
-- **Dates**: Days and months are supported from 1900-01-01 to 9999-12-31. An earlier year is refused with `year must be 1900 or later`: `400` in a query, `422` in a JSON body, a rejected row in a file. An imported row may lie any time ahead; reports leave it out until its day has come. An import looks up only the months its rows and its period touch, however far apart they are.
+- **Dates**: Days and months are supported from 1900-01-01 to 9999-12-31. An earlier year is refused with `year must be 1900 or later`: `400` in a query, `422` in a JSON body, a rejected row in a file. Days written directly to the database have the same limit; the tables refuse an earlier opening day of a holding, first day of a bill and day of a transaction. An imported row may lie any time ahead; reports leave it out until its day has come. An import looks up only the months its rows and its period touch, however far apart they are.
 - **How much a read touches**: Reads of the ledger follow the size of the viewed months and of the answer, not of the history. The subscriptions block looks only at merchants that were charged in consecutive months and are not dismissed. Two steps are longer: the preview of a categorisation rule goes through all rows that wait for a category, because each may match; and for an old month the search for a subscription candidate steps over merchants whose first run of three charges is newer. A report for a past instant also looks through what was recorded after it; the pages always ask for the present, when there is nothing later.
 - **Quote dates and timestamps**: A quote's `day` is its market date. `data_as_of` is the close of the last quoted day for a source whose day has ended. For a market that is still open on the current day (CoinGecko), it is the instant the latest price was fetched, because the end of that day is still in the future.
 - **Provider comparison**: The rule that an excluded day on either side withholds a comparison is applied to the two sides of each comparison separately. `providers[].previous` is therefore `null` only for the provider that has the gap, while the others keep theirs. The month's total comparison covers every provider, so a gap at any of them withholds it.
@@ -183,6 +183,46 @@ Because `penatia.toml` re-seeds principals and grants at every start, a database
 2. **Apply immediate cutoff in the running gateway**: as the database owner, set `revoked_at` on the owner row in `app.principals`, expire **every** matching `all`/`admin` grant in `app.grants` at or before now, or replace the owner's token digest. Every in-flight read/error re-check, write commit gate, subsequent Insights API call, `/api/v1/modules` request, and already-issued `/api/v1/modules/a/*` ticket immediately fails and returns the fallback `404`.
 3. **Restart when convenient**: the updated config takes durable effect on restart (and if turning Insights off completely, stop `insights-collector` and revoke the three Insights database logins as shown above).
 
+### Loading or Restoring Large Amounts of Ledger Data
+
+Only a ledger write through the gateway empties the queues of the prepared evidence. Until then every read judges the whole queue again, within the statement limit of 5 seconds.
+
+- **Rows loaded with SQL** as the owner: load at most about 20,000 rows at a time, and after each portion make one ledger write through the gateway, for example set a category. This write judges the queue, within the 4 seconds of a request. Run `VACUUM ANALYZE` afterwards.
+- **A full backup** (`pg_dump` and `pg_restore` with schema and data) needs nothing: the evidence is restored like every other table, and the triggers are created after the data.
+- **A restore of data only** into an existing schema must use `--disable-triggers`. Otherwise the triggers count every row in `ledger.month_review` a second time.
+- **Rebuilding the evidence**, if it was damaged or a restore went wrong: run this as the owner in one transaction. Reports are correct at once, and the next ledger write stores the evidence. Above about 20,000 rows, queue the months in portions, with a ledger write after each.
+
+<!-- The storage tests run this block. -->
+```sql
+DELETE FROM ledger.merchant_run;
+DELETE FROM ledger.regular_merchant;
+DELETE FROM ledger.merchant;
+DELETE FROM ledger.month_coverage;
+DELETE FROM ledger.month_review;
+INSERT INTO ledger.month_review (month, uncategorised, duplicates)
+SELECT date_trunc('month', booked_on::timestamp)::date,
+       count(*) FILTER (WHERE duplicate_of IS NULL),
+       count(*) FILTER (WHERE duplicate_of IS NOT NULL)
+FROM ledger.transaction
+WHERE status <> 'superseded'
+  AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
+GROUP BY 1;
+INSERT INTO ledger.merchant_queue (merchant, month)
+SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
+FROM ledger.transaction
+ON CONFLICT DO NOTHING;
+INSERT INTO ledger.month_queue (month)
+SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
+FROM ledger.transaction WHERE origin = 'csv'
+UNION
+SELECT m::date
+FROM ledger.import_batch,
+     generate_series(date_trunc('month', period_from::timestamp),
+                     date_trunc('month', period_to::timestamp) + INTERVAL '1 month',
+                     INTERVAL '1 month') m
+ON CONFLICT DO NOTHING;
+```
+
 ### Entering Manual Prices & Balances
 
 Manual entries are written through the HTTP API (or the browser dialogs wired to it), never by the collector:
@@ -278,7 +318,8 @@ These conventions are fixed in the backend implementation and golden fixtures so
 
 ### For the Collector (`#19`)
 
-- A `market` holding that has positions cannot be changed to `manual`: `wealth.holding_kind_guard` raises `22023`. `sync-config` must expect this code and report it, since `insights_config` may not delete positions. The manual price and balance functions raise `22023` as well for a holding of a kind that cannot take them.
+- A `market` holding that has positions cannot be changed to `manual`: `wealth.holding_kind_guard` raises `22023`. `sync-config` must expect this code and report it, since `insights_config` may not delete positions. The manual price and balance functions raise `P0002` (`not_found: …`) for a holding that is unknown, closed, not open yet or of the wrong kind, and for a `market` holding without a live position. They raise `22023` only for a bad value or day.
+- Days before 1900-01-01 are refused by the tables too, with `23514` (check violation): `wealth.holding.opened_on`, `activity.bill.starts_on` and `ledger.transaction.booked_on`. The other dates in the configuration must also be from 1900 on.
 
 ### Shared-File Updates Deferred to `#22`
 

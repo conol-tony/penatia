@@ -31,7 +31,8 @@ use penatia_insights::wealth::compute_wealth;
 use super::duplicates::{DupSeed, reconcile_duplicates};
 use super::evidence::{find_merchant_by_key, settle};
 use super::ledger::{
-    AsOf, decode_tx_row, load_accounts, load_coverage_inputs, load_subscription_facts,
+    AsOf, decode_tx_row, load_accounts, load_coverage_inputs, load_hidden, load_review_summary,
+    load_subscription_facts,
 };
 use super::reads::{
     WealthLoad, build_import_plan, load_rules, load_today_clock, load_wealth_facts,
@@ -63,17 +64,16 @@ async fn load_tx_row<C: GenericClient>(tx: &C, id: i64) -> Result<Option<TxRow>,
 }
 
 /// Prepare the evidence for what this write changed (see [`super::evidence`])
-/// and count what waits for review.
-async fn settle_and_count_review<C: GenericClient>(tx: &C) -> Result<i64, InsightsError> {
+/// and count what waits for review, as the pages do: without bank rows booked
+/// after `today`.
+async fn settle_and_count_review<C: GenericClient>(
+    tx: &C,
+    today: Day,
+) -> Result<i64, InsightsError> {
     settle(tx).await?;
-    let row = tx
-        .query_one(
-            "SELECT coalesce(sum(uncategorised::bigint + duplicates), 0)::bigint FROM ledger.month_review",
-            &[],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    Ok(row.get(0))
+    let hidden = load_hidden(tx, &AsOf::recorded(today)).await?;
+    let (summary, _) = load_review_summary(tx, &hidden, None).await?;
+    Ok(summary.total)
 }
 
 fn negated(amount: Money) -> Result<Money, InsightsError> {
@@ -246,7 +246,7 @@ pub(crate) async fn create_transaction(
         let row = load_tx_row(&tx, target_id)
             .await?
             .ok_or_else(|| InsightsError::Unavailable("missing existing row".to_owned()))?;
-        let review_total = settle_and_count_review(&tx).await?;
+        let review_total = settle_and_count_review(&tx, today.local).await?;
         let _hold = commit_gate().await?;
         tx.commit().await.map_err(map_pg_err)?;
         let possible_duplicate = row.duplicate_of.is_some();
@@ -346,7 +346,7 @@ pub(crate) async fn create_transaction(
     let row = load_tx_row(&tx, new_id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("inserted row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -600,7 +600,7 @@ pub(crate) async fn patch_transaction(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -630,6 +630,7 @@ pub(crate) async fn set_transaction_category(
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
+    let today = load_today_clock(&tx, now_ms).await?;
 
     // Validate category exists
     let cat_exists = tx
@@ -743,7 +744,7 @@ pub(crate) async fn set_transaction_category(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -765,6 +766,7 @@ pub(crate) async fn resolve_duplicate(
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
+    let today = load_today_clock(&tx, now_ms).await?;
 
     let manual = load_tx_row(&tx, id)
         .await?
@@ -891,7 +893,7 @@ pub(crate) async fn resolve_duplicate(
         }
     };
 
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
 
@@ -976,7 +978,7 @@ pub(crate) async fn put_subscription(
     };
 
     // The answer below is built from the evidence, so it must be up to date.
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
     let (evidence, decisions, enough_history) =
         load_subscription_facts(&tx, month, &AsOf::recorded(today.local)).await?;
     let subscriptions =
@@ -1178,7 +1180,7 @@ pub(crate) async fn commit_import(
         None
     };
 
-    let review_total = settle_and_count_review(&tx).await?;
+    let review_total = settle_and_count_review(&tx, today.local).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;

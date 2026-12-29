@@ -4477,7 +4477,15 @@ async fn review_round3_dates_at_the_ends_of_the_calendar() {
         let (got, _, body) = h.send(request).await;
         let text = String::from_utf8_lossy(&body);
         assert_eq!(got.as_u16(), status, "{label}: {text}");
-        assert!(text.contains(message), "{label}: {text}");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        let (code, field) = match (status, label.contains("imports")) {
+            (422, _) => ("invalid", "day"),
+            (_, true) => ("bad_request", "period_from"),
+            (_, false) => ("bad_request", "month"),
+        };
+        assert_eq!(body["error"], message, "{label}");
+        assert_eq!(body["code"], code, "{label}");
+        assert_eq!(body["field"], field, "{label}");
     }
 
     let last = h.owner_req(

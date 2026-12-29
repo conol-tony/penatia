@@ -17,6 +17,7 @@ use penatia_insights::ports::{
     CommitGate, ImportCommitParams, ImportPreviewParams, InsightsError, InsightsStore,
     OwnerHoldGuard,
 };
+use penatia_insights::rules::merchant_key;
 use penatia_insights::types::{
     Attention, BalanceOverdueReason, BudgetState, CategorySource, CiState, ConfigState,
     CostPerPrReason, CreateTransactionRequest, DayState, DuplicateResolution, Flag, HoldingState,
@@ -6593,7 +6594,12 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
         )
         .await
         .unwrap();
+    let started = std::time::Instant::now();
     settle(2).await;
+    println!(
+        "the load was judged and vacuumed in {:?}",
+        started.elapsed()
+    );
     let (large, large_view) = measure().await;
 
     assert_eq!(
@@ -6695,19 +6701,13 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             .await;
             assert_eq!(wrong, 0, "{step}: review counts");
 
-            // Forget the evidence and queue every row, as after a direct load.
-            owner
-                .batch_execute(
-                    "DELETE FROM ledger.merchant_run; DELETE FROM ledger.regular_merchant; DELETE FROM ledger.month_coverage; DELETE FROM ledger.merchant;
-                     INSERT INTO ledger.merchant_queue SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
-                         FROM ledger.transaction;
-                     INSERT INTO ledger.month_queue SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
-                         FROM ledger.transaction WHERE origin = 'csv'
-                         UNION SELECT m::date FROM ledger.import_batch, generate_series(date_trunc('month', period_from::timestamp),
-                                date_trunc('month', period_to::timestamp) + INTERVAL '1 month', INTERVAL '1 month') m;",
-                )
-                .await
+            // Forget the evidence and queue every row, as the operator is told to.
+            let docs = include_str!("../../../docs/insights.md");
+            let (_, block) = docs
+                .split_once("<!-- The storage tests run this block. -->\n```sql\n")
                 .unwrap();
+            let (rebuild, _) = block.split_once("```").unwrap();
+            owner.batch_execute(rebuild).await.unwrap();
             assert_eq!(views().await, prepared, "{step}: judged while reading");
             // The next write judges what is queued and stores the same evidence.
             let probe = ledger_probe(idb).await;
@@ -6799,6 +6799,115 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
     )
     .await;
     check("an account without a verified day").await;
+
+    // The owner's decisions: about pairs, a category, and a subscription.
+    let find = |merchant: &'static str, month: &'static str| {
+        let idb = &idb;
+        async move {
+            let month = Some(Month::parse(month).unwrap());
+            let view = idb.get_spending_personal(LATER_MS, month).await.unwrap();
+            let rows = view.transactions;
+            move |provisional: bool| {
+                rows.iter()
+                    .find(|t| merchant_key(&t.merchant) == merchant && t.provisional == provisional)
+                    .cloned()
+                    .unwrap()
+            }
+        }
+    };
+    let resolve = |merchant: &'static str, month: &'static str, resolution| {
+        let (idb, find) = (&idb, &find);
+        async move {
+            let row = find(merchant, month).await;
+            let (entry, bank) = (row(true), row(false));
+            assert_eq!(entry.duplicate_of.as_ref(), Some(&bank.id));
+            idb.resolve_duplicate(
+                LATER_MS,
+                entry.id.parse().unwrap(),
+                ResolveDuplicateRequest {
+                    resolution,
+                    expected_version: entry.version,
+                    original_expected_version: bank.version,
+                },
+                allow_commit(),
+            )
+            .await
+            .unwrap();
+        }
+    };
+    resolve("AAA GYM", "2026-10", DuplicateResolution::Same).await;
+    check("a pair merged").await;
+    resolve("BURNT ENDS", "2026-12", DuplicateResolution::Both).await;
+    check("a pair kept apart").await;
+
+    // The category decides whether a regular merchant is listed or offered.
+    let shown = || async {
+        let view = idb.get_spending_personal(LATER_MS, december).await.unwrap();
+        let block = view.subscriptions;
+        let listed = block.items.iter().any(|i| i.merchant_key == "AAA PLAN");
+        let offered = block
+            .candidate
+            .is_some_and(|c| c.merchant_key == "AAA PLAN");
+        (listed, offered)
+    };
+    let mut newest = None;
+    for day in ["2026-10-02", "2026-11-02", "2026-12-02"] {
+        newest = Some(ledger.manual("AAA Plan", "8.00", day).await.tx);
+    }
+    assert_eq!(shown().await, (false, true));
+    let newest = newest.unwrap();
+    let categorise = |category: &'static str, version: i32| {
+        let (idb, id) = (&idb, newest.id.parse().unwrap());
+        async move {
+            let req = SetCategoryRequest {
+                category: category.to_owned(),
+                rule: false,
+                expected_version: version,
+                preview: None,
+            };
+            let done = idb.set_transaction_category(LATER_MS, id, req, allow_commit());
+            done.await.unwrap().tx.version
+        }
+    };
+    let version = categorise("Subscriptions", newest.version).await;
+    assert_eq!(shown().await, (true, false));
+    check("a charge moved to Subscriptions").await;
+    let version = categorise("Shopping", version).await;
+    assert_eq!(shown().await, (false, true));
+    check("a charge moved out of Subscriptions").await;
+    categorise("Subscriptions", version).await;
+    for (decision, expected) in [
+        (SubscriptionAction::Dismissed, (false, false)),
+        (SubscriptionAction::Undo, (true, false)),
+        (SubscriptionAction::Confirmed, (true, false)),
+    ] {
+        let req = PutSubscriptionRequest { decision };
+        idb.put_subscription(LATER_MS, "AAA PLAN", december.unwrap(), req, allow_commit())
+            .await
+            .unwrap();
+        assert_eq!(shown().await, expected);
+        check("a subscription decision").await;
+    }
+
+    // Rows and a decision removed with SQL by the owner.
+    let gone = owner
+        .execute(
+            "DELETE FROM ledger.transaction
+             WHERE merchant = 'AAA Plan' AND booked_on = '2026-11-02'
+                OR merchant = 'New Shop' AND account = 'dbs-other'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(gone, 2);
+    owner
+        .execute("DELETE FROM ledger.subscription_decision", &[])
+        .await
+        .unwrap();
+    assert_eq!(shown().await, (false, false));
+    ledger_probe(&idb).await;
+    assert_eq!(shown().await, (false, false));
+    check("rows deleted by the owner").await;
 
     drop((owner, idb));
     lock.release().await;
@@ -6942,6 +7051,184 @@ async fn review_round3_dates_outside_the_calendar_are_refused() {
         .map(|t| t.merchant.as_str())
         .collect();
     assert_eq!(shown, ["D"]);
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// The database itself refuses what the gateway could not read back or keep right.
+#[tokio::test]
+async fn review_round4_tables_refuse_early_dates_and_truncation() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r4_tables").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let owner = db.connect_owner().await;
+    let refused = |sql: String| {
+        let owner = &owner;
+        async move {
+            let e = owner.batch_execute(&sql).await.unwrap_err();
+            let e = e.as_db_error().unwrap_or_else(|| panic!("{sql}: {e:?}"));
+            (e.code().code().to_owned(), e.message().to_owned())
+        }
+    };
+
+    for (day, accepted) in [("1899-12-31", false), ("1900-01-01", true)] {
+        for sql in [
+            format!(
+                "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, sort, opened_on)
+                 SELECT 'old', id, 'Old', 'cash', 'SGD', true, 'manual', 99, '{day}' FROM wealth.account LIMIT 1"
+            ),
+            format!(
+                "INSERT INTO activity.bill (id, starts_on, name, amount, ccy, interval, day_of_month)
+                 VALUES ('old', '{day}', 'Old', 1, 'USD', 'monthly', 1)"
+            ),
+            format!(
+                "INSERT INTO ledger.transaction (account, booked_on, amount, description, merchant, origin, fingerprint, created_at, updated_at)
+                 VALUES ('dbs-savings', '{day}', -1, 'x', 'Old', 'csv', 'old', '2026-12-27Z', '2026-12-27Z')"
+            ),
+        ] {
+            if accepted {
+                owner.batch_execute(&sql).await.unwrap();
+            } else {
+                assert_eq!(refused(sql.clone()).await.0, "23514", "{sql}");
+            }
+        }
+    }
+
+    let count = "SELECT (SELECT count(*) FROM ledger.transaction) + (SELECT count(*) FROM ledger.import_batch)";
+    let before: i64 = owner.query_one(count, &[]).await.unwrap().get(0);
+    for table in ["transaction", "import_batch", "subscription_decision"] {
+        let (code, message) = refused(format!("TRUNCATE ledger.{table} CASCADE")).await;
+        assert_eq!(code, "22023", "{table}");
+        assert_eq!(
+            message, "invalid: delete ledger rows instead of truncating the table",
+            "{table}"
+        );
+    }
+    let after: i64 = owner.query_one(count, &[]).await.unwrap().get(0);
+    assert_eq!(after, before);
+
+    drop(owner);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// Every write answers the review total that the pages show, also while a bank row
+/// of a later day waits in the ledger.
+#[tokio::test]
+async fn review_round4_writes_and_pages_agree_on_the_review_total() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r4_total").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+    let december = Month::parse("2026-12").unwrap();
+    let agrees = |what: &'static str, total: i64| {
+        let idb = &idb;
+        async move {
+            let page = idb.get_spending_personal(T_MS, Some(december)).await;
+            let page = page.unwrap().review.total_all_months;
+            assert_eq!(total, page, "{what}");
+            let today = idb.get_today(T_MS).await.unwrap().review.unwrap().total;
+            assert_eq!(total, today, "{what}: Today");
+            page
+        }
+    };
+    let before = ledger.december().await.review.total_all_months;
+
+    // One uncategorised row of tomorrow, and one of today.
+    let csv = csv_file(&[
+        ("29 Dec 2026", "Unknown Tomorrow", "3.00"),
+        ("28 Dec 2026", "Unknown Today", "4.00"),
+    ]);
+    let (account, name) = ("dbs-savings".to_owned(), "tomorrow.csv".to_owned());
+    let params = ImportPreviewParams {
+        account: account.clone(),
+        name: name.clone(),
+        period: None,
+    };
+    let preview = idb.preview_import(T_MS, params, csv.clone()).await.unwrap();
+    let params = ImportCommitParams {
+        account,
+        name,
+        period: None,
+        sha256: preview.sha256,
+        preview: preview.preview,
+    };
+    let done = idb
+        .commit_import(T_MS, params, csv, allow_commit())
+        .await
+        .unwrap();
+    let total = agrees("an import", done.review_total).await;
+    assert_eq!(total, before + 1);
+
+    let added = ledger.manual("Agree", "1.00", "2026-12-20").await;
+    agrees("an entry", added.review_total).await;
+    let id: i64 = added.tx.id.parse().unwrap();
+    let patched = idb
+        .patch_transaction(
+            T_MS,
+            id,
+            PatchTransactionRequest {
+                category: PatchField::Null,
+                ..no_patch(added.tx.version)
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(agrees("an edit", patched.review_total).await, total + 1);
+    let request = SetCategoryRequest {
+        category: "Dining".to_owned(),
+        rule: false,
+        expected_version: patched.tx.version,
+        preview: None,
+    };
+    let set = idb
+        .set_transaction_category(T_MS, id, request, allow_commit())
+        .await
+        .unwrap();
+    assert_eq!(agrees("a category", set.review_total).await, total);
+    let request = PutSubscriptionRequest {
+        decision: SubscriptionAction::Dismissed,
+    };
+    let put = idb
+        .put_subscription(T_MS, "SINGTEL", december, request, allow_commit())
+        .await
+        .unwrap();
+    agrees("a subscription decision", put.review_total).await;
+    let (entry, bank) = (ledger.row("116").await, ledger.row("117").await);
+    let resolved = idb
+        .resolve_duplicate(
+            T_MS,
+            116,
+            ResolveDuplicateRequest {
+                resolution: DuplicateResolution::Both,
+                expected_version: entry.version,
+                original_expected_version: bank.version,
+            },
+            allow_commit(),
+        )
+        .await
+        .unwrap();
+    agrees("a decided pair", resolved.review_total).await;
 
     drop(idb);
     lock.release().await;
