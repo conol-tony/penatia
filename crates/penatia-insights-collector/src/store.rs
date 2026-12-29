@@ -1,36 +1,47 @@
 //! PostgreSQL storage layer for `insights_collector` and `insights_config` (Contract B §3.2–§3.3).
 //!
 //! - Never runs migrations and never connects as the database owner.
-//! - Verifies `current_user` immediately on connect.
-//! - Waits politely for the database, login, and schema (`to_regclass('activity.source')`).
-//! - Never prints connection URLs or passwords in logs or errors.
+//! - Parses effective connection settings and validates the exact required role BEFORE
+//!   making any TCP connection, then keeps server-side `current_user` check as defense-in-depth.
+//! - Bounds individual connection attempts and never prints database URLs or passwords in logs.
+//! - Serializes config sync against fetched commits (`CONFIG_SYNC_LOCK_KEY`) and
+//!   bill edits against fixed posting (`BILL_ADVISORY_LOCK_KEY`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::str::FromStr;
 use std::time::Duration;
 
 use time::{Date, OffsetDateTime};
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::{Client, Config as PgConfig, NoTls, Transaction};
 use tracing::{info, warn};
 use url::Url;
 
 use crate::clock::{format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days};
 use crate::config::InsightsConfig;
-use crate::redact::{redact_db_url, redact_error};
-use crate::types::{DayOutcome, ErrorKind, FetchError, FetchedBatch, SourceId};
+use crate::redact::redact_error;
+use crate::types::{
+    DayOutcome, ErrorKind, EventRow, FetchError, FetchedBatch, ObservationRow, PriceRow, SourceId,
+};
 
 /// Advisory lock key shared by `sync-config` and fixed-bill posting (§3.3).
 pub const BILL_ADVISORY_LOCK_KEY: i64 = 7310018;
 
+/// Advisory lock key serializing `sync-config` against fetched run commits so a
+/// newly added repository or source disablement cannot be clobbered by an in-flight run.
+pub const CONFIG_SYNC_LOCK_KEY: i64 = 7310019;
+
 /// Default bounded startup wait (§1 A11): 60 tries × 10 s.
 pub const DEFAULT_MAX_STARTUP_ATTEMPTS: usize = 60;
 pub const DEFAULT_STARTUP_RETRY_DELAY: Duration = Duration::from_secs(10);
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy)]
 pub struct StartupOptions {
     pub max_attempts: usize,
     pub retry_delay: Duration,
+    pub connect_timeout: Duration,
 }
 
 impl Default for StartupOptions {
@@ -38,6 +49,7 @@ impl Default for StartupOptions {
         Self {
             max_attempts: DEFAULT_MAX_STARTUP_ATTEMPTS,
             retry_delay: DEFAULT_STARTUP_RETRY_DELAY,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
@@ -46,10 +58,14 @@ impl Default for StartupOptions {
 pub enum StoreError {
     #[error("configuration error: {0}")]
     Config(String),
-    #[error("wrong database role: expected '{expected}', connected as '{actual}'")]
+    #[error("wrong database role: expected '{expected}', got '{actual}'")]
     WrongRole { expected: String, actual: String },
     #[error("database not ready after {attempts} attempts: {reason}")]
     StartupTimeout { attempts: usize, reason: String },
+    #[error("stale configuration plan: {0}")]
+    StaleConfig(String),
+    #[error("collection incomplete: {0}")]
+    Incomplete(String),
     #[error("database error: {0}")]
     Database(String),
 }
@@ -59,15 +75,20 @@ impl StoreError {
         let msg = if let Some(db) = err.as_db_error() {
             format!("{} ({})", db.message(), db.code().code())
         } else {
-            err.to_string()
+            "postgresql driver error".to_owned()
         };
         Self::Database(msg)
     }
 }
 
 /// Resolve a database URL from either an environment variable or a `*_FILE` environment variable.
-/// Empty strings count as absent. Validates that a non-empty password is present.
-pub fn resolve_database_url(url_env: &str, file_env: &str) -> Result<String, StoreError> {
+/// Empty strings count as absent. Validates syntax, non-empty password, and required role
+/// BEFORE any network connection is attempted.
+pub fn resolve_database_url(
+    url_env: &str,
+    file_env: &str,
+    expected_role: &str,
+) -> Result<String, StoreError> {
     let raw = match std::env::var(file_env) {
         Ok(path) if !path.trim().is_empty() => fs::read_to_string(Path::new(path.trim()))
             .map_err(|_| StoreError::Config(format!("{file_env} could not be read")))?
@@ -83,53 +104,111 @@ pub fn resolve_database_url(url_env: &str, file_env: &str) -> Result<String, Sto
         },
     };
 
-    validate_database_url(&raw, url_env)?;
+    validate_database_url_for_role(&raw, expected_role, url_env)?;
     Ok(raw)
 }
 
-/// Validate that a PostgreSQL URL is syntactically valid and contains a non-empty password.
-pub fn validate_database_url(raw: &str, label: &str) -> Result<(), StoreError> {
+/// Validate PostgreSQL URL syntax, non-empty password, and exact effective user role
+/// BEFORE opening any TCP socket.
+pub fn validate_database_url_for_role(
+    raw: &str,
+    expected_role: &str,
+    label: &str,
+) -> Result<(), StoreError> {
     if raw.trim().is_empty() {
         return Err(StoreError::Config(format!("{label} must not be empty")));
     }
-    let parsed = Url::parse(raw)
+    let parsed_url = Url::parse(raw)
         .map_err(|_| StoreError::Config(format!("{label} is not a valid PostgreSQL URL")))?;
-    if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+    if !matches!(parsed_url.scheme(), "postgres" | "postgresql") {
         return Err(StoreError::Config(format!(
             "{label} must use the postgres:// or postgresql:// scheme"
         )));
     }
-    match parsed.password() {
-        Some(pw) if !pw.is_empty() => Ok(()),
-        _ => Err(StoreError::Config(format!(
-            "{label} has an empty or missing password"
-        ))),
+
+    // Parse with tokio_postgres::Config so query parameters (e.g. ?user=postgres&password=...)
+    // are also evaluated identically to the actual driver.
+    let pg_cfg = PgConfig::from_str(raw)
+        .map_err(|_| StoreError::Config(format!("{label} is not a valid PostgreSQL config")))?;
+
+    let effective_user = pg_cfg.get_user().unwrap_or("");
+    if effective_user != expected_role {
+        return Err(StoreError::WrongRole {
+            expected: expected_role.to_owned(),
+            actual: if effective_user.is_empty() {
+                "<unset>".to_owned()
+            } else {
+                effective_user.to_owned()
+            },
+        });
     }
+
+    let has_pw = pg_cfg.get_password().is_some_and(|pw| !pw.is_empty());
+    if !has_pw {
+        return Err(StoreError::Config(format!(
+            "{label} has an empty or missing password"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate basic URL + password (used by tests checking empty password rejection).
+pub fn validate_database_url(raw: &str, label: &str) -> Result<(), StoreError> {
+    if raw.trim().is_empty() {
+        return Err(StoreError::Config(format!("{label} must not be empty")));
+    }
+    let parsed_url = Url::parse(raw)
+        .map_err(|_| StoreError::Config(format!("{label} is not a valid PostgreSQL URL")))?;
+    if !matches!(parsed_url.scheme(), "postgres" | "postgresql") {
+        return Err(StoreError::Config(format!(
+            "{label} must use the postgres:// or postgresql:// scheme"
+        )));
+    }
+    let pg_cfg = PgConfig::from_str(raw)
+        .map_err(|_| StoreError::Config(format!("{label} is not a valid PostgreSQL config")))?;
+    if !pg_cfg.get_password().is_some_and(|pw| !pw.is_empty()) {
+        return Err(StoreError::Config(format!(
+            "{label} has an empty or missing password"
+        )));
+    }
+    Ok(())
 }
 
 /// Connect to PostgreSQL as `expected_role`, waiting politely for the database,
 /// login readiness, and `activity.source` schema existence (§1 A11, §3.2).
 ///
-/// Immediately fails without retrying if `current_user != expected_role`.
+/// Rejects wrong roles BEFORE any TCP connection is attempted, bounds every connect
+/// attempt with `connect_timeout`, and never prints database URLs or passwords in logs.
 pub async fn connect_as_role(
     url: &str,
     expected_role: &str,
     opts: StartupOptions,
 ) -> Result<Client, StoreError> {
-    validate_database_url(url, "database URL")?;
-    let safe_url = redact_db_url(url);
+    // 1. Pre-connect validation (rejects wrong role or empty password with ZERO TCP contact).
+    validate_database_url_for_role(url, expected_role, "database URL")?;
+    let pg_cfg = PgConfig::from_str(url)
+        .map_err(|_| StoreError::Config("invalid PostgreSQL config".to_owned()))?;
+    let pw_secret: Vec<String> = pg_cfg
+        .get_password()
+        .and_then(|b| std::str::from_utf8(b).ok())
+        .map(|s| vec![s.to_owned()])
+        .unwrap_or_default();
+    let secret_refs: Vec<&str> = pw_secret.iter().map(String::as_str).collect();
+
     let max_attempts = opts.max_attempts.max(1);
 
     for attempt in 1..=max_attempts {
-        match tokio_postgres::connect(url, NoTls).await {
-            Ok((client, connection)) => {
+        let connect_res =
+            tokio::time::timeout(opts.connect_timeout, tokio_postgres::connect(url, NoTls)).await;
+        match connect_res {
+            Ok(Ok((client, connection))) => {
                 tokio::spawn(async move {
                     if let Err(err) = connection.await {
                         warn!(error = %redact_error(&err.to_string(), &[]), "postgres connection closed");
                     }
                 });
 
-                // 1. Check role immediately; never retry on wrong role (e.g. owner URL).
+                // 2. Server-side defense-in-depth role check.
                 let row = client
                     .query_one("SELECT current_user::text", &[])
                     .await
@@ -142,14 +221,14 @@ pub async fn connect_as_role(
                     });
                 }
 
-                // 2. Wait for migration 0007 (`activity.source`).
+                // 3. Wait for migration 0007 (`activity.source`).
                 let reg_row = client
                     .query_one("SELECT to_regclass('activity.source') IS NOT NULL", &[])
                     .await
                     .map_err(StoreError::from_pg)?;
                 let schema_exists: bool = reg_row.get(0);
                 if schema_exists {
-                    info!(target = %safe_url, role = %actual, "connected to Insights database");
+                    info!(role = %actual, "connected to Insights database");
                     return Ok(client);
                 }
 
@@ -160,14 +239,18 @@ pub async fn connect_as_role(
                     });
                 }
                 warn!(
-                    target = %safe_url,
+                    role = %expected_role,
                     attempt,
                     max_attempts,
                     "waiting for Insights schema (activity.source not yet present)"
                 );
             }
-            Err(err) => {
-                let reason = redact_error(&err.to_string(), &[]);
+            Ok(Err(err)) => {
+                let reason = if let Some(db) = err.as_db_error() {
+                    format!("database login rejected ({})", db.code().code())
+                } else {
+                    redact_error("database connection attempt failed", &secret_refs)
+                };
                 if attempt == max_attempts {
                     return Err(StoreError::StartupTimeout {
                         attempts: max_attempts,
@@ -175,11 +258,26 @@ pub async fn connect_as_role(
                     });
                 }
                 warn!(
-                    target = %safe_url,
+                    role = %expected_role,
                     attempt,
                     max_attempts,
                     reason = %reason,
                     "waiting for Insights database login"
+                );
+            }
+            Err(_) => {
+                let reason = "database connection attempt timed out".to_owned();
+                if attempt == max_attempts {
+                    return Err(StoreError::StartupTimeout {
+                        attempts: max_attempts,
+                        reason,
+                    });
+                }
+                warn!(
+                    role = %expected_role,
+                    attempt,
+                    max_attempts,
+                    "waiting for Insights database (connect timeout)"
                 );
             }
         }
@@ -224,10 +322,18 @@ pub struct MarketHolding {
 }
 
 /// Active repo row read from `activity.repo`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveRepoRow {
     pub id: String,
     pub added_at: OffsetDateTime,
+}
+
+/// Snapshot of the GitHub repository plan captured before fetching, re-checked
+/// under `CONFIG_SYNC_LOCK_KEY` before committing so concurrent `sync-config`
+/// cannot cause omitted repositories to be stamped as complete.
+#[derive(Debug, Clone)]
+pub struct ExpectedRepoPlan {
+    pub repos: BTreeMap<String, OffsetDateTime>,
 }
 
 /// Database handle for the `insights_collector` role.
@@ -243,6 +349,43 @@ impl CollectorStore {
 
     pub fn client(&self) -> &Client {
         &self.client
+    }
+
+    /// Try to acquire the per-source session advisory lock without blocking; returns true if acquired.
+    pub async fn try_lock_source(&self, source: SourceId) -> Result<bool, StoreError> {
+        let row = self
+            .client
+            .query_one(
+                "SELECT pg_try_advisory_lock($1)",
+                &[&source.advisory_lock_key()],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
+        Ok(row.get(0))
+    }
+
+    /// Acquire the per-source session advisory lock (blocking until any overlapping run finishes).
+    pub async fn lock_source(&self, source: SourceId) -> Result<(), StoreError> {
+        self.client
+            .execute(
+                "SELECT pg_advisory_lock($1)",
+                &[&source.advisory_lock_key()],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
+        Ok(())
+    }
+
+    /// Release the per-source session advisory lock.
+    pub async fn unlock_source(&self, source: SourceId) -> Result<(), StoreError> {
+        let _ = self
+            .client
+            .execute(
+                "SELECT pg_advisory_unlock($1)",
+                &[&source.advisory_lock_key()],
+            )
+            .await;
+        Ok(())
     }
 
     /// Read all source rows in catalogue order.
@@ -276,12 +419,12 @@ impl CollectorStore {
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
-                .map_err(|e| StoreError::Database(format!("invalid cursor json: {e}")))?;
+                .map_err(|_| StoreError::Database("invalid cursor json".to_owned()))?;
             let backfill_cursor = backfill_s
                 .as_deref()
                 .map(serde_json::from_str)
                 .transpose()
-                .map_err(|e| StoreError::Database(format!("invalid backfill_cursor json: {e}")))?;
+                .map_err(|_| StoreError::Database("invalid backfill_cursor json".to_owned()))?;
 
             let parse_opt_ts = |col: usize| -> Result<Option<OffsetDateTime>, StoreError> {
                 let v: Option<String> = row.get(col);
@@ -348,7 +491,7 @@ impl CollectorStore {
         }
     }
 
-    /// Read visible repositories from `activity.repo` (to detect newly added repos that need re-fetch).
+    /// Read visible repositories from `activity.repo`.
     pub async fn load_visible_repos(&self) -> Result<Vec<ActiveRepoRow>, StoreError> {
         let rows = self
             .client
@@ -373,20 +516,58 @@ impl CollectorStore {
         Ok(out)
     }
 
-    /// Find existing coverage days for `github` whose `fetched_at` is older than the newest visible repo's `added_at` (§3.3).
-    pub async fn stale_github_days_for_new_repos(&self) -> Result<Vec<Date>, StoreError> {
+    /// Find existing coverage days for `github` whose `fetched_at` is older than a visible repo's `added_at` (§3.3),
+    /// returning each stale day together with the list of visible repo IDs whose `added_at > fetched_at`.
+    pub async fn stale_github_days_with_new_repos(
+        &self,
+    ) -> Result<Vec<(Date, Vec<String>)>, StoreError> {
         let rows = self
             .client
             .query(
-                "SELECT c.day::text \
+                "SELECT c.day::text, array_agg(r.id ORDER BY r.id) \
                  FROM activity.coverage c \
+                 JOIN activity.repo r ON NOT r.hidden AND r.added_at > c.fetched_at \
                  WHERE c.source = 'github' \
-                   AND EXISTS ( \
-                       SELECT 1 FROM activity.repo r \
-                       WHERE NOT r.hidden AND r.added_at > c.fetched_at \
-                   ) \
+                 GROUP BY c.day \
                  ORDER BY c.day ASC",
                 &[],
+            )
+            .await
+            .map_err(StoreError::from_pg)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let s: String = row.get(0);
+            let repos: Vec<String> = row.get(1);
+            out.push((parse_date(&s).map_err(StoreError::Database)?, repos));
+        }
+        Ok(out)
+    }
+
+    /// Find existing coverage days for `github` whose `fetched_at` is older than a visible repo's `added_at` (§3.3).
+    pub async fn stale_github_days_for_new_repos(&self) -> Result<Vec<Date>, StoreError> {
+        Ok(self
+            .stale_github_days_with_new_repos()
+            .await?
+            .into_iter()
+            .map(|(d, _)| d)
+            .collect())
+    }
+
+    /// Return open coverage days strictly before `today` for a given source (used by CoinGecko
+    /// to close yesterday's open row cleanly on rollover).
+    pub async fn load_open_prior_days(
+        &self,
+        source: SourceId,
+        today: Date,
+    ) -> Result<Vec<Date>, StoreError> {
+        let today_str = format_date(today);
+        let rows = self
+            .client
+            .query(
+                "SELECT day::text FROM activity.coverage \
+                 WHERE source = $1 AND state = 'partial' AND reason = 'open' AND day < $2::text::date \
+                 ORDER BY day ASC",
+                &[&source.as_str(), &today_str],
             )
             .await
             .map_err(StoreError::from_pg)?;
@@ -398,7 +579,7 @@ impl CollectorStore {
         Ok(out)
     }
 
-    /// Load open PR external_ids (`pr:...`) and repo entities for GitHub so older still-open PRs can be refreshed (§6.2).
+    /// Load open PR numbers for GitHub so older still-open PRs can be refreshed (§6.2).
     pub async fn load_open_github_prs(&self) -> Result<Vec<(String, u64)>, StoreError> {
         let rows = self
             .client
@@ -461,14 +642,6 @@ impl CollectorStore {
     }
 
     /// Dedicated posting transaction for `fixed` bills (§3.3).
-    ///
-    /// Takes `pg_advisory_xact_lock(7310018)` as its first statement at `READ COMMITTED`,
-    /// calls `activity.bill_schedule(from, to_bound)` with `to_bound <= utc_today`,
-    /// inserts missing observations (`ON CONFLICT DO NOTHING`) and missing complete coverage
-    /// (`ON CONFLICT DO NOTHING`), preserving existing rows and timestamps.
-    ///
-    /// For live runs (`backfill_range == None`), also updates `activity.source` live fields.
-    /// For backfill runs (`backfill_range == Some((from, to))`), never touches live fields.
     pub async fn post_fixed_bills(
         &mut self,
         at_utc: OffsetDateTime,
@@ -491,6 +664,21 @@ impl CollectorStore {
         )
         .await
         .map_err(StoreError::from_pg)?;
+
+        // Re-check source activation under the lock.
+        let active: bool = tx
+            .query_one(
+                "SELECT configured FROM activity.source WHERE id = 'fixed'",
+                &[],
+            )
+            .await
+            .map_err(StoreError::from_pg)?
+            .get(0);
+        if !active {
+            return Err(StoreError::StaleConfig(
+                "fixed source was disabled concurrently".to_owned(),
+            ));
+        }
 
         let (from_day, to_day) = match backfill_range {
             Some((from, to)) => {
@@ -551,7 +739,6 @@ impl CollectorStore {
             inserted += n as usize;
         }
 
-        // Insert missing complete coverage rows, preserving existing rows and original timestamps.
         tx.execute(
             "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
              SELECT 'fixed', g::date, 'complete', NULL, $3::text::timestamptz \
@@ -562,7 +749,6 @@ impl CollectorStore {
         .await
         .map_err(StoreError::from_pg)?;
 
-        // Live runs update live source state in the same transaction; backfills never touch live fields.
         if backfill_range.is_none() {
             let covered_str = format_date(utc_today);
             tx.execute(
@@ -588,6 +774,9 @@ impl CollectorStore {
     }
 
     /// Commit a staged fetched-source batch in a single transaction (§3.3 Outcomes 3, 4, 5).
+    ///
+    /// Acquires `CONFIG_SYNC_LOCK_KEY` and revalidates source activation (and visible repo plan
+    /// for GitHub) before writing so concurrent config changes cannot corrupt coverage.
     #[allow(clippy::too_many_arguments)]
     pub async fn write_fetched_run(
         &mut self,
@@ -598,6 +787,8 @@ impl CollectorStore {
         next_attempt_at: OffsetDateTime,
         is_backfill: bool,
         backfill_span: Option<(Date, Date)>,
+        expected_repo_plan: Option<&ExpectedRepoPlan>,
+        override_cursor: Option<Option<&serde_json::Value>>,
     ) -> Result<(), StoreError> {
         let source_str = source.as_str();
         let at_str = format_rfc3339(at_utc);
@@ -609,6 +800,49 @@ impl CollectorStore {
             .transaction()
             .await
             .map_err(StoreError::from_pg)?;
+
+        // Serialize against sync-config and verify activation + repo plan before writing.
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&CONFIG_SYNC_LOCK_KEY])
+            .await
+            .map_err(StoreError::from_pg)?;
+
+        let active: bool = tx
+            .query_one(
+                "SELECT configured FROM activity.source WHERE id = $1",
+                &[&source_str],
+            )
+            .await
+            .map_err(StoreError::from_pg)?
+            .get(0);
+        if !active {
+            return Err(StoreError::StaleConfig(format!(
+                "source '{source_str}' is no longer configured in database"
+            )));
+        }
+
+        if let Some(plan) = expected_repo_plan {
+            let db_repos = tx
+                .query(
+                    "SELECT id, to_char(added_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') \
+                     FROM activity.repo WHERE NOT hidden ORDER BY id",
+                    &[],
+                )
+                .await
+                .map_err(StoreError::from_pg)?;
+            let mut current: BTreeMap<String, OffsetDateTime> = BTreeMap::new();
+            for r in db_repos {
+                let id: String = r.get(0);
+                let ts: String = r.get(1);
+                let dt = parse_rfc3339(&ts).map_err(StoreError::Database)?;
+                current.insert(id, dt);
+            }
+            if current != plan.repos {
+                return Err(StoreError::StaleConfig(
+                    "visible GitHub repository set changed concurrently during fetch; aborting commit"
+                        .to_owned(),
+                ));
+            }
+        }
 
         let mut earliest_wealth_day: Option<Date> = None;
         let mut latest_covered_day: Option<Date> = None;
@@ -622,12 +856,19 @@ impl CollectorStore {
                     events,
                     prices,
                 } => {
-                    tx.execute(
-                        "DELETE FROM activity.observation WHERE source = $1 AND day = $2::text::date",
-                        &[&source_str, &day_str],
-                    )
-                    .await
-                    .map_err(StoreError::from_pg)?;
+                    let deleted_obs = tx
+                        .execute(
+                            "DELETE FROM activity.observation WHERE source = $1 AND day = $2::text::date",
+                            &[&source_str, &day_str],
+                        )
+                        .await
+                        .map_err(StoreError::from_pg)?;
+
+                    // If an FX rate row was deleted on a certified day, snapshots from this day
+                    // onward must be rebuilt even if no new rate is inserted for this day!
+                    if source == SourceId::Fx && deleted_obs > 0 {
+                        track_min_day(&mut earliest_wealth_day, *day);
+                    }
 
                     tx.execute(
                         "DELETE FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
@@ -637,47 +878,19 @@ impl CollectorStore {
                     .map_err(StoreError::from_pg)?;
 
                     for obs in observations {
-                        let obs_day = format_date(obs.day);
-                        tx.execute(
-                            "INSERT INTO activity.observation \
-                                 (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                             VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
-                             ON CONFLICT (source, metric, entity, day) DO UPDATE \
-                             SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
-                                 estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
-                            &[
-                                &source_str,
-                                &obs.metric,
-                                &obs.entity,
-                                &obs_day,
-                                &obs.value,
-                                &obs.unit,
-                                &obs.estimated,
-                                &at_str,
-                            ],
-                        )
-                        .await
-                        .map_err(StoreError::from_pg)?;
+                        upsert_observation_tx(&tx, source_str, obs, &at_str).await?;
                         if source == SourceId::Fx && obs.metric == "rate" {
-                            earliest_wealth_day =
-                                Some(earliest_wealth_day.map_or(obs.day, |e| e.min(obs.day)));
+                            track_min_day(&mut earliest_wealth_day, obs.day);
                         }
                     }
 
                     for ev in events {
-                        upsert_event(&tx, source_str, ev, &at_str).await?;
+                        upsert_event_tx(&tx, source_str, ev, &at_str).await?;
                     }
 
                     for px in prices {
-                        let px_day = format_date(px.day);
-                        tx.execute(
-                            "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
-                            &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
-                        )
-                        .await
-                        .map_err(StoreError::from_pg)?;
-                        earliest_wealth_day =
-                            Some(earliest_wealth_day.map_or(px.day, |e| e.min(px.day)));
+                        put_price_tx(&tx, px, &at_str).await?;
+                        track_min_day(&mut earliest_wealth_day, px.day);
                     }
 
                     tx.execute(
@@ -696,12 +909,82 @@ impl CollectorStore {
 
                     latest_covered_day = Some(latest_covered_day.map_or(*day, |l| l.max(*day)));
                 }
+                DayOutcome::SettlingIfNotComplete => {
+                    let existing = tx
+                        .query_opt(
+                            "SELECT state FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
+                            &[&source_str, &day_str],
+                        )
+                        .await
+                        .map_err(StoreError::from_pg)?;
+                    let is_already_complete = existing
+                        .as_ref()
+                        .map(|r| r.get::<_, String>(0) == "complete")
+                        .unwrap_or(false);
+                    if !is_already_complete {
+                        tx.execute(
+                            "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
+                             VALUES ($1, $2::text::date, 'partial', 'settling', $3::text::timestamptz) \
+                             ON CONFLICT (source, day) DO UPDATE \
+                             SET state = 'partial', reason = 'settling', fetched_at = EXCLUDED.fetched_at",
+                            &[&source_str, &day_str, &at_str],
+                        )
+                        .await
+                        .map_err(StoreError::from_pg)?;
+                        latest_covered_day = Some(latest_covered_day.map_or(*day, |l| l.max(*day)));
+                    }
+                }
+                DayOutcome::MergeCertifiedEntities {
+                    entities,
+                    observations,
+                    events,
+                } => {
+                    tx.execute(
+                        "DELETE FROM activity.observation \
+                         WHERE source = $1 AND day = $2::text::date AND entity = ANY($3)",
+                        &[&source_str, &day_str, entities],
+                    )
+                    .await
+                    .map_err(StoreError::from_pg)?;
+                    for obs in observations {
+                        upsert_observation_tx(&tx, source_str, obs, &at_str).await?;
+                    }
+                    for ev in events {
+                        upsert_event_tx(&tx, source_str, ev, &at_str).await?;
+                    }
+                    tx.execute(
+                        "UPDATE activity.coverage SET fetched_at = $3::text::timestamptz \
+                         WHERE source = $1 AND day = $2::text::date",
+                        &[&source_str, &day_str, &at_str],
+                    )
+                    .await
+                    .map_err(StoreError::from_pg)?;
+                }
+                DayOutcome::MergeIncompleteEntities {
+                    certified_observations,
+                    certified_events,
+                } => {
+                    for obs in certified_observations {
+                        upsert_observation_tx(&tx, source_str, obs, &at_str).await?;
+                    }
+                    for ev in certified_events {
+                        upsert_event_tx(&tx, source_str, ev, &at_str).await?;
+                    }
+                    tx.execute(
+                        "INSERT INTO activity.coverage (source, day, state, reason, fetched_at) \
+                         VALUES ($1, $2::text::date, 'partial', 'incomplete', $3::text::timestamptz) \
+                         ON CONFLICT (source, day) DO UPDATE \
+                         SET state = 'partial', reason = 'incomplete', fetched_at = EXCLUDED.fetched_at",
+                        &[&source_str, &day_str, &at_str],
+                    )
+                    .await
+                    .map_err(StoreError::from_pg)?;
+                }
                 DayOutcome::Incomplete {
                     certified_observations,
                     certified_events,
                     certified_prices,
                 } => {
-                    // Check existing coverage: if `complete`, leave existing rows untouched (§3.3 #4).
                     let existing = tx
                         .query_opt(
                             "SELECT state FROM activity.coverage WHERE source = $1 AND day = $2::text::date",
@@ -716,47 +999,19 @@ impl CollectorStore {
 
                     if !is_already_complete {
                         for obs in certified_observations {
-                            let obs_day = format_date(obs.day);
-                            tx.execute(
-                                "INSERT INTO activity.observation \
-                                     (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                                 VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
-                                 ON CONFLICT (source, metric, entity, day) DO UPDATE \
-                                 SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
-                                     estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
-                                &[
-                                    &source_str,
-                                    &obs.metric,
-                                    &obs.entity,
-                                    &obs_day,
-                                    &obs.value,
-                                    &obs.unit,
-                                    &obs.estimated,
-                                    &at_str,
-                                ],
-                            )
-                            .await
-                            .map_err(StoreError::from_pg)?;
+                            upsert_observation_tx(&tx, source_str, obs, &at_str).await?;
                             if source == SourceId::Fx && obs.metric == "rate" {
-                                earliest_wealth_day =
-                                    Some(earliest_wealth_day.map_or(obs.day, |e| e.min(obs.day)));
+                                track_min_day(&mut earliest_wealth_day, obs.day);
                             }
                         }
 
                         for ev in certified_events {
-                            upsert_event(&tx, source_str, ev, &at_str).await?;
+                            upsert_event_tx(&tx, source_str, ev, &at_str).await?;
                         }
 
                         for px in certified_prices {
-                            let px_day = format_date(px.day);
-                            tx.execute(
-                                "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
-                                &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
-                            )
-                            .await
-                            .map_err(StoreError::from_pg)?;
-                            earliest_wealth_day =
-                                Some(earliest_wealth_day.map_or(px.day, |e| e.min(px.day)));
+                            put_price_tx(&tx, px, &at_str).await?;
+                            track_min_day(&mut earliest_wealth_day, px.day);
                         }
 
                         tx.execute(
@@ -776,45 +1031,19 @@ impl CollectorStore {
         }
 
         for obs in &batch.extra_observations {
-            let obs_day = format_date(obs.day);
-            tx.execute(
-                "INSERT INTO activity.observation \
-                     (source, metric, entity, day, value, unit, estimated, fetched_at) \
-                 VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
-                 ON CONFLICT (source, metric, entity, day) DO UPDATE \
-                 SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
-                     estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
-                &[
-                    &source_str,
-                    &obs.metric,
-                    &obs.entity,
-                    &obs_day,
-                    &obs.value,
-                    &obs.unit,
-                    &obs.estimated,
-                    &at_str,
-                ],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
+            upsert_observation_tx(&tx, source_str, obs, &at_str).await?;
             if source == SourceId::Fx && obs.metric == "rate" {
-                earliest_wealth_day = Some(earliest_wealth_day.map_or(obs.day, |e| e.min(obs.day)));
+                track_min_day(&mut earliest_wealth_day, obs.day);
             }
         }
 
         for ev in &batch.extra_events {
-            upsert_event(&tx, source_str, ev, &at_str).await?;
+            upsert_event_tx(&tx, source_str, ev, &at_str).await?;
         }
 
         for px in &batch.extra_prices {
-            let px_day = format_date(px.day);
-            tx.execute(
-                "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
-                &[&px.symbol, &px_day, &px.source, &px.value, &px.ccy, &at_str],
-            )
-            .await
-            .map_err(StoreError::from_pg)?;
-            earliest_wealth_day = Some(earliest_wealth_day.map_or(px.day, |e| e.min(px.day)));
+            put_price_tx(&tx, px, &at_str).await?;
+            track_min_day(&mut earliest_wealth_day, px.day);
         }
 
         // Rebuild wealth snapshots after price or FX runs (§3.3).
@@ -842,12 +1071,14 @@ impl CollectorStore {
             }
         }
 
-        let cursor_json = batch
-            .next_cursor
-            .as_ref()
+        let effective_cursor: Option<&serde_json::Value> = match override_cursor {
+            Some(opt) => opt,
+            None => batch.next_cursor.as_ref(),
+        };
+        let cursor_json = effective_cursor
             .map(serde_json::to_string)
             .transpose()
-            .map_err(|e| StoreError::Database(format!("cursor serialization error: {e}")))?;
+            .map_err(|_| StoreError::Database("cursor serialization error".to_owned()))?;
 
         if is_backfill {
             // Backfill owns ONLY backfill_cursor (§3.3 #5).
@@ -891,8 +1122,6 @@ impl CollectorStore {
             .map_err(StoreError::from_pg)?;
         } else {
             // Outcome 4: Incomplete.
-            // Set last_incomplete_at; do NOT move last_success_at or data_as_of;
-            // cursor must not advance past first_uncertified_day.
             let covered_str = latest_covered_day.map(format_date);
             tx.execute(
                 "UPDATE activity.source \
@@ -971,15 +1200,71 @@ impl CollectorStore {
     }
 }
 
-async fn upsert_event(
-    tx: &tokio_postgres::Transaction<'_>,
+fn track_min_day(slot: &mut Option<Date>, day: Date) {
+    *slot = Some(slot.map_or(day, |e| e.min(day)));
+}
+
+async fn upsert_observation_tx(
+    tx: &Transaction<'_>,
     source_str: &str,
-    ev: &crate::types::EventRow,
+    obs: &ObservationRow,
+    fetched_at_str: &str,
+) -> Result<(), StoreError> {
+    let obs_day = format_date(obs.day);
+    tx.execute(
+        "INSERT INTO activity.observation \
+             (source, metric, entity, day, value, unit, estimated, fetched_at) \
+         VALUES ($1, $2, $3, $4::text::date, $5::text::numeric, $6, $7, $8::text::timestamptz) \
+         ON CONFLICT (source, metric, entity, day) DO UPDATE \
+         SET value = EXCLUDED.value, unit = EXCLUDED.unit, \
+             estimated = EXCLUDED.estimated, fetched_at = EXCLUDED.fetched_at",
+        &[
+            &source_str,
+            &obs.metric,
+            &obs.entity,
+            &obs_day,
+            &obs.value,
+            &obs.unit,
+            &obs.estimated,
+            &fetched_at_str,
+        ],
+    )
+    .await
+    .map_err(StoreError::from_pg)?;
+    Ok(())
+}
+
+async fn put_price_tx(
+    tx: &Transaction<'_>,
+    px: &PriceRow,
+    fetched_at_str: &str,
+) -> Result<(), StoreError> {
+    let px_day = format_date(px.day);
+    tx.execute(
+        "SELECT wealth.put_price($1, $2::text::date, $3, $4::text::numeric, $5, $6::text::timestamptz)",
+        &[
+            &px.symbol,
+            &px_day,
+            &px.source,
+            &px.value,
+            &px.ccy,
+            &fetched_at_str,
+        ],
+    )
+    .await
+    .map_err(StoreError::from_pg)?;
+    Ok(())
+}
+
+async fn upsert_event_tx(
+    tx: &Transaction<'_>,
+    source_str: &str,
+    ev: &EventRow,
     fetched_at_str: &str,
 ) -> Result<(), StoreError> {
     let occ_str = format_rfc3339(ev.occurred_at);
     let attrs_str = serde_json::to_string(&ev.attrs)
-        .map_err(|e| StoreError::Database(format!("event attrs json error: {e}")))?;
+        .map_err(|_| StoreError::Database("event attrs json serialization error".to_owned()))?;
     tx.execute(
         "INSERT INTO activity.event \
              (source, external_id, kind, entity, occurred_at, title, url, attrs, fetched_at) \
@@ -1025,11 +1310,6 @@ impl ConfigStore {
     }
 
     /// Synchronize `insights.toml` into the database in one atomic transaction (§3.3, §6.2).
-    ///
-    /// Takes `pg_advisory_xact_lock(7310018)` as its first statement, binds
-    /// `penatia.bill_today`, applies bill closures and deletions before inserting successors,
-    /// updates source enablement based on readable secret files (without network calls),
-    /// and finishes with `wealth.refresh_after_config(local_today)`.
     pub async fn sync_config(
         &mut self,
         cfg: &InsightsConfig,
@@ -1048,13 +1328,16 @@ impl ConfigStore {
             .await
             .map_err(StoreError::from_pg)?;
 
-        // 1. Advisory lock + bind bill_today.
+        // 1. Advisory locks (bill lock first, then config-sync lock) + bind bill_today.
         tx.execute(
             "SELECT pg_advisory_xact_lock($1)",
             &[&BILL_ADVISORY_LOCK_KEY],
         )
         .await
         .map_err(StoreError::from_pg)?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&CONFIG_SYNC_LOCK_KEY])
+            .await
+            .map_err(StoreError::from_pg)?;
         tx.execute(
             "SELECT set_config('penatia.bill_today', $1, true)",
             &[&utc_today_str],
@@ -1087,13 +1370,15 @@ impl ConfigStore {
                 "INSERT INTO activity.repo (id, name, slot, hidden, added_at) \
                  VALUES ($1, $2, $3, false, $4::text::timestamptz) \
                  ON CONFLICT (id) DO UPDATE \
-                 SET name = EXCLUDED.name, slot = EXCLUDED.slot, hidden = false",
+                 SET name = EXCLUDED.name, \
+                     slot = EXCLUDED.slot, \
+                     hidden = false, \
+                     added_at = CASE WHEN activity.repo.hidden THEN EXCLUDED.added_at ELSE activity.repo.added_at END",
                 &[&repo.id, &repo.name, &repo.slot, &at_str],
             )
             .await
             .map_err(StoreError::from_pg)?;
         }
-        // Hide removed repos (keep history).
         tx.execute(
             "UPDATE activity.repo SET hidden = true, slot = NULL WHERE NOT (id = ANY($1))",
             &[&active_repo_ids],
@@ -1130,7 +1415,6 @@ impl ConfigStore {
             desired_keys.insert((b.id.clone(), starts));
         }
 
-        // 4a. Handle removed bill versions first.
         for ((id, starts_on), cur_ends) in &existing_bills {
             if !desired_keys.contains(&(id.clone(), *starts_on)) {
                 let starts_str = format_date(*starts_on);
@@ -1162,7 +1446,6 @@ impl ConfigStore {
             }
         }
 
-        // 4b. Apply updates to existing bill versions (closures, renames, unposted edits) BEFORE inserts.
         for b in &cfg.bills {
             let starts = parse_date(&b.starts_on).map_err(StoreError::Config)?;
             if existing_bills.contains_key(&(b.id.clone(), starts)) {
@@ -1198,7 +1481,6 @@ impl ConfigStore {
             }
         }
 
-        // 4c. Insert newly added bill versions (in ascending starts_on order).
         let mut new_bills: Vec<_> = cfg
             .bills
             .iter()
@@ -1305,7 +1587,7 @@ impl ConfigStore {
             .map_err(StoreError::from_pg)?;
         }
 
-        // 7. Source activation flags and metadata (checks secret readability without network calls).
+        // 7. Source activation flags and metadata.
         for id in SourceId::ALL {
             let configured = cfg.is_source_activatable(id);
             let interval_s = id.default_interval_s();
@@ -1352,5 +1634,6 @@ pub fn missing_credential_error(source: SourceId) -> FetchError {
             source.as_str()
         ),
         retry_after_s: None,
+        cancelled: false,
     }
 }

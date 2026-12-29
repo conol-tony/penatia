@@ -1,5 +1,6 @@
 //! Isolated HTTP/HTTPS client wrapper (rustls with system root certificates)
-//! plus retry, backoff, jitter, and `Retry-After` handling.
+//! plus retry, backoff, jitter, `Retry-After`, redirect blocking, loopback guard,
+//! and cancellation-aware execution.
 //!
 //! All outbound provider requests go through this module so the TLS stack can be
 //! swapped in one place if required (§11 P1).
@@ -7,20 +8,24 @@
 use std::time::Duration;
 
 use rand::RngExt;
-use reqwest::{Client, Method, RequestBuilder, StatusCode};
+use reqwest::{Client, Method, RequestBuilder, StatusCode, redirect};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc2822;
+use tokio::sync::watch;
 
+use crate::adapters::validate_loopback_url;
 use crate::redact::redact_error;
 use crate::types::FetchError;
 
-/// Retry configuration for transient HTTP failures (429, 5xx, timeouts, network errors).
+/// Retry configuration for transient HTTP failures (429, 5xx, timeouts, network/body errors).
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
     pub max_attempts: usize,
     pub base_delay: Duration,
     pub max_delay: Duration,
     pub max_jitter: Duration,
+    /// Maximum Retry-After duration to wait inline before deferring durably via `next_attempt_at`.
+    pub max_inline_retry_after: Duration,
 }
 
 impl Default for RetryPolicy {
@@ -30,6 +35,7 @@ impl Default for RetryPolicy {
             base_delay: Duration::from_secs(2),
             max_delay: Duration::from_secs(60),
             max_jitter: Duration::from_millis(500),
+            max_inline_retry_after: Duration::from_secs(60),
         }
     }
 }
@@ -42,14 +48,23 @@ impl RetryPolicy {
             base_delay: Duration::from_millis(10),
             max_delay: Duration::from_millis(50),
             max_jitter: Duration::ZERO,
+            max_inline_retry_after: Duration::from_secs(2),
+        }
+    }
+
+    /// Single-attempt policy with no retries (used by bounded live smoke probes).
+    pub fn single_attempt() -> Self {
+        Self {
+            max_attempts: 1,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            max_jitter: Duration::ZERO,
+            max_inline_retry_after: Duration::ZERO,
         }
     }
 
     /// Compute exponential backoff delay for zero-based attempt `attempt` (0, 1, 2, ...).
-    pub fn delay_for(&self, attempt: usize, retry_after_s: Option<u64>) -> Duration {
-        if let Some(secs) = retry_after_s {
-            return Duration::from_secs(secs).min(self.max_delay);
-        }
+    pub fn backoff_delay_for(&self, attempt: usize) -> Duration {
         let mult = 1_u32
             .checked_shl(attempt.min(10) as u32)
             .unwrap_or(u32::MAX);
@@ -71,10 +86,29 @@ pub struct HttpTextResponse {
     pub link_header: Option<String>,
 }
 
-/// Build an outbound HTTP/HTTPS client using the system root certificates.
-pub fn build_client(timeout: Duration) -> Result<Client, reqwest::Error> {
+/// Build a production outbound HTTPS-only client using system root certificates.
+///
+/// Enforces `https_only(true)` and disables redirects (`Policy::none()`) so custom
+/// credential headers can never be sent over plaintext HTTP or forwarded across redirects.
+pub fn build_production_client(timeout: Duration) -> Result<Client, reqwest::Error> {
     Client::builder()
         .timeout(timeout)
+        .https_only(true)
+        .redirect(redirect::Policy::none())
+        .user_agent(concat!(
+            "penatia-insights-collector/",
+            env!("CARGO_PKG_VERSION")
+        ))
+        .build()
+}
+
+/// Build an offline test/testbed HTTP client (allows loopback HTTP; redirects disabled).
+///
+/// Callers must pass `loopback_only: true` on `ProviderEndpoints` / `send_with_retry`.
+pub fn build_offline_client(timeout: Duration) -> Result<Client, reqwest::Error> {
+    Client::builder()
+        .timeout(timeout)
+        .redirect(redirect::Policy::none())
         .user_agent(concat!(
             "penatia-insights-collector/",
             env!("CARGO_PKG_VERSION")
@@ -95,81 +129,218 @@ pub fn parse_retry_after(value: &str, now_utc: OffsetDateTime) -> Option<u64> {
     None
 }
 
-/// Execute an HTTP request with retry/backoff on 429, 5xx, and transport errors.
+/// Parse `x-ratelimit-reset` (Unix epoch seconds) into seconds to wait from `now_utc`.
+fn parse_ratelimit_reset(value: &str, now_utc: OffsetDateTime) -> Option<u64> {
+    let reset_epoch: i64 = value.trim().parse().ok()?;
+    let wait = reset_epoch - now_utc.unix_timestamp();
+    Some(wait.max(1) as u64)
+}
+
+async fn sleep_or_cancel(delay: Duration, cancel: &mut watch::Receiver<bool>) -> bool {
+    if *cancel.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => false,
+        _ = cancel.changed() => *cancel.borrow(),
+    }
+}
+
+/// Execute an HTTP request with retry/backoff on 429, rate-limited 403, 5xx,
+/// transport errors, and body read timeouts.
 ///
-/// - Never retries 401 or 403 (immediately returns `ErrorKind::Auth`).
-/// - Redacts all error messages against `secrets`, never including raw bodies or query strings.
+/// - Rejects any non-loopback target when `loopback_only == true`.
+/// - Never follows redirects (3xx is rejected immediately).
+/// - Never retries genuine auth errors (401 or non-rate-limited 403).
+/// - Treats HTTP 403 carrying `Retry-After` or `X-RateLimit-Remaining: 0` as
+///   `ErrorKind::RateLimited` (GitHub primary/secondary rate limits).
+/// - Honors full `Retry-After` / `X-RateLimit-Reset` durations (waits inline if
+///   `<= max_inline_retry_after`, otherwise returns immediately with full `retry_after_s`).
+/// - Never interpolates request URLs or query strings into error messages (uses `endpoint_label`).
+/// - Invokes `configure(attempt, req)` on each attempt so signed requests (e.g. AWS SigV4)
+///   can refresh signing timestamps on retry.
+/// - Cancels cleanly when `cancel` becomes `true` (SIGTERM/SIGINT).
+#[allow(clippy::too_many_arguments)]
 pub async fn send_with_retry<F>(
     client: &Client,
     method: Method,
     url: &str,
+    endpoint_label: &str,
     policy: RetryPolicy,
     secrets: &[&str],
+    loopback_only: bool,
+    cancel: &watch::Receiver<bool>,
     mut configure: F,
 ) -> Result<HttpTextResponse, FetchError>
 where
-    F: FnMut(RequestBuilder) -> RequestBuilder,
+    F: FnMut(usize, RequestBuilder) -> Result<RequestBuilder, FetchError>,
 {
+    if loopback_only && validate_loopback_url(url).is_err() {
+        return Err(FetchError::network(
+            "offline mode refused outbound request to non-loopback host",
+        ));
+    }
+
+    let mut cancel_rx = cancel.clone();
     let attempts = policy.max_attempts.max(1);
     let mut last_err: Option<FetchError> = None;
 
     for attempt in 0..attempts {
-        let req = configure(client.request(method.clone(), url));
-        match req.send().await {
+        if *cancel_rx.borrow() {
+            return Err(FetchError::cancelled());
+        }
+
+        let req = configure(attempt, client.request(method.clone(), url))?;
+        let send_result = tokio::select! {
+            res = req.send() => res,
+            _ = cancel_rx.changed() => {
+                if *cancel_rx.borrow() {
+                    return Err(FetchError::cancelled());
+                }
+                continue;
+            }
+        };
+
+        match send_result {
             Ok(resp) => {
+                let resp_time = OffsetDateTime::now_utc();
                 let status = resp.status();
                 let retry_after = resp
                     .headers()
                     .get(reqwest::header::RETRY_AFTER)
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|s| parse_retry_after(s, OffsetDateTime::now_utc()));
+                    .and_then(|s| parse_retry_after(s, resp_time));
+                let ratelimit_remaining_zero = resp
+                    .headers()
+                    .get("x-ratelimit-remaining")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|s| s.trim() == "0");
+                let ratelimit_reset_s = resp
+                    .headers()
+                    .get("x-ratelimit-reset")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| parse_ratelimit_reset(s, resp_time));
                 let link_header = resp
                     .headers()
                     .get(reqwest::header::LINK)
                     .and_then(|v| v.to_str().ok())
                     .map(str::to_owned);
 
-                if status.is_success() {
-                    let body = resp.text().await.map_err(|e| {
-                        FetchError::network(redact_error(
-                            &format!("failed reading response body from {url}: {e}"),
-                            secrets,
-                        ))
-                    })?;
-                    return Ok(HttpTextResponse {
-                        status: status.as_u16(),
-                        body,
-                        link_header,
-                    });
-                }
-
-                let code = i32::from(status.as_u16());
-                let safe_msg = redact_error(&format!("HTTP {code} from {url}"), secrets);
-
-                // Never retry auth errors (401/403).
-                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-                    return Err(FetchError::auth(
+                if status.is_redirection() {
+                    let code = i32::from(status.as_u16());
+                    return Err(FetchError::upstream(
                         Some(code),
-                        format!("HTTP {code} authentication failed; check token ({safe_msg})"),
+                        format!("HTTP {code} redirect rejected on {endpoint_label}"),
                     ));
                 }
 
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    let err = FetchError::rate_limited(Some(code), retry_after, safe_msg);
+                if status.is_success() {
+                    let body_res = tokio::select! {
+                        res = resp.text() => res,
+                        _ = cancel_rx.changed() => {
+                            if *cancel_rx.borrow() {
+                                return Err(FetchError::cancelled());
+                            }
+                            return Err(FetchError::cancelled());
+                        }
+                    };
+                    match body_res {
+                        Ok(body) => {
+                            return Ok(HttpTextResponse {
+                                status: status.as_u16(),
+                                body,
+                                link_header,
+                            });
+                        }
+                        Err(e) => {
+                            let clean_err = e.without_url();
+                            let msg = redact_error(
+                                &format!(
+                                    "response body read failed on {endpoint_label}: {clean_err}"
+                                ),
+                                secrets,
+                            );
+                            let err = FetchError::network(msg);
+                            if attempt + 1 < attempts {
+                                let delay = policy.backoff_delay_for(attempt);
+                                if sleep_or_cancel(delay, &mut cancel_rx).await {
+                                    return Err(FetchError::cancelled());
+                                }
+                                last_err = Some(err);
+                                continue;
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let code = i32::from(status.as_u16());
+                let safe_msg = redact_error(&format!("HTTP {code} from {endpoint_label}"), secrets);
+
+                // GitHub signals primary (x-ratelimit-remaining: 0) and secondary (Retry-After)
+                // rate limits with HTTP 403 as well as 429.
+                let is_rate_limited_403 = status == StatusCode::FORBIDDEN
+                    && (retry_after.is_some() || ratelimit_remaining_zero);
+
+                if status == StatusCode::TOO_MANY_REQUESTS || is_rate_limited_403 {
+                    let effective_ra = retry_after.or(ratelimit_reset_s);
+                    let rl_msg = redact_error(
+                        &format!("HTTP {code} rate limited on {endpoint_label}"),
+                        secrets,
+                    );
+                    let err = FetchError::rate_limited(Some(code), effective_ra, rl_msg);
+                    if let Some(ra) = effective_ra {
+                        let ra_dur = Duration::from_secs(ra);
+                        // If Retry-After exceeds inline cap, do NOT shorten it: defer durably!
+                        if ra_dur > policy.max_inline_retry_after || attempt + 1 >= attempts {
+                            return Err(err);
+                        }
+                        if sleep_or_cancel(ra_dur, &mut cancel_rx).await {
+                            return Err(FetchError::cancelled());
+                        }
+                        last_err = Some(err);
+                        continue;
+                    }
                     if attempt + 1 < attempts {
-                        let delay = policy.delay_for(attempt, retry_after);
-                        tokio::time::sleep(delay).await;
+                        let delay = policy.backoff_delay_for(attempt);
+                        if sleep_or_cancel(delay, &mut cancel_rx).await {
+                            return Err(FetchError::cancelled());
+                        }
                         last_err = Some(err);
                         continue;
                     }
                     return Err(err);
                 }
 
+                // Never retry genuine auth errors (401 or non-rate-limited 403).
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    return Err(FetchError::auth(
+                        Some(code),
+                        format!(
+                            "HTTP {code} authentication failed on {endpoint_label}; check token"
+                        ),
+                    ));
+                }
+
                 if status.is_server_error() {
-                    let err = FetchError::upstream(Some(code), safe_msg);
+                    let mut err = FetchError::upstream(Some(code), safe_msg);
+                    err.retry_after_s = retry_after;
+                    if let Some(ra) = retry_after {
+                        let ra_dur = Duration::from_secs(ra);
+                        if ra_dur > policy.max_inline_retry_after || attempt + 1 >= attempts {
+                            return Err(err);
+                        }
+                        if sleep_or_cancel(ra_dur, &mut cancel_rx).await {
+                            return Err(FetchError::cancelled());
+                        }
+                        last_err = Some(err);
+                        continue;
+                    }
                     if attempt + 1 < attempts {
-                        let delay = policy.delay_for(attempt, retry_after);
-                        tokio::time::sleep(delay).await;
+                        let delay = policy.backoff_delay_for(attempt);
+                        if sleep_or_cancel(delay, &mut cancel_rx).await {
+                            return Err(FetchError::cancelled());
+                        }
                         last_err = Some(err);
                         continue;
                     }
@@ -180,11 +351,17 @@ where
                 return Err(FetchError::upstream(Some(code), safe_msg));
             }
             Err(e) => {
-                let msg = redact_error(&format!("request error for {url}: {e}"), secrets);
+                let clean_err = e.without_url();
+                let msg = redact_error(
+                    &format!("request transport error on {endpoint_label}: {clean_err}"),
+                    secrets,
+                );
                 let err = FetchError::network(msg);
                 if attempt + 1 < attempts {
-                    let delay = policy.delay_for(attempt, None);
-                    tokio::time::sleep(delay).await;
+                    let delay = policy.backoff_delay_for(attempt);
+                    if sleep_or_cancel(delay, &mut cancel_rx).await {
+                        return Err(FetchError::cancelled());
+                    }
                     last_err = Some(err);
                     continue;
                 }
@@ -202,22 +379,22 @@ mod tests {
     use crate::clock::parse_rfc3339;
 
     #[test]
-    fn backoff_and_retry_after() {
+    fn backoff_and_retry_after_parsing() {
         let policy = RetryPolicy {
             max_attempts: 4,
             base_delay: Duration::from_secs(2),
             max_delay: Duration::from_secs(30),
             max_jitter: Duration::ZERO,
+            max_inline_retry_after: Duration::from_secs(60),
         };
-        assert_eq!(policy.delay_for(0, None), Duration::from_secs(2));
-        assert_eq!(policy.delay_for(1, None), Duration::from_secs(4));
-        assert_eq!(policy.delay_for(2, None), Duration::from_secs(8));
-        assert_eq!(policy.delay_for(5, None), Duration::from_secs(30));
-        assert_eq!(policy.delay_for(0, Some(15)), Duration::from_secs(15));
-        assert_eq!(policy.delay_for(0, Some(120)), Duration::from_secs(30));
+        assert_eq!(policy.backoff_delay_for(0), Duration::from_secs(2));
+        assert_eq!(policy.backoff_delay_for(1), Duration::from_secs(4));
+        assert_eq!(policy.backoff_delay_for(2), Duration::from_secs(8));
+        assert_eq!(policy.backoff_delay_for(5), Duration::from_secs(30));
 
         let now = parse_rfc3339("2026-12-28T01:00:00Z").unwrap();
         assert_eq!(parse_retry_after("42", now), Some(42));
+        assert_eq!(parse_retry_after("120", now), Some(120));
         assert_eq!(
             parse_retry_after("Mon, 28 Dec 2026 01:01:30 GMT", now),
             Some(90)

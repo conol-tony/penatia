@@ -2,7 +2,9 @@
 
 use std::fmt;
 
-use time::{Date, OffsetDateTime};
+use time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time, UtcOffset};
+
+use crate::clock::sub_days;
 
 /// The nine collector source identifiers in catalogue order (§2.3, §3.3, §8.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -43,6 +45,22 @@ impl SourceId {
             Self::Yahoo => "yahoo",
             Self::CoinGecko => "coingecko",
         }
+    }
+
+    /// Unique PostgreSQL advisory lock key per source (serializes overlapping live/backfill runs).
+    pub fn advisory_lock_key(self) -> i64 {
+        let idx = match self {
+            Self::Github => 1,
+            Self::Anthropic => 2,
+            Self::OpenAi => 3,
+            Self::OpenRouter => 4,
+            Self::Aws => 5,
+            Self::Fixed => 6,
+            Self::Fx => 7,
+            Self::Yahoo => 8,
+            Self::CoinGecko => 9,
+        };
+        7310020 + idx
     }
 
     pub fn parse(s: &str) -> Result<Self, String> {
@@ -127,18 +145,47 @@ impl SourceId {
         }
     }
 
-    /// Whether this source triggers `wealth.rebuild_snapshots` when it writes prices/rates.
+    /// Inclusive start date for automatic initial collection on a fresh source (§6.2, design §4).
+    ///
+    /// - GitHub, OpenAI, FX, Yahoo: 365 days inclusive (`today - 364 ..= today`)
+    /// - Anthropic: up to 365 days inclusive, never before `2026-01-01`
+    /// - OpenRouter: 30 published days (`today - 30 ..= today - 1`) plus pending `today`
+    /// - AWS: 90 days inclusive (`today - 89 ..= today`)
+    /// - CoinGecko: from first run (`today ..= today`)
+    /// - Fixed: earliest bill start capped at 400 days back
+    pub fn initial_start_date(self, today: Date) -> Date {
+        match self {
+            Self::Github | Self::OpenAi | Self::Fx | Self::Yahoo => sub_days(today, 364),
+            Self::Anthropic => {
+                let floor =
+                    Date::from_calendar_date(2026, Month::January, 1).expect("valid floor date");
+                sub_days(today, 364).max(floor)
+            }
+            Self::OpenRouter => sub_days(today, 30),
+            Self::Aws => sub_days(today, 89),
+            Self::CoinGecko => today,
+            Self::Fixed => sub_days(today, 400),
+        }
+    }
+
+    /// Earliest date permitted for backfill relative to `today` (inclusive).
+    pub fn backfill_floor_date(self, today: Date) -> Date {
+        self.initial_start_date(today)
+    }
+
+    /// Whether this source triggers `wealth.rebuild_snapshots` when it writes or deletes prices/rates.
     pub fn affects_wealth_snapshots(self) -> bool {
         matches!(self, Self::Fx | Self::Yahoo | Self::CoinGecko)
     }
 
-    /// Compute the next scheduled UTC slot strictly after `after_utc` (§8.2).
-    ///
-    /// - Hourly sources (`github` at `:05`, `anthropic` & `openai` at `:02`)
-    /// - Daily sources (`fixed` 00:00Z, `openrouter` & `aws` 01:00Z, `fx` 22:30Z, `yahoo` & `coingecko` 23:00Z)
-    pub fn next_slot_after(self, after_utc: OffsetDateTime) -> OffsetDateTime {
-        use time::{Duration, PrimitiveDateTime, Time};
-
+    /// Compute the next scheduled UTC slot strictly after `after_utc`, anchoring market
+    /// sources (`fx` 06:30 local, `yahoo` & `coingecko` 07:00 local) to `local_offset_minutes`
+    /// (§1 A10, §8.2).
+    pub fn next_slot_after_with_offset(
+        self,
+        after_utc: OffsetDateTime,
+        local_offset_minutes: i32,
+    ) -> OffsetDateTime {
         let next_sec = after_utc.replace_nanosecond(0).unwrap_or(after_utc) + Duration::seconds(1);
         match self {
             Self::Github | Self::Anthropic | Self::OpenAi => {
@@ -158,17 +205,10 @@ impl SourceId {
                     base_hour + Duration::hours(1)
                 }
             }
-            Self::Fixed
-            | Self::OpenRouter
-            | Self::Aws
-            | Self::Fx
-            | Self::Yahoo
-            | Self::CoinGecko => {
+            Self::Fixed | Self::OpenRouter | Self::Aws => {
                 let (h, m) = match self {
                     Self::Fixed => (0, 0),
                     Self::OpenRouter | Self::Aws => (1, 0),
-                    Self::Fx => (22, 30),
-                    Self::Yahoo | Self::CoinGecko => (23, 0),
                     _ => unreachable!(),
                 };
                 let today_slot = PrimitiveDateTime::new(
@@ -182,7 +222,33 @@ impl SourceId {
                     today_slot + Duration::days(1)
                 }
             }
+            Self::Fx | Self::Yahoo | Self::CoinGecko => {
+                let (local_h, local_m) = match self {
+                    Self::Fx => (6, 30),
+                    Self::Yahoo | Self::CoinGecko => (7, 0),
+                    _ => unreachable!(),
+                };
+                let offset = UtcOffset::from_whole_seconds(local_offset_minutes * 60)
+                    .unwrap_or(UtcOffset::UTC);
+                let next_local = next_sec.to_offset(offset);
+                let today_local_slot = PrimitiveDateTime::new(
+                    next_local.date(),
+                    Time::from_hms(local_h, local_m, 0).expect("valid time"),
+                )
+                .assume_offset(offset)
+                .to_offset(UtcOffset::UTC);
+                if today_local_slot >= next_sec {
+                    today_local_slot
+                } else {
+                    today_local_slot + Duration::days(1)
+                }
+            }
         }
+    }
+
+    /// Convenience wrapper using the default `+08:00` (480 min) offset.
+    pub fn next_slot_after(self, after_utc: OffsetDateTime) -> OffsetDateTime {
+        self.next_slot_after_with_offset(after_utc, 480)
     }
 }
 
@@ -231,6 +297,7 @@ pub struct FetchError {
     pub http_status: Option<i32>,
     pub message: String,
     pub retry_after_s: Option<u64>,
+    pub cancelled: bool,
 }
 
 impl FetchError {
@@ -240,6 +307,7 @@ impl FetchError {
             http_status: status,
             message: message.into(),
             retry_after_s: None,
+            cancelled: false,
         }
     }
 
@@ -253,6 +321,7 @@ impl FetchError {
             http_status: status,
             message: message.into(),
             retry_after_s,
+            cancelled: false,
         }
     }
 
@@ -262,6 +331,7 @@ impl FetchError {
             http_status: None,
             message: message.into(),
             retry_after_s: None,
+            cancelled: false,
         }
     }
 
@@ -271,6 +341,7 @@ impl FetchError {
             http_status: status,
             message: message.into(),
             retry_after_s: None,
+            cancelled: false,
         }
     }
 
@@ -280,6 +351,17 @@ impl FetchError {
             http_status: None,
             message: message.into(),
             retry_after_s: None,
+            cancelled: false,
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self {
+            kind: ErrorKind::Network,
+            http_status: None,
+            message: "collection cancelled by shutdown signal".to_owned(),
+            retry_after_s: None,
+            cancelled: true,
         }
     }
 }
@@ -371,6 +453,10 @@ pub enum DayOutcome {
         events: Vec<EventRow>,
         prices: Vec<PriceRow>,
     },
+    /// A closed day inside a source's settling lag whose bucket has not yet been published.
+    /// Writes `partial`/`settling` if the day is not already `complete`, and protects any
+    /// existing `complete` row from being overwritten or erased.
+    SettlingIfNotComplete,
     /// Provider reported incomplete results or omitted a required slice for this day.
     /// Existing `complete` coverage stays untouched; otherwise certified slices are upserted
     /// and coverage is set to `partial`/`incomplete`.
@@ -378,6 +464,20 @@ pub enum DayOutcome {
         certified_observations: Vec<ObservationRow>,
         certified_events: Vec<EventRow>,
         certified_prices: Vec<PriceRow>,
+    },
+    /// Stale-day catch-up for newly added entities (repositories) on a day where other
+    /// entities are already certified. Replaces observations only for `entities` and refreshes
+    /// `activity.coverage.fetched_at`.
+    MergeCertifiedEntities {
+        entities: Vec<String>,
+        observations: Vec<ObservationRow>,
+        events: Vec<EventRow>,
+    },
+    /// Incomplete stale-day catch-up for newly added entities: upserts certified slices for
+    /// those entities and marks coverage `partial`/`incomplete` with refreshed `fetched_at`.
+    MergeIncompleteEntities {
+        certified_observations: Vec<ObservationRow>,
+        certified_events: Vec<EventRow>,
     },
 }
 
@@ -388,9 +488,9 @@ pub struct FetchedBatch {
     /// Additional events (for example refreshed still-open older PRs) upserted without
     /// altering coverage for their opening day.
     pub extra_events: Vec<EventRow>,
-    /// Price rows dated outside the coverage window (e.g. a carried trading day's close).
+    /// Price rows dated outside the coverage window (never future).
     pub extra_prices: Vec<PriceRow>,
-    /// Observations whose date falls outside the coverage window (if any).
+    /// Observations dated outside the coverage window (never future).
     pub extra_observations: Vec<ObservationRow>,
     /// Next cursor (dates and page numbers only; never URLs or credentials).
     pub next_cursor: Option<serde_json::Value>,
@@ -433,10 +533,10 @@ pub struct FetchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::clock::{format_rfc3339, parse_rfc3339};
+    use crate::clock::{format_date, format_rfc3339, parse_date, parse_rfc3339};
 
     #[test]
-    fn default_slots_match_contract_8_2() {
+    fn default_slots_match_contract_8_2_and_anchor_to_local_offset() {
         let t = parse_rfc3339("2026-12-28T01:05:00Z").unwrap();
         assert_eq!(
             format_rfc3339(SourceId::Github.next_slot_after(t)),
@@ -447,15 +547,51 @@ mod tests {
             format_rfc3339(SourceId::Anthropic.next_slot_after(t2)),
             "2026-12-28T02:02:00Z"
         );
+        // +08:00: 06:30 SGT = 22:30Z, 07:00 SGT = 23:00Z.
         let t3 = parse_rfc3339("2026-12-27T22:30:00Z").unwrap();
         assert_eq!(
-            format_rfc3339(SourceId::Fx.next_slot_after(t3)),
+            format_rfc3339(SourceId::Fx.next_slot_after_with_offset(t3, 480)),
             "2026-12-28T22:30:00Z"
         );
         let t4 = parse_rfc3339("2026-12-27T23:00:00Z").unwrap();
         assert_eq!(
-            format_rfc3339(SourceId::Yahoo.next_slot_after(t4)),
+            format_rfc3339(SourceId::Yahoo.next_slot_after_with_offset(t4, 480)),
             "2026-12-28T23:00:00Z"
+        );
+        // -05:00 (-300 min): 06:30 EST = 11:30Z, 07:00 EST = 12:00Z.
+        let t5 = parse_rfc3339("2026-12-28T10:00:00Z").unwrap();
+        assert_eq!(
+            format_rfc3339(SourceId::Fx.next_slot_after_with_offset(t5, -300)),
+            "2026-12-28T11:30:00Z"
+        );
+        assert_eq!(
+            format_rfc3339(SourceId::Yahoo.next_slot_after_with_offset(t5, -300)),
+            "2026-12-28T12:00:00Z"
+        );
+    }
+
+    #[test]
+    fn initial_start_dates_match_depths_and_anthropic_floor() {
+        let today = parse_date("2026-12-28").unwrap();
+        assert_eq!(
+            format_date(SourceId::Github.initial_start_date(today)),
+            "2025-12-29"
+        );
+        assert_eq!(
+            format_date(SourceId::Anthropic.initial_start_date(today)),
+            "2026-01-01"
+        );
+        assert_eq!(
+            format_date(SourceId::OpenRouter.initial_start_date(today)),
+            "2026-11-28"
+        );
+        assert_eq!(
+            format_date(SourceId::Aws.initial_start_date(today)),
+            "2026-09-30"
+        );
+        assert_eq!(
+            format_date(SourceId::CoinGecko.initial_start_date(today)),
+            "2026-12-28"
         );
     }
 }

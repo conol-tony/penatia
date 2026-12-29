@@ -1,6 +1,9 @@
 //! Exact decimal arithmetic from wire text to SQL `numeric`.
 //!
 //! Money and rates never pass through `f64` (Contract §1 A13, §3.3).
+//! Error messages use fixed diagnostics and never interpolate raw input text,
+//! so a malformed provider payload echoing a secret can never leak into logs
+//! or `activity.source.last_error`.
 
 use std::fmt;
 
@@ -21,6 +24,7 @@ impl Decimal {
 
     /// Parse a decimal string (optional leading `+`/`-`, optional fractional part,
     /// optional scientific exponent `e`/`E`). Rejects NaN, Inf, whitespace-only, or garbage.
+    /// Never echoes raw input text in error messages.
     pub fn parse(input: &str) -> Result<Self, String> {
         let s = input.trim();
         if s.is_empty() {
@@ -40,9 +44,9 @@ impl Decimal {
                 let exp_str = &rest[idx + 1..];
                 let exp: i32 = exp_str
                     .parse()
-                    .map_err(|_| format!("invalid exponent in decimal '{s}'"))?;
+                    .map_err(|_| "invalid decimal exponent".to_owned())?;
                 if !(-30..=30).contains(&exp) {
-                    return Err(format!("decimal exponent out of range in '{s}'"));
+                    return Err("decimal exponent out of range".to_owned());
                 }
                 (&rest[..idx], exp)
             }
@@ -52,7 +56,7 @@ impl Decimal {
         let (int_part, frac_part) = match coeff.split_once('.') {
             Some((a, b)) => {
                 if b.contains('.') {
-                    return Err(format!("multiple decimal points in '{s}'"));
+                    return Err("multiple decimal points in numeric value".to_owned());
                 }
                 (a, b)
             }
@@ -60,12 +64,12 @@ impl Decimal {
         };
 
         if int_part.is_empty() && frac_part.is_empty() {
-            return Err(format!("no digits in decimal '{s}'"));
+            return Err("missing digits in decimal value".to_owned());
         }
         if !int_part.bytes().all(|b| b.is_ascii_digit())
             || !frac_part.bytes().all(|b| b.is_ascii_digit())
         {
-            return Err(format!("non-digit characters in decimal '{s}'"));
+            return Err("non-digit characters in decimal value".to_owned());
         }
 
         let mut digits = String::with_capacity(int_part.len() + frac_part.len());
@@ -77,9 +81,7 @@ impl Decimal {
             return Ok(Self::ZERO);
         }
 
-        let mut mantissa: i128 = trimmed
-            .parse()
-            .map_err(|_| format!("decimal overflow in '{s}'"))?;
+        let mut mantissa: i128 = trimmed.parse().map_err(|_| "decimal overflow".to_owned())?;
         if neg {
             mantissa = -mantissa;
         }
@@ -95,10 +97,10 @@ impl Decimal {
         } else {
             let factor = 10_i128
                 .checked_pow((-final_scale) as u32)
-                .ok_or_else(|| format!("decimal overflow in '{s}'"))?;
+                .ok_or_else(|| "decimal overflow".to_owned())?;
             let scaled = mantissa
                 .checked_mul(factor)
-                .ok_or_else(|| format!("decimal overflow in '{s}'"))?;
+                .ok_or_else(|| "decimal overflow".to_owned())?;
             Ok(Self {
                 mantissa: scaled,
                 scale: 0,
@@ -112,7 +114,7 @@ impl Decimal {
         let text = raw.get().trim();
         if text.starts_with('"') {
             let s: String =
-                serde_json::from_str(text).map_err(|e| format!("invalid JSON string: {e}"))?;
+                serde_json::from_str(text).map_err(|_| "invalid JSON string decimal".to_owned())?;
             Self::parse(&s)
         } else {
             Self::parse(text)
@@ -274,15 +276,12 @@ mod tests {
 
     #[test]
     fn sub_cent_split_and_credits() {
-        // Three entities at 0.004 each store 0.00 each (Contract §8.9).
         let tiny = Decimal::parse("0.004").unwrap();
         assert_eq!(tiny.to_cents_string().unwrap(), "0.00");
 
-        // Same entity with three 0.004 charges sums to 0.012 -> 0.01.
         let summed = tiny.checked_add(tiny).unwrap().checked_add(tiny).unwrap();
         assert_eq!(summed.to_cents_string().unwrap(), "0.01");
 
-        // Negative credit is kept signed.
         let credit = Decimal::parse("-5.00").unwrap();
         assert_eq!(credit.to_cents_string().unwrap(), "-5.00");
         let combined = Decimal::parse("2.30").unwrap().checked_add(credit).unwrap();
@@ -291,7 +290,6 @@ mod tests {
 
     #[test]
     fn cents_conversion_and_half_up_rounding() {
-        // Anthropic legacy cost report sends cents as decimal strings.
         let cents = Decimal::parse("1234.5").unwrap();
         let usd = cents.div_by_100();
         assert_eq!(usd.to_string(), "12.345");
@@ -306,11 +304,11 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_decimals() {
-        assert!(Decimal::parse("").is_err());
-        assert!(Decimal::parse("NaN").is_err());
-        assert!(Decimal::parse("Infinity").is_err());
-        assert!(Decimal::parse("1.2.3").is_err());
-        assert!(Decimal::parse("$10.00").is_err());
+    fn rejects_invalid_decimals_without_echoing_input() {
+        let opaque = "opaque_dummy_secret_value_8842";
+        for bad in ["", "NaN", "Infinity", "1.2.3", "$10.00", opaque] {
+            let err = Decimal::parse(bad).unwrap_err();
+            assert!(!err.contains(opaque), "decimal error leaked raw input");
+        }
     }
 }

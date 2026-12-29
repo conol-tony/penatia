@@ -17,7 +17,10 @@ use crate::redact::looks_like_secret_token;
 use crate::schedule::{
     BillInterval, BillVersionSpec, preview_next_due_dates, validate_version_set,
 };
-use crate::secrets::{is_aws_credentials_file_usable, is_token_file_usable};
+use crate::secrets::{
+    is_aws_credentials_file_usable, is_token_file_usable, read_aws_credentials_file,
+    read_token_file,
+};
 use crate::types::SourceId;
 
 /// Raw TOML configuration schema for `insights.toml`.
@@ -279,11 +282,18 @@ impl InsightsConfig {
     /// Resolve all configured GitHub repositories and their pinned slots (1..=5).
     pub fn resolved_github_repos(&self) -> Result<Vec<ResolvedRepo>, String> {
         let mut seen = BTreeSet::new();
+        let mut seen_owners = BTreeSet::new();
         let mut repos = Vec::new();
 
         for owner in &self.github.owners {
             if owner.login.trim().is_empty() {
                 return Err("github.owner.login must not be empty".to_owned());
+            }
+            if !seen_owners.insert(owner.login.to_ascii_lowercase()) {
+                return Err(format!(
+                    "duplicate [[github.owner]] entry for login '{}'",
+                    owner.login
+                ));
             }
             for raw_repo in &owner.repos {
                 let full_id = if raw_repo.contains('/') {
@@ -357,6 +367,18 @@ impl InsightsConfig {
 
         // GitHub repos & actor
         let repos = self.resolved_github_repos()?;
+        if let Some(actor) = self.github.actor.as_deref() {
+            let trimmed = actor.trim();
+            if trimmed.is_empty()
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return Err(
+                    "github.actor must contain only ASCII letters, digits, or hyphens".to_owned(),
+                );
+            }
+        }
         if self.github.enabled && self.github.owners.len() > 1 && self.github.actor.is_none() {
             return Err(
                 "github.actor is required when multiple [[github.owner]] entries are configured"
@@ -365,6 +387,14 @@ impl InsightsConfig {
         }
         if self.github.enabled && repos.is_empty() {
             warnings.push("github is enabled but has no repositories configured".to_owned());
+        }
+
+        // AWS Cost Explorer endpoint is global in us-east-1; reject mismatched regions.
+        if self.aws.enabled && self.aws.region != "us-east-1" {
+            return Err(format!(
+                "aws.region must be 'us-east-1' for the Cost Explorer endpoint (got '{}')",
+                self.aws.region
+            ));
         }
 
         // Budgets
@@ -590,6 +620,40 @@ impl InsightsConfig {
         Ok(warnings)
     }
 
+    /// Best-effort read of all mounted secret values referenced by this config,
+    /// used strictly for redaction so opaque mounted tokens can never appear in
+    /// errors, logs, persisted rows, or cursors. Never logs or returns file contents.
+    pub fn collect_mounted_secrets(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for owner in &self.github.owners {
+            if let Ok(tok) = read_token_file(Path::new(&owner.token_file)) {
+                out.push(tok);
+            }
+        }
+        for opt in [
+            self.anthropic.token_file.as_deref(),
+            self.openai.token_file.as_deref(),
+            self.openrouter.token_file.as_deref(),
+            self.coingecko.token_file.as_deref(),
+        ] {
+            if let Some(p) = opt
+                && let Ok(tok) = read_token_file(Path::new(p))
+            {
+                out.push(tok);
+            }
+        }
+        if let Some(p) = self.aws.credentials_file.as_deref()
+            && let Ok(creds) = read_aws_credentials_file(Path::new(p))
+        {
+            out.push(creds.access_key_id);
+            out.push(creds.secret_access_key);
+            if let Some(st) = creds.session_token {
+                out.push(st);
+            }
+        }
+        out
+    }
+
     /// Check whether a source is enabled in config (without reading token contents).
     pub fn is_source_enabled(&self, id: SourceId) -> bool {
         match id {
@@ -748,6 +812,12 @@ fn scan_toml_for_secrets(val: &toml::Value, prefix: &str) -> Result<(), String> 
                 } else {
                     format!("{prefix}.{k}")
                 };
+                if looks_like_secret_token(k) {
+                    return Err(
+                        "forbidden secret literal found in insights.toml key name; secrets must be provided via mounted *_file paths"
+                            .to_owned(),
+                    );
+                }
                 let lower = k.to_ascii_lowercase();
                 if FORBIDDEN_SECRET_KEYS.contains(&lower.as_str()) {
                     return Err(format!(
@@ -781,15 +851,38 @@ fn scan_toml_for_secrets(val: &toml::Value, prefix: &str) -> Result<(), String> 
                 scan_toml_for_secrets(item, &item_prefix)?;
             }
         }
+        toml::Value::String(s)
+            if looks_like_secret_token(s) || s.split_whitespace().any(looks_like_secret_token) =>
+        {
+            return Err(format!(
+                "key '{prefix}' appears to contain a secret token; secrets must be provided via mounted *_file paths"
+            ));
+        }
         _ => {}
     }
     Ok(())
 }
 
 fn sanitize_toml_error(err: &toml::de::Error) -> String {
-    // Never echo raw TOML snippet lines which could contain sensitive values.
+    // Never echo raw values, invalid variants, or TOML snippets from insights.toml.
     let msg = err.message();
-    format!("invalid insights.toml: {msg}")
+    if msg.starts_with("missing field") {
+        // Missing field names come exclusively from our schema, never from user values.
+        return format!("invalid insights.toml: {msg}");
+    }
+    if msg.starts_with("unknown field") {
+        return "invalid insights.toml: contains an unknown configuration field".to_owned();
+    }
+    if msg.starts_with("unknown variant") {
+        return "invalid insights.toml: a field has an invalid enum value".to_owned();
+    }
+    if msg.starts_with("invalid type") {
+        return "invalid insights.toml: a field has an invalid value type".to_owned();
+    }
+    if msg.starts_with("invalid value") {
+        return "invalid insights.toml: a field has an invalid value".to_owned();
+    }
+    "invalid insights.toml: schema validation failed".to_owned()
 }
 
 #[cfg(test)]
