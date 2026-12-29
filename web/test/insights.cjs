@@ -3888,16 +3888,29 @@ const regressionCases = [
     await context.close();
   }],
 
-  ["16 a style sheet that takes longer than ten seconds leaves the public shell", async (browser) => {
-    const fix = makeFixture({ cssDelayMs: 11_000 });
+  ["16 a style sheet that takes longer than ten seconds ends in the neutral message, and Retry brings the pages", async (browser) => {
+    const fix = makeFixture({ cssDelayMs: 11_000, expectedFailPaths: START_PATHS });
     const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights" });
     await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 14_000 });
     await page.waitForTimeout(1_500);
     assert.equal(await page.locator(".ins-page, .ins-top-tools").count(), 0);
     assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 0);
     assert.equal(fix.state.requests.filter((r) => r.pathname.startsWith("/api/v1/insights/")).length, 0);
+    const text = await page.locator("body").innerText();
+    assert.ok(!PRIVATE_WORDS.test(text), `the public shell names nothing private: ${text}`);
+    const retry = page.getByRole("button", { name: "Retry", exact: true });
+    assert.equal(await retry.count(), 1);
     await page.evaluate(() => { location.hash = "#/"; });
     await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
+    assert.equal(await retry.count(), 1, "Overview offers the Retry too");
+    await page.evaluate(() => { location.hash = "#/insights"; });
+    // The style sheet arrives in time again.
+    fix.state.cssDelayMs = 0;
+    startWorks(fix);
+    await retry.click();
+    await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
+    assert.equal(await page.locator('link[href*="/api/v1/modules/a/"]').count(), 1);
+    assert.equal(await retry.count(), 0);
     await assertClean("r2:css-timeout");
     await context.close();
   }],
