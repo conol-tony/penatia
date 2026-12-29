@@ -151,6 +151,7 @@ test("shell/loader: a discovery that fails is unavailable, claims the pages and 
   ];
   for (const [label, fetchImpl] of cases) {
     let imported = 0;
+    let hostPublished = 0;
     let unauth = 0;
     const seen = [];
     const session = new ModuleSession("tok", () => { unauth++; }, {
@@ -158,12 +159,13 @@ test("shell/loader: a discovery that fails is unavailable, claims the pages and 
       fetchImpl,
       importModule: async () => { imported++; return { default: makeValidModule() }; },
       loadStyle: async () => () => {},
-      publishHost: () => {},
+      publishHost: () => { hostPublished++; },
       discoveryTimeoutMs: 40,
     });
     session.subscribe((snap) => seen.push(snap.state));
     const snap = await session.start();
     assert.deepEqual([snap.state, snap.module, imported, unauth, seen], ["unavailable", null, 0, 0, ["unavailable"]], label);
+    assert.equal(hostPublished, 0, `case ${label} must not publish host`);
     for (const [hash, claimed] of [["", false], ["#", false], ["#/private", true], ["#/", false], ["#/devices/1", false], ["#/locations", false], ["#/updates", false]]) {
       assert.equal(claimsForState(snap.state, snap.module, hash), claimed, `${label} ${hash}`);
     }
