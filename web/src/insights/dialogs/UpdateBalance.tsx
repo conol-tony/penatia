@@ -36,35 +36,31 @@ export function UpdateBalanceDialog({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const openSeqRef = useRef(0);
-  const wasOpenRef = useRef(false);
+  const [wasOpen, setWasOpen] = useState(false);
 
   // Initialize form state ONLY on open transition; background refreshes of manualHoldings never reset drafts.
-  useEffect(() => {
-    if (!open) {
-      if (wasOpenRef.current) {
-        wasOpenRef.current = false;
-        openSeqRef.current += 1;
-      }
-      return;
+  // Done while rendering, so the form is there when the dialog looks for the field that starts with the focus.
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) {
+      setHoldingId(
+        manualHoldings.some((h) => h.holding_id === initialHoldingId)
+          ? initialHoldingId
+          : manualHoldings[0]?.holding_id ?? "",
+      );
+      setAmount("");
+      setDay(todayLocal);
+      setBusy(false);
+      setError("");
     }
-    if (wasOpenRef.current) return;
-    wasOpenRef.current = true;
-    openSeqRef.current += 1;
-    const validId = manualHoldings.some((h) => h.holding_id === initialHoldingId)
-      ? initialHoldingId
-      : manualHoldings[0]?.holding_id ?? "";
-    setHoldingId(validId);
-    setAmount("");
-    setDay(todayLocal);
-    setBusy(false);
-    setError("");
-  }, [open, initialHoldingId, manualHoldings, todayLocal]);
+  }
 
+  // Every opening and closing ends the previous one, so a late answer never reaches a newer form.
   useEffect(
     () => () => {
       openSeqRef.current += 1;
     },
-    [],
+    [open],
   );
 
   const selected = manualHoldings.find((h) => h.holding_id === holdingId) ?? null;

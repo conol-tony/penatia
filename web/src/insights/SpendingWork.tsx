@@ -1,6 +1,6 @@
 // Spending · Work view (CONTRACT.md §2.3 Work & §5.1).
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { insightsApi } from "./api";
 import { type BarSeries, DayBars } from "./charts/DayBars";
 import {
@@ -50,6 +50,9 @@ const WORK_RANGE_OPTIONS: readonly { value: WorkRange; label: string }[] = [
   { value: "90d", label: "90d" },
 ];
 
+/** Set while one Spending page replaces the other, when the focus was on the switch between them. */
+let switchHadFocus = false;
+
 export function SpendingHeader({
   segment,
   subtitle,
@@ -59,13 +62,27 @@ export function SpendingHeader({
 }) {
   const workHref = insightsStore.getRememberedRoute(`${INSIGHTS_BASE}/spending/work`);
   const personalHref = insightsStore.getRememberedRoute(`${INSIGHTS_BASE}/spending/personal`);
+  // Each page has its own header, so the switch that was used is gone with the old page; the new one takes the focus over.
+  const switchRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const el = switchRef.current;
+    if (switchHadFocus) el?.querySelector<HTMLElement>('[aria-current="page"]')?.focus({ preventScroll: true });
+    switchHadFocus = false;
+    return () => {
+      switchHadFocus = Boolean(el?.contains(document.activeElement));
+      // The new header mounts in this same commit; a page without one must not leave a request behind.
+      queueMicrotask(() => {
+        switchHadFocus = false;
+      });
+    };
+  }, []);
   return (
     <div className="ins-heading">
       <div>
         <h1>Spending</h1>
         <p>{subtitle}</p>
       </div>
-      <div className="ins-seg" role="group" aria-label="Spending type">
+      <div ref={switchRef} className="ins-seg" role="group" aria-label="Spending type">
         <a href={workHref} aria-current={segment === "work" ? "page" : undefined}>
           Work
         </a>

@@ -279,6 +279,7 @@ export function SpendingPersonal({
     return { status: "failed" };
   };
 
+  const focusAfterDialogRef = useRef<SaveOutcome["focusId"] | null>(null);
   const handleAfterWrite = async (message: string, outcome: SaveOutcome) => {
     const gen = genRef.current;
     if (!insightsStore.isCurrent(gen)) return;
@@ -303,12 +304,18 @@ export function SpendingPersonal({
     await Promise.all([fetchPersonal(), insightsStore.notifyAfterWrite(token, gen)]);
     if (!stillHere()) return;
     insightsStore.showToast(message);
-    // The dialog closes right after this and returns focus to its opener first.
-    if (outcome.focusId) {
-      const target = outcome.focusId === "ins-review" ? reviewRef : txRef;
-      requestAnimationFrame(() => target.current?.focus({ preventScroll: true }));
-    }
+    if (outcome.focusId) focusAfterDialogRef.current = outcome.focusId;
   };
+
+  // A saved dialog closes right after handleAfterWrite. Nothing outside a modal dialog can take the focus while it is
+  // open, so the focus moves once it has closed; the row it was opened from may be gone by then.
+  const dialogOpen = addEditState.open || Boolean(categoriseTxId) || Boolean(duplicateTxId) || importOpen;
+  useEffect(() => {
+    const target = focusAfterDialogRef.current;
+    if (dialogOpen || !target) return;
+    focusAfterDialogRef.current = null;
+    (target === "ins-review" ? reviewRef : txRef).current?.focus({ preventScroll: true });
+  }, [dialogOpen]);
 
   const handleSubscriptionDecision = async (
     merchantKey: string,
