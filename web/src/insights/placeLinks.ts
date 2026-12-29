@@ -45,16 +45,26 @@ export function deviceHref(deviceId: number): string {
 }
 
 export interface PlaceLinkInfo {
-  /** Final hash href, or null when the catalogue failed/unavailable. */
+  /** Final hash href for the specific place (room, site-only, or unassigned), or null when unknown/failed. */
   href: string | null;
+  /** Specific leaf label (room name, "Site only", "Unassigned", or unknown text). */
+  leafLabel: string;
+  /** Parent site href (#/locations/<site>) when placed in a resolved site, else null. */
+  siteHref: string | null;
+  /** Parent site name when placed in a resolved site, else null. */
+  siteLabel: string | null;
+  /** Combined display label (e.g. "Home › Desk"). */
   label: string;
   groupKey: string;
   isUnassigned: boolean;
 }
 
 /**
- * Resolve a device's place link from the shared catalogue.
- * When the catalogue failed or is absent, returns href: null and plain text.
+ * Resolve a device's place links from the shared catalogue.
+ * - Room: exposes BOTH site link (#/locations/<site>) and room link (#/locations/<site>/<room>).
+ * - Site-only: exposes BOTH site link (#/locations/<site>) and direct link (#/locations/<site>/direct).
+ * - Unresolved site/room IDs: treated as unknown (plain text, no link) until confirmed.
+ * - Failed/absent catalogue: returns null hrefs and plain text.
  */
 export function placeLinkForDevice(
   deviceId: number,
@@ -62,9 +72,13 @@ export function placeLinkForDevice(
   catalogError: unknown,
 ): PlaceLinkInfo {
   if (catalogError || !catalog) {
+    const label = catalogError ? "Locations unavailable" : "Location unknown";
     return {
       href: null,
-      label: catalogError ? "Locations unavailable" : "Location unknown",
+      leafLabel: label,
+      siteHref: null,
+      siteLabel: null,
+      label,
       groupKey: "__unavailable__",
       isUnassigned: false,
     };
@@ -73,6 +87,9 @@ export function placeLinkForDevice(
   if (!placement || placement.site_id === null) {
     return {
       href: UNASSIGNED_HREF,
+      leafLabel: "Unassigned",
+      siteHref: null,
+      siteLabel: null,
       label: "Unassigned",
       groupKey: "unassigned",
       isUnassigned: true,
@@ -80,16 +97,23 @@ export function placeLinkForDevice(
   }
   const site = catalog.sites.find((s) => s.id === placement.site_id);
   if (!site) {
+    // Unresolved catalogue reference: treat as unknown until confirmed.
     return {
-      href: UNASSIGNED_HREF,
-      label: "Unassigned",
-      groupKey: "unassigned",
-      isUnassigned: true,
+      href: null,
+      leafLabel: "Unknown location",
+      siteHref: null,
+      siteLabel: null,
+      label: "Unknown location",
+      groupKey: `__unknown_site_${placement.site_id}`,
+      isUnassigned: false,
     };
   }
   if (placement.room_id === null) {
     return {
       href: siteDirectHref(site.id),
+      leafLabel: "Site only",
+      siteHref: siteHref(site.id),
+      siteLabel: site.name,
       label: `${site.name} › Site only`,
       groupKey: `${site.id}/direct`,
       isUnassigned: false,
@@ -97,15 +121,22 @@ export function placeLinkForDevice(
   }
   const room = catalog.rooms.find((r) => r.id === placement.room_id && r.site_id === site.id);
   if (!room) {
+    // Unresolved room reference: link only to confirmed site, treat room as unknown.
     return {
-      href: siteDirectHref(site.id),
-      label: `${site.name} › Site only`,
-      groupKey: `${site.id}/direct`,
+      href: null,
+      leafLabel: "Unknown room",
+      siteHref: siteHref(site.id),
+      siteLabel: site.name,
+      label: `${site.name} › Unknown room`,
+      groupKey: `${site.id}/__unknown_room_${placement.room_id}`,
       isUnassigned: false,
     };
   }
   return {
     href: roomHref(site.id, room.id),
+    leafLabel: room.name,
+    siteHref: siteHref(site.id),
+    siteLabel: site.name,
     label: `${site.name} › ${room.name}`,
     groupKey: `${site.id}/${room.id}`,
     isUnassigned: false,

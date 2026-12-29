@@ -94,9 +94,24 @@ export function DayBars({
   const H = W < 500 ? Math.min(height, 192) : height;
 
   const totals = Array.from({ length: n }, (_, k) => dayTotal(k));
-  const cleanTotals = totals.filter((v): v is number => v !== null);
-  const minVal = Math.min(0, ...cleanTotals);
-  const maxVal = Math.max(0, ...cleanTotals);
+  // Compute stacked positive max & stacked negative min separately so offsetting credits (+100 / -99) never clip!
+  let posStackMax = 0;
+  let negStackMin = 0;
+  for (let k = 0; k < n; k++) {
+    let posSum = 0;
+    let negSum = 0;
+    for (const s of series) {
+      const v = s.values[k];
+      if (v !== null && v !== undefined && Number.isFinite(v)) {
+        if (v >= 0) posSum += v;
+        else negSum += v;
+      }
+    }
+    if (posSum > posStackMax) posStackMax = posSum;
+    if (negSum < negStackMin) negStackMin = negSum;
+  }
+  const minVal = Math.min(0, negStackMin);
+  const maxVal = Math.max(0, posStackMax);
   const grid = niceTicks(minVal, maxVal, integer);
   const tickLabels = grid.map((v) => formatAxis(v));
   const maxTickChars = Math.max(...tickLabels.map((t) => t.length), 3);
@@ -321,7 +336,11 @@ export function DayBars({
           </svg>
 
           {activeK !== null ? (
-            <div className="ins-readout" role="status" aria-live="polite">
+            <div
+              className={`ins-readout ${isTouchReadout ? "ins-readout-touch" : "ins-readout-float"}`}
+              role="status"
+              aria-live="polite"
+            >
               <div className="ins-between">
                 <strong>{formatDayFull(days[activeK]!)}</strong>
                 <small>

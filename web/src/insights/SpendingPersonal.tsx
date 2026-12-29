@@ -49,10 +49,6 @@ function txFlowLabel(tx: Tx): string {
   return "Work · excluded";
 }
 
-function searchLooksLikeAmount(q: string): boolean {
-  return /\d/.test(q);
-}
-
 export function SpendingPersonal({
   token,
   month,
@@ -70,10 +66,9 @@ export function SpendingPersonal({
 }) {
   const store = useInsightsStore();
   const hide = store.hide;
-  const [data, setData] = useState<PersonalResponse | null>(null);
-  const [loadedAt, setLoadedAt] = useState<number | null>(null);
+  const [loaded, setLoaded] = useState<{ key: string; data: PersonalResponse; at: number } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
+  const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
@@ -95,40 +90,96 @@ export function SpendingPersonal({
   const txRef = useRef<HTMLElement | null>(null);
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
+  const reqSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (hide) setSearch("");
   }, [hide]);
 
+  // Restore in-memory search text on same-view Back/Forward or generation change.
   useEffect(() => {
-    setSearch(hide ? "" : readCurrentViewMemory().search ?? "");
-  }, [store.generation, hide]);
+    const syncMemory = () => setSearch(hide ? "" : readCurrentViewMemory().search ?? "");
+    syncMemory();
+    window.addEventListener("popstate", syncMemory);
+    window.addEventListener("hashchange", syncMemory);
+    return () => {
+      window.removeEventListener("popstate", syncMemory);
+      window.removeEventListener("hashchange", syncMemory);
+    };
+  }, [store.generation, hide, month, category, all]);
 
   const fetchPersonal = useCallback(
-    async (signal?: AbortSignal) => {
+    async (signal?: AbortSignal): Promise<PersonalResponse | null> => {
       const gen = genRef.current;
+      const seq = ++reqSeqRef.current;
+      const key = month ?? "";
       setLoading(true);
       setError(null);
       try {
         const res = await insightsApi.spendingPersonal(token, { month }, signal);
-        if (signal?.aborted || !insightsStore.isCurrent(gen)) return;
-        setData(res);
-        setLoadedAt(Date.now());
+        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return null;
+        if (
+          !res ||
+          typeof res !== "object" ||
+          !res.today ||
+          !res.summary ||
+          !res.coverage ||
+          !res.subscriptions ||
+          !res.review ||
+          !Array.isArray(res.transactions) ||
+          !Array.isArray(res.categories)
+        ) {
+          throw new Error("Invalid personal spending response");
+        }
+        setLoaded({ key, data: res, at: Date.now() });
         setLoading(false);
+        // Validate dynamic category filter against known categories and flows; strip invalid ones via replaceState.
+        if (category) {
+          const validCats = new Set<string>([
+            ...(res.category_options ?? []),
+            ...res.categories.map((c) => c.name),
+            "Uncategorised",
+            "refund",
+            "income",
+            "transfer",
+            "work",
+          ]);
+          if (!validCats.has(category)) {
+            onNavigate(
+              serializeInsightsRoute({
+                view: "personal",
+                month: res.month,
+                category: "",
+                all,
+                focus,
+              }),
+              true,
+            );
+          }
+        }
         if (focus === "review") {
           requestAnimationFrame(() => {
             reviewRef.current?.focus({ preventScroll: true });
             reviewRef.current?.scrollIntoView({ block: "nearest" });
           });
         }
+        return res;
       } catch (err) {
-        if (signal?.aborted) return;
-        if (insightsStore.handleError(err, gen)) return;
-        setError(err);
+        if (signal?.aborted || reqSeqRef.current !== seq) return null;
+        if (insightsStore.handleError(err, gen)) return null;
+        setError({ key, err });
         setLoading(false);
+        return null;
       }
     },
-    [token, month, focus],
+    [token, month, category, all, focus, onNavigate],
   );
 
   useEffect(() => {
@@ -148,6 +199,10 @@ export function SpendingPersonal({
     };
   }, [fetchPersonal, reloadNonce]);
 
+  const data = loaded?.data ?? null;
+  const loadedAt = loaded?.at ?? null;
+  const isStaleMonth = Boolean(loaded && month && loaded.data.month !== month);
+
   const updateRoute = (
     patch: Partial<{ month: Month | null; category: string; all: boolean; focus: "review" | null }>,
   ) => {
@@ -162,10 +217,32 @@ export function SpendingPersonal({
     );
   };
 
-  const handleAfterWrite = async (message: string, focusId?: string) => {
+  const handleAfterWrite = async (
+    message: string,
+    focusId?: string,
+    initiatedHash?: string,
+    targetMonth?: Month,
+  ) => {
     const gen = genRef.current;
-    await Promise.all([fetchPersonal(), insightsStore.notifyAfterWrite(token, gen)]);
     if (!insightsStore.isCurrent(gen)) return;
+    const stillOnOrigin =
+      mountedRef.current && (!initiatedHash || window.location.hash === initiatedHash);
+    if (!stillOnOrigin) {
+      insightsStore.invalidateTodayCache(gen);
+      void insightsStore.refreshSources();
+      return;
+    }
+    const activeMo = data?.month ?? month ?? null;
+    if (targetMonth && activeMo && targetMonth !== activeMo) {
+      // M11: Move to the saved transaction's month so a backdated entry is immediately visible.
+      updateRoute({ month: targetMonth, category: "", all: false, focus: null });
+      void insightsStore.notifyAfterWrite(token, gen);
+      insightsStore.showToast(message);
+      return;
+    }
+    await Promise.all([fetchPersonal(), insightsStore.notifyAfterWrite(token, gen)]);
+    if (!mountedRef.current || !insightsStore.isCurrent(gen)) return;
+    if (initiatedHash && window.location.hash !== initiatedHash) return;
     insightsStore.showToast(message);
     if (focusId === "ins-review") {
       requestAnimationFrame(() => reviewRef.current?.focus({ preventScroll: true }));
@@ -180,15 +257,21 @@ export function SpendingPersonal({
   ) => {
     if (!data) return;
     const gen = genRef.current;
+    const initiatedHash = window.location.hash;
     setSubBusy(true);
     setSubError("");
     try {
       const res = await insightsApi.setSubscriptionDecision(token, merchantKey, data.month, decision);
       if (!insightsStore.isCurrent(gen)) return;
+      if (!mountedRef.current || window.location.hash !== initiatedHash) {
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
       // Contract §3: response replaces subscriptions block; also re-read personal/today/sources.
-      setData((prev) => (prev ? { ...prev, subscriptions: res.subscriptions } : prev));
+      setLoaded((prev) => (prev ? { ...prev, data: { ...prev.data, subscriptions: res.subscriptions } } : prev));
       await Promise.all([fetchPersonal(), insightsStore.notifyAfterWrite(token, gen)]);
-      if (!insightsStore.isCurrent(gen)) return;
+      if (!mountedRef.current || !insightsStore.isCurrent(gen) || window.location.hash !== initiatedHash) return;
       insightsStore.showToast(
         decision === "confirmed"
           ? "Subscription confirmed"
@@ -198,9 +281,10 @@ export function SpendingPersonal({
       );
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (!mountedRef.current || window.location.hash !== initiatedHash) return;
       setSubError(isApiError(err) ? err.message : "Could not update subscription.");
     } finally {
-      if (insightsStore.isCurrent(gen)) setSubBusy(false);
+      if (mountedRef.current && insightsStore.isCurrent(gen)) setSubBusy(false);
     }
   };
 
@@ -241,15 +325,20 @@ export function SpendingPersonal({
   const currentMonth = data.today.local.slice(0, 7);
   const isCurrentMonth = activeMonth === currentMonth;
 
-  // Build coverage subtitle line per TASK-20.md §5.5.5
+  // Build coverage subtitle line per TASK-20.md §5.5.5 — always disclose separated ranges/gaps & later entries!
   const rowsOnlyAccounts = data.coverage.accounts.filter((a) => a.rows_only);
+  const laterCents = parseMoneyCents(data.summary.later);
+  const hasLater = laterCents !== null && laterCents !== 0n;
   const coverageLine = (() => {
     const parts: string[] = [];
-    if (data.coverage.through) {
+    if (data.coverage.through && data.coverage.ranges.length <= 1) {
       parts.push(`Bank data covered through ${formatDayShort(data.coverage.through)}`);
     } else if (data.coverage.ranges.length > 0) {
+      const rangeList = data.coverage.ranges.map((r) => formatDayRange(r.from, r.to)).join(", ");
       parts.push(
-        `Partial bank coverage: ${data.coverage.ranges.map((r) => formatDayRange(r.from, r.to)).join(", ")}`,
+        data.coverage.through
+          ? `Bank data covered through ${formatDayShort(data.coverage.through)} · gaps (${rangeList})`
+          : `Partial bank coverage: ${rangeList}`,
       );
     } else if (data.state === "manual_only") {
       parts.push("Manual entries only");
@@ -264,20 +353,29 @@ export function SpendingPersonal({
     if (data.coverage.last_row && data.coverage.last_row !== data.coverage.through) {
       parts.push(`Latest bank row ${formatDayShort(data.coverage.last_row)}`);
     }
+    if (hasLater) {
+      parts.push(`${formatMoney(data.summary.later, data.ccy, { hide })} after coverage`);
+    }
     parts.push("SGD");
     return parts.join(" · ");
   })();
 
-  // Compared delta
+  // Compared delta & clamped previous-month window (e.g. Mar 1–31 vs Feb 1–28, never 1–31 Feb!)
   const comparedDeltaCents = (() => {
     if (!data.summary.compared) return null;
     const cur = parseMoneyCents(data.summary.compared.current);
     const prev = parseMoneyCents(data.summary.compared.previous);
     return cur !== null && prev !== null ? cur - prev : null;
   })();
-
-  const laterCents = parseMoneyCents(data.summary.later);
-  const hasLater = laterCents !== null && laterCents !== 0n;
+  const prevComparedDays = data.summary.compared
+    ? Math.min(data.summary.compared.days, daysInMonth(data.summary.compared.previous_month))
+    : 0;
+  const isWholeMonthCompare = Boolean(
+    data.summary.compared &&
+      !isCurrentMonth &&
+      data.summary.compared.days >= daysInMonth(activeMonth) &&
+      prevComparedDays >= daysInMonth(data.summary.compared.previous_month),
+  );
 
   // Lookup active dialog transactions from latest loaded `data`
   const editTx = addEditState.txId ? data.transactions.find((t) => t.id === addEditState.txId) ?? null : null;
@@ -452,14 +550,29 @@ export function SpendingPersonal({
       <SpendingHeader segment="personal" subtitle={coverageLine} />
 
       <div className="ins-stack">
-        {error && loadedAt ? (
+        {isStaleMonth && loading ? (
+          <div className="ins-box ins-between" role="status">
+            <StatusPill tone="info">
+              Loading {month ? formatMonthYear(month) : "selected month"}… Showing {formatMonthYear(activeMonth)}
+            </StatusPill>
+          </div>
+        ) : error && loadedAt ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
-              Refresh failed · showing data from {formatTimeInOffset(loadedAt, offset)} {formatOffsetLabel(offset)}
+              {isStaleMonth && month
+                ? `Could not load ${formatMonthYear(month)} · showing ${formatMonthYear(activeMonth)} from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`
+                : `Refresh failed · showing data from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`}
             </StatusPill>
-            <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
-              Retry
-            </button>
+            <div className="ins-actions">
+              {isStaleMonth ? (
+                <button type="button" className="ins-link" onClick={() => updateRoute({ month: activeMonth })}>
+                  Keep {formatMonthYear(activeMonth)}
+                </button>
+              ) : null}
+              <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -569,7 +682,9 @@ export function SpendingPersonal({
                   {data.summary.compared ? (
                     <Fragments
                       items={[
-                        `1–${data.summary.compared.days} ${formatMonthShort(activeMonth)} vs ${formatMonthShort(data.summary.compared.previous_month)}`,
+                        isWholeMonthCompare
+                          ? `${formatMonthName(activeMonth)} vs ${formatMonthName(data.summary.compared.previous_month)}`
+                          : `1–${data.summary.compared.days} ${formatMonthShort(activeMonth)} vs 1–${prevComparedDays} ${formatMonthShort(data.summary.compared.previous_month)}`,
                         `${formatMoney(data.summary.compared.current, data.ccy, { hide })} vs ${formatMoney(data.summary.compared.previous, data.ccy, { hide })}`,
                       ]}
                     />
@@ -657,7 +772,9 @@ export function SpendingPersonal({
                     <h2>Categories</h2>
                     <p>
                       {data.summary.compared
-                        ? `Bars show ${formatMonthShort(activeMonth)} spend. Markers show 1–${data.summary.compared.days} ${formatMonthShort(data.summary.compared.previous_month)}.`
+                        ? isWholeMonthCompare
+                          ? `Bars show ${formatMonthShort(activeMonth)} spend. Markers show full ${formatMonthShort(data.summary.compared.previous_month)}.`
+                          : `Bars show ${formatMonthShort(activeMonth)} spend. Markers show 1–${prevComparedDays} ${formatMonthShort(data.summary.compared.previous_month)}.`
                         : "No previous month comparison available."}
                     </p>
                   </div>
@@ -693,6 +810,11 @@ export function SpendingPersonal({
                           )}
                           onClick={() => {
                             const nextCat = category === c.name ? "" : c.name;
+                            // Match mockup line 2761: clicking a category clears any competing search text
+                            // without overwriting the previous history entry's view memory (so Back restores it).
+                            if (search) {
+                              setSearch("");
+                            }
                             updateRoute({ category: nextCat, all: false });
                             requestAnimationFrame(() => txRef.current?.scrollIntoView({ block: "nearest" }));
                           }}
@@ -730,7 +852,7 @@ export function SpendingPersonal({
                       {data.subscriptions.state === "need_history"
                         ? "More bank history needed to identify subscriptions"
                         : data.subscriptions.items.length > 0
-                          ? `${formatMoney(data.subscriptions.monthly_total, data.ccy, { hide })} per month`
+                          ? `${formatMoney(data.subscriptions.monthly_total, data.ccy, { hide })} per month · estimated next charges`
                           : "No recurring payments detected"}
                     </p>
                   </div>
@@ -875,7 +997,7 @@ export function SpendingPersonal({
                   className="ins-grow"
                   aria-label="Search transactions"
                   placeholder="Search transactions"
-                  value={hide && searchLooksLikeAmount(search) ? MASK : search}
+                  value={search}
                   onChange={(e) => {
                     const val = e.target.value;
                     setSearch(val);
@@ -1003,34 +1125,28 @@ export function SpendingPersonal({
         accounts={data.accounts}
         hide={hide}
         onClose={() => setAddEditState({ open: false, txId: null })}
-        onReloadNeeded={async () => {
-          await fetchPersonal();
-        }}
+        onReloadNeeded={() => fetchPersonal()}
         onSaved={handleAfterWrite}
       />
 
       <CategoriseDialog
-        open={Boolean(categoriseTxId && categoriseTx)}
+        open={Boolean(categoriseTxId)}
         token={token}
         tx={categoriseTx}
         categoryOptions={data.category_options}
         hide={hide}
         onClose={() => setCategoriseTxId(null)}
-        onReloadNeeded={async () => {
-          await fetchPersonal();
-        }}
+        onReloadNeeded={() => fetchPersonal()}
         onSaved={handleAfterWrite}
       />
 
       <DuplicateCompareDialog
-        open={Boolean(duplicateTxId && duplicatePair)}
+        open={Boolean(duplicateTxId)}
         token={token}
         pair={duplicatePair}
         hide={hide}
         onClose={() => setDuplicateTxId(null)}
-        onReloadNeeded={async () => {
-          await fetchPersonal();
-        }}
+        onReloadNeeded={() => fetchPersonal()}
         onSaved={handleAfterWrite}
       />
 
@@ -1041,9 +1157,11 @@ export function SpendingPersonal({
         todayLocal={data.today.local}
         hide={hide}
         onClose={() => setImportOpen(false)}
-        onImported={async (msg) => {
-          if (msg.includes("not recorded")) setImportNotice(msg);
-          await handleAfterWrite(msg, "ins-transactions");
+        onImported={async (msg, initiatedHash, rejectedRowsWarning) => {
+          if (mountedRef.current && window.location.hash === initiatedHash && rejectedRowsWarning) {
+            setImportNotice(msg);
+          }
+          await handleAfterWrite(msg, "ins-transactions", initiatedHash);
         }}
       />
     </div>

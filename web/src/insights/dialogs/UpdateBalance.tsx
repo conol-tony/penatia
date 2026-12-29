@@ -1,6 +1,6 @@
 // Update manual balance dialog (CONTRACT.md §2.3 #17).
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, parseUserMoneyInput } from "../money";
@@ -27,16 +27,28 @@ export function UpdateBalanceDialog({
   todayLocal: Day;
   hide: boolean;
   onClose: () => void;
-  onSaved: (holdingId: string, message: string) => Promise<void>;
+  onSaved: (holdingId: string, message: string, initiatedHash: string) => Promise<void>;
 }) {
   const [holdingId, setHoldingId] = useState(initialHoldingId);
   const [amount, setAmount] = useState("");
   const [day, setDay] = useState(todayLocal);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const openSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
 
+  // Initialize form state ONLY on open transition; background refreshes of manualHoldings never reset drafts.
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        openSeqRef.current += 1;
+      }
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    openSeqRef.current += 1;
     const validId = manualHoldings.some((h) => h.holding_id === initialHoldingId)
       ? initialHoldingId
       : manualHoldings[0]?.holding_id ?? "";
@@ -65,6 +77,8 @@ export function UpdateBalanceDialog({
     }
 
     const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const initiatedHash = window.location.hash;
     setBusy(true);
     try {
       await insightsApi.setManualBalance(token, {
@@ -73,13 +87,20 @@ export function UpdateBalanceDialog({
         day,
       });
       if (!insightsStore.isCurrent(gen)) return;
-      await onSaved(selected.holding_id, `${selected.name} saved for ${formatDayShort(day)}`);
-      onClose();
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+        // User closed dialog or navigated away while write was in flight: invalidate caches without hijacking route.
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
+      await onSaved(selected.holding_id, `${selected.name} saved for ${formatDayShort(day)}`, initiatedHash);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       setError(isApiError(err) ? err.message : "Could not save balance.");
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
     }
   };
 

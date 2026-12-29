@@ -29,6 +29,7 @@ export function DayLine({
   zero = false,
   fillFirst = false,
   gapHatch = true,
+  hatchIndices,
   manualDotIndices,
   height = 220,
   note,
@@ -48,6 +49,8 @@ export function DayLine({
   zero?: boolean;
   fillFirst?: boolean;
   gapHatch?: boolean;
+  /** Optional explicit set of indices to hatch as uncovered (M5: distinguishes uncovered days from covered 0-run days). */
+  hatchIndices?: ReadonlySet<number>;
   manualDotIndices?: ReadonlySet<number>;
   height?: number;
   note?: ReactNode;
@@ -233,8 +236,10 @@ export function DayLine({
 
             {gapHatch
               ? labels.map((_, k) => {
-                  const allNull = series.every((s) => s.values[k] === null || s.values[k] === undefined);
-                  if (!allNull) return null;
+                  const shouldHatch = hatchIndices
+                    ? hatchIndices.has(k)
+                    : series.every((s) => s.values[k] === null || s.values[k] === undefined);
+                  if (!shouldHatch) return null;
                   const gw = Math.max(4, dx);
                   return (
                     <rect
@@ -345,7 +350,11 @@ export function DayLine({
           </svg>
 
           {activeK !== null ? (
-            <div className="ins-readout" role="status" aria-live="polite">
+            <div
+              className={`ins-readout ${isTouchReadout ? "ins-readout-touch" : "ins-readout-float"}`}
+              role="status"
+              aria-live="polite"
+            >
               <div className="ins-between">
                 <strong>{labels[activeK]}</strong>
                 <small>

@@ -42,6 +42,7 @@ export function Heatmap({
 }) {
   const uid = useId().replace(/[^a-zA-Z0-9_-]/g, "");
   const wrapRef = useRef<HTMLDivElement | null>(null);
+  const heatRef = useRef<HTMLDivElement | null>(null);
   const measuredW = useWidth(wrapRef);
 
   const days = useMemo(() => {
@@ -177,8 +178,12 @@ export function Heatmap({
         <div>
           <h2>Contributions</h2>
           <p>
-            {total !== null ? `${formatInteger(total)} default-branch commits` : "Commit total unavailable"} · 53
-            calendar weeks from {formatDayShort(from)} {from.slice(0, 4)}
+            {total !== null
+              ? uncoveredDays > 0
+                ? `${formatInteger(total)} default-branch commits across covered days (${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without coverage)`
+                : `${formatInteger(total)} default-branch commits`
+              : "Commit total unavailable"}{" "}
+            · 53 calendar weeks from {formatDayShort(from)} {from.slice(0, 4)}
           </p>
         </div>
         <div className="ins-legend">
@@ -197,10 +202,17 @@ export function Heatmap({
       </div>
 
       <div
+        ref={heatRef}
         className="ins-heat"
         tabIndex={0}
         role="application"
-        aria-label={`Contribution calendar, ${total !== null ? `${formatInteger(total)} commits` : "unknown total"}. Left and right move by week, up and down move by day, Enter selects a day.`}
+        aria-label={`Contribution calendar, ${
+          total !== null
+            ? uncoveredDays > 0
+              ? `${formatInteger(total)} commits across covered days, ${uncoveredDays} ${uncoveredDays === 1 ? "day" : "days"} without coverage`
+              : `${formatInteger(total)} commits`
+            : "unknown total"
+        }. Left and right move by week, up and down move by day, Enter selects a day.`}
         onFocus={() => {
           if (focusIdx === null) setFocusIdx(selectedIdx >= 0 ? selectedIdx : Math.max(0, cells.length - 1));
         }}
@@ -238,11 +250,9 @@ export function Heatmap({
         {Array.from({ length: rows }, (_, b) => renderBand(b))}
       </div>
 
-      {activeCell ? (
-        <div className="ins-readout ins-space-sm" role="status" aria-live="polite">
-          <span>{describeCell(activeCell)}</span>
-        </div>
-      ) : null}
+      <div className="ins-heat-readout quiet small ins-space-sm" role="status" aria-live="polite">
+        <span>{activeCell ? describeCell(activeCell) : "Hover or focus a day to inspect commits."}</span>
+      </div>
 
       <div className="ins-between ins-calendar-control ins-space-sm">
         <label htmlFor={`ins-pick-day-${uid}`}>Select a day for events</label>
@@ -259,7 +269,14 @@ export function Heatmap({
             }}
           />
           {selectedDay ? (
-            <button type="button" className="ins-link" onClick={onClearDay}>
+            <button
+              type="button"
+              className="ins-link"
+              onClick={() => {
+                onClearDay();
+                requestAnimationFrame(() => heatRef.current?.focus());
+              }}
+            >
               Clear day
             </button>
           ) : null}

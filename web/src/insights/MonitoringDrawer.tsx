@@ -159,14 +159,14 @@ export function PhoneTabs({
                     })
                   : null;
                 const tone = !connected
-                  ? "crit"
+                  ? "info"
                   : d.availability === "unavailable"
                     ? "crit"
                     : iss
                       ? iss.level
                       : "ok";
                 const word = !connected
-                  ? "Offline"
+                  ? "Unknown"
                   : d.availability === "unavailable"
                     ? "Offline"
                     : iss

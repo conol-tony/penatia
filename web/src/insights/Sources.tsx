@@ -8,34 +8,9 @@ import {
   buildBrowserIssues,
   combineUnifiedIssues,
   formatSourceStatus,
-  type UnifiedIssueSummary,
 } from "./issues";
 import { insightsStore, useInsightsStore } from "./store";
 import { Dialog, Icon, StatusPill } from "./ui";
-
-export function useUnifiedIssues(props: {
-  devices: Device[] | undefined;
-  healthOf: (device: Device) => HostHealth | undefined;
-  connected: boolean;
-  now: number;
-}): { summary: UnifiedIssueSummary; catalogError: unknown } {
-  const store = useInsightsStore();
-  const { useLocations } = getShellHost();
-  const { catalog, error: catalogError } = useLocations();
-  const offset = store.sources?.today.utc_offset_minutes ?? 480;
-
-  const summary = combineUnifiedIssues(store.sources, {
-    connected: props.connected,
-    devices: props.devices,
-    healthOf: props.healthOf,
-    catalog,
-    catalogError,
-    now: props.now,
-    offsetMinutes: offset,
-  });
-
-  return { summary, catalogError };
-}
 
 export function SourcesButton({ label = "As of", asOf, offsetMinutes }: { label?: string; asOf?: number; offsetMinutes?: number }) {
   const tz = formatOffsetLabel(offsetMinutes ?? 480);
@@ -66,7 +41,7 @@ export function TopBarControls(props: {
   const { catalog, error: catalogError } = useLocations();
   const offset = store.sources?.today.utc_offset_minutes ?? 480;
 
-  const summary = combineUnifiedIssues(store.sources, {
+  const browserInput = {
     connected: props.connected,
     devices: props.devices,
     healthOf: props.healthOf,
@@ -74,30 +49,30 @@ export function TopBarControls(props: {
     catalogError,
     now: props.now,
     offsetMinutes: offset,
-  });
+  };
 
-  const browserIssues = buildBrowserIssues({
-    connected: props.connected,
-    devices: props.devices,
-    healthOf: props.healthOf,
-    catalog,
-    catalogError,
-    now: props.now,
-    offsetMinutes: offset,
-  });
-
+  const summary = combineUnifiedIssues(store.sources, browserInput, store.sourcesError);
+  const browserIssues = buildBrowserIssues(browserInput);
   const issueKeySet = new Set(summary.items.map((x) => x.key));
 
-  const pillTone: "ok" | "warn" | "crit" | "info" = summary.checking
-    ? "info"
-    : summary.count > 0
-      ? summary.worst
-      : "ok";
-  const pillText = summary.checking
-    ? "Checking…"
-    : summary.count > 0
-      ? `${summary.count} to check`
-      : "Sources current";
+  const pillTone: "ok" | "warn" | "crit" | "info" = summary.failed
+    ? "crit"
+    : summary.checking
+      ? "info"
+      : summary.count > 0
+        ? summary.worst
+        : summary.staleRefresh
+          ? "warn"
+          : "ok";
+  const pillText = summary.failed
+    ? "Sources unavailable"
+    : summary.checking
+      ? "Checking…"
+      : summary.count > 0
+        ? `${summary.count} to check`
+        : summary.staleRefresh
+          ? "Refresh failed"
+          : "Sources current";
 
   return (
     <div className="ins-top-tools">
@@ -149,7 +124,11 @@ export function TopBarControls(props: {
 
         <div className="ins-rows ins-space-sm">
           {/* Gateway connection row */}
-          <div className="ins-row" data-issue-key={issueKeySet.has("gateway") ? "gateway" : undefined}>
+          <div
+            className="ins-row"
+            data-to-check={issueKeySet.has("gateway") ? "1" : undefined}
+            data-issue-key={issueKeySet.has("gateway") ? "gateway" : undefined}
+          >
             <div className="ins-grow">
               <strong>Gateway</strong>
             </div>
@@ -163,16 +142,21 @@ export function TopBarControls(props: {
           {/* Server Insights sources in catalogue order */}
           {(store.sources?.sources ?? []).map((src) => {
             const st = formatSourceStatus(src, offset);
-            const flagged =
-              issueKeySet.has(`source:${src.id}`) ||
-              issueKeySet.has(`import:${src.id}`) ||
-              (src.id.startsWith("manual:") && issueKeySet.has(`balance:${src.id.slice("manual:".length)}`));
+            const issueKey = issueKeySet.has(`source:${src.id}`)
+              ? `source:${src.id}`
+              : issueKeySet.has(`import:${src.id}`)
+                ? `import:${src.id}`
+                : src.id.startsWith("manual:") && issueKeySet.has(`balance:${src.id.slice("manual:".length)}`)
+                  ? `balance:${src.id.slice("manual:".length)}`
+                  : undefined;
+            const flagged = Boolean(issueKey);
             return (
               <div
                 key={src.id}
                 className="ins-row"
                 data-source-id={src.id}
                 data-to-check={flagged ? "1" : undefined}
+                data-issue-key={issueKey}
               >
                 <div className="ins-grow">
                   <strong>{src.name}</strong>
@@ -196,7 +180,7 @@ export function TopBarControls(props: {
           {(store.sources?.issues ?? [])
             .filter((iss) => iss.key.startsWith("price:"))
             .map((iss) => (
-              <div key={iss.key} className="ins-row" data-to-check="1">
+              <div key={iss.key} className="ins-row" data-to-check="1" data-issue-key={iss.key}>
                 <div className="ins-grow">
                   <strong>{iss.reason}</strong>
                 </div>
@@ -205,7 +189,11 @@ export function TopBarControls(props: {
             ))}
 
           {/* Locations catalogue status */}
-          <div className="ins-row" data-to-check={issueKeySet.has("locations") ? "1" : undefined}>
+          <div
+            className="ins-row"
+            data-to-check={issueKeySet.has("locations") ? "1" : undefined}
+            data-issue-key={issueKeySet.has("locations") ? "locations" : undefined}
+          >
             <div className="ins-grow">
               <strong>Locations</strong>
             </div>
@@ -222,7 +210,7 @@ export function TopBarControls(props: {
           {browserIssues
             .filter((b) => b.key.startsWith("device:"))
             .map((b) => (
-              <div key={b.key} className="ins-row" data-to-check="1">
+              <div key={b.key} className="ins-row" data-to-check="1" data-issue-key={b.key}>
                 <div className="ins-grow">
                   <strong>{b.title}</strong>
                   {b.detail ? <small>{b.detail}</small> : null}
@@ -234,11 +222,15 @@ export function TopBarControls(props: {
 
         <div className="ins-topline ins-between">
           <small>
-            {summary.checking
-              ? "Checking all sources…"
-              : summary.count === 0
-                ? "All sources and devices are current."
-                : `${summary.count} ${summary.count === 1 ? "item" : "items"} to check.`}
+            {summary.failed
+              ? "Could not load server source status."
+              : summary.checking
+                ? "Checking all sources…"
+                : summary.staleRefresh
+                  ? `Could not refresh · showing ${summary.count} ${summary.count === 1 ? "item" : "items"} from cached status.`
+                  : summary.count === 0
+                    ? "All sources and devices are current."
+                    : `${summary.count} ${summary.count === 1 ? "item" : "items"} to check.`}
           </small>
           <button
             type="button"

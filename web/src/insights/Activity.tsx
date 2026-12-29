@@ -1,7 +1,7 @@
 // Activity view (CONTRACT.md §2.3 Activity & §5.1).
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { insightsApi } from "./api";
+import { insightsApi, isApiError } from "./api";
 import { type BarSeries, DayBars } from "./charts/DayBars";
 import { DayLine } from "./charts/DayLine";
 import { Heatmap } from "./charts/Heatmap";
@@ -87,20 +87,30 @@ export function Activity({
   onNavigate: (hash: string, replace?: boolean) => void;
 }) {
   const store = useInsightsStore();
-  const [data, setData] = useState<ActivityResponse | null>(null);
-  const [loadedAt, setLoadedAt] = useState<number | null>(null);
+  const reqKey = `${range}|${repo}`;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    range: ActivityRange;
+    repo: string;
+    data: ActivityResponse;
+    at: number;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
+  const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
-  const [dayData, setDayData] = useState<ActivityDayResponse | null>(null);
+  const dayKey = day ? `${day}|${repo}` : "";
+  const [dayLoaded, setDayLoaded] = useState<{ key: string; data: ActivityDayResponse } | null>(null);
   const [dayLoading, setDayLoading] = useState(false);
-  const [dayError, setDayError] = useState<unknown>(null);
+  const [dayError, setDayError] = useState<{ key: string; err: unknown } | null>(null);
+  const [dayRetryNonce, setDayRetryNonce] = useState(0);
 
   const [openRepo, setOpenRepo] = useState<string>(() => readCurrentViewMemory().openRepo ?? "");
-  const [repoData, setRepoData] = useState<ActivityRepoResponse | null>(null);
+  const repoKey = openRepo ? `${openRepo}|${range}` : "";
+  const [repoLoaded, setRepoLoaded] = useState<{ key: string; data: ActivityRepoResponse } | null>(null);
   const [repoLoading, setRepoLoading] = useState(false);
-  const [repoError, setRepoError] = useState<unknown>(null);
+  const [repoError, setRepoError] = useState<{ key: string; err: unknown } | null>(null);
+  const [repoRetryNonce, setRepoRetryNonce] = useState(0);
 
   const [sort, setSort] = useState<[SortKey, 1 | -1]>(["commits", -1]);
   const [moreRuns, setMoreRuns] = useState(false);
@@ -110,30 +120,74 @@ export function Activity({
   const eventsRef = useRef<HTMLElement | null>(null);
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
+  const mainSeqRef = useRef(0);
+  const daySeqRef = useRef(0);
+  const repoSeqRef = useRef(0);
+  const knownReposRef = useRef<Set<string> | null>(null);
 
-  // Clear openRepo in memory when Hide amounts clears view memory or generation changes
+  // Restore openRepo from opaque history.state memory on generation change or same-view Back/Forward
   useEffect(() => {
-    setOpenRepo(readCurrentViewMemory().openRepo ?? "");
-  }, [store.generation]);
+    const syncMemory = () => setOpenRepo(readCurrentViewMemory().openRepo ?? "");
+    syncMemory();
+    window.addEventListener("popstate", syncMemory);
+    window.addEventListener("hashchange", syncMemory);
+    return () => {
+      window.removeEventListener("popstate", syncMemory);
+      window.removeEventListener("hashchange", syncMemory);
+    };
+  }, [store.generation, range, repo, day]);
 
   const fetchActivity = useCallback(
     async (signal: AbortSignal) => {
       const gen = genRef.current;
+      const seq = ++mainSeqRef.current;
+      const key = `${range}|${repo}`;
+
+      // Validate dynamic `repo` against known repo catalogue before sending an unvalidated query.
+      if (repo && knownReposRef.current && !knownReposRef.current.has(repo)) {
+        onNavigate(serializeInsightsRoute({ view: "activity", range, repo: "", day, focus }), true);
+        return;
+      }
+
       setLoading(true);
       setError(null);
       try {
-        const res = await insightsApi.activity(token, { range, repo: repo || null }, signal);
-        if (signal.aborted || !insightsStore.isCurrent(gen)) return;
-        setData(res);
-        setLoadedAt(Date.now());
-        setLoading(false);
-        if (repo && !res.repos.some((r) => r.id === repo)) {
-          onNavigate(serializeInsightsRoute({ view: "activity", range, repo: "", day, focus }), true);
+        let targetRepo: string | null = repo || null;
+        if (targetRepo && !knownReposRef.current) {
+          // Direct entry with a repo filter: fetch unfiltered first to validate the repository id.
+          const catalogRes = await insightsApi.activity(token, { range, repo: null }, signal);
+          if (signal.aborted || !insightsStore.isCurrent(gen) || mainSeqRef.current !== seq) return;
+          if (!catalogRes || typeof catalogRes !== "object" || !catalogRes.today || !Array.isArray(catalogRes.repos)) {
+            throw new Error("Invalid activity response");
+          }
+          knownReposRef.current = new Set(catalogRes.repos.map((r) => r.id));
+          if (!knownReposRef.current.has(targetRepo)) {
+            setLoaded({ key: `${range}|`, range, repo: "", data: catalogRes, at: Date.now() });
+            setLoading(false);
+            onNavigate(serializeInsightsRoute({ view: "activity", range, repo: "", day, focus }), true);
+            return;
+          }
         }
+
+        const res = await insightsApi.activity(token, { range, repo: targetRepo }, signal);
+        if (signal.aborted || !insightsStore.isCurrent(gen) || mainSeqRef.current !== seq) return;
+        if (!res || typeof res !== "object" || !res.today || !Array.isArray(res.repos)) {
+          throw new Error("Invalid activity response");
+        }
+        if (!targetRepo) {
+          knownReposRef.current = new Set(res.repos.map((r) => r.id));
+        }
+        setLoaded({ key, range, repo: targetRepo ?? "", data: res, at: Date.now() });
+        setLoading(false);
       } catch (err) {
-        if (signal.aborted) return;
+        if (signal.aborted || mainSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
-        setError(err);
+        // Contract §5.1 / Fable #6: on 404 not_found or 400 bad_request for a repo filter, drop it and refetch cleanly.
+        if (repo && isApiError(err) && (err.status === 404 || err.status === 400)) {
+          onNavigate(serializeInsightsRoute({ view: "activity", range, repo: "", day, focus }), true);
+          return;
+        }
+        setError({ key, err });
         setLoading(false);
       }
     },
@@ -157,23 +211,45 @@ export function Activity({
     };
   }, [fetchActivity, reloadNonce]);
 
-  // Fetch day events when `day` is selected
+  const data = loaded?.data ?? null;
+  const loadedAt = loaded?.at ?? null;
+  const displayRange: ActivityRange = loaded?.range ?? range;
+  const displayRepo: string = loaded?.repo ?? repo;
+  const isStaleFilter = Boolean(loaded && loaded.key !== reqKey);
+
+  // Fetch day events when `day` is selected, ONLY after validating `day` against the heatmap span.
   useEffect(() => {
     if (!day) {
-      setDayData(null);
+      setDayLoaded(null);
       setDayError(null);
       setDayLoading(false);
       return;
     }
+    if (!data) return;
+    const minDay = data.heatmap?.from ?? null;
+    const maxDay = data.heatmap?.to ?? data.today.utc;
+    if ((minDay && day < minDay) || day > maxDay || day > data.today.utc) {
+      setDayLoaded(null);
+      setDayError(null);
+      setDayLoading(false);
+      onNavigate(serializeInsightsRoute({ view: "activity", range, repo, day: null, focus: null }), true);
+      return;
+    }
+    if (repo && knownReposRef.current && !knownReposRef.current.has(repo)) {
+      return;
+    }
+
     const gen = genRef.current;
+    const seq = ++daySeqRef.current;
+    const key = `${day}|${repo}`;
     const ctrl = new AbortController();
     setDayLoading(true);
     setDayError(null);
     insightsApi
       .activityDay(token, { day, repo: repo || null }, ctrl.signal)
       .then((res) => {
-        if (ctrl.signal.aborted || !insightsStore.isCurrent(gen)) return;
-        setDayData(res);
+        if (ctrl.signal.aborted || !insightsStore.isCurrent(gen) || daySeqRef.current !== seq) return;
+        setDayLoaded({ key, data: res });
         setDayLoading(false);
         if (focus === "events") {
           requestAnimationFrame(() => {
@@ -183,41 +259,52 @@ export function Activity({
         }
       })
       .catch((err) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || daySeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
-        setDayError(err);
+        if (isApiError(err) && (err.status === 404 || err.status === 400)) {
+          onNavigate(serializeInsightsRoute({ view: "activity", range, repo, day: null, focus: null }), true);
+          return;
+        }
+        setDayError({ key, err });
         setDayLoading(false);
       });
     return () => ctrl.abort();
-  }, [token, day, repo, focus]);
+  }, [token, day, repo, range, focus, data, dayRetryNonce, reloadNonce, onNavigate]);
 
   // Fetch expanded repository details when `openRepo` changes
   useEffect(() => {
     if (!openRepo) {
-      setRepoData(null);
+      setRepoLoaded(null);
       setRepoError(null);
       setRepoLoading(false);
       return;
     }
     const gen = genRef.current;
+    const seq = ++repoSeqRef.current;
+    const key = `${openRepo}|${range}`;
     const ctrl = new AbortController();
     setRepoLoading(true);
     setRepoError(null);
     insightsApi
       .activityRepo(token, { repo: openRepo, range }, ctrl.signal)
       .then((res) => {
-        if (ctrl.signal.aborted || !insightsStore.isCurrent(gen)) return;
-        setRepoData(res);
+        if (ctrl.signal.aborted || !insightsStore.isCurrent(gen) || repoSeqRef.current !== seq) return;
+        setRepoLoaded({ key, data: res });
         setRepoLoading(false);
       })
       .catch((err) => {
-        if (ctrl.signal.aborted) return;
+        if (ctrl.signal.aborted || repoSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
-        setRepoError(err);
+        setRepoError({ key, err });
         setRepoLoading(false);
       });
     return () => ctrl.abort();
-  }, [token, openRepo, range]);
+  }, [token, openRepo, range, repoRetryNonce, reloadNonce]);
+
+  const dayData = dayLoaded && dayLoaded.key === dayKey ? dayLoaded.data : null;
+  const dayErrActive = dayError && dayError.key === dayKey ? dayError.err : null;
+  const repoData = repoLoaded && repoLoaded.key === repoKey ? repoLoaded.data : null;
+  const repoErrActive = repoError && repoError.key === repoKey ? repoError.err : null;
 
   const updateRoute = (
     patch: Partial<{ range: ActivityRange; repo: string; day: Day | null; focus: "events" | null }>,
@@ -377,7 +464,8 @@ export function Activity({
           {r.repo_name} / {r.workflow} #{r.run_number}
         </button>
         <small>
-          {formatTimeInOffset(r.finished_at, 0)} UTC · {formatDuration(r.duration_s)}
+          {formatDayShort(new Date(r.finished_at).toISOString().slice(0, 10))} · {formatTimeInOffset(r.finished_at, 0)}{" "}
+          UTC · {formatDuration(r.duration_s)}
         </small>
       </div>
       {runStatusPill(r)}
@@ -445,14 +533,35 @@ export function Activity({
       </div>
 
       <div className="ins-stack">
-        {error && loadedAt ? (
+        {isStaleFilter && loading ? (
+          <div className="ins-box ins-between" role="status">
+            <StatusPill tone="info">
+              Loading {range}{repo ? ` · ${data.repos.find((r) => r.id === repo)?.name ?? repo}` : ""}… Showing{" "}
+              {displayRange}
+              {displayRepo ? ` · ${data.repos.find((r) => r.id === displayRepo)?.name ?? displayRepo}` : ""}
+            </StatusPill>
+          </div>
+        ) : error && loadedAt ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
-              Refresh failed · showing data from {formatTimeInOffset(loadedAt, offset)} {formatOffsetLabel(offset)}
+              {isStaleFilter
+                ? `Could not load ${range}${repo ? ` · ${repo}` : ""} · showing ${displayRange}${displayRepo ? ` · ${displayRepo}` : ""} from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`
+                : `Refresh failed · showing data from ${formatTimeInOffset(loadedAt, offset)} ${formatOffsetLabel(offset)}`}
             </StatusPill>
-            <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
-              Retry
-            </button>
+            <div className="ins-actions">
+              {isStaleFilter ? (
+                <button
+                  type="button"
+                  className="ins-link"
+                  onClick={() => updateRoute({ range: displayRange, repo: displayRepo })}
+                >
+                  Keep {displayRange}
+                </button>
+              ) : null}
+              <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -502,13 +611,12 @@ export function Activity({
               <ValueText>
                 {data.summary.streak.current === null
                   ? "—"
-                  : `${data.summary.streak.current} ${data.summary.streak.current === 1 ? "day" : "days"}`}
+                  : `${data.summary.streak.current} ${data.summary.streak.current === 1 ? "day" : "days"}${data.summary.streak.current_unconfirmed ? " (unconfirmed)" : ""}`}
               </ValueText>
               <small>
-                {data.summary.streak.current_unconfirmed ? "Unconfirmed · " : ""}
                 {data.summary.streak.longest === null
                   ? "Longest unknown"
-                  : `Longest ${data.summary.streak.longest} days${data.summary.streak.longest_or_more ? " or more" : ""}`}
+                  : `Longest ${data.summary.streak.longest} ${data.summary.streak.longest === 1 ? "day" : "days"}${data.summary.streak.longest_or_more ? " or more" : ""}`}
               </small>
             </div>
           </section>
@@ -544,19 +652,21 @@ export function Activity({
                     {formatDayFull(day)}
                     {repo ? ` · ${data.repos.find((r) => r.id === repo)?.name ?? repo}` : ""}
                   </h3>
-                  <button
-                    type="button"
-                    className="ins-link"
-                    onClick={() => updateRoute({ day: null, focus: null })}
-                  >
-                    Clear day
-                  </button>
                 </div>
 
                 {dayLoading && !dayData ? (
                   <p className="quiet small ins-space-sm">Loading day events…</p>
-                ) : dayError ? (
-                  <p className="ins-err ins-space-sm">Could not load events for this day.</p>
+                ) : dayErrActive ? (
+                  <div className="ins-between ins-space-sm" role="alert">
+                    <p className="ins-err">Could not load events for {formatDayFull(day)}.</p>
+                    <button
+                      type="button"
+                      className="ins-link"
+                      onClick={() => setDayRetryNonce((n) => n + 1)}
+                    >
+                      Retry
+                    </button>
+                  </div>
                 ) : dayData ? (
                   dayData.state === "missing" || dayData.state === "pending" ? (
                     <p className="ins-space-sm">Unknown · No data was collected for this day.</p>
@@ -565,9 +675,9 @@ export function Activity({
                       <p>
                         {dayData.state === "incomplete" && dayData.commits !== null
                           ? `At least ${dayData.commits} ${dayData.commits === 1 ? "commit" : "commits"} (incomplete)`
-                          : `${formatInteger(dayData.commits)} commits`}{" "}
-                        · {formatInteger(dayData.reviews)} reviews given · {formatInteger(dayData.ci_passed)} CI passed
-                        · {formatInteger(dayData.ci_failed)} failed
+                          : `${formatInteger(dayData.commits)} ${dayData.commits === 1 ? "commit" : "commits"}`}{" "}
+                        · {formatInteger(dayData.reviews)} {dayData.reviews === 1 ? "review" : "reviews"} given ·{" "}
+                        {formatInteger(dayData.ci_passed)} CI passed · {formatInteger(dayData.ci_failed)} failed
                       </p>
                       {dayData.by_repo.length > 0 ? (
                         <div className="ins-legend ins-space-sm">
@@ -777,31 +887,65 @@ export function Activity({
                                   {formatInteger(r.reviews)} reviews · Median run {formatDuration(r.median_run_s)} ·
                                   Last commit {r.last_commit ? formatDayShort(r.last_commit) : "—"}
                                 </p>
-                                {repoLoading && (!repoData || repoData.repo !== r.repo) ? (
+                                {repoLoading && !repoData ? (
                                   <p className="quiet small ins-space-sm">Loading repository events…</p>
-                                ) : repoError ? (
-                                  <p className="ins-err ins-space-sm">Could not load repository events.</p>
+                                ) : repoErrActive ? (
+                                  <div className="ins-between ins-space-sm" role="alert">
+                                    <p className="ins-err">Could not load repository events.</p>
+                                    <button
+                                      type="button"
+                                      className="ins-link"
+                                      onClick={() => setRepoRetryNonce((n) => n + 1)}
+                                    >
+                                      Retry
+                                    </button>
+                                  </div>
                                 ) : repoData && repoData.repo === r.repo ? (
-                                  <div className="ins-pair ins-space-sm">
-                                    <div>
-                                      <h4>Pull requests · {repoData.pull_requests.length}</h4>
-                                      {repoData.pull_requests.length > 0 ? (
-                                        repoData.pull_requests.map(renderPrRow)
-                                      ) : (
-                                        <p className="quiet small">
-                                          {repoData.lists_complete ? "No PR events." : "List incomplete."}
-                                        </p>
-                                      )}
-                                    </div>
-                                    <div>
-                                      <h4>Failed runs · {repoData.failed_runs.length}</h4>
-                                      {repoData.failed_runs.length > 0 ? (
-                                        repoData.failed_runs.map(renderRunRow)
-                                      ) : (
-                                        <p className="quiet small">
-                                          {repoData.lists_complete ? "No failed runs." : "List incomplete."}
-                                        </p>
-                                      )}
+                                  <div className="ins-space-sm">
+                                    {!repoData.lists_complete ? (
+                                      <p className="ins-space-bottom">
+                                        <StatusPill tone="warn">Event lists may be incomplete for this window</StatusPill>
+                                      </p>
+                                    ) : null}
+                                    <div className="ins-pair">
+                                      <div>
+                                        <h4>
+                                          Pull requests ·{" "}
+                                          {repoData.lists_complete
+                                            ? repoData.pull_requests.length
+                                            : repoData.pull_requests.length > 0
+                                              ? `at least ${repoData.pull_requests.length} (incomplete)`
+                                              : "incomplete"}
+                                        </h4>
+                                        {repoData.pull_requests.length > 0 ? (
+                                          repoData.pull_requests.map(renderPrRow)
+                                        ) : (
+                                          <p className="quiet small">
+                                            {repoData.lists_complete
+                                              ? "No PR events."
+                                              : "Event list incomplete for this window."}
+                                          </p>
+                                        )}
+                                      </div>
+                                      <div>
+                                        <h4>
+                                          Failed runs ·{" "}
+                                          {repoData.lists_complete
+                                            ? repoData.failed_runs.length
+                                            : repoData.failed_runs.length > 0
+                                              ? `at least ${repoData.failed_runs.length} (incomplete)`
+                                              : "incomplete"}
+                                        </h4>
+                                        {repoData.failed_runs.length > 0 ? (
+                                          repoData.failed_runs.map(renderRunRow)
+                                        ) : (
+                                          <p className="quiet small">
+                                            {repoData.lists_complete
+                                              ? "No failed runs."
+                                              : "Event list incomplete for this window."}
+                                          </p>
+                                        )}
+                                      </div>
                                     </div>
                                   </div>
                                 ) : null}
@@ -926,7 +1070,11 @@ export function Activity({
                   <h2>CI pass rate</h2>
                   <p>
                     {data.ci.state === "ok"
-                      ? `${formatPercent(data.ci.pass_rate)} · ${formatInteger(data.ci.passed)} passed out of ${formatInteger((data.ci.passed ?? 0) + (data.ci.failed ?? 0))} · UTC`
+                      ? `${formatPercent(data.ci.pass_rate)} · ${formatInteger(data.ci.passed)} passed out of ${
+                          data.ci.passed !== null && data.ci.failed !== null
+                            ? formatInteger(data.ci.passed + data.ci.failed)
+                            : "—"
+                        } · UTC`
                       : data.ci.state === "no_runs"
                         ? "No completed runs in this period · UTC"
                         : data.ci.state === "partial_coverage"
@@ -943,6 +1091,15 @@ export function Activity({
                 series={[{ id: "pass_rate", name: "Passed", color: "var(--s1)", values: data.ci.pass_rate_daily }]}
                 fixedGrid={[0, 25, 50, 75, 100]}
                 height={170}
+                hatchIndices={
+                  new Set(
+                    data.ci.days
+                      .map((_, k) =>
+                        data.ci!.passed_daily[k] === null || data.ci!.failed_daily[k] === null ? k : -1,
+                      )
+                      .filter((k) => k >= 0),
+                  )
+                }
                 formatValue={(v, _s, k) => {
                   if (v !== null) return `${v}%`;
                   const p = data.ci?.passed_daily[k];
@@ -1005,70 +1162,81 @@ export function Activity({
           </div>
         ) : null}
 
-        {/* Latest runs */}
+        {/* Latest runs (Interop #6: handle [] and null identically, deciding empty copy strictly from data.ci.state) */}
         {data.errors.latest_runs ? (
           <BlockErrorCard title="Latest runs" onRetry={() => setReloadNonce((n) => n + 1)} />
-        ) : data.latest_runs ? (
-          <section className="ins-panel">
-            <div className="ins-head">
-              <div>
-                <h2>Latest runs</h2>
-                <p>Finished in UTC · {ghThrough}</p>
-              </div>
-              <button
-                type="button"
-                className="ins-link"
-                onClick={() => insightsStore.setSourcesDialogOpen(true)}
-              >
-                Source status
-              </button>
-            </div>
-            {data.latest_runs.length === 0 ? (
-              <p className="quiet small">No runs in this period.</p>
-            ) : (
-              <>
-                <table className="ins-table ins-fold ins-recent" aria-label="Latest runs">
-                  <thead>
-                    <tr>
-                      <th scope="col">Workflow</th>
-                      <th scope="col">Result</th>
-                      <th scope="col">Duration</th>
-                      <th scope="col">Finished (UTC)</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {data.latest_runs.slice(0, moreRuns ? 8 : 4).map((r) => (
-                      <tr key={r.id}>
-                        <td>
-                          <button type="button" className="ins-link" onClick={() => setActiveRun(r)}>
-                            {r.repo_name} / {r.workflow}
-                          </button>
-                          <small>#{r.run_number}</small>
-                        </td>
-                        <td>{runStatusPill(r)}</td>
-                        <td className="num">{formatDuration(r.duration_s)}</td>
-                        <td>
-                          {formatDayShort(new Date(r.finished_at).toISOString().slice(0, 10))} ·{" "}
-                          {formatTimeInOffset(r.finished_at, 0)}
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {data.latest_runs.length > 4 ? (
+        ) : (
+          (() => {
+            const latestRuns = data.latest_runs ?? [];
+            return (
+              <section className="ins-panel">
+                <div className="ins-head">
+                  <div>
+                    <h2>Latest runs</h2>
+                    <p>Finished in UTC · {ghThrough}</p>
+                  </div>
                   <button
                     type="button"
-                    className="ins-btn ins-space-sm"
-                    aria-expanded={moreRuns}
-                    onClick={() => setMoreRuns((v) => !v)}
+                    className="ins-link"
+                    onClick={() => insightsStore.setSourcesDialogOpen(true)}
                   >
-                    {moreRuns ? "Show fewer runs" : `Show all ${data.latest_runs.length} runs`}
+                    Source status
                   </button>
-                ) : null}
-              </>
-            )}
-          </section>
-        ) : null}
+                </div>
+                {latestRuns.length === 0 ? (
+                  <p className="quiet small">
+                    {data.ci?.state === "no_coverage"
+                      ? "No CI coverage in this period."
+                      : data.ci?.state === "partial_coverage"
+                        ? "No runs recorded across covered days (CI coverage is partial)."
+                        : "No runs in this period."}
+                  </p>
+                ) : (
+                  <>
+                    <table className="ins-table ins-fold ins-recent" aria-label="Latest runs">
+                      <thead>
+                        <tr>
+                          <th scope="col">Workflow</th>
+                          <th scope="col">Result</th>
+                          <th scope="col">Duration</th>
+                          <th scope="col">Finished (UTC)</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {latestRuns.slice(0, moreRuns ? 8 : 4).map((r) => (
+                          <tr key={r.id}>
+                            <td>
+                              <button type="button" className="ins-link" onClick={() => setActiveRun(r)}>
+                                {r.repo_name} / {r.workflow}
+                              </button>
+                              <small>#{r.run_number}</small>
+                            </td>
+                            <td>{runStatusPill(r)}</td>
+                            <td className="num">{formatDuration(r.duration_s)}</td>
+                            <td>
+                              {formatDayShort(new Date(r.finished_at).toISOString().slice(0, 10))} ·{" "}
+                              {formatTimeInOffset(r.finished_at, 0)}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {latestRuns.length > 4 ? (
+                      <button
+                        type="button"
+                        className="ins-btn ins-space-sm"
+                        aria-expanded={moreRuns}
+                        onClick={() => setMoreRuns((v) => !v)}
+                      >
+                        {moreRuns ? "Show fewer runs" : `Show all ${latestRuns.length} runs`}
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </section>
+            );
+          })()
+        )}
       </div>
 
       {/* PR detail dialog */}

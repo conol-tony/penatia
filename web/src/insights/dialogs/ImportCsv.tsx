@@ -1,12 +1,32 @@
-// CSV import preview and confirmation dialog (CONTRACT.md §2.3 #14 & #15).
+// CSV bank statement import dialog: file + account + optional period -> preview -> confirm (CONTRACT.md §2.3 #14 & #15).
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { insightsApi, isApiError } from "../api";
-import { formatDayRange, formatDayShort } from "../dates";
+import { formatDayRange, formatDayShort, formatMonthYear } from "../dates";
 import { formatMoney, MASK } from "../money";
 import { insightsStore } from "../store";
-import type { Day, ImportPreview } from "../types";
+import type { Day, ImportPreview, TxFlow } from "../types";
 import { Dialog, StatusPill } from "../ui";
+
+function flowDisplayLabel(flow: TxFlow | null): string {
+  if (!flow) return "—";
+  if (flow === "spend") return "Purchase";
+  if (flow === "refund") return "Refund";
+  if (flow === "income") return "Income";
+  if (flow === "transfer") return "Transfer · excluded";
+  return "Work · excluded";
+}
+
+interface BoundPreview {
+  bytes: Uint8Array;
+  query: {
+    account: string;
+    name: string;
+    period_from?: string;
+    period_to?: string;
+  };
+  data: ImportPreview;
+}
 
 export function ImportCsvDialog({
   open,
@@ -23,29 +43,46 @@ export function ImportCsvDialog({
   todayLocal: Day;
   hide: boolean;
   onClose: () => void;
-  onImported: (message: string) => Promise<void>;
+  onImported: (message: string, initiatedHash: string, rejectedRowsWarning: boolean) => Promise<void>;
 }) {
-  const [account, setAccount] = useState(accounts[0] ?? "dbs-savings");
+  const openSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
+  const previewSeqRef = useRef(0);
+
+  // Start blank when no real account alias exists (never hardcode fixture aliases in production!).
+  const [account, setAccount] = useState(accounts[0] ?? "");
   const [includePeriod, setIncludePeriod] = useState(true);
   const [periodFrom, setPeriodFrom] = useState("");
   const [periodTo, setPeriodTo] = useState("");
   const [fileName, setFileName] = useState("");
   const [csvBytes, setCsvBytes] = useState<Uint8Array | null>(null);
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [boundPreview, setBoundPreview] = useState<BoundPreview | null>(null);
   const [unknownLayout, setUnknownLayout] = useState<{ found: string[]; required: string[] } | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
+  // Initialize draft ONLY on open transition; background refreshes of `accounts` never reset active forms.
   useEffect(() => {
-    if (!open) return;
-    setAccount(accounts[0] ?? "dbs-savings");
+    if (!open) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        openSeqRef.current += 1;
+        previewSeqRef.current += 1;
+      }
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    openSeqRef.current += 1;
+    previewSeqRef.current += 1;
+    setAccount(accounts[0] ?? "");
     setIncludePeriod(true);
     setPeriodFrom("");
     setPeriodTo("");
     setFileName("");
     setCsvBytes(null);
-    setPreview(null);
+    setBoundPreview(null);
     setUnknownLayout(null);
     setBusy(false);
     setError("");
@@ -53,7 +90,7 @@ export function ImportCsvDialog({
   }, [open, accounts]);
 
   const handleFileChange = async (file: File | null) => {
-    setPreview(null);
+    setBoundPreview(null);
     setUnknownLayout(null);
     setError("");
     setNotice("");
@@ -67,17 +104,32 @@ export function ImportCsvDialog({
     setCsvBytes(new Uint8Array(buf));
   };
 
-  const runPreview = async () => {
-    if (!csvBytes || !fileName) {
+  const runPreview = async (override?: {
+    bytes: Uint8Array;
+    query: BoundPreview["query"];
+    preserveNotice?: boolean;
+  }) => {
+    const bytes = override?.bytes ?? csvBytes;
+    const query =
+      override?.query ??
+      (() => {
+        const cleanAccount = account.trim();
+        return {
+          account: cleanAccount,
+          name: fileName,
+          ...(includePeriod ? { period_from: periodFrom, period_to: periodTo } : {}),
+        };
+      })();
+
+    if (!bytes || !query.name) {
       setError("Choose a CSV file first.");
       return;
     }
-    const cleanAccount = account.trim();
-    if (!/^[a-z0-9-]{1,40}$/.test(cleanAccount)) {
+    if (!/^[a-z0-9-]{1,40}$/.test(query.account)) {
       setError("Account alias must be 1–40 lowercase letters, digits or hyphens.");
       return;
     }
-    if (includePeriod) {
+    if (!override && includePeriod) {
       if (!periodFrom || !periodTo) {
         setError("Enter both statement start and end dates, or switch to rows only.");
         return;
@@ -89,25 +141,24 @@ export function ImportCsvDialog({
     }
 
     const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const pSeq = ++previewSeqRef.current;
+    const initiatedHash = window.location.hash;
+    // Invalidate any prior preview before re-previewing so a failed reload can never confirm obsolete state.
+    setBoundPreview(null);
     setBusy(true);
     setError("");
-    setNotice("");
+    if (!override?.preserveNotice) setNotice("");
     setUnknownLayout(null);
 
     try {
-      const res = await insightsApi.previewImport(
-        token,
-        {
-          account: cleanAccount,
-          name: fileName,
-          ...(includePeriod ? { period_from: periodFrom, period_to: periodTo } : {}),
-        },
-        csvBytes,
-      );
-      if (!insightsStore.isCurrent(gen)) return;
-      setPreview(res);
+      const res = await insightsApi.previewImport(token, query, bytes);
+      if (!insightsStore.isCurrent(gen) || openSeqRef.current !== submitSeq || previewSeqRef.current !== pSeq) return;
+      if (window.location.hash !== initiatedHash) return;
+      setBoundPreview({ bytes, query, data: res });
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || previewSeqRef.current !== pSeq) return;
       if (isApiError(err) && err.status === 422 && err.code === "unknown_layout") {
         const found = Array.isArray(err.details?.columns_found)
           ? (err.details.columns_found as unknown[]).map(String)
@@ -120,13 +171,18 @@ export function ImportCsvDialog({
         setError(isApiError(err) ? err.message : "Could not preview CSV file.");
       }
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && previewSeqRef.current === pSeq && insightsStore.isCurrent(gen)) {
+        setBusy(false);
+      }
     }
   };
 
   const confirmImport = async () => {
-    if (!preview || !csvBytes) return;
+    if (!boundPreview) return;
+    const snap = boundPreview;
     const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const initiatedHash = window.location.hash;
     setBusy(true);
     setError("");
     setNotice("");
@@ -135,29 +191,43 @@ export function ImportCsvDialog({
       const res = await insightsApi.confirmImport(
         token,
         {
-          account: preview.account,
-          name: preview.file_name,
-          ...(preview.period ? { period_from: preview.period.from, period_to: preview.period.to } : {}),
-          sha256: preview.sha256,
-          preview: preview.preview,
+          account: snap.query.account,
+          name: snap.query.name,
+          ...(snap.query.period_from && snap.query.period_to
+            ? { period_from: snap.query.period_from, period_to: snap.query.period_to }
+            : {}),
+          sha256: snap.data.sha256,
+          preview: snap.data.preview,
         },
-        csvBytes,
+        snap.bytes,
       );
       if (!insightsStore.isCurrent(gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
       const summary =
         res.warning === "rejected_rows"
           ? `${res.rows_new} ${res.rows_new === 1 ? "row" : "rows"} imported · ${res.rows_rejected} rejected — statement period was not recorded because a row could not be read.`
           : `${res.rows_new} ${res.rows_new === 1 ? "transaction" : "transactions"} imported`;
-      await onImported(summary);
-      onClose();
+      await onImported(summary, initiatedHash, res.warning === "rejected_rows");
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       if (isApiError(err) && err.status === 409) {
         if (err.code === "preview_changed") {
-          setNotice("Ledger rules or rows changed since preview. Review the updated preview below.");
-          await runPreview();
+          setNotice("Ledger rules or rows changed since preview. Review the updated preview below before confirming.");
+          // Invalidate old confirmation and re-preview using the exact immutable bytes and query.
+          await runPreview({ bytes: snap.bytes, query: snap.query, preserveNotice: true });
         } else if (err.code === "already_imported") {
-          setError("This CSV file has already been imported for this account.");
+          const atMs = typeof err.details?.imported_at === "number" ? err.details.imported_at : null;
+          setError(
+            atMs
+              ? `This CSV file was already imported for this account on ${formatDayShort(new Date(atMs).toISOString().slice(0, 10))}.`
+              : "This CSV file has already been imported for this account.",
+          );
         } else {
           setError(err.message);
         }
@@ -165,9 +235,11 @@ export function ImportCsvDialog({
         setError(isApiError(err) ? err.message : "Could not import CSV.");
       }
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
     }
   };
+
+  const preview = boundPreview?.data ?? null;
 
   return (
     <Dialog
@@ -192,7 +264,7 @@ export function ImportCsvDialog({
               data-autofocus
               onClick={() => {
                 setUnknownLayout(null);
-                setPreview(null);
+                setBoundPreview(null);
               }}
             >
               Choose another file
@@ -208,8 +280,8 @@ export function ImportCsvDialog({
           ) : null}
 
           <p>
-            <strong>{preview.file_name}</strong> · {preview.rows} rows · {preview.new} new · {preview.duplicate}{" "}
-            duplicates · {preview.rejected} rejected
+            <strong>{preview.file_name}</strong> → Account <strong>{preview.account}</strong> · {preview.rows} rows ·{" "}
+            {preview.new} new · {preview.duplicate} duplicates · {preview.rejected} rejected
           </p>
 
           {preview.warning === "rejected_rows" ? (
@@ -227,6 +299,15 @@ export function ImportCsvDialog({
             <p className="quiet small">Rows only · no statement coverage period will be certified.</p>
           )}
 
+          {preview.coverage_after.length > 0 ? (
+            <p className="quiet small">
+              Resulting coverage:{" "}
+              {preview.coverage_after
+                .map((c) => `${formatMonthYear(c.month)} through ${c.through ? formatDayShort(c.through) : "not certified"}`)
+                .join(" · ")}
+            </p>
+          ) : null}
+
           <div className="ins-table-region" tabIndex={0} role="region" aria-label="CSV import preview">
             <table className="ins-table ins-fold" aria-label="CSV import preview">
               <thead>
@@ -234,6 +315,7 @@ export function ImportCsvDialog({
                   <th scope="col">Result</th>
                   <th scope="col">Date</th>
                   <th scope="col">Merchant</th>
+                  <th scope="col">Flow &amp; rule</th>
                   <th scope="col">Amount</th>
                 </tr>
               </thead>
@@ -258,7 +340,24 @@ export function ImportCsvDialog({
                         : hide
                           ? MASK
                           : item.merchant ?? "—"}
-                      {item.category ? <small>{item.category}</small> : null}
+                      {item.manual_match ? (
+                        <small>Matches manual entry #{item.manual_match}</small>
+                      ) : null}
+                    </td>
+                    <td>
+                      {item.result === "rejected" ? (
+                        "—"
+                      ) : (
+                        <>
+                          <span>
+                            {flowDisplayLabel(item.flow)}
+                            {item.category ? ` · ${item.category}` : ""}
+                          </span>
+                          {item.rule ? (
+                            <small>Rule: {hide ? MASK : `contains “${item.rule.pattern}”`}</small>
+                          ) : null}
+                        </>
+                      )}
                     </td>
                     <td className="num">
                       {item.amount !== null ? formatMoney(item.amount, "SGD", { signed: true, hide }) : "—"}
@@ -281,7 +380,7 @@ export function ImportCsvDialog({
               className="ins-btn"
               disabled={busy}
               onClick={() => {
-                setPreview(null);
+                setBoundPreview(null);
                 setError("");
                 setNotice("");
               }}
@@ -314,9 +413,11 @@ export function ImportCsvDialog({
             void runPreview();
           }}
         >
-          <p className="quiet small">
-            Choose a DBS CSV export to preview. Nothing is saved until you confirm.
-          </p>
+          {notice ? (
+            <div className="ins-box ins-warn" role="alert">
+              {notice}
+            </div>
+          ) : null}
 
           <label className="ins-field">
             <span>CSV file</span>
@@ -333,10 +434,11 @@ export function ImportCsvDialog({
             <span>Account alias</span>
             <input
               name="account"
-              value={account}
               list="ins-import-accounts"
-              maxLength={40}
               required
+              pattern={"[a-z0-9\\-]{1,40}"}
+              placeholder="e.g. bank-savings"
+              value={account}
               onChange={(e) => setAccount(e.target.value)}
             />
             <datalist id="ins-import-accounts">

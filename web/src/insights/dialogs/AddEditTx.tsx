@@ -5,7 +5,7 @@ import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, MASK, parseMoneyCents, parseUserMoneyInput } from "../money";
 import { insightsStore } from "../store";
-import type { Day, Tx, TxFlow } from "../types";
+import type { Day, PersonalResponse, Tx, TxFlow } from "../types";
 import { Dialog } from "../ui";
 
 const FLOW_OPTIONS: readonly { value: TxFlow; label: string }[] = [
@@ -36,6 +36,48 @@ function initialAmountStr(tx: Tx | null, hide: boolean): string {
   return `${(abs / 100n).toString()}.${(abs % 100n).toString().padStart(2, "0")}`;
 }
 
+function describeTxChanges(before: Tx, after: Tx, hide: boolean): string[] {
+  const diffs: string[] = [];
+  if (before.flow !== after.flow) diffs.push(`flow: ${before.flow} → ${after.flow}`);
+  if (before.category !== after.category) {
+    diffs.push(`category: ${before.category ?? "Uncategorised"} → ${after.category ?? "Uncategorised"}`);
+  }
+  if (before.note !== after.note) {
+    diffs.push(hide ? "note changed (hidden)" : `note: “${before.note || "(empty)"}” → “${after.note || "(empty)"}”`);
+  }
+  if (before.merchant !== after.merchant) {
+    diffs.push(hide ? "merchant changed (hidden)" : `merchant: ${before.merchant} → ${after.merchant}`);
+  }
+  if (before.amount !== after.amount) {
+    diffs.push(
+      `amount: ${formatMoney(before.amount, before.ccy, { hide })} → ${formatMoney(after.amount, after.ccy, { hide })}`,
+    );
+  }
+  if (before.day !== after.day) {
+    diffs.push(`date: ${formatDayShort(before.day)} → ${formatDayShort(after.day)}`);
+  }
+  if (diffs.length === 0) diffs.push(`version ${before.version} → ${after.version}`);
+  return diffs;
+}
+
+interface DirtyFlags {
+  merchant: boolean;
+  flow: boolean;
+  category: boolean;
+  amount: boolean;
+  day: boolean;
+  note: boolean;
+}
+
+const CLEAN_DIRTY: DirtyFlags = {
+  merchant: false,
+  flow: false,
+  category: false,
+  amount: false,
+  day: false,
+  note: false,
+};
+
 export function AddEditTxDialog({
   open,
   token,
@@ -60,12 +102,23 @@ export function AddEditTxDialog({
   accounts: readonly string[];
   hide: boolean;
   onClose: () => void;
-  onReloadNeeded: () => Promise<void>;
-  onSaved: (message: string, focusId?: string) => Promise<void>;
+  onReloadNeeded: () => Promise<PersonalResponse | null | void>;
+  onSaved: (message: string, focusId?: string, initiatedHash?: string, targetMonth?: string) => Promise<void>;
 }) {
-  const isManual = !tx || tx.origin === "manual";
   // Fresh client_id per dialog opening, reused on retry (TASK-20.md §3).
   const clientIdRef = useRef<string>("");
+  const openSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
+
+  // Frozen opening snapshot: never silently adopts refreshed versions or turns Edit into Add!
+  const [mode, setMode] = useState<"add" | "edit">("add");
+  const [openingTx, setOpeningTx] = useState<Tx | null>(null);
+  const [expectedVersion, setExpectedVersion] = useState<number>(1);
+  const [dirty, setDirty] = useState<DirtyFlags>(CLEAN_DIRTY);
+
+  // Explicit opt-in for replacing hidden stored merchant/note while Hide amounts is active.
+  const [replaceMerchant, setReplaceMerchant] = useState(false);
+  const [replaceNote, setReplaceNote] = useState(false);
 
   const [merchant, setMerchant] = useState("");
   const [flow, setFlow] = useState<TxFlow>("spend");
@@ -74,59 +127,113 @@ export function AddEditTxDialog({
   const [day, setDay] = useState(defaultDay);
   const [account, setAccount] = useState("");
   const [note, setNote] = useState("");
-  const [expectedVersion, setExpectedVersion] = useState<number>(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [flowError, setFlowError] = useState("");
-  const [conflictNote, setConflictNote] = useState("");
+  const [conflictState, setConflictState] = useState<{
+    message: string;
+    latest: Tx | null;
+    changes: string[];
+    loadFailed: boolean;
+  } | null>(null);
 
-  // Reset form state only when the dialog opens or switches to a different transaction id.
-  const prevOpenKeyRef = useRef<string>("");
+  // Initialize form state ONLY on open transition; background refreshes never mutate drafts or expectedVersion.
   useEffect(() => {
     if (!open) {
-      prevOpenKeyRef.current = "";
-      return;
-    }
-    const key = tx ? `edit:${tx.id}` : "add";
-    if (prevOpenKeyRef.current === key) {
-      // Same transaction reloaded after conflict: update expectedVersion only, preserve user draft!
-      if (tx && tx.version !== expectedVersion) {
-        setExpectedVersion(tx.version);
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        openSeqRef.current += 1;
       }
       return;
     }
-    prevOpenKeyRef.current = key;
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+    openSeqRef.current += 1;
     clientIdRef.current = generateClientId();
-    setMerchant(tx?.merchant ?? "");
+
+    const nextMode: "add" | "edit" = tx ? "edit" : "add";
+    setMode(nextMode);
+    setOpeningTx(tx);
+    setExpectedVersion(tx?.version ?? 1);
+    setDirty(CLEAN_DIRTY);
+    setReplaceMerchant(false);
+    setReplaceNote(false);
+    setMerchant(tx ? (hide ? "" : tx.merchant) : "");
     setFlow(tx?.flow ?? "spend");
     setCategory(tx?.category ?? "");
     setAmount(initialAmountStr(tx, hide));
     setDay(tx?.day ?? defaultDay);
-    setAccount(tx?.account ?? accounts[0] ?? "personal");
-    setNote(tx?.note ?? "");
-    setExpectedVersion(tx?.version ?? 1);
+    setAccount(tx?.account ?? accounts[0] ?? "");
+    setNote(tx ? (hide ? "" : tx.note) : "");
     setError("");
     setFlowError("");
-    setConflictNote("");
+    setConflictState(null);
     setBusy(false);
-  }, [open, tx, defaultDay, accounts, hide, expectedVersion]);
+  }, [open, tx, defaultDay, accounts, hide]);
 
+  // If Hide amounts is toggled ON while dialog is open, scrub untouched stored text from inputs immediately.
+  useEffect(() => {
+    if (!open || !hide || mode !== "edit") return;
+    if (!dirty.note) {
+      setNote("");
+      setReplaceNote(false);
+    }
+    if (!dirty.merchant) {
+      setMerchant("");
+      setReplaceMerchant(false);
+    }
+    if (!dirty.amount) {
+      setAmount("");
+    }
+  }, [open, hide, mode, dirty.note, dirty.merchant, dirty.amount]);
+
+  const isEdit = mode === "edit";
+  const isManual = !isEdit || openingTx?.origin === "manual";
+  const rowMissingOnRefresh = isEdit && openingTx !== null && tx === null;
   const categoryDisabled = flow !== "spend" && flow !== "refund";
+  const noteConcealed = isEdit && hide && Boolean(openingTx?.note) && !replaceNote;
+  const merchantConcealed = isEdit && isManual && hide && Boolean(openingTx?.merchant) && !replaceMerchant;
+
+  const reconcileConflict = () => {
+    if (!conflictState?.latest) return;
+    const latest = conflictState.latest;
+    setOpeningTx(latest);
+    setExpectedVersion(latest.version);
+    // Keep user's explicitly edited fields; adopt latest values for fields the user did NOT edit.
+    if (!dirty.flow) setFlow(latest.flow);
+    if (!dirty.category) setCategory(latest.category ?? "");
+    if (!dirty.note) setNote(hide ? "" : latest.note);
+    if (!dirty.merchant) setMerchant(hide ? "" : latest.merchant);
+    if (!dirty.amount) setAmount(initialAmountStr(latest, hide));
+    if (!dirty.day) setDay(latest.day);
+    setConflictState(null);
+    setError("");
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError("");
     setFlowError("");
-    setConflictNote("");
 
-    const gen = insightsStore.getGeneration();
-    const trimmedNote = note.trim();
-    if (trimmedNote.length > 200) {
-      setError("Note must be at most 200 characters.");
+    if (rowMissingOnRefresh) {
+      setError("This transaction is no longer present in the loaded month and cannot be updated.");
+      return;
+    }
+    if (conflictState) {
+      setError("Review the changes above and confirm updating the latest version before saving.");
       return;
     }
 
-    if (!tx) {
+    const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const initiatedHash = window.location.hash;
+
+    if (!isEdit) {
+      const trimmedNote = note.trim();
+      if (trimmedNote.length > 200) {
+        setError("Note must be at most 200 characters.");
+        return;
+      }
       const trimmedMerchant = merchant.trim();
       if (!trimmedMerchant || trimmedMerchant.length > 80) {
         setError("Enter a merchant name (1–80 characters).");
@@ -155,13 +262,21 @@ export function AddEditTxDialog({
           ...(account ? { account } : {}),
         });
         if (!insightsStore.isCurrent(gen)) return;
+        if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+          insightsStore.invalidateTodayCache(gen);
+          void insightsStore.refreshSources();
+          return;
+        }
         await onSaved(
           res.possible_duplicate ? "Possible duplicate · counted once" : "Transaction added",
           res.possible_duplicate ? "ins-review" : "ins-transactions",
+          initiatedHash,
+          res.tx?.day?.slice(0, 7) ?? day.slice(0, 7),
         );
-        onClose();
+        if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
       } catch (err) {
         if (insightsStore.handleError(err, gen)) return;
+        if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
         if (isApiError(err)) {
           if (err.code === "invalid_transition") setFlowError(err.message);
           else setError(err.message);
@@ -169,12 +284,13 @@ export function AddEditTxDialog({
           setError("Could not save transaction.");
         }
       } finally {
-        if (insightsStore.isCurrent(gen)) setBusy(false);
+        if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
       }
       return;
     }
 
-    // Edit existing transaction (PATCH)
+    // Edit existing transaction (PATCH) — validate and send ONLY explicitly edited fields!
+    if (!openingTx) return;
     const body: {
       expected_version: number;
       flow?: TxFlow;
@@ -185,54 +301,104 @@ export function AddEditTxDialog({
       day?: Day;
     } = { expected_version: expectedVersion };
 
-    if (flow !== tx.flow) body.flow = flow;
+    if (dirty.flow && flow !== openingTx.flow) {
+      body.flow = flow;
+    }
     const nextCat = categoryDisabled ? null : category || null;
-    if (nextCat !== tx.category) body.category = nextCat;
-    if (trimmedNote !== tx.note) body.note = trimmedNote;
-
-    if (isManual) {
-      const trimmedMerchant = merchant.trim();
-      if (!trimmedMerchant || trimmedMerchant.length > 80) {
-        setError("Enter a merchant name (1–80 characters).");
+    if ((dirty.category || (dirty.flow && categoryDisabled)) && nextCat !== openingTx.category) {
+      body.category = nextCat;
+    }
+    if (dirty.note) {
+      const trimmedNote = note.trim();
+      if (trimmedNote.length > 200) {
+        setError("Note must be at most 200 characters.");
         return;
       }
-      if (trimmedMerchant !== tx.merchant) body.merchant = trimmedMerchant;
+      if (trimmedNote !== openingTx.note) {
+        body.note = trimmedNote;
+      }
+    }
 
-      if (!(hide && amount.trim() === "")) {
+    if (isManual) {
+      if (dirty.merchant) {
+        const trimmedMerchant = merchant.trim();
+        if (!trimmedMerchant || trimmedMerchant.length > 80) {
+          setError("Enter a merchant name (1–80 characters).");
+          return;
+        }
+        if (trimmedMerchant !== openingTx.merchant) body.merchant = trimmedMerchant;
+      }
+      if (dirty.amount && !(hide && amount.trim() === "")) {
         const parsedAmount = parseUserMoneyInput(amount, { allowZero: false, maxMajor: 9_999_999n });
         if (!parsedAmount) {
           setError("Enter a positive amount up to 9,999,999 with at most two decimals.");
           return;
         }
-        const prevCents = parseMoneyCents(tx.amount);
+        const prevCents = parseMoneyCents(openingTx.amount);
         const absPrev = prevCents !== null ? (prevCents < 0n ? -prevCents : prevCents) : null;
         if (parseMoneyCents(parsedAmount) !== absPrev) body.amount = parsedAmount;
       }
-
-      if (!day || day > todayLocal) {
-        setError(`Choose a date on or before ${formatDayShort(todayLocal)}.`);
-        return;
+      if (dirty.day) {
+        if (!day || day > todayLocal) {
+          setError(`Choose a date on or before ${formatDayShort(todayLocal)}.`);
+          return;
+        }
+        if (day !== openingTx.day) body.day = day;
       }
-      if (day !== tx.day) body.day = day;
     }
 
     setBusy(true);
     try {
-      const res = await insightsApi.patchTransaction(token, tx.id, body);
+      const res = await insightsApi.patchTransaction(token, openingTx.id, body);
       if (!insightsStore.isCurrent(gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
       await onSaved(
         res.possible_duplicate ? "Possible duplicate · counted once" : "Transaction updated",
         res.possible_duplicate ? "ins-review" : "ins-transactions",
+        initiatedHash,
+        res.tx?.day?.slice(0, 7),
       );
-      onClose();
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       if (isApiError(err)) {
         if (err.status === 409 && err.code === "conflict") {
-          setConflictNote(
-            "This transaction changed elsewhere. The latest version has been loaded; your draft is kept so you can save again.",
-          );
-          await onReloadNeeded();
+          try {
+            const fresh = await onReloadNeeded();
+            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+            const latestRow =
+              fresh && "transactions" in fresh
+                ? fresh.transactions.find((t) => t.id === openingTx.id) ?? null
+                : null;
+            if (!latestRow) {
+              setConflictState({
+                message: "This transaction changed elsewhere and is no longer in the loaded month.",
+                latest: null,
+                changes: [],
+                loadFailed: fresh === null,
+              });
+            } else {
+              setConflictState({
+                message: `This transaction changed elsewhere (version ${openingTx.version} → ${latestRow.version}). Your draft is kept.`,
+                latest: latestRow,
+                changes: describeTxChanges(openingTx, latestRow, hide),
+                loadFailed: false,
+              });
+            }
+          } catch {
+            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+            setConflictState({
+              message: "This transaction changed elsewhere, and the latest version could not be loaded.",
+              latest: null,
+              changes: [],
+              loadFailed: true,
+            });
+          }
         } else if (err.status === 422 && err.code === "invalid_transition") {
           setFlowError(err.message);
         } else {
@@ -242,45 +408,86 @@ export function AddEditTxDialog({
         setError("Could not update transaction.");
       }
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
     }
   };
 
   return (
-    <Dialog open={open} title={tx ? "Edit transaction" : "Add transaction"} onClose={onClose}>
+    <Dialog open={open} title={isEdit ? "Edit transaction" : "Add transaction"} onClose={onClose}>
       <form className="ins-form" onSubmit={handleSubmit}>
-        {conflictNote ? (
+        {rowMissingOnRefresh ? (
           <div className="ins-box ins-warn" role="alert">
-            {conflictNote}
+            This transaction is no longer present in the loaded month. Close this dialog or reload the month before editing.
+          </div>
+        ) : null}
+
+        {conflictState ? (
+          <div className="ins-box ins-warn" role="alert">
+            <p>{conflictState.message}</p>
+            {conflictState.changes.length > 0 ? (
+              <p className="quiet small ins-space-sm">Changed: {conflictState.changes.join(" · ")}</p>
+            ) : null}
+            {conflictState.latest ? (
+              <div className="ins-actions ins-space-sm">
+                <button type="button" className="ins-btn ins-primary" onClick={reconcileConflict}>
+                  Apply my draft to latest (v{conflictState.latest.version})
+                </button>
+              </div>
+            ) : null}
           </div>
         ) : null}
 
         {isManual ? (
           <label className="ins-field">
             <span>Merchant</span>
-            <input
-              name="merchant"
-              maxLength={80}
-              list="ins-recent-merchants"
-              required
-              data-autofocus
-              value={merchant}
-              onChange={(e) => setMerchant(e.target.value)}
-            />
-            <datalist id="ins-recent-merchants">
-              {merchantsRecent.map((m) => (
-                <option key={m} value={m} />
-              ))}
-            </datalist>
+            {merchantConcealed ? (
+              <div className="ins-between ins-box">
+                <span className="quiet small">Saved merchant hidden while amounts are hidden</span>
+                <button
+                  type="button"
+                  className="ins-link"
+                  onClick={() => {
+                    setReplaceMerchant(true);
+                    setMerchant("");
+                    setDirty((d) => ({ ...d, merchant: true }));
+                  }}
+                >
+                  Replace merchant
+                </button>
+              </div>
+            ) : (
+              <>
+                <input
+                  name="merchant"
+                  maxLength={80}
+                  list={hide ? undefined : "ins-recent-merchants"}
+                  required={!merchantConcealed}
+                  data-autofocus
+                  placeholder={hide ? "Enter replacement merchant" : ""}
+                  value={merchant}
+                  onChange={(e) => {
+                    setMerchant(e.target.value);
+                    setDirty((d) => ({ ...d, merchant: true }));
+                  }}
+                />
+                {!hide ? (
+                  <datalist id="ins-recent-merchants">
+                    {merchantsRecent.map((m) => (
+                      <option key={m} value={m} />
+                    ))}
+                  </datalist>
+                ) : null}
+              </>
+            )}
           </label>
-        ) : (
+        ) : openingTx ? (
           <div className="ins-box">
-            <strong>{hide ? MASK : tx.merchant}</strong>
+            <strong>{hide ? MASK : openingTx.merchant}</strong>
             <p className="quiet small">
-              {formatDayShort(tx.day)} · {formatMoney(tx.amount, tx.ccy, { signed: true, hide })} · DBS CSV
+              {formatDayShort(openingTx.day)} · {formatMoney(openingTx.amount, openingTx.ccy, { signed: true, hide })} · DBS CSV
             </p>
           </div>
-        )}
+        ) : null}
 
         <div className="ins-pair ins-pair-keep">
           <label className="ins-field">
@@ -291,6 +498,7 @@ export function AddEditTxDialog({
               aria-invalid={flowError ? "true" : undefined}
               onChange={(e) => {
                 setFlow(e.target.value as TxFlow);
+                setDirty((d) => ({ ...d, flow: true }));
                 setFlowError("");
               }}
             >
@@ -313,7 +521,10 @@ export function AddEditTxDialog({
               name="category"
               disabled={categoryDisabled}
               value={categoryDisabled ? "" : category}
-              onChange={(e) => setCategory(e.target.value)}
+              onChange={(e) => {
+                setCategory(e.target.value);
+                setDirty((d) => ({ ...d, category: true }));
+              }}
             >
               <option value="">Decide later</option>
               {categoryOptions.map((c) => (
@@ -332,10 +543,13 @@ export function AddEditTxDialog({
               <input
                 name="amount"
                 inputMode="decimal"
-                placeholder={tx && hide ? "Keep hidden amount" : "0.00"}
-                required={!(tx && hide)}
+                placeholder={isEdit && hide ? "Keep hidden amount" : "0.00"}
+                required={!(isEdit && hide)}
                 value={amount}
-                onChange={(e) => setAmount(e.target.value)}
+                onChange={(e) => {
+                  setAmount(e.target.value);
+                  setDirty((d) => ({ ...d, amount: true }));
+                }}
               />
             </label>
             <label className="ins-field">
@@ -346,10 +560,13 @@ export function AddEditTxDialog({
                 required
                 max={todayLocal}
                 value={day}
-                onChange={(e) => setDay(e.target.value)}
+                onChange={(e) => {
+                  setDay(e.target.value);
+                  setDirty((d) => ({ ...d, day: true }));
+                }}
               />
             </label>
-            {!tx && accounts.length > 0 ? (
+            {!isEdit && accounts.length > 0 ? (
               <label className="ins-field">
                 <span>Account</span>
                 <select name="account" value={account} onChange={(e) => setAccount(e.target.value)}>
@@ -366,24 +583,46 @@ export function AddEditTxDialog({
 
         <label className="ins-field">
           <span>Note</span>
-          <input
-            name="note"
-            maxLength={200}
-            value={note}
-            placeholder={hide && tx?.note ? MASK : ""}
-            onChange={(e) => setNote(e.target.value)}
-          />
+          {noteConcealed ? (
+            <div className="ins-between ins-box">
+              <span className="quiet small">Saved note hidden while amounts are hidden</span>
+              <button
+                type="button"
+                className="ins-link"
+                onClick={() => {
+                  setReplaceNote(true);
+                  setNote("");
+                  setDirty((d) => ({ ...d, note: true }));
+                }}
+              >
+                Replace note
+              </button>
+            </div>
+          ) : (
+            <input
+              name="note"
+              maxLength={dirty.note || !isEdit ? 200 : undefined}
+              value={note}
+              placeholder={hide ? "Enter replacement note" : ""}
+              onChange={(e) => {
+                setNote(e.target.value);
+                setDirty((d) => ({ ...d, note: true }));
+              }}
+            />
+          )}
         </label>
 
         <p className="quiet small">
           {isManual
-            ? "Manual entries remain provisional until matched to a bank row. Enter a positive amount."
+            ? "Manual entries remain provisional until matched to a bank row. Enter a positive amount; choose Refund for a credit."
             : "DBS CSV · Posted amount, merchant and date are fixed."}
-          {tx?.category_source
+          {openingTx?.category_source
             ? ` Category source · ${
-                tx.category_source.by === "rule"
-                  ? `contains “${tx.category_source.pattern}”`
-                  : tx.category_source.by
+                openingTx.category_source.by === "rule"
+                  ? hide
+                    ? "rule (hidden)"
+                    : `contains “${openingTx.category_source.pattern}”`
+                  : openingTx.category_source.by
               }.`
             : ""}
         </p>
@@ -398,8 +637,12 @@ export function AddEditTxDialog({
           <button type="button" className="ins-btn" onClick={onClose} disabled={busy}>
             Cancel
           </button>
-          <button type="submit" className="ins-btn ins-primary" disabled={busy}>
-            {busy ? "Saving…" : tx ? "Save changes" : "Save transaction"}
+          <button
+            type="submit"
+            className="ins-btn ins-primary"
+            disabled={busy || rowMissingOnRefresh || Boolean(conflictState)}
+          >
+            {busy ? "Saving…" : isEdit ? "Save changes" : "Save transaction"}
           </button>
         </div>
       </form>

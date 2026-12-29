@@ -1,6 +1,6 @@
 // Set manual market price dialog (CONTRACT.md §2.3 #18 & §3.3).
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatUnitPrice, parseUserPriceInput } from "../money";
@@ -23,15 +23,26 @@ export function SetPriceDialog({
   todayLocal: Day;
   hide: boolean;
   onClose: () => void;
-  onSaved: (holdingId: string, message: string) => Promise<void>;
+  onSaved: (holdingId: string, message: string, initiatedHash: string) => Promise<void>;
 }) {
   const [price, setPrice] = useState("");
   const [day, setDay] = useState(todayLocal);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const openSeqRef = useRef(0);
+  const wasOpenKeyRef = useRef("");
 
   useEffect(() => {
-    if (!open || !holding) return;
+    if (!open || !holding) {
+      if (wasOpenKeyRef.current) {
+        wasOpenKeyRef.current = "";
+        openSeqRef.current += 1;
+      }
+      return;
+    }
+    if (wasOpenKeyRef.current === holding.id) return;
+    wasOpenKeyRef.current = holding.id;
+    openSeqRef.current += 1;
     setPrice("");
     setDay(todayLocal);
     setBusy(false);
@@ -54,6 +65,8 @@ export function SetPriceDialog({
     }
 
     const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const initiatedHash = window.location.hash;
     setBusy(true);
     try {
       await insightsApi.setManualPrice(token, {
@@ -62,13 +75,19 @@ export function SetPriceDialog({
         day,
       });
       if (!insightsStore.isCurrent(gen)) return;
-      await onSaved(holding.id, `${holding.name} price saved for ${formatDayShort(day)}`);
-      onClose();
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
+      await onSaved(holding.id, `${holding.name} price saved for ${formatDayShort(day)}`, initiatedHash);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       setError(isApiError(err) ? err.message : "Could not save price.");
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
     }
   };
 

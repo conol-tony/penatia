@@ -1,14 +1,16 @@
-// Compact sparkline / mini bar chart for Today tiles. Breaks at null gaps.
+// Compact sparkline / mini bar chart for Today tiles. Breaks at null gaps and includes 0 baseline for bars.
 
 import { useId } from "react";
 
 export function Spark({
   values,
+  label = "Trend",
   color = "var(--s1)",
   bars = false,
   hide = false,
 }: {
   values: readonly (number | null)[];
+  label?: string;
   color?: string;
   bars?: boolean;
   hide?: boolean;
@@ -19,8 +21,9 @@ export function Spark({
 
   const w = 300;
   const h = 36;
+  // Bar sparklines always include 0 in [low, high] so all-negative bars never drop their zero baseline (Finding #12).
   const low = bars ? Math.min(0, ...clean) : Math.min(...clean);
-  const high = Math.max(...clean);
+  const high = bars ? Math.max(0, ...clean) : Math.max(...clean);
   const span = high - low || 1;
   const y = (v: number) => h - 2 - ((v - low) / span) * (h - 5);
 
@@ -71,9 +74,14 @@ export function Spark({
     }
   }
 
+  const missingCount = values.length - clean.length;
+  const accessibleSummary = hide
+    ? `${label}: amounts hidden`
+    : `${label}: ${clean.length} recorded ${clean.length === 1 ? "point" : "points"}${missingCount > 0 ? `, ${missingCount} missing` : ""}`;
+
   return (
-    <div className="ins-mini" aria-hidden="true" data-hidden-amounts={hide ? "1" : undefined}>
-      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none">
+    <div className="ins-mini" data-hidden-amounts={hide ? "1" : undefined}>
+      <svg viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" role="img" aria-label={accessibleSummary}>
         <defs>
           <pattern
             id={`ins-gap-${uid}`}

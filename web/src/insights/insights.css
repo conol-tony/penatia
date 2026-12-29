@@ -695,12 +695,18 @@
   background-image: repeating-linear-gradient(-45deg, transparent 0 4px, var(--line) 4px 5px);
 }
 
+.ins-seven i.ins-bar-missing {
+  background: transparent;
+  border: 1px dashed var(--muted);
+  background-image: repeating-linear-gradient(-45deg, transparent 0 4px, color-mix(in oklch, var(--muted) 32%, transparent) 4px 5px);
+}
+
 .ins-seven a:hover {
   background: var(--raised);
   color: var(--accent);
 }
 
-/* Swatches, tracks, fragments */
+/* Swatches, tracks, fragments (M13: trailing middot never wraps onto the start of the next line) */
 .ins-fragments {
   display: inline-flex;
   flex-wrap: wrap;
@@ -712,12 +718,24 @@
   position: relative;
 }
 
-.ins-fragments > span + span::before {
+.ins-fragments > span:not(:last-child)::after {
   content: "·";
   position: absolute;
-  inset-inline-end: 100%;
+  inset-inline-start: 100%;
   width: 1em;
   text-align: center;
+}
+
+.ins-count-warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.ins-place-crumbs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 2px;
 }
 
 .ins-legend {
@@ -822,6 +840,25 @@
   background: var(--raised);
   border: 1px solid var(--line);
   font-size: var(--fs-13);
+}
+
+/* Floating readout for mouse/keyboard avoids layout shift on hover (Fable #15); touch keeps fixed in-flow bar. */
+.ins-readout-float {
+  position: absolute;
+  top: 8px;
+  right: 12px;
+  margin-top: 0;
+  z-index: 20;
+  pointer-events: none;
+  min-width: 180px;
+  max-width: min(320px, calc(100% - 24px));
+  box-shadow: var(--ins-shadow);
+}
+
+.ins-heat-readout {
+  min-height: 24px;
+  display: flex;
+  align-items: center;
 }
 
 .ins-readout-rows {
@@ -1412,6 +1449,37 @@
   }
 }
 
+@media (max-width: 859px) {
+  /* Phone & small-tablet minimum 44x44 CSS px touch targets (mockup line 655, Astra #13, Fable #16). */
+  .ins-btn,
+  .ins-iconbtn,
+  .ins-link,
+  .ins-place-link,
+  .ins-sort,
+  .ins-machine-links a,
+  .ins-disclosure summary,
+  .ins-check,
+  .ins-seg button,
+  .ins-seg a,
+  .ins-expand,
+  .ins-page select,
+  .ins-page input:not([type="checkbox"]),
+  .ins-category,
+  .ins-arcs button,
+  .ins-drawer-nav a {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .ins-place-link,
+  .ins-machine-links a,
+  .ins-disclosure summary,
+  .ins-sort {
+    display: inline-flex;
+    align-items: center;
+  }
+}
+
 @media (max-width: 680px) {
   .ins-page {
     --ins-gap: 12px;
@@ -1445,18 +1513,6 @@
   .ins-trio,
   .ins-personal-kpis {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .ins-btn,
-  .ins-iconbtn,
-  .ins-seg button,
-  .ins-seg a,
-  .ins-expand,
-  .ins-page select,
-  .ins-page input:not([type="checkbox"]),
-  .ins-category,
-  .ins-arcs button {
-    min-height: 44px;
   }
 
   .ins-provider {

@@ -11,7 +11,7 @@ import {
   formatOffsetLabel,
   formatTimeInOffset,
 } from "./dates";
-import { dayStateMark } from "./issues";
+import { dayStateMark, formatCoverageQualifications } from "./issues";
 import {
   centsToPlotNumber,
   formatMoney,
@@ -77,22 +77,6 @@ export function SpendingHeader({
   );
 }
 
-function formatCoverageExcludes(coverage: Coverage): string | null {
-  if (coverage.excludes.length === 0) return null;
-  const parts = coverage.excludes.map((ex) => {
-    if (ex.reason === "not_configured") return `${ex.name} (not configured)`;
-    if (ex.reason === "awaiting") return `${ex.name} (waiting for first run)`;
-    if (ex.from && ex.to) return `${ex.name} for ${formatDayRange(ex.from, ex.to)}`;
-    return ex.name;
-  });
-  return `Partial · excludes ${parts.join(", ")}`;
-}
-
-function formatCoveragePending(coverage: Coverage): string | null {
-  if (coverage.pending.length === 0) return null;
-  return coverage.pending.map((p) => `${p.name} ${formatDayShort(p.day)} pending`).join(" · ");
-}
-
 function budgetPill(state: Provider["budget_state"]) {
   switch (state) {
     case "over":
@@ -114,9 +98,6 @@ function budgetPill(state: Provider["budget_state"]) {
 
 function monthBudgetPill(percent: number | null, coverage: Coverage) {
   if (coverage.excludes.length > 0) return <StatusPill tone="warn">Partial coverage</StatusPill>;
-  if (coverage.pending.length > 0 || coverage.provisional.length > 0) {
-    return <StatusPill tone="info">Recorded to date</StatusPill>;
-  }
   if (percent === null) return <StatusPill tone="info">No budget</StatusPill>;
   if (percent > 100) return <StatusPill tone="crit">Over budget</StatusPill>;
   if (percent === 100) return <StatusPill tone="crit">At budget</StatusPill>;
@@ -174,32 +155,40 @@ export function SpendingWork({
   const [reloadNonce, setReloadNonce] = useState(0);
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
+  const reqSeqRef = useRef(0);
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
 
   const fetchWork = useCallback(
     async (signal: AbortSignal) => {
       const gen = genRef.current;
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await insightsApi.spendingWork(token, { range, fixed }, signal);
-        if (signal.aborted || !insightsStore.isCurrent(gen)) return;
+        if (signal.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return;
+        if (!res || typeof res !== "object" || !res.month || !Array.isArray(res.providers) || !res.daily) {
+          throw new Error("Invalid work spending response");
+        }
         setData(res);
         setLoadedAt(Date.now());
         setLoading(false);
-        if (provider && !res.providers.some((p) => p.id === provider)) {
+        const curProvider = providerRef.current;
+        if (curProvider && !res.providers.some((p) => p.id === curProvider)) {
           onNavigate(
             serializeInsightsRoute({ view: "work", range, provider: "", fixed }),
             true,
           );
         }
       } catch (err) {
-        if (signal.aborted) return;
+        if (signal.aborted || reqSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
         setError(err);
         setLoading(false);
       }
     },
-    [token, range, fixed, provider, onNavigate],
+    [token, range, fixed, onNavigate],
   );
 
   useEffect(() => {
@@ -264,12 +253,13 @@ export function SpendingWork({
 
   const { month, providers, daily } = data;
   const offset = data.today.utc_offset_minutes;
-  const excludeNote = formatCoverageExcludes(month.coverage);
-  const pendingNote = formatCoveragePending(month.coverage);
-  const provisionalOnly =
-    month.coverage.excludes.length === 0 &&
-    (month.coverage.pending.length > 0 || month.coverage.provisional.length > 0);
-  const estimatedNames = month.coverage.estimated.map((e) => `${e.name} estimated until invoiced`);
+  const monthQual = formatCoverageQualifications(month.coverage);
+  const dailyQual = formatCoverageQualifications(daily.coverage);
+  const excludeNote = monthQual.excludesText;
+  const pendingNote = monthQual.pendingText;
+  const provisionalNote = monthQual.provisionalText;
+  const provisionalOnly = monthQual.provisionalOnly;
+  const estimatedNote = monthQual.estimatedText;
   const monthName = formatMonthName(month.id);
 
   // Month delta vs previous (only when both non-null and no excludes)
@@ -384,7 +374,9 @@ export function SpendingWork({
                 </p>
                 <div className="ins-work-meter">
                   {monthBudgetPill(month.percent, month.coverage)}
-                  <TrackBar value={month.percent ?? 0} max={100} marks={[50, 80, 100]} />
+                  {month.percent !== null ? (
+                    <TrackBar value={month.percent} max={100} marks={[50, 80, 100]} />
+                  ) : null}
                 </div>
               </section>
 
@@ -410,7 +402,9 @@ export function SpendingWork({
                   ) : (
                     <StatusPill tone="info">Not projected yet</StatusPill>
                   )}
-                  <TrackBar value={month.projection?.percent ?? 0} max={100} marks={[50, 80, 100]} />
+                  {month.projection && month.projection.percent !== null ? (
+                    <TrackBar value={month.projection.percent} max={100} marks={[50, 80, 100]} />
+                  ) : null}
                 </div>
               </section>
 
@@ -447,7 +441,8 @@ export function SpendingWork({
                         formatDayRange(month.from, month.through),
                         excludeNote,
                         pendingNote,
-                        ...estimatedNames,
+                        provisionalNote,
+                        estimatedNote,
                       ]}
                     />
                   </p>
@@ -508,12 +503,18 @@ export function SpendingWork({
                         <Swatch color={seriesColor(p.slot)} />
                         <span>{p.name}</span>
                       </span>
-                      <TrackBar
-                        value={p.percent ?? 0}
-                        max={115}
-                        color={seriesColor(p.slot)}
-                        marks={[50, 80, 100]}
-                      />
+                      {p.percent !== null ? (
+                        <TrackBar
+                          value={p.percent}
+                          max={115}
+                          color={seriesColor(p.slot)}
+                          marks={[50, 80, 100]}
+                        />
+                      ) : (
+                        <span className="ins-track-unknown quiet small" aria-hidden="true">
+                          —
+                        </span>
+                      )}
                       <span className="ins-right num">
                         {formatMoney(p.spent, "USD", { hide })}{" "}
                         <span className="quiet">
@@ -685,7 +686,7 @@ export function SpendingWork({
                   const notes: string[] = [];
                   for (const s of daily.series) {
                     const st = s.states[k];
-                    if (st && st !== "complete" && st !== "estimated") {
+                    if (st && st !== "complete") {
                       notes.push(`${s.name} ${dayStateMark(st).label.toLowerCase()}`);
                     }
                   }
@@ -698,8 +699,10 @@ export function SpendingWork({
                         <Swatch stripe />
                         Partial, pending or missing day
                       </span>,
-                      formatCoverageExcludes(daily.coverage),
-                      formatCoveragePending(daily.coverage),
+                      dailyQual.excludesText,
+                      dailyQual.pendingText,
+                      dailyQual.provisionalText,
+                      dailyQual.estimatedText,
                     ]}
                   />
                 }

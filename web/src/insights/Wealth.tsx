@@ -1,6 +1,6 @@
 // Wealth view (CONTRACT.md §2.3 Wealth, #16–#18 & §3.3).
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { insightsApi } from "./api";
 import { DayLine } from "./charts/DayLine";
 import { Ring } from "./charts/Ring";
@@ -97,10 +97,17 @@ export function Wealth({
 }) {
   const store = useInsightsStore();
   const hide = store.hide;
-  const [data, setData] = useState<WealthResponse | null>(null);
-  const [loadedAt, setLoadedAt] = useState<number | null>(null);
+  const reqKey = `${range}|${ccy}|${scope}`;
+  const [loaded, setLoaded] = useState<{
+    key: string;
+    range: WealthRange;
+    ccy: WealthCcy;
+    scope: WealthScope;
+    data: WealthResponse;
+    at: number;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
+  const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
 
   const [balanceDlg, setBalanceDlg] = useState<{ open: boolean; holdingId: string }>({
@@ -112,31 +119,59 @@ export function Wealth({
 
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
+  const reqSeqRef = useRef(0);
+  const holdingRef = useRef(holding);
+  holdingRef.current = holding;
+  const holdingsSectionRef = useRef<HTMLElement | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const fetchWealth = useCallback(
     async (signal?: AbortSignal) => {
       const gen = genRef.current;
+      const seq = ++reqSeqRef.current;
+      const key = `${range}|${ccy}|${scope}`;
       setLoading(true);
       setError(null);
       try {
         const res = await insightsApi.wealth(token, { range, ccy, scope }, signal);
-        if (signal?.aborted || !insightsStore.isCurrent(gen)) return;
-        setData(res);
-        setLoadedAt(Date.now());
+        if (signal?.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return;
+        if (!res || typeof res !== "object" || !res.today || !Array.isArray(res.accounts) || !Array.isArray(res.allocation)) {
+          throw new Error("Invalid wealth response");
+        }
+        const resolvedCcy: WealthCcy = res.ccy === "USD" || res.ccy === "SGD" ? res.ccy : ccy;
+        const resolvedScope: WealthScope = res.scope === "liquid" || res.scope === "all" ? res.scope : scope;
+        setLoaded({ key, range, ccy: resolvedCcy, scope: resolvedScope, data: res, at: Date.now() });
         setLoading(false);
+        const curHolding = holdingRef.current;
         const allHoldings = res.accounts.flatMap((a) => a.holdings);
-        if (holding && !allHoldings.some((h) => h.id === holding)) {
+        if (curHolding && !allHoldings.some((h) => h.id === curHolding)) {
           onNavigate(serializeInsightsRoute({ view: "wealth", range, ccy, scope, holding: "" }), true);
         }
       } catch (err) {
-        if (signal?.aborted) return;
+        if (signal?.aborted || reqSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
-        setError(err);
+        setError({ key, err });
         setLoading(false);
       }
     },
-    [token, range, ccy, scope, holding, onNavigate],
+    [token, range, ccy, scope, onNavigate],
   );
+
+  // Scroll/focus Holdings section when arriving directly with a `holding=` hash parameter.
+  const initialHoldingScrolledRef = useRef(false);
+  useEffect(() => {
+    if (!loaded || !holding || initialHoldingScrolledRef.current) return;
+    initialHoldingScrolledRef.current = true;
+    requestAnimationFrame(() => {
+      holdingsSectionRef.current?.scrollIntoView({ block: "nearest" });
+    });
+  }, [loaded, holding]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -169,34 +204,56 @@ export function Wealth({
     );
   };
 
-  const handleAfterWrite = async (holdingId: string, message: string) => {
+  const handleAfterWrite = async (holdingId: string, message: string, initiatedHash?: string) => {
     const gen = genRef.current;
-    await Promise.all([fetchWealth(), insightsStore.notifyAfterWrite(token, gen)]);
     if (!insightsStore.isCurrent(gen)) return;
+    const stillOnOrigin =
+      mountedRef.current &&
+      (!initiatedHash || window.location.hash === initiatedHash);
+    if (!stillOnOrigin) {
+      // User navigated away while write was in flight: refresh sources & invalidate /today
+      // so revisiting loads authoritative data, without hijacking navigation or toasting.
+      insightsStore.invalidateTodayCache(gen);
+      void insightsStore.refreshSources();
+      return;
+    }
+    await Promise.all([fetchWealth(), insightsStore.notifyAfterWrite(token, gen)]);
+    if (!mountedRef.current || !insightsStore.isCurrent(gen)) return;
+    if (initiatedHash && window.location.hash !== initiatedHash) return;
     updateRoute({ holding: holdingId });
     insightsStore.showToast(message);
   };
 
+  const data = loaded?.data ?? null;
+  const loadedAt = loaded?.at ?? null;
+  const displayCcy: WealthCcy = loaded?.ccy ?? ccy;
+  const displayScope: WealthScope = loaded?.scope ?? scope;
+  const displayRange: WealthRange = loaded?.range ?? range;
+  const isStaleFilter = Boolean(loaded && loaded.key !== reqKey);
+  const series = data?.series ?? null;
+
   const manualDotIndices = useMemo(() => {
-    if (!data) return new Set<number>();
+    if (!series || !Array.isArray(series.days) || !Array.isArray(series.manual_updates)) {
+      return new Set<number>();
+    }
     const map = new Map<string, number>();
-    data.series.days.forEach((d, idx) => map.set(d, idx));
+    series.days.forEach((d, idx) => map.set(d, idx));
     const set = new Set<number>();
-    for (const u of data.series.manual_updates) {
+    for (const u of series.manual_updates) {
       const idx = map.get(u.day);
       if (idx !== undefined) set.add(idx);
     }
     return set;
-  }, [data]);
+  }, [series]);
 
   const manualUpdateByDay = useMemo(() => {
     const map = new Map<string, string[]>();
-    if (!data) return map;
-    for (const u of data.series.manual_updates) {
+    if (!series || !Array.isArray(series.manual_updates)) return map;
+    for (const u of series.manual_updates) {
       map.set(u.day, u.holdings);
     }
     return map;
-  }, [data]);
+  }, [series]);
 
   if (!data && loading) {
     return (
@@ -259,7 +316,7 @@ export function Wealth({
     </div>
   );
 
-  if (data.state === "not_configured") {
+  if (data.state === "not_configured" || (data.accounts.length === 0 && !series)) {
     return (
       <div className="ins-page">
         <div className="ins-heading">
@@ -289,6 +346,7 @@ export function Wealth({
   }
 
   const allHoldings = data.accounts.flatMap((a) => a.holdings);
+  const holdingNameById = new Map(allHoldings.map((h) => [h.id, h.name]));
   const priceDlgHolding = priceDlgHoldingId
     ? allHoldings.find((h) => h.id === priceDlgHoldingId) ?? null
     : null;
@@ -315,36 +373,42 @@ export function Wealth({
     ),
   ];
 
-  // Trend series calculations
-  const seriesValues = data.series.values.map((v) => {
+  // Trend series calculations (guarded against null/empty series per §2.3)
+  const seriesDays = series?.days ?? [];
+  const seriesRawValues = series?.values ?? [];
+  const seriesStates = series?.states ?? [];
+  const seriesFx = series?.fx ?? [];
+  const seriesFxDay = series?.fx_day ?? [];
+  const seriesValues = seriesRawValues.map((v) => {
     const c = parseMoneyCents(v);
     return c === null ? null : centsToPlotNumber(c);
   });
-  const knownIndices = data.series.values
+  const knownIndices = seriesRawValues
     .map((v, idx) => (v !== null ? idx : -1))
     .filter((idx) => idx >= 0);
-  const missingDaysCount = data.series.days.length - knownIndices.length;
+  const missingDaysCount = seriesDays.length - knownIndices.length;
   const trendSpanText = (() => {
+    if (!series || seriesDays.length === 0) return "No historical snapshots yet";
     if (knownIndices.length === 0) return "No complete snapshots in this period";
     if (knownIndices.length === 1) return "One complete snapshot";
     const firstIdx = knownIndices[0]!;
     const lastIdx = knownIndices[knownIndices.length - 1]!;
-    const firstCents = parseMoneyCents(data.series.values[firstIdx]);
-    const lastCents = parseMoneyCents(data.series.values[lastIdx]);
+    const firstCents = parseMoneyCents(seriesRawValues[firstIdx]);
+    const lastCents = parseMoneyCents(seriesRawValues[lastIdx]);
     const diff = firstCents !== null && lastCents !== null ? lastCents - firstCents : null;
-    const firstDay = data.series.days[firstIdx]!;
-    const lastDay = data.series.days[lastIdx]!;
+    const firstDay = seriesDays[firstIdx]!;
+    const lastDay = seriesDays[lastIdx]!;
     const fmtBound = (d: string) =>
-      range === "12m" ? `${formatDayShort(d)} ${d.slice(0, 4)}` : formatDayShort(d);
-    return `${fmtBound(firstDay)} – ${fmtBound(lastDay)}${diff !== null ? ` · ${formatMoney(diff, ccy, { signed: true, hide })}` : ""}`;
+      displayRange === "12m" ? `${formatDayShort(d)} ${d.slice(0, 4)}` : formatDayShort(d);
+    return `${fmtBound(firstDay)} – ${fmtBound(lastDay)}${diff !== null ? ` · ${formatMoney(diff, displayCcy, { signed: true, hide })}` : ""}`;
   })();
 
-  const axisLabels = data.series.days.map((d, idx) => {
-    if (range === "12m") {
+  const axisLabels = seriesDays.map((d, idx) => {
+    if (displayRange === "12m") {
       const p = parseDay(d);
       if (!p) return formatDayShort(d);
       const mShort = formatMonthShort(`${p.y}-${String(p.m).padStart(2, "0")}`);
-      return idx === 0 || idx === data.series.days.length - 1 ? `${mShort} ’${String(p.y).slice(2)}` : mShort;
+      return idx === 0 || idx === seriesDays.length - 1 ? `${mShort} ’${String(p.y).slice(2)}` : mShort;
     }
     return formatDayShort(d);
   });
@@ -360,13 +424,16 @@ export function Wealth({
         <small>{sinceText}</small>
         <strong>
           {change?.amount !== null && change?.amount !== undefined
-            ? formatMoney(change.amount, ccy, { signed: true, hide })
+            ? formatMoney(change.amount, displayCcy, { signed: true, hide })
             : "—"}
         </strong>
         <small>{formatSignedPercentString(change?.percent, hide)}</small>
       </div>
     );
   };
+
+  const requestedLabel = `${scope === "liquid" ? "Liquid" : "All"} · ${ccy} · ${range}`;
+  const showingLabel = `${displayScope === "liquid" ? "Liquid" : "All"} · ${displayCcy} · ${displayRange}`;
 
   return (
     <div className="ins-page" aria-busy={loading}>
@@ -381,14 +448,34 @@ export function Wealth({
       </div>
 
       <div className="ins-stack">
-        {error && loadedAt ? (
+        {isStaleFilter && loading ? (
+          <div className="ins-box ins-between" role="status">
+            <StatusPill tone="info">
+              Loading {requestedLabel}… Showing {showingLabel}
+              {loadedAt ? ` from ${formatTimeInOffset(loadedAt, offset)} ${tz}` : ""}
+            </StatusPill>
+          </div>
+        ) : error && loadedAt ? (
           <div className="ins-box ins-warn ins-between" role="alert">
             <StatusPill tone="warn">
-              Refresh failed · showing data from {formatTimeInOffset(loadedAt, offset)} {tz}
+              {isStaleFilter
+                ? `Could not load ${requestedLabel} · showing ${showingLabel} from ${formatTimeInOffset(loadedAt, offset)} ${tz}`
+                : `Refresh failed · showing ${showingLabel} from ${formatTimeInOffset(loadedAt, offset)} ${tz}`}
             </StatusPill>
-            <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
-              Retry
-            </button>
+            <div className="ins-actions">
+              {isStaleFilter ? (
+                <button
+                  type="button"
+                  className="ins-link"
+                  onClick={() => updateRoute({ range: displayRange, ccy: displayCcy, scope: displayScope })}
+                >
+                  Keep {showingLabel}
+                </button>
+              ) : null}
+              <button type="button" className="ins-link" onClick={() => setReloadNonce((n) => n + 1)}>
+                Retry
+              </button>
+            </div>
           </div>
         ) : null}
 
@@ -396,9 +483,9 @@ export function Wealth({
         <div className="ins-pair">
           <section className="ins-panel ins-wealth-total">
             <div className="ins-kicker">
-              {scope === "liquid" ? "Liquid" : "Total"} assets · {ccy}
+              {displayScope === "liquid" ? "Liquid" : "Total"} assets · {displayCcy}
             </div>
-            <ValueText className="ins-large">{formatMoney(data.total, ccy, { hide })}</ValueText>
+            <ValueText className="ins-large">{formatMoney(data.total, displayCcy, { hide })}</ValueText>
             <p className="quiet small">
               {data.partial ? (
                 <Fragments
@@ -430,8 +517,8 @@ export function Wealth({
             </div>
 
             <p className="ins-space-sm quiet small">
-              {scope === "liquid" && data.excluded_illiquid !== null
-                ? `Excludes illiquid holdings (${formatMoney(data.excluded_illiquid, ccy, { hide })}).`
+              {displayScope === "liquid" && data.excluded_illiquid !== null
+                ? `Excludes illiquid holdings (${formatMoney(data.excluded_illiquid, displayCcy, { hide })}).`
                 : "Changes include manual balances and currency moves."}
             </p>
           </section>
@@ -451,7 +538,7 @@ export function Wealth({
             ) : (
               <Ring
                 slices={data.allocation}
-                ccy={ccy}
+                ccy={displayCcy}
                 hide={hide}
                 onSelect={(idx) => setAllocIdx(idx)}
               />
@@ -463,7 +550,7 @@ export function Wealth({
         <section className="ins-panel">
           <div className="ins-head">
             <div>
-              <h2>{scope === "liquid" ? "Liquid" : "Total"} assets over time</h2>
+              <h2>{displayScope === "liquid" ? "Liquid" : "Total"} assets over time</h2>
               <p>{trendSpanText}</p>
             </div>
             <SegmentedControl
@@ -474,65 +561,88 @@ export function Wealth({
             />
           </div>
 
-          <DayLine
-            name={`${scope === "liquid" ? "Liquid" : "Total"} assets over time`}
-            basis={`${ccy} · ${formatOffsetZoneName(offset)}`}
-            labels={data.series.days.map((d) => formatDayFull(d))}
-            axisLabels={axisLabels}
-            tickIndices={range === "12m" ? monthTickIndices(data.series.days) : undefined}
-            series={[
-              {
-                id: "total",
-                name: scope === "liquid" ? "Liquid assets" : "Total assets",
-                color: "var(--s1)",
-                values: seriesValues,
-              },
-            ]}
-            fillFirst
-            gapHatch
-            manualDotIndices={manualDotIndices}
-            formatValue={(_v, _s, k) => {
-              const raw = data.series.values[k];
-              if (raw === null || raw === undefined) {
-                return data.series.states[k] === "partial" ? "Partial snapshot" : "No snapshot";
+          {!series || seriesDays.length === 0 ? (
+            <EmptyState
+              title="No asset history yet"
+              description="Snapshots will appear once balances or market prices are recorded."
+            />
+          ) : (
+            <DayLine
+              name={`${displayScope === "liquid" ? "Liquid" : "Total"} assets over time`}
+              basis={`${displayCcy} · ${formatOffsetZoneName(offset)}`}
+              labels={seriesDays.map((d) => formatDayFull(d))}
+              axisLabels={axisLabels}
+              tickIndices={displayRange === "12m" ? monthTickIndices(seriesDays) : undefined}
+              series={[
+                {
+                  id: "total",
+                  name: displayScope === "liquid" ? "Liquid assets" : "Total assets",
+                  color: "var(--s1)",
+                  values: seriesValues,
+                },
+              ]}
+              fillFirst
+              gapHatch
+              manualDotIndices={manualDotIndices}
+              formatValue={(_v, _s, k) => {
+                const raw = seriesRawValues[k];
+                if (raw === null || raw === undefined) {
+                  return seriesStates[k] === "partial" ? "Partial snapshot" : "No snapshot";
+                }
+                return formatMoney(raw, displayCcy, { hide });
+              }}
+              formatAxis={(v) => formatMoneyAxis(BigInt(Math.round(v * 100)), displayCcy, hide, true)}
+              pointNote={(k) => {
+                const d = seriesDays[k]!;
+                const st = seriesStates[k];
+                const updates = manualUpdateByDay.get(d);
+                const fxRate = seriesFx[k];
+                const fxDay = seriesFxDay[k];
+                const parts: string[] = [];
+                if (st === "live") parts.push(`As of ${formatTimeInOffset(data.as_of, offset)} ${tz}`);
+                else if (st === "partial") parts.push("Partial snapshot");
+                else if (st === "missing") parts.push("No snapshot");
+                else parts.push("Nightly snapshot");
+                // Day change vs previous known snapshot in the series
+                const curC = parseMoneyCents(seriesRawValues[k]);
+                if (curC !== null && k > 0) {
+                  let prevIdx = k - 1;
+                  while (prevIdx >= 0 && seriesRawValues[prevIdx] === null) prevIdx--;
+                  if (prevIdx >= 0) {
+                    const prevC = parseMoneyCents(seriesRawValues[prevIdx]);
+                    if (prevC !== null) {
+                      parts.push(`Day change ${formatMoney(curC - prevC, displayCcy, { signed: true, hide })}`);
+                    }
+                  }
+                }
+                // Interop #2: holdings listed in manual_updates may be IDs or display names; map IDs if known, else show as given.
+                if (updates && updates.length > 0) {
+                  const labels = updates.map((u) => holdingNameById.get(u) ?? u);
+                  parts.push(`Manual update · ${labels.join(", ")}`);
+                }
+                if (!hide && fxRate) {
+                  parts.push(`USD/SGD ${formatRate(fxRate)}${fxDay ? ` (${formatDayShort(fxDay)})` : ""}`);
+                }
+                return parts.join(" · ");
+              }}
+              note={
+                <Fragments
+                  items={[
+                    missingDaysCount > 0 ? (
+                      <span key="g" className="ins-inline">
+                        <Swatch stripe />
+                        {missingDaysCount} {missingDaysCount === 1 ? "missing or partial day" : "missing or partial days"}
+                      </span>
+                    ) : null,
+                    partialLabel,
+                    `Daily FX · ${formatOffsetZoneName(offset)} dates`,
+                  ]}
+                />
               }
-              return formatMoney(raw, ccy, { hide });
-            }}
-            formatAxis={(v) => formatMoneyAxis(BigInt(Math.round(v * 100)), ccy, hide, true)}
-            pointNote={(k) => {
-              const d = data.series.days[k]!;
-              const st = data.series.states[k];
-              const updates = manualUpdateByDay.get(d);
-              const fxRate = data.series.fx[k];
-              const fxDay = data.series.fx_day[k];
-              const parts: string[] = [];
-              if (st === "live") parts.push(`As of ${formatTimeInOffset(data.as_of, offset)} ${tz}`);
-              else if (st === "partial") parts.push(partialLabel ?? "Partial snapshot");
-              else if (st === "missing") parts.push("No snapshot");
-              else parts.push("Nightly snapshot");
-              if (updates && updates.length > 0) parts.push(`Manual update · ${updates.join(", ")}`);
-              if (!hide && fxRate) {
-                parts.push(`USD/SGD ${formatRate(fxRate)}${fxDay ? ` (${formatDayShort(fxDay)})` : ""}`);
-              }
-              return parts.join(" · ");
-            }}
-            note={
-              <Fragments
-                items={[
-                  missingDaysCount > 0 ? (
-                    <span key="g" className="ins-inline">
-                      <Swatch stripe />
-                      {missingDaysCount} {missingDaysCount === 1 ? "missing or partial day" : "missing or partial days"}
-                    </span>
-                  ) : null,
-                  partialLabel,
-                  `Daily FX · ${formatOffsetZoneName(offset)} dates`,
-                ]}
-              />
-            }
-            emptyTitle="No complete snapshots"
-            emptyDescription="Select a longer range or enter missing prices and balances to see historical snapshots."
-          />
+              emptyTitle="No complete snapshots"
+              emptyDescription="Select a longer range or enter missing prices and balances to see historical snapshots."
+            />
+          )}
         </section>
 
         {/* Overdue / no-balance banners */}
@@ -554,7 +664,7 @@ export function Wealth({
         ))}
 
         {/* Holdings table */}
-        <section className="ins-panel" id="ins-holdings">
+        <section className="ins-panel" id="ins-holdings" ref={holdingsSectionRef} tabIndex={-1}>
           <div className="ins-head">
             <div>
               <h2>Holdings</h2>
@@ -583,21 +693,21 @@ export function Wealth({
                 <th scope="col">Holding</th>
                 <th scope="col">Quantity</th>
                 <th scope="col">Unit price</th>
-                <th scope="col">Value · {ccy}</th>
+                <th scope="col">Value · {displayCcy}</th>
                 <th scope="col">Share</th>
                 <th scope="col">Unrealised P/L</th>
               </tr>
             </thead>
             <tbody>
               {data.accounts.map((acct) => (
-                <>
-                  <tr key={`acct-${acct.name}`} className="ins-group">
+                <Fragment key={`acct-${acct.name}`}>
+                  <tr className="ins-group">
                     <th colSpan={6} scope="rowgroup">
                       <div className="ins-between">
                         <span>{acct.name}</span>
                         <b>
                           {acct.partial ? "Partial · " : ""}
-                          {formatMoney(acct.value, ccy, { hide })}
+                          {formatMoney(acct.value, displayCcy, { hide })}
                         </b>
                       </div>
                     </th>
@@ -606,16 +716,23 @@ export function Wealth({
                     const isOpen = holding === h.id;
                     const valueText =
                       h.value !== null
-                        ? formatMoney(h.value, ccy, { hide })
+                        ? formatMoney(h.value, displayCcy, { hide })
                         : h.state === "fx_missing"
                           ? "No rate"
                           : h.state === "price_missing"
                             ? "No price"
                             : "Unknown";
+                    // Interop #1: manual/balance holdings may carry price_source: "manual" and price_day equal to balance date.
+                    const manualDay = h.price_day ?? h.history[0]?.day ?? null;
+                    const manualSrcLabel = h.price_source
+                      ? formatPriceSourceLabel(h.price_source) === "manual"
+                        ? "Manual"
+                        : formatPriceSourceLabel(h.price_source)
+                      : "Manual";
 
                     return (
-                      <>
-                        <tr key={h.id} className={h.kind === "manual" ? "ins-manual" : undefined}>
+                      <Fragment key={h.id}>
+                        <tr className={h.kind === "manual" ? "ins-manual" : undefined}>
                           <td>
                             <button
                               type="button"
@@ -635,7 +752,7 @@ export function Wealth({
                                 <StatusPill tone="warn">No rate</StatusPill>
                               ) : h.kind === "manual" ? (
                                 <>
-                                  Manual · {h.history[0] ? formatDayShort(h.history[0].day) : "—"}{" "}
+                                  {manualSrcLabel} · {manualDay ? formatDayShort(manualDay) : "—"}{" "}
                                   {h.overdue ? (
                                     <StatusPill tone="warn">Update due · {h.overdue.days}d</StatusPill>
                                   ) : null}
@@ -658,7 +775,7 @@ export function Wealth({
                           </td>
                           <td className="num">
                             {valueText}
-                            {h.ccy !== ccy && h.native_value !== null ? (
+                            {h.ccy !== displayCcy && h.native_value !== null ? (
                               <small>{formatMoney(h.native_value, h.ccy, { hide })}</small>
                             ) : null}
                           </td>
@@ -708,12 +825,19 @@ export function Wealth({
                                         </tr>
                                       </thead>
                                       <tbody>
-                                        {h.history.map((entry) => (
-                                          <tr key={entry.day}>
-                                            <td>{formatDayFull(entry.day)}</td>
-                                            <td className="num">{formatMoney(entry.value, h.ccy, { hide })}</td>
-                                          </tr>
-                                        ))}
+                                        {h.history.map((entry) => {
+                                          const fracLen = entry.value.includes(".") ? entry.value.split(".")[1]!.length : 0;
+                                          const formatted =
+                                            fracLen > 2
+                                              ? formatUnitPrice(entry.value, h.ccy, hide)
+                                              : formatMoney(entry.value, h.ccy, { hide });
+                                          return (
+                                            <tr key={entry.day}>
+                                              <td>{formatDayFull(entry.day)}</td>
+                                              <td className="num">{formatted}</td>
+                                            </tr>
+                                          );
+                                        })}
                                       </tbody>
                                     </table>
                                   )}
@@ -788,10 +912,10 @@ export function Wealth({
                             </td>
                           </tr>
                         ) : null}
-                      </>
+                      </Fragment>
                     );
                   })}
-                </>
+                </Fragment>
               ))}
             </tbody>
           </table>
@@ -800,11 +924,11 @@ export function Wealth({
             <strong>
               {data.partial
                 ? partialLabel
-                : scope === "liquid"
+                : displayScope === "liquid"
                   ? "Liquid assets"
                   : "Total assets"}
             </strong>
-            <strong className="num">{formatMoney(data.total, ccy, { hide })}</strong>
+            <strong className="num">{formatMoney(data.total, displayCcy, { hide })}</strong>
           </div>
         </section>
 
@@ -856,10 +980,9 @@ export function Wealth({
       >
         {selectedAlloc ? (
           <>
-            <p className="quiet small">
-              {spokenText(
-                `${formatMoney(selectedAlloc.value, ccy, { hide })} · ${formatShare(selectedAlloc.share, hide)} of assets${partialLabel ? ` · ${partialLabel}` : ""}`,
-              )}
+            <p className="quiet small" aria-label={spokenText(`${formatMoney(selectedAlloc.value, displayCcy, { hide })} · ${formatShare(selectedAlloc.share, hide)} of assets${partialLabel ? ` · ${partialLabel}` : ""}`)}>
+              {formatMoney(selectedAlloc.value, displayCcy, { hide })} · {formatShare(selectedAlloc.share, hide)} of assets
+              {partialLabel ? ` · ${partialLabel}` : ""}
             </p>
             <div className="ins-rows ins-space-sm">
               {selectedAlloc.holdings.map((item) => (
@@ -871,7 +994,7 @@ export function Wealth({
                   {item.value === null ? (
                     <StatusPill tone="warn">Missing</StatusPill>
                   ) : (
-                    <span className="num">{formatMoney(item.value, ccy, { hide })}</span>
+                    <span className="num">{formatMoney(item.value, displayCcy, { hide })}</span>
                   )}
                 </div>
               ))}

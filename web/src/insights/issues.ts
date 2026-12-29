@@ -14,7 +14,7 @@ import {
 import { formatMoney, formatPercent } from "./money.ts";
 import { deviceHref, LOCATIONS_HREF, placeLinkForDevice } from "./placeLinks.ts";
 import { INSIGHTS_BASE } from "./routes.ts";
-import type { Attention, DayState, Issue, Source, SourcesResponse } from "./types.ts";
+import type { Attention, DayState, Source, SourcesResponse } from "./types.ts";
 
 const CAP_TEMP = "0x0402/0x0000";
 const CAP_HUMIDITY = "0x0405/0x0000";
@@ -39,6 +39,10 @@ export interface UnifiedIssueSummary {
   count: number;
   worst: PillWorst;
   checking: boolean;
+  /** True when the initial /sources load failed and no cached snapshot exists. */
+  failed: boolean;
+  /** True when a refresh of /sources failed while showing a cached snapshot. */
+  staleRefresh: boolean;
 }
 
 export interface BrowserIssueInput {
@@ -76,12 +80,22 @@ function isHostDevice(device: Device): boolean {
 export function deviceClimateStale(device: Device, now: number): { stale: boolean; lastAt: number | null } {
   const climate = allCapabilities(device).filter((c) => c.id === CAP_TEMP || c.id === CAP_HUMIDITY);
   if (climate.length === 0) return { stale: false, lastAt: null };
-  let latest = 0;
+  // Evaluate each climate reading individually so a fresh humidity timestamp never masks stale temperature.
+  let oldestStaleAt: number | null = null;
+  let anyStale = false;
   for (const c of climate) {
-    if (c.reported_at && c.reported_at > latest) latest = c.reported_at;
+    if (c.reported_at === null || c.reported_at <= 0) {
+      anyStale = true;
+    } else if (now - c.reported_at > CLIMATE_STALE_MS) {
+      anyStale = true;
+      if (oldestStaleAt === null || c.reported_at < oldestStaleAt) oldestStaleAt = c.reported_at;
+    }
   }
-  if (latest === 0) return { stale: true, lastAt: null };
-  return { stale: now - latest > CLIMATE_STALE_MS, lastAt: latest };
+  if (!anyStale) {
+    const latest = climate.reduce((m, c) => Math.max(m, c.reported_at ?? 0), 0);
+    return { stale: false, lastAt: latest || null };
+  }
+  return { stale: true, lastAt: oldestStaleAt };
 }
 
 export function deviceHasNoData(device: Device): boolean {
@@ -93,12 +107,8 @@ export function deviceHasNoData(device: Device): boolean {
 
 function nonHostWarnings(device: Device): string[] {
   const alerts: string[] = [];
-  if (device.lifecycle !== "ready" && device.lifecycle !== "unavailable") {
-    alerts.push(device.lifecycle);
-  }
   for (const ep of device.endpoints) {
     for (const c of ep.capabilities) {
-      if (c.pending) alerts.push("Command pending");
       if (typeof c.value === "number" && ((c.min !== null && c.value < c.min) || (c.max !== null && c.value > c.max))) {
         alerts.push(`${c.label || c.id} out of range`);
       }
@@ -215,11 +225,16 @@ export function buildBrowserIssues(input: BrowserIssueInput): UnifiedIssue[] {
 export function combineUnifiedIssues(
   server: SourcesResponse | undefined,
   browserInput: BrowserIssueInput,
+  sourcesError?: unknown,
 ): UnifiedIssueSummary {
+  const failed = server === undefined && Boolean(sourcesError);
+  const staleRefresh = server !== undefined && Boolean(sourcesError);
   const checking =
-    server === undefined ||
-    browserInput.devices === undefined ||
-    (browserInput.catalog === undefined && !browserInput.catalogError);
+    !failed &&
+    browserInput.connected &&
+    (server === undefined ||
+      browserInput.devices === undefined ||
+      (browserInput.catalog === undefined && !browserInput.catalogError));
 
   const byKey = new Map<string, UnifiedIssue>();
 
@@ -253,20 +268,21 @@ export function combineUnifiedIssues(
     if (item.level === "warn") worst = "warn";
   }
 
-  return { items, count: items.length, worst, checking };
+  return { items, count: items.length, worst, checking, failed, staleRefresh };
 }
 
-/** True only when all inputs have loaded and there is genuinely nothing needing attention. */
+/** True only when all inputs have loaded without error and there is genuinely nothing needing attention. */
 export function canClaimNothingNeedsYou(params: {
   checking: boolean;
   connected: boolean;
   catalogError: unknown;
+  sourcesError?: unknown;
   todayErrors: Record<string, string> | undefined;
   sources: Source[] | undefined;
   attentionCount: number;
   issueCount: number;
 }): boolean {
-  if (params.checking || !params.connected || params.catalogError) return false;
+  if (params.checking || !params.connected || params.catalogError || params.sourcesError) return false;
   if (!params.todayErrors || Object.keys(params.todayErrors).length > 0) return false;
   if (!params.sources) return false;
   if (params.sources.some((s) => s.flags.includes("awaiting") || s.flags.includes("incomplete"))) return false;
@@ -319,7 +335,7 @@ export function formatSourceStatus(source: Source, offsetMinutes = 480): StatusL
     if (has("awaiting")) {
       return {
         tone: "warn",
-        text: has("manual") ? "No balance entered yet" : "Waiting for the first run",
+        text: source.kind === "manual" ? "No balance entered yet" : "Waiting for the first run",
       };
     }
     if (has("incomplete")) {
@@ -508,19 +524,82 @@ export function formatAttentionItem(item: Attention, hide: boolean): RenderedAtt
   }
 }
 
-/** Merge server Attention items with browser issues, ordered crit -> warn -> info, deduplicated by key. */
+function isServerIssueKey(key: string): boolean {
+  return (
+    key.startsWith("source:") ||
+    key.startsWith("import:") ||
+    key.startsWith("balance:") ||
+    key.startsWith("price:")
+  );
+}
+
+function hrefForServerIssueKey(key: string, sources: readonly Source[] | undefined): string {
+  if (key.startsWith("price:")) {
+    return `${INSIGHTS_BASE}/wealth?holding=${encodeURIComponent(key.slice("price:".length))}`;
+  }
+  if (key.startsWith("balance:")) {
+    return `${INSIGHTS_BASE}/wealth?holding=${encodeURIComponent(key.slice("balance:".length))}`;
+  }
+  if (key.startsWith("import:")) {
+    return `${INSIGHTS_BASE}/spending/personal`;
+  }
+  if (key.startsWith("source:")) {
+    const id = key.slice("source:".length);
+    const src = sources?.find((s) => s.id === id);
+    if (id === "github" || src?.kind === "activity") return `${INSIGHTS_BASE}/activity`;
+    if (src?.kind === "work") return `${INSIGHTS_BASE}/spending/work?provider=${encodeURIComponent(id)}`;
+    if (src?.kind === "ledger") return `${INSIGHTS_BASE}/spending/personal`;
+    if (src?.kind === "fx" || src?.kind === "prices" || src?.kind === "manual") return `${INSIGHTS_BASE}/wealth`;
+  }
+  return INSIGHTS_BASE;
+}
+
+/**
+ * Merge server Attention items with authoritative /sources issues and browser issues,
+ * ensuring Top-bar, Source status dialog and Today Needs attention always agree on keys.
+ */
 export function mergeAttentionItems(
   serverAttention: Attention[] | null | undefined,
   browserIssues: UnifiedIssue[],
   hide: boolean,
+  serverSources?: SourcesResponse,
 ): RenderedAttention[] {
   const rank: Record<"crit" | "warn" | "info", number> = { crit: 0, warn: 1, info: 2 };
   const byKey = new Map<string, { item: RenderedAttention; order: number }>();
   let order = 0;
 
+  const richByKey = new Map<string, RenderedAttention>();
   for (const a of serverAttention ?? []) {
-    byKey.set(a.key, { item: formatAttentionItem(a, hide), order: order++ });
+    const rendered = formatAttentionItem(a, hide);
+    richByKey.set(a.key, rendered);
+    // Keep non-issue attention items (budget, review, budget_watch) unconditionally;
+    // keep server issue keys if /sources has not yet loaded to supersede them.
+    if (!serverSources || !isServerIssueKey(a.key)) {
+      byKey.set(a.key, { item: rendered, order: order++ });
+    }
   }
+
+  if (serverSources) {
+    for (const iss of serverSources.issues) {
+      const rich = richByKey.get(iss.key);
+      if (rich) {
+        byKey.set(iss.key, { item: rich, order: order++ });
+      } else {
+        byKey.set(iss.key, {
+          item: {
+            key: iss.key,
+            level: iss.level,
+            icon: iss.level,
+            title: iss.reason,
+            detail: "From latest source status",
+            href: hrefForServerIssueKey(iss.key, serverSources.sources),
+          },
+          order: order++,
+        });
+      }
+    }
+  }
+
   for (const b of browserIssues) {
     if (!byKey.has(b.key)) {
       byKey.set(b.key, {
@@ -540,6 +619,68 @@ export function mergeAttentionItems(
   return [...byKey.values()]
     .sort((a, b) => rank[a.item.level] - rank[b.item.level] || a.order - b.order)
     .map((x) => x.item);
+}
+
+/** Shared honest coverage qualifier formatter for totals, pace and readouts (Finding #9). */
+export function formatCoverageQualifications(coverage: {
+  excludes: readonly { source: string; name: string; reason: string; from: string | null; to: string | null }[];
+  pending: readonly { source: string; name: string; day: string }[];
+  provisional: readonly { source: string; name: string; day: string; reason: string }[];
+  estimated: readonly { source: string; name: string }[];
+}): {
+  excludesText: string | null;
+  pendingText: string | null;
+  provisionalText: string | null;
+  estimatedText: string | null;
+  provisionalOnly: boolean;
+} {
+  const excludesText =
+    coverage.excludes.length > 0
+      ? (() => {
+          // Group duplicate entries for the same source (e.g. AWS incomplete 26 Dec + stale 27-28 Dec -> AWS for 26-28 Dec).
+          const bySource = new Map<string, { name: string; reason: string; from: string | null; to: string | null }>();
+          for (const ex of coverage.excludes) {
+            const prev = bySource.get(ex.source);
+            if (!prev) {
+              bySource.set(ex.source, { name: ex.name, reason: ex.reason, from: ex.from, to: ex.to });
+            } else {
+              const nextFrom = prev.from && ex.from ? (ex.from < prev.from ? ex.from : prev.from) : prev.from ?? ex.from;
+              const nextTo = prev.to && ex.to ? (ex.to > prev.to ? ex.to : prev.to) : prev.to ?? ex.to;
+              bySource.set(ex.source, { name: prev.name, reason: prev.reason, from: nextFrom, to: nextTo });
+            }
+          }
+          const parts = [...bySource.values()].map((ex) => {
+            if (ex.reason === "not_configured") return `${ex.name} (not configured)`;
+            if (ex.reason === "awaiting") return `${ex.name} (waiting for first run)`;
+            if (ex.from && ex.to) return `${ex.name} for ${formatDayRange(ex.from, ex.to)}`;
+            return ex.name;
+          });
+          return `Partial · excludes ${parts.join(", ")}`;
+        })()
+      : null;
+
+  const pendingText =
+    coverage.pending.length > 0
+      ? coverage.pending.map((p) => `${p.name} ${formatDayShort(p.day)} pending`).join(" · ")
+      : null;
+
+  const provisionalText =
+    coverage.provisional.length > 0
+      ? coverage.provisional
+          .map((p) => `${p.name} ${formatDayShort(p.day)} ${p.reason}`)
+          .join(" · ")
+      : null;
+
+  const estimatedText =
+    coverage.estimated.length > 0
+      ? coverage.estimated.map((e) => `${e.name} estimated until invoiced`).join(" · ")
+      : null;
+
+  const provisionalOnly =
+    coverage.excludes.length === 0 &&
+    (coverage.pending.length > 0 || coverage.provisional.length > 0);
+
+  return { excludesText, pendingText, provisionalText, estimatedText, provisionalOnly };
 }
 
 export interface DayStateMark {
@@ -569,5 +710,3 @@ export function dayStateMark(state: DayState): DayStateMark {
       return { hatched: true, missing: true, provisional: false, estimated: false, label: "Unknown" };
   }
 }
-
-export type ServerIssueSummary = Issue;

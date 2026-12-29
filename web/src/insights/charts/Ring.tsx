@@ -1,8 +1,8 @@
-// Asset allocation donut ring with interactive arcs and legend buttons (Wealth).
+// Asset allocation donut ring with single-tab-stop keyboard model, readout and table (Wealth).
 
 import { useState } from "react";
 import { centsToPlotNumber, formatMoney, formatShare, parseMoneyCents, spokenText } from "../money";
-import { seriesColor, Swatch } from "../ui";
+import { seriesColor, Swatch, TableDisclosure } from "../ui";
 
 export interface AllocationSlice {
   class: string;
@@ -42,71 +42,135 @@ export function Ring({
     return { slice, idx, len, offset, color: seriesColor(slice.slot) };
   });
 
-  const centerSlice = slices[active ?? 0]!;
+  const centerIdx = active ?? 0;
+  const centerSlice = slices[centerIdx]!;
   const centerShare = formatShare(centerSlice.share, hide);
 
+  const summaryLabel = spokenText(
+    `Asset allocation. ${slices
+      .map((s) => `${s.name} ${formatMoney(s.value, ccy, { hide })} (${formatShare(s.share, hide)})`)
+      .join(", ")}. Use arrow keys, Home or End to inspect slices, Enter to open holdings.`,
+  );
+
   return (
-    <div className="ins-alloc">
-      <svg
-        className="ins-ring"
-        viewBox="0 0 180 180"
-        role="img"
-        aria-label={spokenText(
-          `Asset allocation. ${slices.map((s) => `${s.name} ${formatShare(s.share, hide)}`).join(", ")}.`,
-        )}
-      >
-        {arcs.map((a) => (
-          <circle
-            key={a.slice.class}
-            cx="90"
-            cy="90"
-            r="73"
-            fill="none"
-            stroke={a.color}
-            strokeWidth="23"
-            pathLength={100}
-            strokeDasharray={`${Math.max(0, a.len - 0.55)} 100`}
-            strokeDashoffset={-a.offset}
-            transform="rotate(-90 90 90)"
-            opacity={active === null || active === a.idx ? 1 : 0.36}
-            onPointerEnter={() => setActive(a.idx)}
-            onPointerLeave={() => setActive(null)}
-            onClick={() => onSelect(a.idx)}
-          />
-        ))}
-        <text x="90" y="86" textAnchor="middle" fill="var(--text)" className="ins-ring-pct">
-          {centerShare}
-        </text>
-        <text x="90" y="108" textAnchor="middle" fill="var(--muted)" className="ins-ring-name">
-          {centerSlice.name}
-        </text>
-      </svg>
-      <div className="ins-arcs">
-        {slices.map((slice, idx) => {
-          const valText = formatMoney(slice.value, ccy, { hide });
-          const shareText = formatShare(slice.share, hide);
-          return (
-            <button
-              key={slice.class}
-              type="button"
-              className={active === idx ? "ins-lit" : undefined}
-              aria-label={spokenText(`${slice.name} · ${valText} · ${shareText}, view holdings`)}
-              onPointerEnter={() => setActive(idx)}
+    <div>
+      <div className="ins-alloc">
+        <svg
+          className="ins-ring"
+          viewBox="0 0 180 180"
+          tabIndex={0}
+          role="application"
+          aria-label={summaryLabel}
+          onFocus={() => {
+            if (active === null) setActive(0);
+          }}
+          onBlur={() => setActive(null)}
+          onKeyDown={(e) => {
+            const n = slices.length;
+            if (n === 0) return;
+            const cur = active ?? 0;
+            if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+              e.preventDefault();
+              setActive((cur + 1) % n);
+            } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              e.preventDefault();
+              setActive((cur - 1 + n) % n);
+            } else if (e.key === "Home") {
+              e.preventDefault();
+              setActive(0);
+            } else if (e.key === "End") {
+              e.preventDefault();
+              setActive(n - 1);
+            } else if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              onSelect(cur);
+            } else if (e.key === "Escape") {
+              e.preventDefault();
+              setActive(null);
+            }
+          }}
+        >
+          {arcs.map((a) => (
+            <circle
+              key={a.slice.class}
+              cx="90"
+              cy="90"
+              r="73"
+              fill="none"
+              stroke={a.color}
+              strokeWidth="23"
+              pathLength={100}
+              strokeDasharray={`${Math.max(0, a.len - 0.55)} 100`}
+              strokeDashoffset={-a.offset}
+              transform="rotate(-90 90 90)"
+              opacity={active === null || active === a.idx ? 1 : 0.36}
+              onPointerEnter={() => setActive(a.idx)}
               onPointerLeave={() => setActive(null)}
-              onFocus={() => setActive(idx)}
-              onBlur={() => setActive(null)}
-              onClick={() => onSelect(idx)}
-            >
-              <span className="ins-inline">
-                <Swatch color={seriesColor(slice.slot)} />
-                <span>{slice.name}</span>
-              </span>
-              <span className="num ins-right">{valText}</span>
-              <span className="ins-right quiet">{shareText}</span>
-            </button>
-          );
-        })}
+              onClick={() => onSelect(a.idx)}
+            />
+          ))}
+          <text x="90" y="86" textAnchor="middle" fill="var(--text)" className="ins-ring-pct">
+            {centerShare}
+          </text>
+          <text x="90" y="108" textAnchor="middle" fill="var(--muted)" className="ins-ring-name">
+            {centerSlice.name}
+          </text>
+        </svg>
+        <div className="ins-arcs">
+          {slices.map((slice, idx) => {
+            const valText = formatMoney(slice.value, ccy, { hide });
+            const shareText = formatShare(slice.share, hide);
+            return (
+              <button
+                key={slice.class}
+                type="button"
+                tabIndex={-1}
+                className={active === idx ? "ins-lit" : undefined}
+                aria-label={spokenText(`${slice.name} · ${valText} · ${shareText}, view holdings`)}
+                onPointerEnter={() => setActive(idx)}
+                onPointerLeave={() => setActive(null)}
+                onClick={() => onSelect(idx)}
+              >
+                <span className="ins-inline">
+                  <Swatch color={seriesColor(slice.slot)} />
+                  <span>{slice.name}</span>
+                </span>
+                <span className="num ins-right">{valText}</span>
+                <span className="ins-right quiet">{shareText}</span>
+              </button>
+            );
+          })}
+        </div>
       </div>
+
+      {active !== null ? (
+        <div className="visually-hidden" role="status" aria-live="polite">
+          {spokenText(
+            `${centerSlice.name}: ${formatMoney(centerSlice.value, ccy, { hide })}, ${centerShare}. Press Enter to view holdings.`,
+          )}
+        </div>
+      ) : null}
+
+      <TableDisclosure name="Asset allocation">
+        <table className="ins-table ins-numbers" aria-label="Asset allocation">
+          <thead>
+            <tr>
+              <th scope="col">Asset class</th>
+              <th scope="col">Value ({ccy})</th>
+              <th scope="col">Share</th>
+            </tr>
+          </thead>
+          <tbody>
+            {slices.map((slice) => (
+              <tr key={slice.class}>
+                <td>{slice.name}</td>
+                <td className="num">{formatMoney(slice.value, ccy, { hide })}</td>
+                <td className="num">{formatShare(slice.share, hide)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </TableDisclosure>
     </div>
   );
 }

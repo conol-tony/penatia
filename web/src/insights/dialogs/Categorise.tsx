@@ -1,11 +1,11 @@
 // Categorise transaction with optional rule preview (CONTRACT.md §2.3 #8 & #11).
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { insightsApi, isApiError } from "../api";
 import { formatDayShort } from "../dates";
 import { formatMoney, MASK } from "../money";
 import { insightsStore } from "../store";
-import type { RulePreviewResponse, Tx } from "../types";
+import type { PersonalResponse, RulePreviewResponse, Tx } from "../types";
 import { Dialog } from "../ui";
 
 export function CategoriseDialog({
@@ -24,51 +24,77 @@ export function CategoriseDialog({
   categoryOptions: readonly string[];
   hide: boolean;
   onClose: () => void;
-  onReloadNeeded: () => Promise<void>;
-  onSaved: (message: string, focusId?: string) => Promise<void>;
+  onReloadNeeded: () => Promise<PersonalResponse | null | void>;
+  onSaved: (message: string, focusId?: string, initiatedHash?: string) => Promise<void>;
 }) {
+  const openSeqRef = useRef(0);
+  const wasOpenRef = useRef(false);
+  const previewSeqRef = useRef(0);
+
+  const [openingTx, setOpeningTx] = useState<Tx | null>(null);
+  const [expectedVersion, setExpectedVersion] = useState(1);
   const [category, setCategory] = useState("");
   const [makeRule, setMakeRule] = useState(false);
-  const [preview, setPreview] = useState<RulePreviewResponse | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    data: RulePreviewResponse;
+  } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
-  const [expectedVersion, setExpectedVersion] = useState(1);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [ruleConflict, setRuleConflict] = useState<string | null>(null);
+  const [conflictLatest, setConflictLatest] = useState<Tx | null | undefined>(undefined);
 
+  // Freeze opening row & version on open transition; background refreshes never silently advance expectedVersion.
   useEffect(() => {
-    if (!open || !tx) return;
+    if (!open) {
+      if (wasOpenRef.current) {
+        wasOpenRef.current = false;
+        openSeqRef.current += 1;
+        previewSeqRef.current += 1;
+      }
+      return;
+    }
+    if (wasOpenRef.current || !tx) return;
+    wasOpenRef.current = true;
+    openSeqRef.current += 1;
+    previewSeqRef.current += 1;
+    setOpeningTx(tx);
+    setExpectedVersion(tx.version);
     setCategory(tx.category ?? "");
     setMakeRule(false);
-    setPreview(null);
-    setExpectedVersion(tx.version);
+    setPreviewState(null);
+    setPreviewLoading(false);
     setError("");
     setNotice("");
     setRuleConflict(null);
+    setConflictLatest(undefined);
     setBusy(false);
-  }, [open, tx?.id]);
+  }, [open, tx]);
 
-  useEffect(() => {
-    if (tx && tx.version !== expectedVersion) {
-      setExpectedVersion(tx.version);
-    }
-  }, [tx?.version, expectedVersion]);
+  const activePreviewKey = openingTx && makeRule && category ? `${openingTx.id}|${category}` : "";
+  const preview = previewState && previewState.key === activePreviewKey ? previewState.data : null;
+  const rowMissing = Boolean(open && openingTx && tx === null);
 
   const loadPreview = useCallback(
-    async (txId: string, cat: string, signal?: AbortSignal) => {
+    async (txId: string, cat: string, opts?: { preserveNotice?: boolean; signal?: AbortSignal }) => {
       const gen = insightsStore.getGeneration();
+      const seq = ++previewSeqRef.current;
+      const key = `${txId}|${cat}`;
+      setPreviewState(null);
       setPreviewLoading(true);
       setError("");
+      if (!opts?.preserveNotice) setNotice("");
       try {
-        const res = await insightsApi.rulePreview(token, { transaction_id: txId, category: cat }, signal);
-        if (signal?.aborted || !insightsStore.isCurrent(gen)) return;
-        setPreview(res);
+        const res = await insightsApi.rulePreview(token, { transaction_id: txId, category: cat }, opts?.signal);
+        if (opts?.signal?.aborted || !insightsStore.isCurrent(gen) || previewSeqRef.current !== seq) return;
+        setPreviewState({ key, data: res });
         setPreviewLoading(false);
       } catch (err) {
-        if (signal?.aborted) return;
+        if (opts?.signal?.aborted || previewSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
-        setPreview(null);
+        setPreviewState(null);
         setPreviewLoading(false);
         setError(isApiError(err) ? err.message : "Could not load rule preview.");
       }
@@ -77,17 +103,27 @@ export function CategoriseDialog({
   );
 
   useEffect(() => {
-    if (!open || !tx || !makeRule || !category) {
-      setPreview(null);
+    if (!open || !openingTx || !makeRule || !category) {
+      previewSeqRef.current += 1;
+      setPreviewState(null);
+      setPreviewLoading(false);
       return;
     }
     const ctrl = new AbortController();
-    void loadPreview(tx.id, category, ctrl.signal);
+    void loadPreview(openingTx.id, category, { signal: ctrl.signal });
     return () => ctrl.abort();
-  }, [open, tx, makeRule, category, loadPreview]);
+  }, [open, openingTx?.id, makeRule, category, loadPreview]);
 
   const submit = async (withRule: boolean) => {
-    if (!tx) return;
+    if (!openingTx) return;
+    if (rowMissing) {
+      setError("This transaction is no longer present in the loaded month.");
+      return;
+    }
+    if (conflictLatest !== undefined) {
+      setError("Confirm updating the latest version before saving.");
+      return;
+    }
     if (!category) {
       setError("Select a category.");
       return;
@@ -98,30 +134,35 @@ export function CategoriseDialog({
     }
 
     const gen = insightsStore.getGeneration();
+    const submitSeq = openSeqRef.current;
+    const initiatedHash = window.location.hash;
     setBusy(true);
     setError("");
     setNotice("");
     setRuleConflict(null);
 
     try {
-      const res = await insightsApi.setCategory(token, tx.id, {
+      const res = await insightsApi.setCategory(token, openingTx.id, {
         category,
         rule: withRule,
         expected_version: expectedVersion,
         ...(withRule && preview ? { preview: preview.preview } : {}),
       });
       if (!insightsStore.isCurrent(gen)) return;
-      await onSaved(
-        `Category saved · ${res.review_total} left to review`,
-        "ins-review",
-      );
-      onClose();
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) {
+        insightsStore.invalidateTodayCache(gen);
+        void insightsStore.refreshSources();
+        return;
+      }
+      await onSaved(`Category saved · ${res.review_total} left to review`, "ins-review", initiatedHash);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) onClose();
     } catch (err) {
       if (insightsStore.handleError(err, gen)) return;
+      if (openSeqRef.current !== submitSeq || window.location.hash !== initiatedHash) return;
       if (isApiError(err) && err.status === 409) {
         if (err.code === "preview_changed") {
-          setNotice("Matching transactions changed since preview. Review the updated preview below.");
-          await loadPreview(tx.id, category);
+          setNotice("Matching transactions changed since preview. Review the updated preview below before saving.");
+          await loadPreview(openingTx.id, category, { preserveNotice: true });
         } else if (err.code === "rule_exists") {
           const existingCat = typeof err.details?.category === "string" ? err.details.category : null;
           const existingFlow = typeof err.details?.flow === "string" ? err.details.flow : null;
@@ -132,8 +173,24 @@ export function CategoriseDialog({
               : "another target";
           setRuleConflict(`A rule for this pattern already exists for ${target}.`);
         } else if (err.code === "conflict") {
-          setNotice("This transaction changed elsewhere. Reloaded the latest version; your category choice is kept.");
-          await onReloadNeeded();
+          try {
+            const fresh = await onReloadNeeded();
+            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+            const latestRow =
+              fresh && "transactions" in fresh
+                ? fresh.transactions.find((t) => t.id === openingTx.id) ?? null
+                : null;
+            setConflictLatest(latestRow);
+            setNotice(
+              latestRow
+                ? `This transaction changed elsewhere (version ${openingTx.version} → ${latestRow.version}, now ${latestRow.category ?? "Uncategorised"}). Your category choice is kept.`
+                : "This transaction changed elsewhere and is no longer present in the loaded month.",
+            );
+          } catch {
+            if (openSeqRef.current !== submitSeq || !insightsStore.isCurrent(gen)) return;
+            setConflictLatest(null);
+            setNotice("This transaction changed elsewhere and the latest version could not be loaded.");
+          }
         } else {
           setError(err.message);
         }
@@ -141,13 +198,13 @@ export function CategoriseDialog({
         setError(isApiError(err) ? err.message : "Could not save category.");
       }
     } finally {
-      if (insightsStore.isCurrent(gen)) setBusy(false);
+      if (openSeqRef.current === submitSeq && insightsStore.isCurrent(gen)) setBusy(false);
     }
   };
 
   return (
-    <Dialog open={open && Boolean(tx)} title="Choose category" onClose={onClose}>
-      {tx ? (
+    <Dialog open={open && Boolean(openingTx)} title="Choose category" onClose={onClose}>
+      {openingTx ? (
         <form
           className="ins-form"
           onSubmit={(e) => {
@@ -156,15 +213,37 @@ export function CategoriseDialog({
           }}
         >
           <div>
-            <strong>{hide ? MASK : tx.merchant}</strong>
+            <strong>{hide ? MASK : openingTx.merchant}</strong>
             <p className="quiet small">
-              {formatDayShort(tx.day)} · {formatMoney(tx.amount, tx.ccy, { signed: true, hide })}
+              {formatDayShort(openingTx.day)} · {formatMoney(openingTx.amount, openingTx.ccy, { signed: true, hide })}
             </p>
           </div>
 
+          {rowMissing ? (
+            <div className="ins-box ins-warn" role="alert">
+              This transaction is no longer present in the loaded month.
+            </div>
+          ) : null}
+
           {notice ? (
             <div className="ins-box ins-warn" role="alert">
-              {notice}
+              <p>{notice}</p>
+              {conflictLatest ? (
+                <div className="ins-actions ins-space-sm">
+                  <button
+                    type="button"
+                    className="ins-btn ins-primary"
+                    onClick={() => {
+                      setOpeningTx(conflictLatest);
+                      setExpectedVersion(conflictLatest.version);
+                      setConflictLatest(undefined);
+                      setNotice("");
+                    }}
+                  >
+                    Apply choice to latest (v{conflictLatest.version})
+                  </button>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -225,7 +304,7 @@ export function CategoriseDialog({
               ) : preview ? (
                 <>
                   <strong>
-                    Contains “{preview.pattern}” → {category}
+                    Contains “{hide ? MASK : preview.pattern}” → {category}
                   </strong>
                   <p className="quiet small">
                     {preview.matches.length > 0
@@ -266,7 +345,7 @@ export function CategoriseDialog({
             <button
               type="submit"
               className="ins-btn ins-primary"
-              disabled={busy || (makeRule && (!preview || previewLoading))}
+              disabled={busy || rowMissing || conflictLatest !== undefined || (makeRule && (!preview || previewLoading))}
             >
               {busy ? "Saving…" : makeRule ? "Save category and rule" : "Save category"}
             </button>

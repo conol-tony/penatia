@@ -106,12 +106,31 @@ export function Machines({
   const issueCount = issuesByDevice.size;
 
   // Group devices by place (when catalogue loaded), unassigned last; when catalogue unavailable, one flat group.
-  const groups = new Map<string, { href: string | null; label: string; isUnassigned: boolean; items: Device[] }>();
+  const groups = new Map<
+    string,
+    {
+      href: string | null;
+      leafLabel: string;
+      siteHref: string | null;
+      siteLabel: string | null;
+      label: string;
+      isUnassigned: boolean;
+      items: Device[];
+    }
+  >();
   for (const d of devices) {
     const info = placeLinkForDevice(d.id, catalog, catalogError);
     let g = groups.get(info.groupKey);
     if (!g) {
-      g = { href: info.href, label: info.label, isUnassigned: info.isUnassigned, items: [] };
+      g = {
+        href: info.href,
+        leafLabel: info.leafLabel,
+        siteHref: info.siteHref,
+        siteLabel: info.siteLabel,
+        label: info.label,
+        isUnassigned: info.isUnassigned,
+        items: [],
+      };
       groups.set(info.groupKey, g);
     }
     g.items.push(d);
@@ -123,7 +142,7 @@ export function Machines({
   });
 
   const subtitle = !connected
-    ? "Gateway unreachable"
+    ? "Gateway unreachable · showing last known devices"
     : `${onlineCount} online · ${issueCount > 0 ? `${issueCount} ${issueCount === 1 ? "issue" : "issues"}` : "all current"}`;
 
   return (
@@ -138,6 +157,12 @@ export function Machines({
         </a>
       </div>
 
+      {!connected ? (
+        <div className="ins-box ins-warn ins-space-bottom" role="status">
+          <StatusPill tone="crit">Gateway offline · device status unknown</StatusPill>
+        </div>
+      ) : null}
+
       <div className="ins-rows">
         {orderedGroups.map((g) => {
           const groupIssues = g.items
@@ -147,16 +172,34 @@ export function Machines({
           return (
             <div key={g.label} className="ins-row ins-row-col">
               <div className="ins-between ins-machine-heading">
-                {g.href ? (
-                  <a className="ins-place-link" href={g.href}>
-                    {g.label}
-                  </a>
-                ) : (
-                  <span className="quiet">{g.label}</span>
-                )}
+                <span className="ins-place-crumbs">
+                  {g.siteHref && g.siteLabel ? (
+                    <>
+                      <a className="ins-place-link" href={g.siteHref}>
+                        {g.siteLabel}
+                      </a>
+                      <span className="quiet" aria-hidden="true">
+                        {" "}›{" "}
+                      </span>
+                      {g.href ? (
+                        <a className="ins-place-link" href={g.href}>
+                          {g.leafLabel}
+                        </a>
+                      ) : (
+                        <span className="quiet">{g.leafLabel}</span>
+                      )}
+                    </>
+                  ) : g.href ? (
+                    <a className="ins-place-link" href={g.href}>
+                      {g.label}
+                    </a>
+                  ) : (
+                    <span className="quiet">{g.label}</span>
+                  )}
+                </span>
                 <div className="ins-inline">
                   {!connected ? (
-                    <StatusPill tone="crit">Offline</StatusPill>
+                    <StatusPill tone="info">Unknown</StatusPill>
                   ) : groupIssues.length > 0 ? (
                     groupIssues.map(({ device, issue }) => (
                       <StatusPill key={device.id} tone={issue.level}>

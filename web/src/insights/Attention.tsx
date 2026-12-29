@@ -55,20 +55,24 @@ export function AttentionPanel({
     offsetMinutes,
   };
   const browserIssues = buildBrowserIssues(browserInput);
-  const unified = combineUnifiedIssues(store.sources, browserInput);
-  const merged = mergeAttentionItems(attention, browserIssues, hide);
+  const unified = combineUnifiedIssues(store.sources, browserInput, store.sourcesError);
+  const merged = mergeAttentionItems(attention, browserIssues, hide, store.sources);
+
+  const reviewUnavailable = Boolean(todayErrors.review);
+  const sourcesUnavailable = unified.failed;
 
   const isClear = canClaimNothingNeedsYou({
     checking: unified.checking,
     connected,
     catalogError,
+    sourcesError: store.sourcesError,
     todayErrors,
-    sources: sources ?? store.sources?.sources,
+    sources: store.sources?.sources ?? sources,
     attentionCount: merged.length,
     issueCount: unified.count,
   });
 
-  if (merged.length === 0) {
+  if (merged.length === 0 && !reviewUnavailable && !sourcesUnavailable) {
     if (isClear) {
       return (
         <section className="ins-panel ins-attention">
@@ -78,6 +82,27 @@ export function AttentionPanel({
               No overdue balances, cost alerts or transactions to review. All {devices?.length ?? 0}{" "}
               {devices?.length === 1 ? "device is" : "devices are"} healthy.
             </p>
+          </div>
+        </section>
+      );
+    }
+    if (unified.staleRefresh) {
+      return (
+        <section className="ins-panel ins-attention">
+          <div className="ins-head">
+            <h2>Needs attention</h2>
+          </div>
+          <div className="ins-box ins-warn ins-between" role="alert">
+            <StatusPill tone="warn">Could not refresh source status</StatusPill>
+            <button
+              type="button"
+              className="ins-link"
+              onClick={() => {
+                onRetry();
+              }}
+            >
+              Retry
+            </button>
           </div>
         </section>
       );
@@ -99,28 +124,47 @@ export function AttentionPanel({
     <section className="ins-panel ins-attention" aria-label="Needs attention">
       <div className="ins-head">
         <h2>
-          Needs attention <span className="ins-count">{merged.length}</span>
+          Needs attention {merged.length > 0 ? <span className="ins-count">{merged.length}</span> : null}
         </h2>
       </div>
-      <div className="ins-alerts">
-        {merged.map((item) => (
-          <a
-            key={item.key}
-            className="ins-notice"
-            href={item.href}
-            aria-label={spokenText(`${item.title}. ${item.detail}`)}
-          >
-            <span className={`ins-signal ins-sig-${item.level}`}>
-              <Icon name={item.icon} size={18} />
-            </span>
-            <span className="ins-grow">
-              <strong>{item.title}</strong>
-              {item.detail ? <small>{item.detail}</small> : null}
-            </span>
-            <Icon name="next" size={15} />
-          </a>
-        ))}
-      </div>
+      {reviewUnavailable ? (
+        <div className="ins-box ins-warn ins-between ins-space-bottom" role="alert">
+          <StatusPill tone="warn">Review queue unavailable</StatusPill>
+          <button type="button" className="ins-link" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {sourcesUnavailable ? (
+        <div className="ins-box ins-warn ins-between ins-space-bottom" role="alert">
+          <StatusPill tone="crit">Source status unavailable</StatusPill>
+          <button type="button" className="ins-link" onClick={onRetry}>
+            Retry
+          </button>
+        </div>
+      ) : null}
+      {merged.length > 0 ? (
+        <div className="ins-alerts">
+          {merged.map((item) => (
+            <a
+              key={item.key}
+              data-attention-key={item.key}
+              className="ins-notice"
+              href={item.href}
+              aria-label={spokenText(`${item.title}. ${item.detail}`)}
+            >
+              <span className={`ins-signal ins-sig-${item.level}`}>
+                <Icon name={item.icon} size={18} />
+              </span>
+              <span className="ins-grow">
+                <strong>{item.title}</strong>
+                {item.detail ? <small>{item.detail}</small> : null}
+              </span>
+              <Icon name="next" size={15} />
+            </a>
+          ))}
+        </div>
+      ) : null}
     </section>
   );
 }

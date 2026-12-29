@@ -8,6 +8,7 @@ import { AttentionPanel } from "./Attention";
 import { DayLine } from "./charts/DayLine";
 import { Spark } from "./charts/Spark";
 import {
+  addDays,
   formatDayFull,
   formatDayLong,
   formatDayRange,
@@ -19,6 +20,7 @@ import {
   formatTimeInOffset,
   weekdayShort,
 } from "./dates";
+import { formatCoverageQualifications } from "./issues";
 import { Machines } from "./Machines";
 import {
   centsToPlotNumber,
@@ -27,7 +29,6 @@ import {
   formatMoneyAxis,
   formatPercent,
   parseMoneyCents,
-  spokenText,
 } from "./money";
 import { INSIGHTS_BASE } from "./routes";
 import { SourcesButton } from "./Sources";
@@ -42,6 +43,7 @@ import {
   SkeletonBlock,
   StatusPill,
   Swatch,
+  TableDisclosure,
   ValueText,
 } from "./ui";
 
@@ -80,21 +82,26 @@ export function Today({
   const [reloadNonce, setReloadNonce] = useState(0);
   const genRef = useRef(insightsStore.getGeneration());
   genRef.current = insightsStore.getGeneration();
+  const reqSeqRef = useRef(0);
 
   const fetchToday = useCallback(
     async (signal: AbortSignal) => {
       const gen = genRef.current;
+      const seq = ++reqSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         const res = await insightsApi.today(token, signal);
-        if (signal.aborted || !insightsStore.isCurrent(gen)) return;
+        if (signal.aborted || !insightsStore.isCurrent(gen) || reqSeqRef.current !== seq) return;
+        if (!res || typeof res !== "object" || !res.today || !res.errors) {
+          throw new Error("Invalid today response");
+        }
         setData(res);
         setLoadedAt(Date.now());
         setLoading(false);
         insightsStore.setTodayCache(res, gen);
       } catch (err) {
-        if (signal.aborted) return;
+        if (signal.aborted || reqSeqRef.current !== seq) return;
         if (insightsStore.handleError(err, gen)) return;
         setError(err);
         setLoading(false);
@@ -180,15 +187,21 @@ export function Today({
     );
 
     if (!activePace) {
+      const workExcludes =
+        paceTab === "work" && data.work && data.work.coverage.excludes.length > 0
+          ? formatCoverageQualifications(data.work.coverage).excludesText
+          : null;
       return (
         <section className="ins-panel">
           {header}
           <EmptyState
-            title="No comparison yet"
+            title="— · No comparison yet"
             description={
               paceTab === "personal"
                 ? "Verified current and previous month bank history are needed to compare spending."
-                : "No comparable work spending data is available yet."
+                : workExcludes
+                  ? `Work pace is unavailable (${workExcludes}).`
+                  : "Comparable work spending pace is not available yet."
             }
             action={
               <a
@@ -227,15 +240,11 @@ export function Today({
     };
 
     const basisText = `${activePace.ccy} · ${activePace.basis === "utc" ? "UTC" : formatOffsetZoneName(offset)}`;
+    const paceQual = formatCoverageQualifications(activePace.coverage);
     const noteParts: string[] = [];
-    if (activePace.coverage.pending.length > 0) {
-      noteParts.push(
-        activePace.coverage.pending.map((p) => `${p.name} ${formatDayShort(p.day)} pending`).join(" · "),
-      );
-    }
-    if (activePace.coverage.excludes.length > 0) {
-      noteParts.push(`Partial · excludes ${activePace.coverage.excludes.map((e) => e.name).join(", ")}`);
-    }
+    if (paceQual.excludesText) noteParts.push(paceQual.excludesText);
+    if (paceQual.pendingText) noteParts.push(paceQual.pendingText);
+    if (paceQual.provisionalText) noteParts.push(paceQual.provisionalText);
     if (paceTab === "personal") {
       noteParts.push(`Through day ${activePace.limit}${activePace.later_excluded ? " · later entries excluded" : ""}`);
     }
@@ -367,19 +376,32 @@ export function Today({
                   {(() => {
                     const peak = Math.max(1, ...sh.daily.map((d) => d.commits ?? 0));
                     return sh.daily.map((d) => {
-                      const pctH = d.commits !== null ? Math.round((100 * d.commits) / peak) : 0;
+                      const pctH = d.commits !== null ? Math.round((100 * d.commits) / peak) : 24;
+                      const isMissing = d.commits === null || d.state === "missing" || d.state === "pending";
                       const isHatched = d.state !== "complete" && d.state !== "estimated";
+                      const spokenCount =
+                        d.commits === null
+                          ? "unknown commits (no coverage)"
+                          : d.state === "incomplete"
+                            ? `at least ${d.commits} ${d.commits === 1 ? "commit" : "commits"} (incomplete)`
+                            : `${d.commits} ${d.commits === 1 ? "commit" : "commits"}`;
                       return (
                         <a
                           key={d.day}
                           href={`${INSIGHTS_BASE}/activity?range=7d&day=${d.day}&focus=events`}
-                          aria-label={`${formatDayFull(d.day)} · ${d.commits === null ? "unknown commits" : `${d.commits} commits`}, see events`}
+                          aria-label={`${formatDayFull(d.day)} · ${spokenCount}, see events`}
                         >
                           <b>{d.commits === null ? "—" : d.state === "incomplete" ? `≥${d.commits}` : d.commits}</b>
                           <span>
                             <i
-                              className={isHatched ? "ins-bar-hatched" : undefined}
-                              style={{ height: `${d.commits === null ? 100 : pctH}%` }}
+                              className={
+                                isMissing
+                                  ? "ins-bar-missing"
+                                  : isHatched
+                                    ? "ins-bar-hatched"
+                                    : undefined
+                              }
+                              style={{ height: `${pctH}%` }}
                             />
                           </span>
                           <span>{weekdayShort(d.day)}</span>
@@ -388,6 +410,28 @@ export function Today({
                     });
                   })()}
                 </div>
+                <TableDisclosure name="Daily commits (last 7 days)">
+                  <table className="ins-table ins-numbers" aria-label="Daily commits (last 7 days)">
+                    <thead>
+                      <tr>
+                        <th scope="col">Date</th>
+                        <th scope="col">Commits</th>
+                        <th scope="col">State</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {sh.daily.map((d) => (
+                        <tr key={d.day}>
+                          <td>{formatDayFull(d.day)}</td>
+                          <td className="num">
+                            {d.commits === null ? "—" : d.state === "incomplete" ? `≥${d.commits}` : d.commits}
+                          </td>
+                          <td>{d.state}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableDisclosure>
               </div>
             ) : null}
           </>
@@ -426,13 +470,7 @@ export function Today({
           {data.errors.assets ? (
             <BlockErrorCard title="Total assets" onRetry={retry} />
           ) : (
-            <a
-              className="ins-panel ins-metric ins-tile"
-              href={`${INSIGHTS_BASE}/wealth`}
-              aria-label={spokenText(
-                `Total assets ${data.assets ? formatMoney(data.assets.total, data.assets.ccy, { hide }) : "not configured"}`,
-              )}
-            >
+            <a className="ins-panel ins-metric ins-tile" href={`${INSIGHTS_BASE}/wealth`}>
               <div className="ins-between ins-label">
                 <span className="ins-inline">
                   <Icon name="wealth" size={17} />
@@ -454,19 +492,39 @@ export function Today({
                         ]}
                       />
                     ) : (
-                      <Fragments
-                        items={[
-                          data.assets.change_day
-                            ? `${formatMoney(data.assets.change_day.amount, data.assets.ccy, { signed: true, hide })} today`
-                            : null,
-                          data.assets.change_month
-                            ? `${formatMoney(data.assets.change_month.amount, data.assets.ccy, { signed: true, hide })} MTD`
-                            : null,
-                        ]}
-                      />
+                      (() => {
+                        const yesterdayLocal = addDays(data.today.local, -1);
+                        const prevMonthEndLocal = addDays(`${data.today.local.slice(0, 7)}-01`, -1);
+                        const dayAnchor = data.assets.change_day?.since
+                          ? data.assets.change_day.since === yesterdayLocal
+                            ? "today"
+                            : `since ${formatDayShort(data.assets.change_day.since)}`
+                          : "today";
+                        const monthAnchor = data.assets.change_month?.since
+                          ? data.assets.change_month.since === prevMonthEndLocal
+                            ? "MTD"
+                            : `since ${formatDayShort(data.assets.change_month.since)}`
+                          : "MTD";
+                        return (
+                          <Fragments
+                            items={[
+                              data.assets.change_day
+                                ? `${formatMoney(data.assets.change_day.amount, data.assets.ccy, { signed: true, hide })} ${dayAnchor}`
+                                : null,
+                              data.assets.change_month
+                                ? `${formatMoney(data.assets.change_month.amount, data.assets.ccy, { signed: true, hide })} ${monthAnchor}`
+                                : null,
+                            ]}
+                          />
+                        );
+                      })()
                     )}
                   </p>
-                  <Spark values={moneySeriesToNumbers(data.assets.trend.values)} hide={hide} />
+                  <Spark
+                    label="Total assets trend"
+                    values={moneySeriesToNumbers(data.assets.trend.values)}
+                    hide={hide}
+                  />
                 </>
               ) : (
                 <>
@@ -481,13 +539,7 @@ export function Today({
           {data.errors.work ? (
             <BlockErrorCard title="Work spend MTD" onRetry={retry} />
           ) : (
-            <a
-              className="ins-panel ins-metric ins-tile"
-              href={`${INSIGHTS_BASE}/spending/work`}
-              aria-label={spokenText(
-                `Work spend month to date ${data.work ? formatMoney(data.work.spent, data.work.ccy, { hide }) : "unavailable"}`,
-              )}
-            >
+            <a className="ins-panel ins-metric ins-tile" href={`${INSIGHTS_BASE}/spending/work`}>
               <div className="ins-between ins-label">
                 <span className="ins-inline">
                   <Icon name="work" size={17} />
@@ -496,26 +548,36 @@ export function Today({
                 <Icon name="up" size={17} className="ins-action" />
               </div>
               {data.work ? (
-                <>
-                  <ValueText>{formatMoney(data.work.spent, data.work.ccy, { hide })}</ValueText>
-                  <p className="ins-tile-note">
-                    <Fragments
-                      items={[
-                        data.work.budget !== null
-                          ? `${formatPercent(data.work.percent, { hide })} of ${formatMoney(data.work.budget, data.work.ccy, { decimals: 0, hide })}`
-                          : null,
-                        data.work.coverage.excludes.length > 0 ? (
-                          <StatusPill key="ex" tone="warn">
-                            Partial · excludes {data.work.coverage.excludes.map((e) => e.name).join(", ")}
-                          </StatusPill>
-                        ) : data.work.coverage.pending.length > 0 ? (
-                          `${data.work.coverage.pending.map((p) => `${p.name} pending`).join(", ")} · recorded to date`
-                        ) : null,
-                      ]}
-                    />
-                  </p>
-                  <Spark values={moneySeriesToNumbers(data.work.trend.values)} hide={hide} />
-                </>
+                (() => {
+                  const wq = formatCoverageQualifications(data.work.coverage);
+                  return (
+                    <>
+                      <ValueText>{formatMoney(data.work.spent, data.work.ccy, { hide })}</ValueText>
+                      <p className="ins-tile-note">
+                        <Fragments
+                          items={[
+                            data.work.budget !== null
+                              ? `${formatPercent(data.work.percent, { hide })} of ${formatMoney(data.work.budget, data.work.ccy, { decimals: 0, hide })}`
+                              : null,
+                            wq.excludesText ? (
+                              <StatusPill key="ex" tone="warn">
+                                {wq.excludesText}
+                              </StatusPill>
+                            ) : null,
+                            wq.pendingText,
+                            wq.provisionalText,
+                            wq.provisionalOnly ? "recorded to date" : null,
+                          ]}
+                        />
+                      </p>
+                      <Spark
+                        label="Work spend trend"
+                        values={moneySeriesToNumbers(data.work.trend.values)}
+                        hide={hide}
+                      />
+                    </>
+                  );
+                })()
               ) : (
                 <>
                   <ValueText>—</ValueText>
@@ -536,9 +598,6 @@ export function Today({
                   ? `${INSIGHTS_BASE}/spending/personal?month=${encodeURIComponent(data.personal.month)}`
                   : `${INSIGHTS_BASE}/spending/personal`
               }
-              aria-label={spokenText(
-                `Personal spend month to date ${data.personal ? formatMoney(data.personal.spent, data.personal.ccy, { hide }) : "unavailable"}`,
-              )}
             >
               <div className="ins-between ins-label">
                 <span className="ins-inline">
@@ -563,6 +622,8 @@ export function Today({
                         const prev = parseMoneyCents(data.personal.compared.previous);
                         const diff = cur !== null && prev !== null ? cur - prev : null;
                         const laterCents = parseMoneyCents(data.personal.later);
+                        const prevMonthIso = addDays(`${data.personal.month}-01`, -1).slice(0, 7);
+                        const prevMoShort = formatMonthShort(prevMonthIso);
                         return (
                           <Fragments
                             items={[
@@ -570,7 +631,7 @@ export function Today({
                                 ? `${formatPercent(data.personal.percent, { hide })} of ${formatMoney(data.personal.budget, data.personal.ccy, { decimals: 0, hide })}`
                                 : null,
                               diff !== null
-                                ? `${formatMoney(diff, data.personal.ccy, { signed: true, hide })} vs prior ${data.personal.compared.days}d`
+                                ? `${formatMoney(diff, data.personal.ccy, { signed: true, hide })} vs 1–${data.personal.compared.days} ${prevMoShort}`
                                 : null,
                               laterCents !== null && laterCents !== 0n
                                 ? `${formatMoney(laterCents, data.personal.ccy, { signed: true, hide })} later`
@@ -588,7 +649,12 @@ export function Today({
                     )}
                   </p>
                   {data.personal.state !== "empty" ? (
-                    <Spark values={moneySeriesToNumbers(data.personal.daily.values)} bars hide={hide} />
+                    <Spark
+                      label="Personal daily spending"
+                      values={moneySeriesToNumbers(data.personal.daily.values)}
+                      bars
+                      hide={hide}
+                    />
                   ) : null}
                 </>
               ) : (
