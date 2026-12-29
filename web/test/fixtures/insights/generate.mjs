@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const { canonicalQuery, entryFileName } = require("./manifest.cjs");
+const { stateProblems } = require("./coverage-rules.cjs");
 
 const DIR = import.meta.dirname;
 const BODIES_DIR = path.join(DIR, "bodies");
@@ -2064,7 +2065,7 @@ function buildPersonalResponse(opts = {}) {
       budget: centsToStr(budgetCents),
       percent: spentCents !== null ? percentDisplay(spentCents, budgetCents) : null,
       compared,
-      later: state === "empty" ? null : centsToStr(laterCents),
+      later: coverage.through === null ? null : centsToStr(laterCents), // nothing is "after" a prefix that does not exist
       income: incomeVerified && incomeRecCents !== null ? centsToStr(incomeRecCents) : null,
       after_spending:
         incomeVerified && incomeRecCents !== null && spentCents !== null
@@ -2427,16 +2428,10 @@ function buildTodayResponse(opts = {}) {
   const pDays = daysRange("2026-12-01", "2026-12-28");
   const personalDailyVals = pDays.map((d) => {
     const dayRows = personal.transactions.filter((t) => t.day === d && t.counted);
-    if (personal.state === "empty") return null;
-    if (personal.coverage.through && d <= personal.coverage.through) {
-      const sum = dayRows.reduce((a, t) => a - BigInt(Math.round(Number(t.amount) * 100)), 0n);
-      return centsToStr(sum);
-    }
-    if (dayRows.length > 0) {
-      const sum = dayRows.reduce((a, t) => a - BigInt(Math.round(Number(t.amount) * 100)), 0n);
-      return centsToStr(sum);
-    }
-    return null;
+    // §2.3: bank rows prove nothing about their day. Outside the verified ranges only a manual row makes a day known.
+    const verified = personal.coverage.ranges.some((r) => r.from <= d && d <= r.to);
+    if (!verified && !personal.transactions.some((t) => t.day === d && t.origin === "manual")) return null;
+    return centsToStr(dayRows.reduce((a, t) => a - BigInt(Math.round(Number(t.amount) * 100)), 0n));
   });
 
   // Pace
@@ -2833,9 +2828,16 @@ function assertSnapshotConsistency(name, sourcesResp, todayResp) {
   }
 }
 
+/** Every state follows the coverage rules of §§2.2-2.3, or it is not written. */
+function assertCoverage(name, sources, today, personalOpts = {}) {
+  const personal = buildPersonalResponse({ month: "2026-12", ...personalOpts });
+  assert.deepEqual(stateProblems({ sources, today, personal }), [], `${name}: contradicts the coverage rules`);
+}
+
 const baseSourcesResp = buildSourcesResponse(makeBaseSources(), BASE_ISSUES, BASE_REVIEW);
 const baseTodayResp = buildTodayResponse();
 assertSnapshotConsistency("base", baseSourcesResp, baseTodayResp);
+assertCoverage("base", baseSourcesResp, baseTodayResp);
 record({ overlay: "base", path: "/api/v1/insights/sources", body: baseSourcesResp });
 record({ overlay: "base", path: "/api/v1/insights/today", body: baseTodayResp });
 
@@ -2872,6 +2874,7 @@ function recordOverlay(name, { sourcePatch, issues, review, workOpts, activityOp
   const sourcesResp = buildSourcesResponse(srcs, issues, review ?? BASE_REVIEW);
   const todayResp = buildTodayResponse({ sourcePatch, workOpts: { sourcePatch, ...workOpts }, activityOpts: { sourcePatch, ...activityOpts }, personalOpts: { sourcePatch, ...personalOpts }, wealthOpts: { sourcePatch, ...wealthOpts }, errors: todayErrors });
   assertSnapshotConsistency(name, sourcesResp, todayResp);
+  assertCoverage(name, sourcesResp, todayResp, { sourcePatch, ...personalOpts });
   record({ overlay: name, path: "/api/v1/insights/sources", body: sourcesResp });
   record({ overlay: name, path: "/api/v1/insights/today", body: todayResp });
   if (workOpts || extra?.includes("work")) {
@@ -3163,15 +3166,21 @@ recordOverlay("missing-fx", {
   wealthOpts: { fxMap: FX_CUT },
 });
 
-// empty-month (§8.9: Nov certified empty 0.00, Oct empty null)
+// The bank source as §2.2 derives it when the verified periods form no prefix of the current month.
+const bankPartial = (coveredThrough) => (list) =>
+  Object.assign(list.find((s) => s.id === "dbs_csv"), { status: "partial", flags: ["incomplete"], covered_through: coveredThrough });
+const PARTIAL_BANK_ISSUES = [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Bank coverage incomplete" }];
+
+// empty-month (§8.9: Nov certified empty 0.00, Oct empty null). The November period still makes the account contribute to December.
 recordOverlay("empty-month", {
-  issues: BASE_ISSUES,
+  sourcePatch: bankPartial("2026-11-30"),
+  issues: PARTIAL_BANK_ISSUES,
   review: { total: 0, uncategorised: 0, duplicates: 0, first_month: null },
   personalOpts: {
     rows: [],
     months: ["2026-12", "2026-11", "2026-10"],
     state: "empty",
-    coverage: { ranges: [], through: null, last_row: null, accounts: [] },
+    coverage: { ranges: [], through: null, last_row: null, accounts: [{ account: "dbs-savings", through: null, rows_only: false }] },
     emptyLedger: true,
   },
 });
@@ -3181,6 +3190,7 @@ record({
   query: "month=2026-11",
   body: buildPersonalResponse({
     month: "2026-11",
+    sourcePatch: bankPartial("2026-11-30"),
     rows: [],
     months: ["2026-12", "2026-11", "2026-10"],
     state: "covered",
@@ -3200,6 +3210,7 @@ record({
   query: "month=2026-10",
   body: buildPersonalResponse({
     month: "2026-10",
+    sourcePatch: bankPartial("2026-11-30"),
     rows: [],
     months: ["2026-12", "2026-11", "2026-10"],
     state: "empty",
@@ -3209,7 +3220,8 @@ record({
   }),
 });
 
-// rows-only-alias (§8.9: second account alias has CSV rows without period coverage, so comparison is null)
+// rows-only-alias (§8.9: second account alias has CSV rows without period coverage, so no day is verified for every
+// account and the comparison is null)
 const ROWS_ONLY_LEDGER = [
   ...LEDGER_BASE,
   {
@@ -3232,13 +3244,14 @@ const ROWS_ONLY_LEDGER = [
   },
 ];
 recordOverlay("rows-only-alias", {
-  issues: [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Partial bank coverage" }],
+  sourcePatch: bankPartial("2026-12-26"),
+  issues: PARTIAL_BANK_ISSUES,
   personalOpts: {
     rows: ROWS_ONLY_LEDGER,
     canCompare: false,
     state: "partial",
     coverage: {
-      ranges: [{ from: "2026-12-01", to: "2026-12-26" }],
+      ranges: [],
       through: null,
       last_row: "2026-12-26",
       accounts: [
@@ -3291,6 +3304,7 @@ function recordState(name, { overlay = "base", rows, personal = {}, wealth, mont
   const today = buildTodayResponse({ sourcePatch, workOpts: { sourcePatch }, activityOpts: { sourcePatch }, personalOpts, wealthOpts });
   const sources = buildSourcesResponse(makeBaseSources(sourcePatch ? { patch: sourcePatch } : {}), issues, today.review);
   assertSnapshotConsistency(step, sources, today);
+  assertCoverage(step, sources, today, personalOpts);
   record({ overlay, path: "/api/v1/insights/sources", step, body: sources });
   record({ overlay, path: "/api/v1/insights/today", step, body: today });
   for (const month of months) {
@@ -3615,8 +3629,10 @@ const NEW_CSV_ROWS = [
       last_row: "2026-12-28",
       accounts: [{ account: "dbs-savings", through: null, rows_only: !certified }],
     };
+    // A certified late period leaves the month without a prefix, but the source is still covered through its last day (§2.2).
+    const ledgerPatch = bankPartial(certified ? "2026-12-28" : null);
     const after = buildPersonalResponse({
-      month: "2026-12", rows: FILE_ROWS, months: ["2026-12"], state: "partial", canCompare: false, emptyLedger: true, coverage,
+      month: "2026-12", sourcePatch: ledgerPatch, rows: FILE_ROWS, months: ["2026-12"], state: "partial", canCompare: false, emptyLedger: true, coverage,
     });
     assert.equal(after.transactions.length, 8);
     assert.equal(after.summary.spent, "473.25");
@@ -3653,8 +3669,8 @@ const NEW_CSV_ROWS = [
       overlay: "no-csv",
       rows: FILE_ROWS,
       personal: { months: ["2026-12"], state: "partial", canCompare: false, emptyLedger: true, coverage },
-      sourcePatch: (list) => Object.assign(list.find((s) => s.id === "dbs_csv"), { status: "partial", flags: ["incomplete"], covered_through: null }),
-      issues: [...BASE_ISSUES, { key: "import:dbs_csv", level: "warn", reason: "Bank coverage incomplete" }],
+      sourcePatch: ledgerPatch,
+      issues: PARTIAL_BANK_ISSUES,
     });
   }
 
@@ -3783,7 +3799,7 @@ const NEW_CSV_ROWS = [
     canCompare: false,
     state: "partial",
     coverage: {
-      ranges: [{ from: "2026-12-01", to: "2026-12-26" }],
+      ranges: [],
       through: null,
       last_row: "2026-12-26",
       accounts: [

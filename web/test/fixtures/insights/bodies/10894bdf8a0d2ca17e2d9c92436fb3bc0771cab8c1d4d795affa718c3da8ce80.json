@@ -264,7 +264,7 @@
         "incomplete"
       ],
       "day_basis": "local",
-      "covered_through": null,
+      "covered_through": "2026-12-28",
       "data_as_of": null,
       "last_attempt_at": null,
       "last_success_at": null,
@@ -412,7 +412,7 @@
     "percent": 14,
     "through": null,
     "compared": null,
-    "later": "0.00",
+    "later": null,
     "daily": {
       "from": "2026-12-01",
       "values": [

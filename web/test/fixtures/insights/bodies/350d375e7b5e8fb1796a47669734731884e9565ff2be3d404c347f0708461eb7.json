@@ -412,7 +412,7 @@
     "percent": 14,
     "through": null,
     "compared": null,
-    "later": "0.00",
+    "later": null,
     "daily": {
       "from": "2026-12-01",
       "values": [
@@ -439,11 +439,11 @@
         null,
         null,
         null,
-        "19.90",
-        "204.60",
-        "192.85",
-        "23.00",
-        "32.90"
+        null,
+        null,
+        null,
+        null,
+        null
       ]
     }
   },

@@ -259,10 +259,12 @@
       "id": "dbs_csv",
       "name": "DBS CSV",
       "kind": "ledger",
-      "status": "current",
-      "flags": [],
+      "status": "partial",
+      "flags": [
+        "incomplete"
+      ],
       "day_basis": "local",
-      "covered_through": "2026-12-26",
+      "covered_through": "2026-11-30",
       "data_as_of": null,
       "last_attempt_at": null,
       "last_success_at": null,
@@ -279,9 +281,14 @@
       "key": "balance:cpf",
       "level": "warn",
       "reason": "CPF balance overdue"
+    },
+    {
+      "key": "import:dbs_csv",
+      "level": "warn",
+      "reason": "Bank coverage incomplete"
     }
   ],
-  "to_check": 1,
+  "to_check": 2,
   "worst": "warn",
   "review": {
     "total": 0,

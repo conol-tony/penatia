@@ -259,10 +259,12 @@
       "id": "dbs_csv",
       "name": "DBS CSV",
       "kind": "ledger",
-      "status": "current",
-      "flags": [],
+      "status": "partial",
+      "flags": [
+        "incomplete"
+      ],
       "day_basis": "local",
-      "covered_through": "2026-12-26",
+      "covered_through": "2026-11-30",
       "data_as_of": null,
       "last_attempt_at": null,
       "last_success_at": null,
@@ -577,6 +579,17 @@
       "ccy": "USD",
       "through": "2026-12-28",
       "estimated": true
+    },
+    {
+      "key": "import:dbs_csv",
+      "kind": "source",
+      "level": "warn",
+      "source": "dbs_csv",
+      "name": "DBS CSV",
+      "reason": "incomplete",
+      "from": null,
+      "to": null,
+      "view": "personal"
     },
     {
       "key": "balance:cpf",

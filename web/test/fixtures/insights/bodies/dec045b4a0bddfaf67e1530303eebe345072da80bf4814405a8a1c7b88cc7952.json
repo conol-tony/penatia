@@ -10,8 +10,10 @@
       "id": "dbs_csv",
       "name": "DBS CSV",
       "kind": "ledger",
-      "status": "current",
-      "flags": [],
+      "status": "partial",
+      "flags": [
+        "incomplete"
+      ],
       "day_basis": "local",
       "covered_through": "2026-12-26",
       "data_as_of": null,
@@ -34,12 +36,7 @@
   "ccy": "SGD",
   "state": "partial",
   "coverage": {
-    "ranges": [
-      {
-        "from": "2026-12-01",
-        "to": "2026-12-26"
-      }
-    ],
+    "ranges": [],
     "through": null,
     "last_row": "2026-12-26",
     "accounts": [
@@ -60,7 +57,7 @@
     "budget": "3400.00",
     "percent": 63,
     "compared": null,
-    "later": "0.00",
+    "later": null,
     "income": null,
     "after_spending": null,
     "income_recorded": "7200.00"

@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 const require = createRequire(import.meta.url);
 const { canonicalQuery, entryFileName, loadManifest } = require("./fixtures/insights/manifest.cjs");
+const { personalProblems, stateProblems } = require("./fixtures/insights/coverage-rules.cjs");
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixtureDir = path.join(here, "fixtures", "insights");
@@ -81,5 +82,78 @@ describe("insights fixture manifest (§8.1)", () => {
       () => loader.lookup({ overlay: "does-not-exist", method: "GET", path: "/api/v1/insights/today" }),
       /Missing fixture manifest entry/,
     );
+  });
+});
+
+describe("coverage rules of the recorded ledger states (§§2.2-2.3)", () => {
+  const loader = loadManifest(fixtureDir);
+  const PERSONAL = "/api/v1/insights/spending/personal";
+  const reads = (path_) => loader.manifest.entries.filter((e) => e.method === "GET" && e.status === 200 && e.path === path_);
+  const has = (e) => loader.manifest.entries.some((o) => o.overlay === e.overlay && o.step === e.step && o.path === PERSONAL && o.query === "month=2026-12");
+  const stateOf = (overlay, step = "") => {
+    const read = (path_, query = "", from = { overlay, step }) => loader.lookup({ ...from, method: "GET", path: path_, query }).body;
+    // An overlay that leaves the ledger alone records no Personal body of its own.
+    return {
+      sources: read("/api/v1/insights/sources"),
+      today: read("/api/v1/insights/today"),
+      personal: read(PERSONAL, "month=2026-12", has({ overlay, step }) ? undefined : { overlay: "base", step: "" }),
+    };
+  };
+
+  it("holds for every recorded Personal body and every state", () => {
+    const personal = reads(PERSONAL);
+    const today = reads("/api/v1/insights/today");
+    assert.ok(personal.length >= 40 && today.length >= 40, `${personal.length} and ${today.length} bodies`);
+    for (const e of personal) assert.deepEqual(personalProblems(loader.lookup(e).body), [], `${e.overlay} ${e.step} ${e.query}`);
+    for (const e of today) assert.deepEqual(stateProblems(stateOf(e.overlay, e.step)), [], `${e.overlay} ${e.step}`);
+  });
+
+  it("has the dates and unknown days the contract gives, pinned by hand", () => {
+    const range = (from, to) => [{ from: `2026-12-${from}`, to: `2026-12-${to}` }];
+    const days = (from, to) => Array.from({ length: to - from + 1 }, (_, k) => from + k);
+    for (const [overlay, step, ranges, through, status, coveredThrough, unknown] of [
+      ["base", "", range("01", "26"), "2026-12-26", "current", "2026-12-26", [27, 28]],
+      ["base", "browser-state-dirty", range("01", "26"), "2026-12-26", "current", "2026-12-26", [27, 28]],
+      ["base", "browser-state-a09", range("01", "26"), "2026-12-26", "current", "2026-12-26", [27]],
+      ["base", "browser-state-a15", range("01", "28"), "2026-12-28", "current", "2026-12-28", []],
+      ["base", "browser-state-drift", range("01", "28"), "2026-12-28", "current", "2026-12-28", []],
+      ["no-csv", "", [], null, "not_configured", null, days(1, 28)],
+      ["no-csv", "browser-state-empty-clean", range("24", "28"), null, "partial", "2026-12-28", days(1, 23)],
+      ["no-csv", "browser-state-empty-dirty", [], null, "partial", null, days(1, 28)],
+      ["empty-month", "", [], null, "partial", "2026-11-30", days(1, 28)],
+    ]) {
+      const { sources, today, personal } = stateOf(overlay, step);
+      const ledger = sources.sources.find((s) => s.id === "dbs_csv");
+      assert.deepEqual(
+        [personal.coverage.ranges, personal.coverage.through, ledger.status, ledger.covered_through, today.personal.daily.values.flatMap((v, k) => (v === null ? [k + 1] : []))],
+        [ranges, through, status, coveredThrough, unknown],
+        `${overlay} ${step}`,
+      );
+    }
+  });
+
+  it("fails for a state that contradicts the rules", () => {
+    const broken = (overlay, step, change) => {
+      const state = stateOf(overlay, step);
+      const ledgers = [state.sources, state.today, state.personal].map((r) => r.sources.find((s) => s.id === "dbs_csv"));
+      change(state, (patch) => ledgers.forEach((l) => Object.assign(l, patch)));
+      return stateProblems(state).join("; ");
+    };
+    const DIRTY = ["base", "browser-state-dirty"];
+    const LATE = ["no-csv", "browser-state-empty-clean"];
+    for (const [state, change, message] of [
+      [DIRTY, (s) => { s.today.personal.daily.values[26] = "23.00"; }, /2026-12-27 is 23.00, must be null/],
+      [DIRTY, (s) => { s.today.personal.daily.values[25] = null; }, /2026-12-26 is null, must be 192.85/],
+      [DIRTY, (s) => { s.personal.coverage.through = "2026-12-28"; }, /through is 2026-12-28, the verified prefix ends 2026-12-26/],
+      [DIRTY, (s) => { s.personal.summary.income = "7200.00"; }, /income is stated/],
+      [DIRTY, (s, ledger) => ledger({ covered_through: "2026-12-28" }), /covered_through is 2026-12-28, the latest verified day is 2026-12-26/],
+      [LATE, (s, ledger) => ledger({ covered_through: null }), /covered_through is null, the latest verified day is 2026-12-28/],
+      [LATE, (s, ledger) => ledger({ status: "current", flags: [] }), /must be partial/],
+      [LATE, (s) => { s.today.sources.find((x) => x.id === "dbs_csv").covered_through = null; }, /Today and Sources disagree/],
+      [LATE, (s) => { s.sources.issues = []; }, /import:dbs_csv is not an issue/],
+      [["rows-only-alias", ""], (s) => { s.personal.coverage.ranges = [{ from: "2026-12-01", to: "2026-12-26" }]; }, /ocbc-card has no verified period/],
+    ]) {
+      assert.match(broken(...state, change), message);
+    }
   });
 });

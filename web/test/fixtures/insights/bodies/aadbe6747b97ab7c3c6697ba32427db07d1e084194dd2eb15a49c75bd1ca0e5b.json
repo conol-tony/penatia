@@ -50,7 +50,7 @@
     "budget": "3400.00",
     "percent": 14,
     "compared": null,
-    "later": "0.00",
+    "later": null,
     "income": null,
     "after_spending": null,
     "income_recorded": null

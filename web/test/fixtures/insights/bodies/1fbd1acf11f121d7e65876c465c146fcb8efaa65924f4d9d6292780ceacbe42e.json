@@ -259,8 +259,10 @@
       "id": "dbs_csv",
       "name": "DBS CSV",
       "kind": "ledger",
-      "status": "current",
-      "flags": [],
+      "status": "partial",
+      "flags": [
+        "incomplete"
+      ],
       "day_basis": "local",
       "covered_through": "2026-12-26",
       "data_as_of": null,
@@ -283,7 +285,7 @@
     {
       "key": "import:dbs_csv",
       "level": "warn",
-      "reason": "Partial bank coverage"
+      "reason": "Bank coverage incomplete"
     }
   ],
   "to_check": 2,
