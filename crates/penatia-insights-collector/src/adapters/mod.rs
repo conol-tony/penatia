@@ -20,12 +20,11 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use reqwest::Client;
-use serde_json::json;
 use time::{Date, Duration, OffsetDateTime};
 use tokio::sync::watch;
 use url::Url;
 
-use crate::clock::{date_range_inclusive, format_date, start_of_utc_day, sub_days};
+use crate::clock::{date_range_inclusive, start_of_utc_day};
 use crate::config::InsightsConfig;
 use crate::http::RetryPolicy;
 use crate::money::Decimal;
@@ -209,11 +208,50 @@ pub fn advance_page_token(
     Ok(Some(tok))
 }
 
+/// Token totals of one usage report, summed over its pages.
+#[derive(Default)]
+struct UsageReport {
+    /// Days with a bucket.
+    seen: BTreeSet<Date>,
+    /// Days with a result that lacks a documented total.
+    malformed: BTreeSet<Date>,
+    tokens: BTreeMap<(Date, String), u128>,
+}
+
+impl UsageReport {
+    fn add(&mut self, day: Date, entity: String, total: Option<u128>) {
+        match total {
+            Some(total) => *self.tokens.entry((day, entity)).or_insert(0) += total,
+            None => {
+                self.malformed.insert(day);
+            }
+        }
+    }
+
+    /// Hand over the usable days: a malformed result makes its whole day of this report unusable.
+    /// Returns the days this report certifies.
+    fn finish(
+        mut self,
+        tokens: &mut BTreeMap<(Date, String), u128>,
+        malformed: &mut BTreeSet<Date>,
+    ) -> BTreeSet<Date> {
+        for ((day, entity), total) in self.tokens {
+            if !self.malformed.contains(&day) {
+                *tokens.entry((day, entity)).or_insert(0) += total;
+            }
+        }
+        self.seen.retain(|day| !self.malformed.contains(day));
+        malformed.extend(self.malformed);
+        self.seen
+    }
+}
+
 /// Shared daily batch builder for work cost/usage providers (Anthropic and OpenAI).
 ///
 /// A day is certified only when every report in `reports` (costs first, then each usage report)
 /// returned a bucket for it, so a missing bucket never becomes a measured zero and never replaces
-/// a complete day. Days in `unsettled` are closed but the provider may still change them; they
+/// a complete day. A day in `malformed` had an unusable result: it is incomplete even while the
+/// provider may still publish it. Days in `unsettled` are closed but the provider may still change them; they
 /// are stored as `partial`/`settling`.
 #[allow(clippy::too_many_arguments)]
 pub fn build_daily_work_batch(
@@ -221,6 +259,7 @@ pub fn build_daily_work_batch(
     costs: &BTreeMap<(Date, String), Decimal>,
     tokens: &BTreeMap<(Date, String), u128>,
     reports: &[BTreeSet<Date>],
+    malformed: &BTreeSet<Date>,
     unsettled: &BTreeSet<Date>,
     today_reason: PartialReason,
     lag_s: i32,
@@ -293,7 +332,7 @@ pub fn build_daily_work_batch(
             lag_s > 0 && window.now_utc < next_day_start + Duration::seconds(i64::from(lag_s));
 
         if !all_seen {
-            if within_lag {
+            if within_lag && !malformed.contains(&day) {
                 // Not published yet. Keeps a complete row and any value stored before.
                 batch.days.push((day, DayOutcome::SettlingIfNotComplete));
                 continue;
@@ -342,11 +381,6 @@ pub fn build_daily_work_batch(
         ));
     }
 
-    let cursor_day = batch
-        .first_uncertified_day
-        .map(|d| sub_days(d, 1))
-        .unwrap_or(eff_to);
-    batch.next_cursor = Some(json!({ "last_day": format_date(cursor_day) }));
     batch.data_as_of = data_as_of;
     Ok(batch)
 }

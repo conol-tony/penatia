@@ -21,7 +21,8 @@ use serde_json::value::RawValue;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::adapters::{
-    Adapter, AdapterContext, advance_page_token, build_daily_work_batch, percent_encode_component,
+    Adapter, AdapterContext, UsageReport, advance_page_token, build_daily_work_batch,
+    percent_encode_component,
 };
 use crate::clock::start_of_utc_day;
 use crate::http::send_with_retry;
@@ -153,52 +154,53 @@ pub fn build_openai_batch(
     let utc_today = window.now_utc.date();
     let mut costs: BTreeMap<(Date, String), Decimal> = BTreeMap::new();
     let mut tokens: BTreeMap<(Date, String), u128> = BTreeMap::new();
+    let mut malformed: BTreeSet<Date> = BTreeSet::new();
     let mut seen_cost_days: BTreeSet<Date> = BTreeSet::new();
     let mut seen_completions_days: BTreeSet<Date> = BTreeSet::new();
     let mut seen_embeddings_days: BTreeSet<Date> = BTreeSet::new();
     let mut known_usage_models: BTreeSet<String> = BTreeSet::new();
 
     // Parse usage pages first so known usage model identifiers inform line_item attribution.
-    let usage_pages = completions_pages
-        .iter()
-        .map(|body| (body, true))
-        .chain(embeddings_pages.iter().map(|body| (body, false)));
-    for (body, is_completions) in usage_pages {
-        let page: UsagePage = serde_json::from_str(body)
-            .map_err(|_| FetchError::parse("invalid openai usage JSON"))?;
-        for bucket in &page.data {
-            let day = unix_to_utc_date(bucket.start_time)?;
-            if day > utc_today {
-                return Err(FetchError::parse(
-                    "openai usage response returned future bucket date",
-                ));
-            }
-            if is_completions {
-                seen_completions_days.insert(day);
-            } else {
-                seen_embeddings_days.insert(day);
-            }
-            for item in &bucket.results {
-                let has_any = item.input_tokens.is_some() || item.output_tokens.is_some();
-                if !has_any {
-                    continue;
+    for (pages, is_completions, seen_days) in [
+        (completions_pages, true, &mut seen_completions_days),
+        (embeddings_pages, false, &mut seen_embeddings_days),
+    ] {
+        let mut report = UsageReport::default();
+        for body in pages {
+            let page: UsagePage = serde_json::from_str(body)
+                .map_err(|_| FetchError::parse("invalid openai usage JSON"))?;
+            for bucket in &page.data {
+                let day = unix_to_utc_date(bucket.start_time)?;
+                if day > utc_today {
+                    return Err(FetchError::parse(
+                        "openai usage response returned future bucket date",
+                    ));
                 }
-                let entity = item
-                    .model
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Unattributed")
-                    .to_owned();
-                reject_credential_echo(&entity, secrets, "openai usage model")?;
-                if entity != "Unattributed" {
-                    known_usage_models.insert(entity.clone());
+                report.seen.insert(day);
+                for item in &bucket.results {
+                    // The reference documents both totals for completions and only the input total for
+                    // embeddings. A result without them is no measurement.
+                    let output = item.output_tokens.or((!is_completions).then_some(0));
+                    let total = match (item.input_tokens, output) {
+                        (Some(input), Some(output)) => Some(u128::from(input) + u128::from(output)),
+                        _ => None,
+                    };
+                    let entity = item
+                        .model
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Unattributed")
+                        .to_owned();
+                    reject_credential_echo(&entity, secrets, "openai usage model")?;
+                    if entity != "Unattributed" {
+                        known_usage_models.insert(entity.clone());
+                    }
+                    report.add(day, entity, total);
                 }
-                let sum = u128::from(item.input_tokens.unwrap_or(0))
-                    + u128::from(item.output_tokens.unwrap_or(0));
-                *tokens.entry((day, entity)).or_insert(0) += sum;
             }
         }
+        *seen_days = report.finish(&mut tokens, &mut malformed);
     }
 
     for body in cost_pages {
@@ -242,6 +244,7 @@ pub fn build_openai_batch(
         &costs,
         &tokens,
         &[seen_cost_days, seen_completions_days, seen_embeddings_days],
+        &malformed,
         &BTreeSet::new(),
         PartialReason::Open,
         SourceId::OpenAi.default_lag_s(),

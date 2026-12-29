@@ -720,13 +720,21 @@ pub fn build_section8_router(ds: Arc<FixtureDataset>) -> Router {
                                 "model": "claude-sonnet",
                                 "uncached_input_tokens": (c[1] * 11000) as u64,
                                 "cache_read_input_tokens": 0,
-                                "output_tokens": 0
+                                "output_tokens": 0,
+                                "cache_creation": {
+                                    "ephemeral_5m_input_tokens": 0,
+                                    "ephemeral_1h_input_tokens": 0
+                                }
                             },
                             {
                                 "model": "claude-haiku",
                                 "uncached_input_tokens": (c[2] * 56000) as u64,
                                 "cache_read_input_tokens": 0,
-                                "output_tokens": 0
+                                "output_tokens": 0,
+                                "cache_creation": {
+                                    "ephemeral_5m_input_tokens": 0,
+                                    "ephemeral_1h_input_tokens": 0
+                                }
                             }
                         ]
                     }));

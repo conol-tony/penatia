@@ -24,7 +24,8 @@ use serde_json::value::RawValue;
 use time::{Date, Duration, OffsetDateTime};
 
 use crate::adapters::{
-    Adapter, AdapterContext, advance_page_token, build_daily_work_batch, percent_encode_component,
+    Adapter, AdapterContext, UsageReport, advance_page_token, build_daily_work_batch,
+    percent_encode_component,
 };
 use crate::clock::{format_date, parse_date, parse_rfc3339, start_of_utc_day};
 use crate::http::send_with_retry;
@@ -119,7 +120,8 @@ pub fn build_anthropic_batch(
     let mut costs: BTreeMap<(Date, String), Decimal> = BTreeMap::new();
     let mut tokens: BTreeMap<(Date, String), u128> = BTreeMap::new();
     let mut seen_cost_days: BTreeSet<Date> = BTreeSet::new();
-    let mut seen_usage_days: BTreeSet<Date> = BTreeSet::new();
+    let mut usage = UsageReport::default();
+    let mut malformed: BTreeSet<Date> = BTreeSet::new();
     // Cut-offs that buckets declare before the end of their day.
     let mut cutoffs: BTreeMap<Date, OffsetDateTime> = BTreeMap::new();
 
@@ -177,7 +179,7 @@ pub fn build_anthropic_batch(
                     "anthropic usage_report returned future bucket date",
                 ));
             }
-            seen_usage_days.insert(day);
+            usage.seen.insert(day);
             note_cutoff(
                 &mut cutoffs,
                 day,
@@ -185,22 +187,23 @@ pub fn build_anthropic_batch(
                 window.now_utc,
             )?;
             for item in &bucket.results {
-                let cache_5m = item
-                    .cache_creation
-                    .as_ref()
-                    .and_then(|c| c.ephemeral_5m_input_tokens);
-                let cache_1h = item
-                    .cache_creation
-                    .as_ref()
-                    .and_then(|c| c.ephemeral_1h_input_tokens);
-                let has_any = item.uncached_input_tokens.is_some()
-                    || item.cache_read_input_tokens.is_some()
-                    || item.output_tokens.is_some()
-                    || cache_5m.is_some()
-                    || cache_1h.is_some();
-                if !has_any {
-                    continue;
-                }
+                // The reference documents all of these for every result; the two parts of
+                // `cache_creation` default to 0. A result without them is no measurement.
+                let total = match (
+                    item.uncached_input_tokens,
+                    item.cache_read_input_tokens,
+                    item.output_tokens,
+                    item.cache_creation.as_ref(),
+                ) {
+                    (Some(uncached), Some(read), Some(output), Some(created)) => Some(
+                        u128::from(uncached)
+                            + u128::from(read)
+                            + u128::from(output)
+                            + u128::from(created.ephemeral_5m_input_tokens.unwrap_or(0))
+                            + u128::from(created.ephemeral_1h_input_tokens.unwrap_or(0)),
+                    ),
+                    _ => None,
+                };
                 let entity = item
                     .model
                     .as_deref()
@@ -209,15 +212,12 @@ pub fn build_anthropic_batch(
                     .unwrap_or("Unattributed")
                     .to_owned();
                 reject_credential_echo(&entity, secrets, "anthropic usage model")?;
-                let total_tok = u128::from(item.uncached_input_tokens.unwrap_or(0))
-                    + u128::from(item.cache_read_input_tokens.unwrap_or(0))
-                    + u128::from(item.output_tokens.unwrap_or(0))
-                    + u128::from(cache_5m.unwrap_or(0))
-                    + u128::from(cache_1h.unwrap_or(0));
-                *tokens.entry((day, entity)).or_insert(0) += total_tok;
+                usage.add(day, entity, total);
             }
         }
     }
+
+    let seen_usage_days = usage.finish(&mut tokens, &mut malformed);
 
     let unsettled: BTreeSet<Date> = seen_cost_days
         .iter()
@@ -233,6 +233,7 @@ pub fn build_anthropic_batch(
         &costs,
         &tokens,
         &[seen_cost_days, seen_usage_days],
+        &malformed,
         &unsettled,
         PartialReason::Settling,
         SourceId::Anthropic.default_lag_s(),
