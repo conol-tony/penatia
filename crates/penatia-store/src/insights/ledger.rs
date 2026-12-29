@@ -507,16 +507,16 @@ async fn has_two_history_months<C: GenericClient>(
 ) -> Result<bool, InsightsError> {
     let row = client
         .query_one(
-            "SELECT (SELECT booked_on::text FROM ledger.transaction
+            "SELECT (SELECT t.booked_on::text FROM ledger.transaction t
                      WHERE status <> 'superseded' AND booked_on <= ($1::text)::date
                        AND created_at <= ($3::text)::timestamptz
                        AND NOT (origin = 'csv' AND booked_on > ($2::text)::date)
-                     ORDER BY booked_on LIMIT 1),
-                    (SELECT booked_on::text FROM ledger.transaction
+                     ORDER BY t.booked_on LIMIT 1),
+                    (SELECT t.booked_on::text FROM ledger.transaction t
                      WHERE status <> 'superseded' AND booked_on <= ($1::text)::date
                        AND created_at <= ($3::text)::timestamptz
                        AND NOT (origin = 'csv' AND booked_on > ($2::text)::date)
-                     ORDER BY booked_on DESC LIMIT 1)",
+                     ORDER BY t.booked_on DESC LIMIT 1)",
             &[&month.last_day().to_string(), &as_of.today, &as_of.at],
         )
         .await
@@ -558,18 +558,19 @@ async fn load_month_transactions<C: GenericClient>(
     let to = req_month.last_day();
     let rows = client
         .query(
-            "WITH ids AS (
-                 SELECT t.id
+            "WITH live AS MATERIALIZED (
+                 SELECT t.id, t.booked_on, t.duplicate_of, t.created_at
                  FROM ledger.transaction t
                  WHERE t.status <> 'superseded'
                    AND t.booked_on BETWEEN ($1::text)::date AND ($3::text)::date
+             ),
+             ids AS (
+                 SELECT id FROM live
                  UNION
-                 SELECT t.duplicate_of
-                 FROM ledger.transaction t
-                 WHERE t.status <> 'superseded'
-                   AND t.booked_on BETWEEN ($2::text)::date AND ($3::text)::date
-                   AND t.duplicate_of IS NOT NULL
-                   AND t.created_at <= ($5::text)::timestamptz
+                 SELECT duplicate_of FROM live
+                 WHERE booked_on >= ($2::text)::date
+                   AND duplicate_of IS NOT NULL
+                   AND created_at <= ($5::text)::timestamptz
              )
              SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
                     t.description, t.merchant, t.category, t.category_by, r.pattern,

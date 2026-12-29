@@ -775,10 +775,10 @@ pub(crate) async fn load_recent_merchants<C: GenericClient>(
     let spellings: Vec<&String> = unjudged.values().flat_map(|u| &u.spellings).collect();
     let rows = client
         .query(
-            "(SELECT merchant, last_spend_on::text, last_spend_id
-              FROM ledger.merchant
-              WHERE last_spend_on IS NOT NULL AND merchant <> ALL($1)
-              ORDER BY last_spend_on DESC, last_spend_id DESC
+            "(SELECT m.merchant, m.last_spend_on::text, m.last_spend_id
+              FROM ledger.merchant m
+              WHERE m.last_spend_on IS NOT NULL AND m.merchant <> ALL($1)
+              ORDER BY m.last_spend_on DESC, m.last_spend_id DESC
               LIMIT $4)
              UNION ALL
              SELECT s.merchant, latest.booked_on::text, latest.id

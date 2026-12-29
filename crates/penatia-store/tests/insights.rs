@@ -7,6 +7,7 @@
 //! §8.7 (all 18 server overlays), and §8.9 (supplementary ledger/wealth/bill
 //! edge cases).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1322,6 +1323,7 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         ("insights_collector", &col),
         ("insights_config", &cfg),
         ("penatia_app", &app),
+        ("penatia_telemetry", &tel),
     ] {
         for schema in ["activity", "ledger", "wealth"] {
             // By name: looking the sequence up would already need the schema.
@@ -1336,12 +1338,13 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         }
     }
 
-    // PUBLIC, collector, config, web, app cannot execute future functions in any schema
+    // PUBLIC and no login execute future functions in any schema
     for (rname, cli) in [
         ("insights_web", &web),
         ("insights_collector", &col),
         ("insights_config", &cfg),
         ("penatia_app", &app),
+        ("penatia_telemetry", &tel),
     ] {
         assert_query_perm_denied(
             cli.query("SELECT activity.future_fn()", &[]).await,
@@ -1360,6 +1363,7 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         ("insights_collector", &col),
         ("insights_config", &cfg),
         ("penatia_app", &app),
+        ("penatia_telemetry", &tel),
     ] {
         assert_query_perm_denied(
             cli.query("SELECT id FROM activity.future_tbl", &[]).await,
@@ -1375,11 +1379,286 @@ async fn privilege_matrix_all_roles_and_default_privileges() {
         );
     }
 
+    // A refused schema hides a grant on the object inside it, so the grants
+    // themselves are read as well: nobody but the web login holds any.
+    for role in LOGINS {
+        let web_only = role == "insights_web";
+        for schema in ["activity", "ledger", "wealth"] {
+            let row = owner
+                .query_one(
+                    "SELECT (SELECT coalesce(string_agg(p, ',' ORDER BY p), '')
+                             FROM unnest($3::text[]) p
+                             WHERE has_table_privilege($1::text, $2 || '.future_tbl', p)),
+                            (SELECT coalesce(string_agg(p, ',' ORDER BY p), '')
+                             FROM unnest(ARRAY['SELECT','UPDATE','USAGE']) p
+                             WHERE has_sequence_privilege($1::text, $2 || '.future_tbl_id_seq', p)),
+                            has_function_privilege($1::text, $2 || '.future_fn()', 'EXECUTE')",
+                    &[&role, &schema, &TABLE_PRIVILEGES.as_slice()],
+                )
+                .await
+                .unwrap();
+            let got: (String, String, bool) = (row.get(0), row.get(1), row.get(2));
+            let table = if web_only { "SELECT" } else { "" };
+            let sequence = if web_only && schema == "ledger" {
+                "SELECT,USAGE"
+            } else {
+                ""
+            };
+            assert_eq!(
+                got,
+                (table.to_owned(), sequence.to_owned(), false),
+                "{role} on future objects of {schema}"
+            );
+        }
+    }
+
     drop(web);
     drop(cfg);
     drop(col);
     drop(app);
     drop(tel);
+    drop(owner);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 2b. Every login's effective privilege on every Insights object
+// ============================================================================
+
+const LOGINS: [&str; 5] = [
+    "insights_web",
+    "insights_config",
+    "insights_collector",
+    "penatia_app",
+    "penatia_telemetry",
+];
+const TABLE_PRIVILEGES: [&str; 8] = [
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "TRUNCATE",
+    "REFERENCES",
+    "TRIGGER",
+    "MAINTAIN",
+];
+
+/// Every table with what the web, config and collector logins may do with it as
+/// a whole: S(elect), I(nsert), U(pdate), D(elete). Nobody may do anything else.
+const TABLE_GRANTS: &[(&str, &str, &str, &str)] = &[
+    ("activity.bill", "S", "SIUD", "S"),
+    ("activity.budget", "S", "SIU", "S"),
+    ("activity.coverage", "S", "", "SIUD"),
+    ("activity.event", "S", "", "SIU"),
+    ("activity.observation", "S", "", "SIUD"),
+    ("activity.repo", "S", "SIU", "S"),
+    ("activity.setting", "S", "SIU", "S"),
+    ("activity.source", "S", "S", "S"),
+    ("ledger.category", "S", "", ""),
+    ("ledger.duplicate_pair", "SI", "", ""),
+    ("ledger.import_batch", "SIU", "", ""),
+    ("ledger.merchant", "SIU", "", ""),
+    ("ledger.merchant_queue", "SD", "", ""),
+    ("ledger.merchant_run", "SID", "", ""),
+    ("ledger.month_coverage", "SID", "", ""),
+    ("ledger.month_queue", "SD", "", ""),
+    ("ledger.month_review", "S", "", ""),
+    ("ledger.rule", "SIU", "", ""),
+    ("ledger.state", "SU", "", ""),
+    ("ledger.subscription_decision", "SIUD", "", ""),
+    ("ledger.transaction", "SIU", "", ""),
+    ("wealth.account", "S", "SIU", "S"),
+    ("wealth.holding", "S", "SIU", "S"),
+    ("wealth.position", "S", "SIU", "S"),
+    ("wealth.snapshot", "S", "", ""),
+    ("wealth.valuation", "S", "", ""),
+];
+
+/// Who may execute which function. Every other function is the owner's alone.
+const FUNCTION_GRANTS: &[(&str, &[&str])] = &[
+    (
+        "activity.bill_due_dates",
+        &["insights_collector", "insights_web"],
+    ),
+    (
+        "activity.bill_schedule",
+        &["insights_collector", "insights_web"],
+    ),
+    (
+        "activity.event_link",
+        &["insights_collector", "insights_web"],
+    ),
+    ("wealth.ensure_snapshots", &["insights_web"]),
+    ("wealth.put_price", &["insights_collector"]),
+    ("wealth.rebuild_snapshots", &["insights_collector"]),
+    ("wealth.refresh_after_config", &["insights_config"]),
+    ("wealth.set_manual_balance", &["insights_web"]),
+    ("wealth.set_manual_price", &["insights_web"]),
+];
+
+#[tokio::test]
+async fn review_round3_every_login_has_exactly_its_privileges() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r3_priv").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    let owner = db.connect_owner().await;
+    let logins = LOGINS.as_slice();
+
+    // Tables: read from the catalogue, so that a table nobody listed fails too.
+    let rows = owner
+        .query(
+            "SELECT n.nspname || '.' || c.relname, r.role,
+                    (SELECT coalesce(string_agg(CASE WHEN p.name IN ('SELECT','INSERT','UPDATE','DELETE')
+                                                     THEN left(p.name, 1) ELSE '+' || p.name END,
+                                                '' ORDER BY p.at), '')
+                     FROM unnest($2::text[]) WITH ORDINALITY p(name, at)
+                     WHERE has_table_privilege(r.role, c.oid, p.name))
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             CROSS JOIN unnest($1::text[]) r(role)
+             WHERE n.nspname IN ('activity', 'ledger', 'wealth') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')",
+            &[&logins, &TABLE_PRIVILEGES.as_slice()],
+        )
+        .await
+        .unwrap();
+    let got: BTreeMap<(String, String), String> = rows
+        .iter()
+        .map(|r| ((r.get(0), r.get(1)), r.get(2)))
+        .collect();
+    let mut want = BTreeMap::new();
+    for (table, web, config, collector) in TABLE_GRANTS {
+        for (role, may) in LOGINS.into_iter().zip([web, config, collector, &"", &""]) {
+            want.insert(((*table).to_owned(), role.to_owned()), (*may).to_owned());
+        }
+    }
+    assert_eq!(got, want, "table privileges");
+
+    // Columns granted without the table: the two halves of `activity.source`.
+    let rows = owner
+        .query(
+            "SELECT r.role, n.nspname || '.' || c.relname || ' ' || p.name,
+                    string_agg(a.attname, ' ' ORDER BY a.attname)
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+             CROSS JOIN unnest($1::text[]) r(role)
+             CROSS JOIN unnest(ARRAY['SELECT','INSERT','UPDATE','REFERENCES']) p(name)
+             WHERE n.nspname IN ('activity', 'ledger', 'wealth') AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+               AND has_column_privilege(r.role, c.oid, a.attnum, p.name)
+               AND NOT has_table_privilege(r.role, c.oid, p.name)
+             GROUP BY 1, 2 ORDER BY 1, 2",
+            &[&logins],
+        )
+        .await
+        .unwrap();
+    let got: Vec<(String, String, String)> = rows
+        .iter()
+        .map(|r| (r.get(0), r.get(1), r.get(2)))
+        .collect();
+    let on_source = |role: &str, columns: &str| {
+        (
+            role.to_owned(),
+            "activity.source UPDATE".to_owned(),
+            columns.to_owned(),
+        )
+    };
+    assert_eq!(
+        got,
+        [
+            on_source(
+                "insights_collector",
+                "backfill_cursor covered_through cursor data_as_of last_attempt_at last_error \
+                 last_error_kind last_error_status last_failure_at last_incomplete_at \
+                 last_success_at next_attempt_at",
+            ),
+            on_source(
+                "insights_config",
+                "configured estimated interval_s lag_s note"
+            ),
+        ],
+        "column privileges"
+    );
+
+    // Sequences: only the ledger's, only for the web login, and never `setval`.
+    let rows = owner
+        .query(
+            "SELECT n.nspname, c.relname, r.role,
+                    (SELECT coalesce(string_agg(p, ',' ORDER BY p), '')
+                     FROM unnest(ARRAY['SELECT','UPDATE','USAGE']) p
+                     WHERE has_sequence_privilege(r.role, c.oid, p))
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+             CROSS JOIN unnest($1::text[]) r(role)
+             WHERE n.nspname IN ('activity', 'ledger', 'wealth') AND c.relkind = 'S'",
+            &[&logins],
+        )
+        .await
+        .unwrap();
+    assert!(!rows.is_empty());
+    for r in &rows {
+        let (schema, name, role, may): (String, String, String, String) =
+            (r.get(0), r.get(1), r.get(2), r.get(3));
+        let want = if schema == "ledger" && role == "insights_web" {
+            "SELECT,USAGE"
+        } else {
+            ""
+        };
+        assert_eq!(may, want, "{role} on sequence {schema}.{name}");
+    }
+
+    // Functions, trigger functions included.
+    let rows = owner
+        .query(
+            "SELECT n.nspname || '.' || p.proname,
+                    array_agg(r.role ORDER BY r.role)
+             FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+             CROSS JOIN unnest($1::text[]) r(role)
+             WHERE n.nspname IN ('activity', 'ledger', 'wealth')
+               AND has_function_privilege(r.role, p.oid, 'EXECUTE')
+             GROUP BY p.oid, 1 ORDER BY 1",
+            &[&logins],
+        )
+        .await
+        .unwrap();
+    let got: Vec<(String, Vec<String>)> = rows.iter().map(|r| (r.get(0), r.get(1))).collect();
+    let want: Vec<(String, Vec<String>)> = FUNCTION_GRANTS
+        .iter()
+        .map(|(name, roles)| {
+            let roles = roles.iter().map(|r| (*r).to_owned()).collect();
+            ((*name).to_owned(), roles)
+        })
+        .collect();
+    assert_eq!(got, want, "function privileges");
+
+    // Schemas: usable or not, and nobody creates anything in them.
+    for schema in ["activity", "ledger", "wealth"] {
+        for role in LOGINS {
+            let row = owner
+                .query_one(
+                    "SELECT has_schema_privilege($1::text, $2::text, 'USAGE'),
+                            has_schema_privilege($1::text, $2::text, 'CREATE')",
+                    &[&role, &schema],
+                )
+                .await
+                .unwrap();
+            let usable = match role {
+                "insights_web" => true,
+                "insights_config" | "insights_collector" => schema != "ledger",
+                _ => false,
+            };
+            assert_eq!(
+                (row.get::<_, bool>(0), row.get::<_, bool>(1)),
+                (usable, false),
+                "{role} on schema {schema}"
+            );
+        }
+    }
+
     drop(owner);
     lock.release().await;
     db.drop_db().await;
@@ -4326,6 +4605,22 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
         .unwrap()
         .get(0);
     assert!(pre_cnt > 0);
+    // A run with a later day leaves days after today; the refresh drops them too.
+    let after_today = || async {
+        owner
+            .query_one(
+                "SELECT count(*) FROM wealth.snapshot WHERE day > DATE '2026-12-28'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    owner
+        .batch_execute("SELECT wealth.rebuild_snapshots(DATE '2026-12-28', DATE '2026-12-30');")
+        .await
+        .unwrap();
+    assert!(after_today().await > 0);
 
     owner
         .batch_execute(
@@ -4346,6 +4641,7 @@ async fn review_round1_consistency_timeouts_and_wealth_guards() {
         post_cnt, 0,
         "refresh_after_config must purge snapshots before new opened_on"
     );
+    assert_eq!(after_today().await, 0, "days after today must be purged");
 
     //    - Non-market position rejected by wealth.position_kind_guard trigger
     let pos_err = owner
@@ -4932,12 +5228,14 @@ async fn review_round2_cross_flow_resolution_and_rule_attribution() {
         assert!(after.transactions.iter().all(|t| t.id != manual_id));
     }
 
-    // A note does not change who decided the flow; overriding the flow does.
+    // A note does not change who decided the flow or the category; overriding the flow does.
     let csv = concat!(
         "Transaction Date,Reference,Debit Amount,Credit Amount,Transaction Ref1,Transaction Ref2,Transaction Ref3\n",
         "09 Dec 2026,ICT,,901.00,Salary,,\n",
         "09 Dec 2026,ICT,902.00,,Card Repayment,,\n",
         "09 Dec 2026,POS,903.00,,Anthropic,,\n",
+        // This one's category comes from a rule, not its flow.
+        "09 Dec 2026,POS,904.00,,GRAB,,\n",
     );
     let params = ImportPreviewParams {
         account: "dbs-savings".to_owned(),
@@ -4966,6 +5264,7 @@ async fn review_round2_cross_flow_resolution_and_rule_attribution() {
         ("Salary", TxFlow::Refund, None),
         ("Card Repayment", TxFlow::Spend, Some("Shopping")),
         ("Anthropic", TxFlow::Spend, None),
+        ("GRAB", TxFlow::Transfer, None),
     ] {
         let id = ledger.bank_id(merchant, "2026-12-09").await;
         let before = ledger.row(&id).await;
@@ -4981,6 +5280,8 @@ async fn review_round2_cross_flow_resolution_and_rule_attribution() {
             .await;
         assert_eq!(noted.note, "checked");
         assert_eq!(noted.flow, before.flow);
+        assert_eq!(noted.category, before.category);
+        assert_eq!(before.category.is_some(), merchant == "GRAB");
         assert_eq!(
             noted.category_source, before.category_source,
             "{merchant}: note edit lost the rule"
@@ -5951,8 +6252,8 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
             ledger
                 .manual(&format!("Settle {seq}"), "1.00", "2026-12-02")
                 .await;
-            db.exec_owner("VACUUM ANALYZE ledger.transaction; ").await;
-            db.exec_owner("ANALYZE").await;
+            // As autovacuum does after a bulk load: the emptied queue goes too.
+            db.exec_owner("VACUUM ANALYZE").await;
         }
     };
     let measure = || {
@@ -6121,9 +6422,11 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
                 "{step}: a write leaves nothing to judge"
             );
             let prepared = views().await;
+            // A spelling that no row uses any more stays known, without a last row.
             let dump = "SELECT (SELECT coalesce(string_agg(r::text, ';' ORDER BY r::text), '') FROM ledger.merchant_run r)
                      || (SELECT coalesce(string_agg(c::text, ';' ORDER BY c::text), '') FROM ledger.month_coverage c)
-                     || (SELECT coalesce(string_agg(m::text, ';' ORDER BY m::text), '') FROM ledger.merchant m)";
+                     || (SELECT coalesce(string_agg(m::text, ';' ORDER BY m::text), '') FROM ledger.merchant m
+                         WHERE EXISTS (SELECT 1 FROM ledger.transaction t WHERE t.merchant = m.merchant))";
             let stored: String = owner.query_one(dump, &[]).await.unwrap().get(0);
             // Review counts are kept by the trigger alone.
             let wrong = count(
