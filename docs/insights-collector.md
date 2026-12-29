@@ -22,6 +22,7 @@ Unknown fields are rejected (`deny_unknown_fields`). Any key named `token`, `sec
 | `[fx]` | `enabled`. Fetches `USD/SGD` reference rates from Frankfurter (no secret required). |
 | `[yahoo]` | `enabled` (**`false` by default**; see Yahoo opt-in below). |
 | `[coingecko]` | `enabled`, optional `token_file` (demo/pro API key; free tier works without one). |
+| `[[accepted_gap]]` | `source`, `from`, `to` (inclusive). Older days that a provider never answers; see *Accepting a gap* below. |
 | `[[budget]]` | `scope` (`anthropic`, `openai`, `openrouter`, `aws`, `fixed`, or `personal`), `effective_from` (`YYYY-MM-01`), optional `amount` (> 0, ≤ 2 decimals; omit for no budget), `ccy` (`SGD` for `personal`, `USD` for work). |
 | `[[bill]]` | Versioned fixed bill: `id`, `name`, `starts_on`, optional `ends_on`, `amount` (> 0, ≤ 2 decimals), `ccy = "USD"`, `interval = "monthly" \| "yearly"`, `day_of_month` (1..31), `month_of_year` (1..12, required iff `yearly`). Last-day-of-month clamping applies (e.g. day 31 → 30 Apr / 28 or 29 Feb). |
 | `[[account]]` | Wealth account group (`id`, `name`, `sort`). |
@@ -70,11 +71,22 @@ Store each token as a single line in its own read-only mounted file under `/run/
 
 Every scheduled run works in this order:
 
-1. **Current data first.** The re-fetch window that ends today is fetched and stored in its own transaction. Nothing older can prevent this.
+1. **Current data first.** The re-fetch window that ends today is fetched and stored first. Nothing older can prevent this.
 2. **Older open days.** Every day of the source's history without `complete` coverage follows, oldest first: the whole history on a new installation, days missed during a downtime, and days a provider left out. A range that cannot be verified stays open and the run continues behind it. Such a range is requested again once per day, not on every hourly run.
-3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run.
+3. **New repositories (GitHub).** Days collected before a repository was added are fetched for that repository, at most 7 days per run. Each day asks only for the repositories it lacks; days that were complete keep their rows until the new answer is whole.
 
-`last_success_at` moves only when no day of the history is open. Until then the run ends incomplete or failed, and `last_error` names the first open day or the date range that failed. `activity.coverage` shows the state of each single day.
+Every request range is one transaction that holds its data, its coverage, the cursor and the outcome of the run so far. While an older day is open the outcome is *incomplete*, also when the run is interrupted at that moment. `last_success_at` and `data_as_of` move only in the transaction that closes the last open day. **As long as an old gap is open, `data_as_of` therefore stays at the last complete run although newer days are collected**; `covered_through` and `activity.coverage` show how far the current data reaches. `last_error` names the first open day or the date range that failed.
+
+**Accepting a gap.** A provider may never answer for some days, for example days before the organisation existed. Such a gap keeps the source incomplete and is requested once a day until it is older than the source's history. To accept it, add
+
+```toml
+[[accepted_gap]]
+source = "openai"
+from = "2026-01-01"
+to = "2026-01-31"
+```
+
+The running collector reads this before its next run. It no longer requests these days or counts them as open. Their coverage does not change: a day without a whole answer stays `partial`/`incomplete` or missing, and totals keep naming it. The entry does not apply to the re-fetch window. `backfill` still fetches the days when asked to.
 
 | Source | Day basis | Default slot | Re-fetch window | Initial history / max backfill | Notes |
 |---|---|---|---|---|---|
@@ -90,7 +102,9 @@ Every scheduled run works in this order:
 
 Production runs add up to 60 s of random jitter to scheduled slots and enforce HTTPS-only transport with HTTP redirects disabled.
 
-**AWS requests:** a new installation asks for 90 days in one request. When AWS pages that answer, nothing of it is stored and the collector changes to 7-day requests: the newest 7 days five minutes later, then one older week per run, five minutes apart. These extra runs are billed ($0.01 each, about 13 in total) and happen once. A failed AWS run is never repeated before the next daily slot unless AWS sends `Retry-After`.
+**AWS requests:** a new installation asks for 90 days in one request. When AWS pages that answer, nothing of it is stored and the collector changes to 7-day requests: the newest 7 days five minutes later, then one older week per run, five minutes apart. These extra runs are billed ($0.01 each, about 13 in total) and happen once. When the long answer is unusable, the run fails and the next daily run starts with the newest 7 days instead of repeating it. A failed AWS run is never repeated before the next daily slot unless AWS sends `Retry-After`.
+
+**GitHub run lists:** the completed CI runs of the last 42 days are checked every hour, because a finished run can be started again for 30 days. The collector sends the `ETag` of each list; GitHub answers `304 Not Modified` for a list that did not change, which does not count against the hourly limit.
 
 **AWS caveats:** Cost Explorer returns `UsageQuantity` with unit `N/A` for many services grouped by `SERVICE`, so usage rows are omitted whenever units are `N/A` or mixed within a service-day. `Estimated` follows each returned `ResultsByTime` period (`true` until AWS marks the period invoiced/final).
 
@@ -125,16 +139,16 @@ Re-run `sync-config` after **every** edit to `insights.toml` (and before restart
 
 ## Failure states and operator actions
 
-A failed request stores nothing: no observation, no coverage, no zero. When the request for current data fails, the stored state does not change except for the failure columns. When a request for older days fails, the current data of the same run is already stored; `last_error` then starts with the date range that failed, for example `days 2025-12-29 to 2026-01-28: ...`, and `last_success_at` does not move.
+A failed request stores nothing: no observation, no coverage, no zero. When the request for current data fails, the stored state does not change except for the failure columns. When a request for older days fails, the current data of the same run is already stored. `last_error` starts with the date range that failed, for example `days 2025-12-29 to 2026-01-28: ...`, and `last_success_at` does not move. When several ranges fail, the error that ended the run comes first and decides the next attempt.
 
 | `last_error_kind` | Cause | Behaviour | Owner action |
 |---|---|---|---|
 | `auth` | HTTP 401, non-rate-limited 403, or missing/unreadable credential file after activation | No automatic retries until the next scheduled slot | Check or rotate the mounted secret file, verify token scopes, and re-run `once --source <id>`. |
-| `rate_limited` | HTTP 429 or HTTP 403 with `Retry-After` / `X-RateLimit-Remaining: 0` | Honours full `Retry-After` / `X-RateLimit-Reset` deadline; defers durably when longer than inline retry cap | Wait for quota reset; avoid overlapping backfills. |
+| `rate_limited` | HTTP 429 or HTTP 403 with `Retry-After` / `X-RateLimit-Remaining: 0` | Honours full `Retry-After` / `X-RateLimit-Reset` deadline; defers durably when longer than inline retry cap. A 403 is never repeated before the next scheduled slot | Wait for quota reset; avoid overlapping backfills. |
 | `network` | Connection timeout, DNS, TLS, body-read timeout, or transport failure | Retries with exponential backoff + jitter | Check outbound network/DNS and system CA certificates (`ca-certificates`). |
-| `upstream` | HTTP 5xx, rejected 3xx redirect, unexpected 4xx, or database write failure | Retries on 5xx with backoff + jitter; records failure so broken writes never loop every 60 s | Wait for provider recovery or inspect collector logs. |
+| `upstream` | HTTP 5xx, rejected 3xx redirect, unexpected 4xx, or database write failure | Retries on 5xx with backoff + jitter; records failure so broken writes never loop every 60 s. Two older ranges in a row that fail with 5xx end the pass; it continues there after 5 minutes, once | Wait for provider recovery or inspect collector logs. |
 | `parse` | Unexpected response shape, invalid pagination cursor, future date, credential echo, or non-USD currency | Fails honestly without writing guessed values | Check whether the provider changed its payload; update the adapter. |
-| Incomplete run (`last_incomplete_at`) | Truncated results, missing bucket outside lag, missing commit stats, undated review, missing requested crypto symbol, or older days still open | Existing `complete` days stay untouched; verified sibling slices are kept; the other days are marked `partial`/`incomplete` and requested again once per day | None; use `backfill` to repair a range at once when the provider has recovered. |
+| Incomplete run (`last_incomplete_at`) | Truncated results, missing bucket outside lag, usage result without its token totals, fewer different CI runs than advertised, missing commit stats, undated review, missing requested crypto symbol, or older days still open | Existing `complete` days stay untouched; verified sibling slices are kept; the other days are marked `partial`/`incomplete` and requested again once per day | None, or `[[accepted_gap]]` when the provider never answers; use `backfill` to repair a range at once when the provider has recovered. |
 | `upstream`, "changed" configuration | Repositories, market holdings or the local UTC offset changed during a run | Nothing of that request is stored | Run `sync-config` if `insights.toml` changed; the next run uses the new plan. |
 
 A pull-request or workflow title that looks like a credential but is not one of the mounted secrets is left out (the event is stored without a title, with a warning in the log). A mounted secret anywhere in an answer fails the run.
