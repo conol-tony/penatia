@@ -1,0 +1,604 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  clearLegacyOverviewPrefs,
+  deviceHash,
+  locationsIndexHash,
+  overviewHash,
+  parseHashRoute,
+  placeHash,
+  readOverviewResume,
+  resolveOverviewScope,
+  resolvePlaceHostParam,
+  writeOverviewResume,
+} from "../src/places/routes.ts";
+import {
+  buildBucketWindow,
+  buildMoments,
+  classifyEmptyBucket,
+  computeCurrentExtremes,
+  computePeaks,
+  describeBucketSpan,
+  emptyBucketLabel,
+  formatBucketAverageLabel,
+  formatBucketMaximumLabel,
+  groupByComparableUnit,
+  isInsideVisit,
+  matchMomentsByTimestamp,
+  searchPlacesAndDevices,
+  summarizeMomentMetric,
+} from "../src/places/placeModel.ts";
+
+// Fixed clock T = Mon 28 Dec 2026 09:12 SGT = 2026-12-28T01:12:00Z
+const T = Date.parse("2026-12-28T01:12:00Z");
+const SGT_FMT = (ms) => {
+  const d = new Date(ms + 8 * 3_600_000);
+  return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
+};
+
+const sampleCatalog = {
+  can_manage: true,
+  revision: 12,
+  sites: [{ id: 1, name: "Home" }],
+  rooms: [
+    { id: 1, site_id: 1, name: "Study" },
+    { id: 2, site_id: 1, name: "Studio" },
+    { id: 3, site_id: 1, name: "Living room" },
+    { id: 4, site_id: 1, name: "Bedroom" },
+  ],
+  placements: [
+    { device_id: 1, site_id: 1, room_id: 1 },
+    { device_id: 2, site_id: 1, room_id: 2 },
+    { device_id: 3, site_id: null, room_id: null },
+    { device_id: 4, site_id: 1, room_id: 2 },
+    { device_id: 5, site_id: 1, room_id: 2 },
+    { device_id: 6, site_id: 1, room_id: 1 },
+    { device_id: 7, site_id: 1, room_id: 3 },
+  ],
+};
+
+function makeHostDevice(id, name, cpu, mem, diskUsedPct, opts = {}) {
+  const available = opts.availability ?? "available";
+  const reportedAt = opts.reportedAt !== undefined ? opts.reportedAt : T;
+  const cpuUnit = opts.cpuUnit ?? "%";
+  const caps = [];
+  if (cpu !== null) {
+    caps.push({
+      id: "x.host.cpu-percent",
+      type: "float",
+      unit: cpuUnit,
+      min: 0,
+      max: 100,
+      writable: false,
+      can_set: false,
+      nullable: false,
+      label: "CPU",
+      choices: [],
+      fidelity: "reported",
+      value: cpu,
+      reported_at: reportedAt,
+      pending: false,
+    });
+  }
+  if (mem !== null) {
+    caps.push({
+      id: "x.host.memory-percent",
+      type: "float",
+      unit: "%",
+      min: 0,
+      max: 100,
+      writable: false,
+      can_set: false,
+      nullable: false,
+      label: "Memory",
+      choices: [],
+      fidelity: "reported",
+      value: mem,
+      reported_at: reportedAt,
+      pending: false,
+    });
+  }
+  if (diskUsedPct !== null) {
+    caps.push(
+      {
+        id: "x.host.disk-total",
+        type: "int",
+        unit: "B",
+        min: 0,
+        max: null,
+        writable: false,
+        can_set: false,
+        nullable: false,
+        label: "Disk total",
+        choices: [],
+        fidelity: "reported",
+        value: 1_000_000_000_000,
+        reported_at: reportedAt,
+        pending: false,
+      },
+      {
+        id: "x.host.disk-used",
+        type: "int",
+        unit: "B",
+        min: 0,
+        max: null,
+        writable: false,
+        can_set: false,
+        nullable: false,
+        label: "Disk used",
+        choices: [],
+        fidelity: "reported",
+        value: diskUsedPct * 10_000_000_000,
+        reported_at: reportedAt,
+        pending: false,
+      },
+    );
+  }
+  return {
+    id,
+    name,
+    model: null,
+    vendor: null,
+    plugin: "host",
+    lifecycle: "ready",
+    availability: available,
+    endpoints: [{ number: 1, device_type: null, label: "Host", capabilities: caps }],
+  };
+}
+
+test("visit predicate is inclusive at start and exclusive at end", () => {
+  const closed = { from: 1000, to: 2000 };
+  assert.equal(isInsideVisit(closed, 999), false);
+  assert.equal(isInsideVisit(closed, 1000), true);
+  assert.equal(isInsideVisit(closed, 1999), true);
+  assert.equal(isInsideVisit(closed, 2000), false);
+
+  const open = { from: 1000, to: null };
+  assert.equal(isInsideVisit(open, 999), false);
+  assert.equal(isInsideVisit(open, 1000), true);
+  assert.equal(isInsideVisit(open, 999_999_999), true);
+});
+
+test("moments for 24h and 1h at 09:12 are ascending and matched by timestamp regardless of response order", () => {
+  const m24 = buildMoments(T, 24);
+  assert.equal(m24.length, 25);
+  assert.equal(m24[0], T - 24 * 3_600_000);
+  assert.equal(m24[24], T);
+  for (let i = 1; i < m24.length; i++) {
+    assert.equal(m24[i] - m24[i - 1], 3_600_000);
+  }
+
+  const m1 = buildMoments(T, 1);
+  assert.equal(m1.length, 13);
+  assert.equal(m1[0], T - 60 * 60_000);
+  assert.equal(m1[12], T);
+  for (let i = 1; i < m1.length; i++) {
+    assert.equal(m1[i] - m1[i - 1], 300_000);
+  }
+
+  // Response returned in reverse order still maps to slider indices by `at`.
+  const shuffled = [...m1].reverse().map((at) => ({ at, devices: [] }));
+  const matched = matchMomentsByTimestamp(m1, shuffled);
+  assert.equal(matched.length, 13);
+  assert.equal(matched[0]?.at, m1[0]);
+  assert.equal(matched[12]?.at, m1[12]);
+});
+
+test("aligned bucket windows and clipped bucket labels use visit bounds and mark partial last bucket", () => {
+  const w24 = buildBucketWindow(T, 24);
+  assert.equal(w24.buckets, 24);
+  assert.equal(w24.bucketMs, 3_600_000);
+  assert.equal(w24.from, Date.parse("2026-12-27T02:00:00Z")); // 10:00 SGT yesterday
+  assert.equal(w24.to, Date.parse("2026-12-28T02:00:00Z"));   // 10:00 SGT today
+  assert.equal(w24.lastBucketPartial, true);
+
+  const w1 = buildBucketWindow(T, 1);
+  assert.equal(w1.buckets, 12);
+  assert.equal(w1.bucketMs, 300_000);
+  assert.equal(w1.from, Date.parse("2026-12-28T00:15:00Z")); // 08:15 SGT
+  assert.equal(w1.to, Date.parse("2026-12-28T01:15:00Z"));   // 09:15 SGT
+  assert.equal(w1.lastBucketPartial, true);
+
+  // Living room sensor arrived at 20:14 SGT (12:14Z); first sample is at 20:17.
+  // Label MUST say "from 20:14", taken from the visit, not the sample.
+  const arrivedAt = Date.parse("2026-12-27T12:14:00Z");
+  const bStart = Date.parse("2026-12-27T12:00:00Z"); // 20:00 SGT
+  const bEnd = Date.parse("2026-12-27T13:00:00Z");   // 21:00 SGT
+  const clipped = describeBucketSpan(bStart, bEnd, T, [{ from: arrivedAt, to: null }], SGT_FMT);
+  assert.equal(clipped.clippedStart, true);
+  assert.equal(clipped.clippedEnd, false);
+  assert.equal(clipped.clipNote, "from 20:14");
+  assert.equal(formatBucketAverageLabel(clipped, 9), "Average during 20:00–21:00 (from 20:14) · 9 readings");
+
+  // Last bucket at 09:12 SGT is partial until 09:12.
+  const lastStart = Date.parse("2026-12-28T01:00:00Z"); // 09:00 SGT
+  const lastEnd = Date.parse("2026-12-28T02:00:00Z");   // 10:00 SGT
+  const lastSpan = describeBucketSpan(lastStart, lastEnd, T, [{ from: arrivedAt, to: null }], SGT_FMT);
+  assert.equal(lastSpan.clippedEnd, true);
+  assert.equal(lastSpan.clipNote, "until 09:12");
+  assert.equal(
+    formatBucketMaximumLabel(lastSpan, Date.parse("2026-12-28T01:05:00Z"), SGT_FMT),
+    "Maximum during 09:00–10:00 (until 09:12) at 09:05",
+  );
+});
+
+test("empty bucket classification distinguishes No reading, Not known, and Outside placement", () => {
+  const visits = [{ from: 2000, to: 3000 }];
+  const unknown = [{ from: 0, to: 1000 }];
+
+  // Overlaps unknown and no visit -> Not known
+  assert.equal(classifyEmptyBucket(0, 500, visits, unknown), "not_known");
+  assert.equal(emptyBucketLabel(0, 500, visits, unknown), "Not known");
+
+  // Proven elsewhere (neither visit nor unknown) -> Outside placement
+  assert.equal(classifyEmptyBucket(1000, 2000, visits, unknown), "outside_placement");
+  assert.equal(emptyBucketLabel(1000, 2000, visits, unknown), "Outside placement");
+
+  // Inside visit -> No reading (takes precedence even if unknown also overlaps part of the bucket)
+  assert.equal(classifyEmptyBucket(2000, 2500, visits, [{ from: 1500, to: 2100 }]), "no_reading");
+  assert.equal(emptyBucketLabel(2000, 2500, visits, [{ from: 1500, to: 2100 }]), "No reading");
+});
+
+test("moment summary handles fresh, stale, unsupported, missing, outside, unknown, ties and mixed units", () => {
+  const moment = {
+    at: T,
+    devices: [
+      // Device 1: inside, fresh 24%
+      {
+        device: 1,
+        retired: false,
+        inside: true,
+        visit: { from: T - 3_600_000, to: null },
+        readings: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "%",
+            value: 24,
+            sample_at: T - 120_000,
+            age_ms: 120_000,
+            fresh: true,
+            reason: "ok",
+          },
+        ],
+      },
+      // Device 2: inside, fresh 24% (tied leader!)
+      {
+        device: 2,
+        retired: false,
+        inside: true,
+        visit: { from: T - 3_600_000, to: null },
+        readings: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "%",
+            value: 24,
+            sample_at: T,
+            age_ms: 0,
+            fresh: true,
+            reason: "ok",
+          },
+        ],
+      },
+      // Device 3: inside, stale reading (06:42, 150 min ago) -> shown with age, excluded from ranking and fresh numerator
+      {
+        device: 3,
+        retired: false,
+        inside: true,
+        visit: { from: T - 14_400_000, to: null },
+        readings: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "%",
+            value: 99,
+            sample_at: T - 150 * 60_000,
+            age_ms: 150 * 60_000,
+            fresh: false,
+            reason: "ok",
+          },
+        ],
+      },
+      // Device 4: inside, unsupported (sensor has no CPU) -> counts in inside denominator, not numerator, never ranks
+      {
+        device: 4,
+        retired: false,
+        inside: true,
+        visit: { from: T - 3_600_000, to: null },
+        readings: [
+          {
+            kind: "capability",
+            endpoint: null,
+            capability: "x.host.cpu-percent",
+            unit: null,
+            value: null,
+            sample_at: null,
+            age_ms: null,
+            fresh: false,
+            reason: "unsupported",
+          },
+        ],
+      },
+      // Device 5: outside -> not in denominator
+      {
+        device: 5,
+        retired: false,
+        inside: false,
+        visit: null,
+        readings: [
+          {
+            kind: "capability",
+            endpoint: null,
+            capability: "x.host.cpu-percent",
+            unit: null,
+            value: null,
+            sample_at: null,
+            age_ms: null,
+            fresh: false,
+            reason: "outside",
+          },
+        ],
+      },
+      // Device 6: unknown membership (inside: null) -> in NO denominator, counted in unknownCount
+      {
+        device: 6,
+        retired: false,
+        inside: null,
+        visit: null,
+        readings: [
+          {
+            kind: "capability",
+            endpoint: null,
+            capability: "x.host.cpu-percent",
+            unit: null,
+            value: null,
+            sample_at: null,
+            age_ms: null,
+            fresh: false,
+            reason: "unknown",
+          },
+        ],
+      },
+      // Device 7: inside, fresh but different unit ("load") -> not compared in ranking
+      {
+        device: 7,
+        retired: false,
+        inside: true,
+        visit: { from: T - 3_600_000, to: null },
+        readings: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "load",
+            value: 500,
+            sample_at: T,
+            age_ms: 0,
+            fresh: true,
+            reason: "ok",
+          },
+        ],
+      },
+    ],
+  };
+
+  const summary = summarizeMomentMetric(moment, "x.host.cpu-percent", SGT_FMT);
+  assert.equal(summary.insideCount, 5);   // devices 1, 2, 3, 4, 7
+  assert.equal(summary.freshCount, 3);    // devices 1, 2, 7 (3 is stale, 4 is unsupported)
+  assert.equal(summary.unknownCount, 1);  // device 6
+  assert.equal(summary.outsideCount, 1);  // device 5
+  assert.equal(summary.primaryUnit, "%");
+  assert.deepEqual(summary.leaders.map((l) => l.deviceId), [1, 2]);
+
+  const staleRow = summary.rows.find((r) => r.deviceId === 3);
+  assert.match(staleRow.note, /last reading 06:42, 2 h 30 min before/);
+
+  const unsupportedRow = summary.rows.find((r) => r.deviceId === 4);
+  assert.equal(unsupportedRow.note, "Not measured by this device");
+
+  const outsideRow = summary.rows.find((r) => r.deviceId === 5);
+  assert.equal(outsideRow.note, "Not here then");
+
+  const unknownRow = summary.rows.find((r) => r.deviceId === 6);
+  assert.equal(unknownRow.note, "Not known");
+
+  const diffUnitRow = summary.rows.find((r) => r.deviceId === 7);
+  assert.equal(diffUnitRow.comparable, false);
+  assert.equal(diffUnitRow.note, "different unit, not compared");
+});
+
+test("unit grouping picks largest distinct-device group and breaks ties by lowest device id", () => {
+  const tie = groupByComparableUnit([
+    { deviceId: 5, unit: "°F" },
+    { deviceId: 2, unit: "°C" },
+  ]);
+  assert.equal(tie.primaryUnit, "°C");
+  assert.deepEqual(tie.comparable.map((x) => x.deviceId), [2]);
+  assert.deepEqual(tie.incomparable.map((x) => x.deviceId), [5]);
+});
+
+test("peaks use latest-wins on equal maxima, preserve former occupants, and keep peak_at", () => {
+  const bucketMs = 3_600_000;
+  const from = T - 24 * bucketMs;
+  const resp = {
+    mode: "buckets",
+    format: "compact-v1",
+    place: "1/2",
+    from,
+    to: T,
+    bucket_ms: bucketMs,
+    next_after_device: null,
+    devices: [
+      {
+        device: 5,
+        current: false, // left Studio, still appears with past readings!
+        retired: false,
+        visits: [{ from, to: T - bucketMs }],
+        unknown: [],
+        series: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "%",
+            samples: 2,
+            last_at: from + 10 * bucketMs + 12 * 60_000,
+            points: [
+              [2, 20, 10, 34.1, 12],
+              [10, 22, 11, 34.1, 12],
+            ],
+            peak_at: [from + 2 * bucketMs + 12 * 60_000, from + 10 * bucketMs + 12 * 60_000],
+          },
+        ],
+      },
+      {
+        device: 2,
+        current: true,
+        retired: false,
+        visits: [{ from, to: null }],
+        unknown: [],
+        series: [
+          {
+            kind: "capability",
+            endpoint: 1,
+            capability: "x.host.cpu-percent",
+            unit: "%",
+            samples: 1,
+            last_at: from + 5 * bucketMs,
+            points: [[5, 30, 20, 35.6, 12]],
+            peak_at: [from + 5 * bucketMs + 12 * 60_000],
+          },
+        ],
+      },
+    ],
+  };
+
+  const peaks = computePeaks(resp, "x.host.cpu-percent");
+  assert.equal(peaks.ranked.length, 2);
+  assert.equal(peaks.ranked[0].deviceId, 2);
+  assert.equal(peaks.ranked[0].scaledValue, 35.6);
+  assert.equal(peaks.ranked[1].deviceId, 5);
+  assert.equal(peaks.ranked[1].current, false);
+  // Equal maxima (34.1 at idx 2 and idx 10) picks the LATER one (idx 10).
+  assert.equal(peaks.ranked[1].bucketIndex, 10);
+  assert.equal(peaks.ranked[1].peakAt, from + 10 * bucketMs + 12 * 60_000);
+});
+
+test("current extremes name every tied leader, exclude devices without the metric, and lower coverage", () => {
+  const d1 = makeHostDevice(1, "alpha", 24, 50, 60);
+  const d2 = makeHostDevice(2, "beta", 24, 40, 67);
+  const d3 = makeHostDevice(3, "gamma", 90, 50, 95, { availability: "unavailable" });
+  const sensor = {
+    id: 7,
+    name: "Daikin remote",
+    model: null,
+    vendor: null,
+    plugin: "daikin",
+    lifecycle: "ready",
+    availability: "available",
+    endpoints: [{ number: 1, device_type: 0x0302, label: "Climate", capabilities: [] }],
+  };
+
+  const ext = computeCurrentExtremes([d1, d2, d3, sensor]);
+  assert.equal(ext.totalDevices, 4);
+  assert.equal(ext.reportingCpuCount, 2); // d1 and d2 only (d3 offline, sensor has no CPU)
+  assert.equal(ext.highestCpu.value, 24);
+  assert.deepEqual(ext.highestCpu.leaders.map((l) => l.name), ["alpha", "beta"]);
+  assert.equal(ext.fullestDisk.value, 67);
+  assert.deepEqual(ext.fullestDisk.leaders.map((l) => l.name), ["beta"]);
+});
+
+test("route round-trips validate hours, metric, climate, host, and scope, dropping invalid or stale params", () => {
+  // Map round-trip
+  const mapHash = locationsIndexHash({ hours: 1, metric: "RAM", climate: "humidity" });
+  assert.equal(mapHash, "#/locations?hours=1&metric=RAM&climate=humidity");
+  const parsedMap = parseHashRoute(mapHash);
+  assert.equal(parsedMap.kind, "locations_index");
+  assert.deepEqual(parsedMap.view, { hours: 1, metric: "RAM", climate: "humidity" });
+  assert.equal(parsedMap.needsReplace, false);
+
+  // Place page with host
+  const pHash = placeHash("1/2", { hours: 1, metric: "Disk", climate: "temperature" }, 5);
+  assert.equal(pHash, "#/locations/1/2?hours=1&metric=Disk&host=5");
+  const parsedPlace = parseHashRoute(pHash);
+  assert.equal(parsedPlace.kind, "place");
+  assert.equal(parsedPlace.hostId, 5);
+  assert.equal(parsedPlace.needsReplace, false);
+
+  // Stale host dropped against current hosts in place
+  assert.equal(resolvePlaceHostParam(5, new Set([2, 4])), null);
+  assert.equal(resolvePlaceHostParam(4, new Set([2, 4])), 4);
+
+  // Device hash carries hours, metric, climate AND drops host
+  const dHash = deviceHash(4, { hours: 1, metric: "RAM", climate: "humidity" });
+  assert.equal(dHash, "#/devices/4?hours=1&metric=RAM&climate=humidity");
+  const parsedDev = parseHashRoute("#/devices/4?hours=1&metric=RAM&host=5");
+  assert.equal(parsedDev.kind, "device");
+  assert.equal(parsedDev.deviceId, 4);
+  assert.deepEqual(parsedDev.view, { hours: 1, metric: "RAM", climate: "temperature" });
+  assert.equal(parsedDev.canonical, "#/devices/4?hours=1&metric=RAM");
+  assert.equal(parsedDev.needsReplace, true);
+
+  // Invalid values on map are dropped
+  const badMap = parseHashRoute("#/locations?hours=99&metric=Foo&climate=bar&host=2");
+  assert.equal(badMap.kind, "locations_index");
+  assert.deepEqual(badMap.view, { hours: 24, metric: "CPU", climate: "temperature" });
+  assert.equal(badMap.canonical, "#/locations");
+  assert.equal(badMap.needsReplace, true);
+
+  // Overview scope rejects unknown or malformed places
+  assert.equal(parseHashRoute("#/devices?at=1/2").at, "1/2");
+  assert.equal(parseHashRoute("#/devices?at=bad/place").at, null);
+  assert.equal(parseHashRoute("#/devices?at=bad/place").needsReplace, true);
+  assert.equal(resolveOverviewScope("1/2", sampleCatalog), "1/2");
+  assert.equal(resolveOverviewScope("1/999", sampleCatalog), null);
+  assert.equal(resolveOverviewScope("99/direct", sampleCatalog), null);
+  assert.equal(resolveOverviewScope("unassigned", sampleCatalog), "unassigned");
+  assert.equal(overviewHash("1/direct"), "#/devices?at=1%2Fdirect");
+
+  // Overview resume storage validation & legacy key removal
+  const bag = new Map([
+    ["penatia.locations.filter", "room-2"],
+    ["penatia.locations.grouped", "1"],
+    ["unrelated.key", "keep-me"],
+  ]);
+  const storage = {
+    getItem: (k) => bag.get(k) ?? null,
+    setItem: (k, v) => bag.set(k, v),
+    removeItem: (k) => bag.delete(k),
+  };
+  clearLegacyOverviewPrefs(storage);
+  assert.equal(bag.has("penatia.locations.filter"), false);
+  assert.equal(bag.has("penatia.locations.grouped"), false);
+  assert.equal(bag.get("unrelated.key"), "keep-me");
+
+  writeOverviewResume(storage, "1/2");
+  assert.equal(readOverviewResume(storage), "1/2");
+  bag.set("penatia.overview.at", "invalid-place");
+  assert.equal(readOverviewResume(storage), null);
+  writeOverviewResume(storage, null);
+  assert.equal(bag.has("penatia.overview.at"), false);
+});
+
+test("Find ranks exact device names and device prefixes first for Enter", () => {
+  const devices = [
+    makeHostDevice(1, "tony-minipc", 12, 42, 36),
+    makeHostDevice(2, "zspace-t2", 24, 61, 49),
+    makeHostDevice(3, "MacBook Pro", 17, 63, 90),
+    makeHostDevice(4, "Mac mini", 8, 51, 54),
+    makeHostDevice(5, "NAS", 6, 38, 67),
+  ];
+  const nasRes = searchPlacesAndDevices("nas", sampleCatalog, devices, (id) => `#/devices/${id}`, (p) => `#/locations/${p}`);
+  assert.equal(nasRes.enterHref, "#/devices/5");
+  assert.ok(nasRes.places.some((p) => p.path === "1/2")); // Studio indirectly matched via NAS
+
+  const macRes = searchPlacesAndDevices("mac", sampleCatalog, devices, (id) => `#/devices/${id}`, (p) => `#/locations/${p}`);
+  assert.ok(macRes.enterHref === "#/devices/4" || macRes.enterHref === "#/devices/3");
+
+  const roomRes = searchPlacesAndDevices("living", sampleCatalog, devices, (id) => `#/devices/${id}`, (p) => `#/locations/${p}`);
+  assert.equal(roomRes.enterHref, "#/locations/1/3");
+});
