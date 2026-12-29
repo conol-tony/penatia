@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_AGE_MS,
   HOST_METRIC_SPECS,
   type HostMetricKey,
+  type PlaceHours,
 } from "./metrics";
 import {
   buildBucketWindow,
@@ -27,7 +28,7 @@ import {
   resolvePlaceHostParam,
   type PlaceViewQuery,
 } from "./routes";
-import type { BucketLoadState } from "./BucketChart";
+import { BucketLoadNotice, type BucketLoadState } from "./BucketChart";
 import { BulkMoveDialog } from "./BulkMove";
 import { ClimateHistory } from "./ClimateHistory";
 import { FindDialog } from "./Find";
@@ -44,6 +45,7 @@ import {
   PlaceHealthSummary,
   PlaceIcon,
   plural,
+  SegmentedControl,
   type UndoMoveState,
 } from "./ui";
 
@@ -529,6 +531,10 @@ export function PlacePage({
         )
       : [];
   const standaloneVisitNotes = visitNotesFor("none");
+  // Without a chart nobody else states that the readings are still loading or have failed, so the page does.
+  const standaloneReadingsState = windowNoteOwner === "none" && bucketsState !== "loaded" ? bucketsState : null;
+  const historyChecked = bucketsState === "loaded" && activePlacements.state === "loaded";
+  const historyFailed = bucketsState === "error" || activePlacements.state === "error";
   const standalonePlacementError = windowNoteOwner === "none" && activePlacements.state === "error";
 
   // Only a boolean counts: an absent flag is "not known" and keeps Delete locked with Retry (A11).
@@ -717,6 +723,29 @@ export function PlacePage({
       )}
 
       <div ref={readingsRef} className="plc-stack">
+        {standaloneReadingsState !== null && (
+          <section
+            className="panel"
+            id="plc-readings"
+            tabIndex={-1}
+            aria-label="Reading history"
+            data-state={standaloneReadingsState}
+          >
+            <header className="panel-head">
+              <h2>Reading history</h2>
+              <SegmentedControl
+                label="History window"
+                value={view.hours}
+                options={[
+                  { value: 1 as PlaceHours, label: "1h" },
+                  { value: 24 as PlaceHours, label: "24h" },
+                ]}
+                onChange={(hours) => updateView({ hours })}
+              />
+            </header>
+            <BucketLoadNotice state={standaloneReadingsState} onRetry={() => setBucketsRetry((n) => n + 1)} />
+          </section>
+        )}
         {(standaloneVisitNotes.length > 0 || standalonePlacementError) && (
           <section className="panel" aria-label="Placement history notes">
             {standalonePlacementError ? (
@@ -799,7 +828,15 @@ export function PlacePage({
       )}
 
       <div className="plc-place-foot">
-        <p>{hasActualPastReadings || showHostHistory || showClimateHistory ? `Readings during placement only · ${formatClockWithTz(now)}` : `Checked ${formatClockWithTz(now)}`}</p>
+        <p>
+          {windowNoteOwner !== "none"
+            ? `Readings during placement only · ${formatClockWithTz(now)}`
+            : historyChecked
+              ? `Checked ${formatClockWithTz(now)}`
+              : historyFailed
+                ? "History not checked"
+                : "Checking history…"}
+        </p>
         <a className="plc-link" href={overviewHash(place.path)}>
           See on Overview <PlaceIcon name="arrow" size={14} />
         </a>
