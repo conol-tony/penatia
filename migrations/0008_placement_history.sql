@@ -390,3 +390,88 @@ END
 $$;
 
 RESET ROLE;
+
+-- Location-scoped bucket queries (penatia#21) aggregate every sample of a visit. With
+-- `value` in the index they are answered from the index alone, so a request reads only
+-- its own series and never the other devices' rows of the same days. The new index has
+-- the same key as `telemetry_series` (0003) and serves every query that one served, so
+-- it replaces it instead of adding a second index to every insert.
+SET ROLE penatia_telemetry;
+CREATE INDEX IF NOT EXISTS telemetry_series_value
+    ON telemetry.telemetry (device_id, metric_id, ts) INCLUDE (value);
+DROP INDEX IF EXISTS telemetry.telemetry_series;
+RESET ROLE;
+
+SET ROLE penatia_app;
+
+-- Exact bucket aggregates of one series during one visit `[visit_from, visit_to)`.
+-- `bucket_starts` holds the ascending bucket starts; bucket 0 starts at the first one.
+-- With `denominator_id` the value is numerator / denominator per pair of samples with
+-- the same timestamp and a denominator above zero, formed before aggregation.
+-- `total` is a sum so that the caller can merge visits that share a bucket exactly.
+-- A function, because PostgreSQL never runs an aggregating LATERAL subquery in a
+-- parallel worker, and a PARALLEL SAFE function it does. COST reflects a visit of days.
+CREATE OR REPLACE FUNCTION app.place_series_buckets(
+    device bigint,
+    series_id bigint,
+    denominator_id bigint,
+    visit_from timestamptz,
+    visit_to timestamptz,
+    bucket_starts timestamptz[]
+) RETURNS TABLE (
+    bucket_idx integer,
+    total double precision,
+    min_val double precision,
+    max_val double precision,
+    n bigint,
+    peak_at bigint,
+    last_at bigint
+)
+    LANGUAGE plpgsql STABLE PARALLEL SAFE ROWS 300 COST 2000000 AS
+$$
+BEGIN
+    IF denominator_id IS NULL THEN
+        RETURN QUERY
+        SELECT width_bucket(t.ts, bucket_starts) - 1,
+               sum(t.value),
+               min(t.value),
+               max(t.value),
+               count(*),
+               -- Of equal maxima, the latest: arrays compare by value, then by time.
+               round((max(ARRAY[t.value, date_part('epoch', t.ts)]))[2] * 1000)::bigint,
+               (extract(epoch FROM max(t.ts)) * 1000)::bigint
+        FROM telemetry.telemetry t
+        WHERE t.device_id = device
+          AND t.metric_id = series_id
+          AND t.ts >= visit_from
+          AND t.ts <  visit_to
+        GROUP BY 1;
+    ELSE
+        RETURN QUERY
+        SELECT width_bucket(p.ts, bucket_starts) - 1,
+               sum(p.ratio),
+               min(p.ratio),
+               max(p.ratio),
+               count(*),
+               round((max(ARRAY[p.ratio, date_part('epoch', p.ts)]))[2] * 1000)::bigint,
+               (extract(epoch FROM max(p.ts)) * 1000)::bigint
+        FROM (
+            SELECT tn.ts, tn.value / td.value AS ratio
+            FROM telemetry.telemetry tn
+            JOIN telemetry.telemetry td ON td.ts = tn.ts
+            WHERE tn.device_id = device
+              AND tn.metric_id = series_id
+              AND tn.ts >= visit_from
+              AND tn.ts <  visit_to
+              AND td.device_id = device
+              AND td.metric_id = denominator_id
+              AND td.ts >= visit_from
+              AND td.ts <  visit_to
+              AND td.value > 0
+        ) p
+        GROUP BY 1;
+    END IF;
+END;
+$$;
+
+RESET ROLE;
