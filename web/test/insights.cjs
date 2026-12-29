@@ -2850,7 +2850,7 @@ async function assertLedger(page, name, { overlay = "base", month = "2026-12" } 
       return {
         spent: document.querySelector(".ins-personal-kpis .ins-metric .ins-value")?.textContent,
         review: metric("To review"),
-        badge: document.querySelector('.ins-count[aria-label$="transactions to review"]')?.textContent ?? "",
+        badge: document.querySelector('.ins-count[aria-label$=" to review"]')?.textContent ?? "",
         categories: [...document.querySelectorAll(".ins-category")].map((c) => `${c.children[0].textContent} ${c.querySelector(".num").textContent}`),
         items: document.querySelectorAll("#ins-review .ins-row").length,
         rows: [...document.querySelectorAll('table[aria-label="Transactions"] tbody tr')].map((r) => `${r.querySelector(".ins-expand").innerText.trim()}${r.innerText.includes("Possible duplicate") ? " (duplicate)" : ""}`),
@@ -4489,6 +4489,81 @@ const regressionCases = [
       const row = await page.locator(".ins-dialog .ins-row", { hasText: "DBS CSV" }).innerText();
       assert.ok(row.includes(expected.source), `${slug}: ${row}`);
       await assertClean(`r4:${slug}`);
+      await context.close();
+    }
+  }],
+
+  ["r5-1 the month picker names the report on screen and reaches every month directly", async (browser) => {
+    const reads = (fix) => fix.state.requests.filter((r) => r.pathname === PERSONAL).map((r) => new URLSearchParams(r.rawQuery).get("month"));
+    // CONTRACT.md 2.3 and 8.9: only November has a period and December is current, so the server does not list October.
+    const listed = { "2026-12": "December 2026", "2026-11": "November 2026" };
+    const withOctober = { ...listed, "2026-10": "October 2026" };
+    const shows = async (page, month, text, options) => {
+      await waitText(page, text);
+      await settled(page);
+      const seen = await page.locator("#ins-month-select").evaluate((el) => ({
+        value: el.value,
+        label: el.selectedOptions[0]?.textContent,
+        options: Object.fromEntries([...el.options].map((o) => [o.value, o.textContent])),
+        spent: document.querySelector("main").innerText.includes("S$0.00"),
+      }));
+      assert.deepEqual(seen, { value: month, label: options[month], options, spent: month === "2026-11" }, month);
+      assert.deepEqual(await page.locator("#ins-month-select option").evaluateAll((els) => els.map((o) => o.value)), Object.keys(options), "newest first");
+    };
+    {
+      const fix = makeFixture({ overlay: "empty-month" });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal?month=2026-10" });
+      await shows(page, "2026-10", "No transactions in October", withOctober);
+      assert.ok((await page.locator("main").innerText()).includes("no spending total"));
+      // One choice, one read, and the report that was chosen.
+      await page.locator("#ins-month-select").selectOption("2026-12");
+      await shows(page, "2026-12", "No transactions in December", listed);
+      assert.ok((await page.evaluate(() => location.hash)).includes("month=2026-12"));
+      assert.deepEqual(reads(fix), ["2026-10", "2026-12"]);
+      await page.locator("#ins-month-select").selectOption("2026-11");
+      await shows(page, "2026-11", "S$0.00", listed);
+      await page.evaluate(() => { location.hash = "#/insights/spending/personal?month=2026-10"; });
+      await shows(page, "2026-10", "No transactions in October", withOctober);
+      // With the keyboard, as the review did it.
+      await page.locator("#ins-month-select").focus();
+      await page.keyboard.press("Home");
+      await shows(page, "2026-12", "No transactions in December", listed);
+      await page.goBack();
+      await shows(page, "2026-10", "No transactions in October", withOctober);
+      await assertClean("r5:month-picker");
+      await context.close();
+    }
+    // A month whose report failed: the picker keeps naming the report shown, and choosing the month again reads it again.
+    {
+      let fail = true;
+      const fix = makeFixture({
+        overlay: "empty-month",
+        expectedFailPaths: [PERSONAL],
+        customInsightsHandler: ({ pathname, rawQuery }) => (fail && pathname === PERSONAL && rawQuery.includes("2026-12") ? { status: 503, body: { error: "unavailable" } } : null),
+      });
+      const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal?month=2026-10" });
+      await shows(page, "2026-10", "No transactions in October", withOctober);
+      await page.locator("#ins-month-select").selectOption("2026-12");
+      await shows(page, "2026-10", "Could not load December 2026 · showing October 2026", withOctober);
+      fail = false;
+      await page.locator("#ins-month-select").selectOption("2026-12");
+      await shows(page, "2026-12", "No transactions in December", listed);
+      assert.deepEqual(reads(fix), ["2026-10", "2026-12", "2026-12"]);
+      await assertClean("r5:month-failed");
+      await context.close();
+    }
+  }],
+
+  ["r5-2 the review badge counts one transaction in the singular", async (browser) => {
+    const { SOURCES, TODAY, TWO, report, open } = reviewQueue(browser);
+    const ONE = { total: 1, uncategorised: 1, duplicates: 0, first_month: "2026-12" };
+    for (const [queue, label] of [[ONE, "1 transaction to review"], [TWO, "2 transactions to review"]]) {
+      const { context, page, assertClean } = await open(report(SOURCES, 0, queue), report(TODAY, 0, queue));
+      await waitText(page, label);
+      const badge = page.locator('.ins-count[aria-label$=" to review"]');
+      await badge.waitFor();
+      assert.deepEqual([await badge.getAttribute("aria-label"), await badge.innerText()], [label, String(queue.total)]);
+      await assertClean(`r5:${label}`);
       await context.close();
     }
   }],
