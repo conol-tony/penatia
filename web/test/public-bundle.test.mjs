@@ -12,18 +12,19 @@ const PRIVATE_ENTRY = path.join(WEB_ROOT, "src/insights/module.tsx");
 // CONTRACT.md §5.1 Bundle acceptance rules:
 // Scan public bytes case-insensitively for Insights, ledger, wealth, spending, budget,
 // Money & work, Hide amounts, /api/v1/insights and class pattern \bins-[a-z].
-// A term counts at the start of a word and inside camelCase or snake_case names (insightsToday, showInsights, my_ledger).
-function termPattern(word) {
-  const cap = word[0].toUpperCase() + word.slice(1);
-  return new RegExp(`(?<![A-Za-z])(?:${word}|${cap}|${word.toUpperCase()})|(?<=[a-z0-9])${cap}`);
-}
+// Two checks per term. The word check ignores case, so it also finds InSights or LedGer. The identifier check finds a
+// term inside a camelCase name (showInsights); there only the capital marks where the term begins, so it must see case:
+// without it, ordinary words such as "suspending" would match.
+const FORBIDDEN_TERMS = ["insights", "ledger", "wealth", "spending", "budget"];
+const wordPattern = (term) => new RegExp(`(?<![a-z])${term}`, "i");
+const identifierPattern = (term) =>
+  new RegExp(`(?<=[a-z0-9])${term[0].toUpperCase()}${[...term.slice(1)].map((c) => `[${c}${c.toUpperCase()}]`).join("")}`);
 
 const FORBIDDEN_PUBLIC_PATTERNS = [
-  { name: "word insights", re: termPattern("insights") },
-  { name: "word ledger", re: termPattern("ledger") },
-  { name: "word wealth", re: termPattern("wealth") },
-  { name: "word spending", re: termPattern("spending") },
-  { name: "word budget", re: termPattern("budget") },
+  ...FORBIDDEN_TERMS.flatMap((term) => [
+    { name: `word ${term}`, re: wordPattern(term) },
+    { name: `identifier with ${term}`, re: identifierPattern(term) },
+  ]),
   { name: "label Money & work", re: /Money\s*&\s*work/i },
   { name: "label Hide amounts", re: /Hide\s+amounts/i },
   { name: "path /api/v1/insights", re: /\/api\/v1\/insights/i },
@@ -428,6 +429,33 @@ test("deliberate violations are caught by the Vite graph and scanner probes", as
   });
   assert.equal(hasPrivateImportStatement(dynCode), true, "scanner must catch expression-position await import(...)");
   assert.ok(dynImports.length > 0, "Rollup chunk metadata must report dynamic import");
+});
+
+test("every forbidden term is caught in any mixture of cases, as a word and inside an identifier", () => {
+  for (const term of FORBIDDEN_TERMS) {
+    const cap = term[0].toUpperCase() + term.slice(1);
+    const spellings = [
+      term,
+      cap,
+      term.toUpperCase(),
+      [...term].map((c, i) => (i % 2 ? c.toUpperCase() : c)).join(""),
+      [...term].map((c, i) => (i % 2 ? c : c.toUpperCase())).join(""),
+      ...[...term].map((_, i) => term.slice(0, i) + term[i].toUpperCase() + term.slice(i + 1)),
+      ...[...term].slice(1).map((_, i) => cap.slice(0, i + 1) + cap[i + 1].toUpperCase() + cap.slice(i + 2)),
+    ];
+    for (const word of spellings) {
+      for (const text of [`<h2>${word}</h2>`, `x("${word}")`, `x("Your ${word} today")`, `const my_${word}=1`, `/${word}/`, `a.${word}Row`]) {
+        assert.ok(scanPublicText(text, "probe").some((hit) => hit.endsWith(`word ${term}`)), `missed ${text}`);
+      }
+    }
+    for (const name of [`show${cap}`, `my${cap}Row`, `v2${cap}`, `show${term.toUpperCase()}`, `x${cap.slice(0, -1)}${cap.at(-1).toUpperCase()}`]) {
+      assert.ok(scanPublicText(`const ${name}=1;`, "probe").some((hit) => hit.endsWith(`with ${term}`)), `missed ${name}`);
+    }
+  }
+  for (const word of ["InSights", "LedGer", "WeaLth", "SpEnding", "BuDgEt"]) {
+    assert.ok(scanPublicText(`<b>${word}</b>`, "probe").length > 0, word);
+  }
+  assert.deepEqual(scanPublicText('x("suspending the commonwealth"),suspendingTasks=1;', "ordinary"), []);
 });
 
 test("emitted dist/ and dist-private/ directories satisfy exact file and content boundaries", () => {
