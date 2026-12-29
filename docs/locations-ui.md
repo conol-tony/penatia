@@ -10,7 +10,7 @@ The Locations web interface turns Penatia's Locations catalogue into a place-cen
 |---|---|
 | `#/devices` (canonical) and `#/` | Overview (grouped by location when sites exist) |
 | `#/devices?at=<place>` | Overview scoped to `<place>` (`<site_id>`, `<site_id>/<room_id>`, `<site_id>/direct`, or `unassigned`) |
-| `#/devices/<id>` | Device page with placement strip, neighbours, measurements summary, and Move |
+| `#/devices/<id>` | Device page with placement strip, neighbours, measurements summary, and Move (`hours=1` and default `24` persist in hash; `15m` and `6h` stay in local storage) |
 | `#/locations` | Locations map: coverage summary, site sections, room tiles, empty rooms, Unassigned, Find |
 | `#/locations/<site_id>` | Site page (inclusive of all child rooms and site-only devices) |
 | `#/locations/<site_id>/<room_id>` | Room page |
@@ -25,11 +25,12 @@ The Locations web interface turns Penatia's Locations catalogue into a place-cen
 Every query key is validated client-side; invalid, unknown, or stale values are stripped from the URL with `history.replaceState` and never sent to the API.
 
 - `hours=1` (default `24`, omitted): read, validated, and written on the map (`#/locations`), place pages (`#/locations/<place>`), and device pages (`#/devices/<id>`).
-- `metric=RAM|Disk` (default `CPU`, omitted): read, validated, and written on the map, place pages, and device pages.
+- `metric=CPU|RAM|Disk` (default `CPU`, omitted on map/place; explicit `metric=CPU` carried on default 24h links from Locations to a device page so the device page opens in `24h` without changing bare `#/devices/<id>` defaults).
 - `climate=humidity` (default `temperature`, omitted): read, validated, and written on the map, place pages, and device pages.
-- Links between place pages and device pages carry `hours`, `metric`, and `climate` in both directions. A direct link such as `#/devices/4?hours=1&metric=RAM` opens the device page in that view and survives reload.
-- `host=<device_id>`: accepted **only** on a place page where that host is currently placed; dropped on every other hash and dropped if the host leaves the place.
-- `at=<place>`: validated against `^(\d+(/(\d+|direct))?|unassigned)$` and against the loaded catalogue. Valid scopes are persisted in `sessionStorage` under `penatia.overview.at` (cleared when "All locations" is chosen) so Overview links in the rail, mobile switcher, and device pages resume the last scope.
+- Links between place pages and device pages carry `hours`, `metric`, and `climate` in both directions. A direct link such as `#/devices/4?hours=1&metric=RAM` opens the device page in that view and survives reload; switching to `15m` or `6h` clears any contradictory `hours=1` from the hash.
+- `host=<device_id>`: accepted **only** on a place page where that host is currently placed; dropped on every other hash (including unknown/fallback hashes) and dropped if the host leaves the place.
+- `at=<place>`: written in readable form (`#/devices?at=1/2`), accepting both `1/2` and `1%2F2` on read, validated against `^(\d+(/(\d+|direct))?|unassigned)$` and against the loaded catalogue. Valid scopes are persisted in `sessionStorage` under `penatia.overview.at` (cleared when "All locations" is chosen) so Overview links in the rail, mobile switcher, and device pages resume the last scope.
+- The rail Locations link remembers the last Locations `hours`/`metric`/`climate` view during the session.
 - Legacy base keys `penatia.locations.filter` and `penatia.locations.grouped` are removed once at startup (`sessionStorage.removeItem`), leaving all other storage keys untouched.
 
 ---
@@ -101,14 +102,14 @@ Every query key is validated client-side; invalid, unknown, or stale values are 
 1. **Freshness threshold (`max_age_ms = 900_000`):** both the moment comparison (C2 point mode) and current climate sensor freshness use 15 minutes (900 000 ms), matching the gateway's Contract §4.2 default. Host health verdicts continue to use the existing `host.ts` / `hostHealth.ts` rules.
 2. **Every move uses C4 `place_many`:** single moves (from the map, roster, catalogue management, or device page), bulk inbound/outbound moves, and Undo all call `POST /api/v1/locations` with `op: "place_many"`. A single move is a 1-entry `place_many`, guaranteeing a `moved[]` array for Undo. Selections over 64 devices are refused with a message and never split into multiple requests.
 3. **`host=` URL validation vs former-occupant traces:** per Contract §5.1, `host=<device_id>` is written to the URL only when the selected host is currently placed in the place; selecting a former occupant (`· previous`) updates in-session tab state without writing a stale `host=` parameter, and any stale `host=` in an incoming URL is stripped with `history.replaceState`.
-4. **Device page range + place query continuity:** direct device links with `?hours=1` open in the 1-hour range (`1h`); links carrying `metric` or `climate` without `hours=1` open in `24h`; bare `#/devices/<id>` links keep the base app's `initialRange` default (`1h` / `localStorage`) so existing device workflows and suites stay unchanged.
+4. **Device page range + place query continuity:** direct device links with `?hours=1` open in the 1-hour range (`1h`); links from Locations carrying `metric=CPU|RAM|Disk` or `climate=humidity` without `hours=1` open in `24h` and stay synchronized on hash changes and reloads; switching to `15m` or `6h` clears any contradictory `hours=1`; bare `#/devices/<id>` links keep the base app's `initialRange` default (`1h` / `localStorage`) so existing device workflows and suites stay unchanged.
 5. **Shell provider placement:** `<LocationProvider>` wraps the shell directly inside `<div className="app">` (S6 point 8) so the rail place tree, mobile switcher, and external shell consumers can all read `useLocations()` from one shared catalogue poll.
 
 ---
 
 ## Backlog
 
-Items noted in `LOC_FINAL_REVIEW.md` P3 and deliberately deferred out of penatia#18:
+Items noted as lower-priority follow-ups and deliberately deferred out of penatia#18:
 
 - **Phone reach:** navigating to Locations from a non-Monitoring screen on narrow viewports takes two taps via the phone navigation bar/drawer (desktop is one click).
 - **Climate thresholds:** normal temperature and humidity values are intentionally neutral until product-defined comfort/alarm ranges exist.
@@ -125,6 +126,6 @@ Notes for **penatia#22**:
 - **S7 (`web/src/api.ts`):** `export async function request<T>` is exported identically to #20's one-word change.
 - **Contract §5.3 compatibility:** `useLocations()` preserves `catalog`, `error`, `index` (read-only consumers unaffected); `locations.ts` preserves `locationIndex`, `groupDevices`, `roomLabel`, `Catalog`, `Site`, `Room`, `Placement`.
 - **Standalone base GET fixtures for structure replay:** `web/test/fixtures/places/manifest.json` (generated by `web/test/fixtures/places/generate.cjs` using `manifest.cjs`) contains standalone `base` GET entries for both `admin` and `reader` roles across C1, C2 bucket mode, C2 point mode, C3, and C5 (admin only), ready for #22's replay against `live.sql`.
-- **Zero Insights bleed:** `web/src/styles.css`, `web/package.json`, `web/package-lock.json`, and `.gitignore` are untouched; no public file mentions Insights.
+- **Untouched frozen files & clean public bundle:** `web/src/styles.css`, `web/package.json`, `web/package-lock.json`, and `.gitignore` are byte-identical to base, and the shipped public bundle contains only Locations and base monitoring code.
 - **Suggested README text:**
   > **Locations:** Browse your fleet by site and room at `#/locations`, inspect room-scoped trends and peaks, compare all devices in a place at any moment using their real last readings and ages, move single or multiple devices with Undo, and scope Overview to any place (`#/devices?at=<place>`).
