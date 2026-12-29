@@ -7,48 +7,56 @@
 //! decode/overflow errors honestly (Findings 6, 7, 8, 10, 12, 16; Fable 2, 6, 9).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use deadpool_postgres::GenericClient;
-use penatia_insights::activity::{GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow};
+use penatia_insights::activity::{
+    ActivityError, GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow,
+};
 use penatia_insights::csv_dbs::{CsvParseError, PARSER_ID, ParsedRow, parse_dbs_csv};
-use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
+use penatia_insights::dates::{Day, Month, format_utc_rfc3339, parse_rfc3339_millis};
 use penatia_insights::digest::{
     ImportDigestRow, import_preview_digest, rule_preview_digest, sha256_hex,
 };
 use penatia_insights::money::{Decimal, Money};
-use penatia_insights::personal::{
-    BatchRow, LedgerFacts, LedgerMeta, SubscriptionDecisionRow, TxRow, compute_coverage_after,
-    compute_personal, dbs_csv_coverage_info,
-};
+use penatia_insights::personal::{compute_coverage_after, compute_personal};
 use penatia_insights::ports::{ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
     DupBank, DupBankKey, RuleMatchType, StoredRule, find_matching_rule, merchant_key,
     pattern_from_merchant, plan_duplicate_changes,
 };
 use penatia_insights::status::{
-    CoverageReason, CoverageRow, CoverageState, SourceRow, derive_dbs_csv_source, derive_issues,
-    derive_manual_source, derive_source_status, filter_sources,
+    CoverageReason, CoverageRow, CoverageState, SourceRow, derive_issues, derive_manual_source,
+    derive_source_status, filter_sources,
 };
 use penatia_insights::types::{
     ActivityDayResponse, ActivityRepoResponse, ActivityResponse, Attention, AttentionLevel,
     AttentionView, BlockError, DayBasis, DaySpan, DayState, Envelope, ErrorKind, ExcludeReason,
     Flag, HoldingKind, ImportItemResult, ImportPreview, ImportPreviewItem, ImportPreviewRule,
-    ImportWarning, PersonalResponse, PriceSource, ReviewSummary, RulePreviewResponse, Source,
-    SourceAttentionReason, SourceKind, SourcesResponse, Status, SubscriptionDecisionKind,
-    TodayClock, TodayPace, TodayResponse, TxFlow, WealthCcy, WealthResponse, WealthScope,
-    WorkResponse,
+    ImportWarning, PersonalResponse, PriceSource, RulePreviewResponse, Source,
+    SourceAttentionReason, SourceKind, SourcesResponse, Status, TodayClock, TodayPace,
+    TodayResponse, TxFlow, WealthCcy, WealthResponse, WealthScope, WorkResponse,
 };
 use penatia_insights::wealth::{
     AccountRow, HoldingRow, PositionToday, SnapshotRow, ValuationRow, WealthFacts, compute_wealth,
 };
 use penatia_insights::work::{FxRate, ScheduledBill, WorkFacts, WorkObsRow, compute_work};
+use tokio_postgres::NoTls;
 
 use super::duplicates::{DupSeed, load_duplicate_neighbourhood};
+use super::ledger::{
+    UNBOUNDED, decode_tx_row, load_coverage_inputs, load_dbs_csv_source, load_personal_facts,
+    load_review_summary,
+};
 use super::{InsightsDb, map_pg_err, map_pool_err};
 
-/// Default per-block statement timeout in milliseconds for aggregate reads
-/// (`GET /today`), leaving headroom inside the 4-second request deadline.
+/// How long one named block of an aggregate read may take in total, over all
+/// of its statements.
 const BLOCK_TIMEOUT_MS: u64 = 1_200;
+
+/// How long all blocks of `GET /today` may take together. This leaves room for
+/// the required reads and the owner check inside the 4-second request deadline.
+const TODAY_BLOCKS_MS: u64 = 3_000;
 
 async fn begin_read_snapshot(
     client: &mut deadpool_postgres::Object,
@@ -98,26 +106,70 @@ fn parse_pg_timeout_ms(raw: &str) -> Option<u64> {
     s.parse::<u64>().ok().filter(|&v| v > 0)
 }
 
-async fn effective_block_timeout_ms<C: GenericClient>(client: &C) -> Result<u64, InsightsError> {
+async fn effective_block_timeout<C: GenericClient>(client: &C) -> Result<Duration, InsightsError> {
     let row = client
         .query_one("SHOW statement_timeout", &[])
         .await
         .map_err(map_pg_err)?;
     let raw: String = row.get(0);
-    Ok(match parse_pg_timeout_ms(&raw) {
+    Ok(Duration::from_millis(match parse_pg_timeout_ms(&raw) {
         Some(existing) => existing.min(BLOCK_TIMEOUT_MS),
         None => BLOCK_TIMEOUT_MS,
-    })
+    }))
+}
+
+/// Run one named block of an aggregate read inside its own savepoint.
+///
+/// The outer error means the whole read failed. The inner error means only this
+/// block did; the transaction can then still be used for the other blocks.
+/// `allowance` covers the block as a whole, however many statements it runs.
+async fn run_block<T>(
+    tx: &deadpool_postgres::Transaction<'_>,
+    allowance: Duration,
+    block: impl Future<Output = Result<T, InsightsError>>,
+) -> Result<Result<T, InsightsError>, InsightsError> {
+    let timed_out = || InsightsError::Timeout("insights block timed out".to_owned());
+    // Zero would switch the statement timeout off.
+    if allowance.as_millis() == 0 {
+        return Ok(Err(timed_out()));
+    }
+    tx.batch_execute(&format!(
+        "SAVEPOINT insights_block; SET LOCAL statement_timeout = '{}ms'",
+        allowance.as_millis()
+    ))
+    .await
+    .map_err(map_pg_err)?;
+    let result = match tokio::time::timeout(allowance, block).await {
+        Ok(result) => result,
+        Err(_) => {
+            // The statement in flight still runs on the server.
+            let _ = tx.cancel_token().cancel_query(NoTls).await;
+            Err(timed_out())
+        }
+    };
+    if result.is_ok() {
+        tx.batch_execute("RELEASE SAVEPOINT insights_block")
+            .await
+            .map_err(map_pg_err)?;
+        return Ok(result);
+    }
+    const ROLLBACK: &str = "ROLLBACK TO SAVEPOINT insights_block; RELEASE SAVEPOINT insights_block";
+    // A cancel request can arrive after its statement ended and hit this one.
+    if tx.batch_execute(ROLLBACK).await.is_err() {
+        tx.batch_execute(ROLLBACK).await.map_err(map_pg_err)?;
+    }
+    Ok(result)
 }
 
 async fn ensure_wealth_snapshots(
     client: &mut deadpool_postgres::Object,
     today_local: Day,
-    timeout_ms: Option<u64>,
+    timeout: Option<Duration>,
 ) -> Result<(), InsightsError> {
     let today_str = today_local.to_string();
     let tx = client.transaction().await.map_err(map_pg_err)?;
-    if let Some(ms) = timeout_ms {
+    if let Some(limit) = timeout {
+        let ms = limit.as_millis().max(1);
         tx.batch_execute(&format!("SET LOCAL statement_timeout = '{ms}ms'"))
             .await
             .map_err(map_pg_err)?;
@@ -371,427 +423,6 @@ pub(crate) async fn load_manual_sources<C: GenericClient>(
     Ok(out)
 }
 
-pub(crate) fn decode_tx_row(r: &tokio_postgres::Row) -> Result<TxRow, InsightsError> {
-    let day = Day::parse(&r.get::<_, String>(3))
-        .map_err(|_| InsightsError::Unavailable("invalid transaction date".to_owned()))?;
-    let amount = Money::parse_sql(&r.get::<_, String>(4))
-        .map_err(|_| InsightsError::Unavailable("invalid transaction amount".to_owned()))?;
-    Ok(TxRow {
-        id: r.get(0),
-        version: r.get(1),
-        account: r.get(2),
-        booked_on: day,
-        amount,
-        ccy: r.get::<_, String>(5).trim().to_owned(),
-        description: r.get(6),
-        merchant: r.get(7),
-        category: r.get(8),
-        category_by: r.get(9),
-        rule_pattern: r.get(10),
-        flow: r.get(11),
-        origin: r.get(12),
-        status: r.get(13),
-        duplicate_of: r.get(14),
-        note: r.get(15),
-    })
-}
-
-pub(crate) async fn load_import_batches<C: GenericClient>(
-    client: &C,
-) -> Result<Vec<BatchRow>, InsightsError> {
-    let batch_rows = client
-        .query(
-            "SELECT id, account, period_from::text, period_to::text,
-                    round(extract(epoch FROM imported_at) * 1000)::bigint
-             FROM ledger.import_batch
-             ORDER BY id",
-            &[],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let mut batches = Vec::with_capacity(batch_rows.len());
-    for r in batch_rows {
-        let period_from =
-            match r.get::<_, Option<String>>(2) {
-                Some(s) => Some(Day::parse(&s).map_err(|_| {
-                    InsightsError::Unavailable("invalid batch period_from".to_owned())
-                })?),
-                None => None,
-            };
-        let period_to =
-            match r.get::<_, Option<String>>(3) {
-                Some(s) => Some(Day::parse(&s).map_err(|_| {
-                    InsightsError::Unavailable("invalid batch period_to".to_owned())
-                })?),
-                None => None,
-            };
-        batches.push(BatchRow {
-            id: r.get(0),
-            account: r.get(1),
-            period_from,
-            period_to,
-            imported_at: r.get(4),
-        });
-    }
-    Ok(batches)
-}
-
-/// Load compact per-(account, month) bank-row presence for `dbs_csv` status and
-/// `coverage` calculations without scanning individual transactions.
-pub(crate) async fn load_bank_month_summaries<C: GenericClient>(
-    client: &C,
-    today_local: Day,
-) -> Result<Vec<TxRow>, InsightsError> {
-    let today_str = today_local.to_string();
-    let rows = client
-        .query(
-            "SELECT account, max(booked_on)::text
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND origin = 'csv'
-               AND booked_on <= ($1::text)::date
-             GROUP BY account, date_trunc('month', booked_on)",
-            &[&today_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let acct: String = r.get(0);
-        let max_day_s: String = r.get(1);
-        let booked_on = Day::parse(&max_day_s)
-            .map_err(|_| InsightsError::Unavailable("invalid booked_on".to_owned()))?;
-        out.push(TxRow {
-            id: 0,
-            version: 1,
-            account: acct,
-            booked_on,
-            amount: Money::ZERO,
-            ccy: "SGD".to_owned(),
-            description: String::new(),
-            merchant: String::new(),
-            category: None,
-            category_by: None,
-            rule_pattern: None,
-            flow: "spend".to_owned(),
-            origin: "csv".to_owned(),
-            status: "posted".to_owned(),
-            duplicate_of: None,
-            note: String::new(),
-        });
-    }
-    Ok(out)
-}
-
-/// Load `dbs_csv` synthetic source and global `ReviewSummary` for `GET /sources`
-/// using strictly bounded grouped SQL queries (Finding 6 / Fable 2).
-async fn load_sources_ledger_summary<C: GenericClient>(
-    client: &C,
-    today_local: Day,
-) -> Result<(ReviewSummary, Source), InsightsError> {
-    let batches = load_import_batches(client).await?;
-    let bank_summaries = load_bank_month_summaries(client, today_local).await?;
-    let today_str = today_local.to_string();
-    let rev_row = client
-        .query_one(
-            "SELECT
-                 count(*) FILTER (WHERE duplicate_of IS NULL AND flow = 'spend' AND category IS NULL),
-                 count(*) FILTER (WHERE duplicate_of IS NOT NULL),
-                 max(to_char(booked_on, 'YYYY-MM')) FILTER (WHERE duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND NOT (origin = 'csv' AND booked_on > ($1::text)::date)",
-            &[&today_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let uncategorised: i64 = rev_row.get(0);
-    let duplicates: i64 = rev_row.get(1);
-    let first_month = match rev_row.get::<_, Option<String>>(2) {
-        Some(s) => Some(
-            Month::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid review month".to_owned()))?,
-        ),
-        None => None,
-    };
-    let review = ReviewSummary {
-        total: uncategorised + duplicates,
-        uncategorised,
-        duplicates,
-        first_month,
-    };
-    let (has_b, has_p, ct, last_at) = dbs_csv_coverage_info(&batches, &bank_summaries, today_local);
-    let dbs_csv = derive_dbs_csv_source(has_b, has_p, ct, last_at);
-    Ok((review, dbs_csv))
-}
-
-/// Load bounded ledger facts for a requested Personal month (or Today's current
-/// month), using grouped SQL aggregates for global metadata and loading only
-/// the 3-month window plus referenced duplicate partners and latest
-/// subscription history rows (Finding 6 / Fable 2).
-pub(crate) async fn load_personal_facts<C: GenericClient>(
-    client: &C,
-    today_local: Day,
-    req_month: Month,
-) -> Result<(LedgerFacts, Source), InsightsError> {
-    let batches = load_import_batches(client).await?;
-    let today_str = today_local.to_string();
-    let req_month_str = req_month.to_string();
-
-    // 1. Bounded window: [req_month - 2 months, req_month end] (covers prev_month,
-    //    req_month, and 3-consecutive-month subscription candidate window)
-    let win_from = req_month.prev().prev().first_day().to_string();
-    let win_to = req_month.last_day().to_string();
-    let req_from = req_month.first_day().to_string();
-    let req_to = req_month.last_day().to_string();
-
-    let tx_rows = client
-        .query(
-            "WITH base_rows AS (
-                 SELECT t.id
-                 FROM ledger.transaction t
-                 WHERE t.status <> 'superseded'
-                   AND t.booked_on BETWEEN ($1::text)::date AND ($2::text)::date
-                   AND NOT (t.origin = 'csv' AND t.booked_on > ($3::text)::date)
-             ),
-             dup_partners AS (
-                 SELECT t.duplicate_of AS id
-                 FROM ledger.transaction t
-                 WHERE t.status <> 'superseded'
-                   AND t.booked_on BETWEEN ($4::text)::date AND ($5::text)::date
-                   AND t.duplicate_of IS NOT NULL
-                   AND NOT (t.origin = 'csv' AND t.booked_on > ($3::text)::date)
-             ),
-             sub_history AS (
-                 SELECT id FROM (
-                     SELECT t.id,
-                            row_number() OVER (
-                                PARTITION BY upper(regexp_replace(btrim(t.merchant), '\\s+', ' ', 'g'))
-                                ORDER BY t.booked_on DESC, t.id DESC
-                            ) AS rn
-                     FROM ledger.transaction t
-                     WHERE t.status <> 'superseded'
-                       AND t.duplicate_of IS NULL
-                       AND t.flow = 'spend'
-                       AND t.amount < 0
-                       AND t.booked_on <= ($2::text)::date
-                       AND NOT (t.origin = 'csv' AND t.booked_on > ($3::text)::date)
-                       AND (
-                           t.category = 'Subscriptions'
-                           OR upper(regexp_replace(btrim(t.merchant), '\\s+', ' ', 'g'))
-                              IN (SELECT merchant_key FROM ledger.subscription_decision)
-                       )
-                 ) ranked
-                 WHERE rn <= 3
-             ),
-             all_ids AS (
-                 SELECT id FROM base_rows
-                 UNION
-                 SELECT id FROM dup_partners
-                 UNION
-                 SELECT id FROM sub_history
-             )
-             SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
-                    t.description, t.merchant, t.category, t.category_by, r.pattern,
-                    t.flow, t.origin, t.status, t.duplicate_of, t.note
-             FROM ledger.transaction t
-             JOIN all_ids a ON a.id = t.id
-             LEFT JOIN ledger.rule r ON r.id = t.rule_id
-             ORDER BY t.booked_on DESC, t.id DESC",
-            &[&win_from, &win_to, &today_str, &req_from, &req_to],
-        )
-        .await
-        .map_err(map_pg_err)?;
-
-    let mut transactions = Vec::with_capacity(tx_rows.len());
-    for r in &tx_rows {
-        transactions.push(decode_tx_row(r)?);
-    }
-
-    // 2. SQL aggregates for global metadata
-    let month_rows = client
-        .query(
-            "SELECT DISTINCT to_char(booked_on, 'YYYY-MM')
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND NOT (origin = 'csv' AND booked_on > ($1::text)::date)",
-            &[&today_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let mut months = Vec::with_capacity(month_rows.len());
-    for r in month_rows {
-        let s: String = r.get(0);
-        months.push(
-            Month::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid month key".to_owned()))?,
-        );
-    }
-
-    let acct_rows = client
-        .query("SELECT DISTINCT account FROM ledger.transaction", &[])
-        .await
-        .map_err(map_pg_err)?;
-    let accounts: Vec<String> = acct_rows.into_iter().map(|r| r.get(0)).collect();
-
-    let recent_rows = client
-        .query(
-            "SELECT merchant FROM (
-                 SELECT DISTINCT ON (merchant) merchant, booked_on, id
-                 FROM ledger.transaction
-                 WHERE status <> 'superseded'
-                   AND flow = 'spend'
-                   AND NOT (origin = 'csv' AND booked_on > ($1::text)::date)
-                 ORDER BY merchant, booked_on DESC, id DESC
-             ) s
-             ORDER BY booked_on DESC, id DESC
-             LIMIT 14",
-            &[&today_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let merchants_recent: Vec<String> = recent_rows.into_iter().map(|r| r.get(0)).collect();
-
-    let rev_row = client
-        .query_one(
-            "SELECT
-                 count(*) FILTER (WHERE duplicate_of IS NULL AND flow = 'spend' AND category IS NULL),
-                 count(*) FILTER (WHERE duplicate_of IS NOT NULL),
-                 max(to_char(booked_on, 'YYYY-MM')) FILTER (WHERE duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL)),
-                 max(to_char(booked_on, 'YYYY-MM')) FILTER (WHERE to_char(booked_on, 'YYYY-MM') <> $2 AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL)))
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND NOT (origin = 'csv' AND booked_on > ($1::text)::date)",
-            &[&today_str, &req_month_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let uncategorised: i64 = rev_row.get(0);
-    let duplicates: i64 = rev_row.get(1);
-    let first_month = match rev_row.get::<_, Option<String>>(2) {
-        Some(s) => Some(
-            Month::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid review month".to_owned()))?,
-        ),
-        None => None,
-    };
-    let next_review_month = match rev_row.get::<_, Option<String>>(3) {
-        Some(s) => Some(
-            Month::parse(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid next review month".to_owned()))?,
-        ),
-        None => None,
-    };
-    let review_summary = ReviewSummary {
-        total: uncategorised + duplicates,
-        uncategorised,
-        duplicates,
-        first_month,
-    };
-
-    let hist_row = client
-        .query_one(
-            "SELECT count(DISTINCT date_trunc('month', booked_on)) >= 2
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND booked_on <= ($1::text)::date
-               AND NOT (origin = 'csv' AND booked_on > ($2::text)::date)",
-            &[&win_to, &today_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let has_two_history_months: bool = hist_row.get(0);
-
-    // 3. Decisions, categories, personal budget
-    let dec_rows = client
-        .query(
-            "SELECT merchant_key, decision,
-                    round(extract(epoch FROM decided_at) * 1000)::bigint
-             FROM ledger.subscription_decision
-             ORDER BY merchant_key",
-            &[],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let mut decisions = Vec::with_capacity(dec_rows.len());
-    for r in dec_rows {
-        let decision = match r.get::<_, &str>(1) {
-            "confirmed" => SubscriptionDecisionKind::Confirmed,
-            "dismissed" => SubscriptionDecisionKind::Dismissed,
-            _ => {
-                return Err(InsightsError::Unavailable(
-                    "invalid subscription decision".to_owned(),
-                ));
-            }
-        };
-        decisions.push(SubscriptionDecisionRow {
-            merchant_key: r.get(0),
-            decision,
-            decided_at: r.get(2),
-        });
-    }
-
-    let cat_rows = client
-        .query("SELECT name FROM ledger.category ORDER BY sort, name", &[])
-        .await
-        .map_err(map_pg_err)?;
-    let categories: Vec<String> = cat_rows.into_iter().map(|r| r.get(0)).collect();
-
-    let month_first_str = req_month.first_day().to_string();
-    let bud_row = client
-        .query_opt(
-            "SELECT amount::text FROM activity.budget
-             WHERE scope = 'personal' AND effective_from <= ($1::text)::date
-             ORDER BY effective_from DESC
-             LIMIT 1",
-            &[&month_first_str],
-        )
-        .await
-        .map_err(map_pg_err)?;
-    let budget = match bud_row.and_then(|r| r.get::<_, Option<String>>(0)) {
-        Some(s) => Some(
-            Money::parse_sql(&s)
-                .map_err(|_| InsightsError::Unavailable("invalid personal budget".to_owned()))?,
-        ),
-        None => None,
-    };
-
-    // 4. Synthetic dbs_csv source for envelope
-    let bank_summaries = load_bank_month_summaries(client, today_local).await?;
-    let (has_b, has_p, ct, last_at) = dbs_csv_coverage_info(&batches, &bank_summaries, today_local);
-    let dbs_csv = derive_dbs_csv_source(has_b, has_p, ct, last_at);
-
-    Ok((
-        LedgerFacts {
-            batches,
-            transactions,
-            decisions,
-            categories,
-            budget,
-            meta: Some(LedgerMeta {
-                months,
-                accounts,
-                merchants_recent,
-                review_summary,
-                next_review_month,
-                has_two_history_months,
-            }),
-        },
-        dbs_csv,
-    ))
-}
-
-/// Bounded subscription loader used by `put_subscription` (Finding 6 / Fable 2).
-pub(crate) async fn load_subscription_facts<C: GenericClient>(
-    client: &C,
-    today_local: Day,
-    viewing_month: Month,
-) -> Result<(Vec<TxRow>, Vec<SubscriptionDecisionRow>, bool), InsightsError> {
-    let (lf, _) = load_personal_facts(client, today_local, viewing_month).await?;
-    let has_two = lf.meta.as_ref().is_some_and(|m| m.has_two_history_months);
-    Ok((lf.transactions, lf.decisions, has_two))
-}
-
 pub(crate) async fn load_rules<C: GenericClient>(
     client: &C,
 ) -> Result<Vec<StoredRule>, InsightsError> {
@@ -953,12 +584,18 @@ async fn load_github_facts_bounded<C: GenericClient>(
     if scope.include_last_commit {
         let last_commit_rows = client
             .query(
-                "SELECT entity, max(day)::text
-                 FROM activity.observation
-                 WHERE source = 'github' AND metric = 'commits' AND value > 0
-                   AND day <= ($1::text)::date
-                   AND fetched_at <= ($2::text)::timestamptz
-                 GROUP BY entity",
+                "SELECT r.id, latest.day::text
+                 FROM activity.repo r
+                 CROSS JOIN LATERAL (
+                     SELECT o.day
+                     FROM activity.observation o
+                     WHERE o.source = 'github' AND o.metric = 'commits' AND o.value > 0
+                       AND o.entity = r.id
+                       AND o.day <= ($1::text)::date
+                       AND o.fetched_at <= ($2::text)::timestamptz
+                     ORDER BY o.day DESC
+                     LIMIT 1
+                 ) latest",
                 &[&today_str, &as_of_str],
             )
             .await
@@ -1012,32 +649,60 @@ async fn load_github_facts_bounded<C: GenericClient>(
         }
     }
 
+    // The timestamps inside `attrs` keep GitHub's spelling, so fractions and
+    // offsets differ and text order is not time order. Any spelling starts with a
+    // date within one day of the UTC date: select by that prefix, a superset that
+    // the indexes can serve. `GithubIndex` parses the instants and picks the days.
+    let prefix_from = scope.ev_from.sub_days(1).to_string();
+    let prefix_to = scope.ev_to.min(today_utc).add_days(2).to_string();
     let pr_rows = client
         .query(
             "SELECT external_id, kind, entity,
                     round(extract(epoch FROM occurred_at) * 1000)::bigint,
-                    coalesce(title, ''), url, attrs::text
+                    coalesce(title, ''), url, attrs::text,
+                    round(extract(epoch FROM fetched_at) * 1000)::bigint
              FROM activity.event
              WHERE source = 'github'
                AND kind = 'pull_request'
                AND fetched_at <= ($3::text)::timestamptz
                AND occurred_at <= fetched_at
-               AND occurred_at <= ($3::text)::timestamptz
                AND ($4::text IS NULL OR entity = $4)
                AND (
                    (occurred_at >= ($1::text)::timestamptz AND occurred_at < ($2::text)::timestamptz)
-                   OR (attrs->>'opened_at' >= $1 AND attrs->>'opened_at' < $2)
-                   OR (attrs->>'merged_at' >= $1 AND attrs->>'merged_at' < $2)
-                   OR (attrs->>'closed_at' >= $1 AND attrs->>'closed_at' < $2)
+                   OR ((attrs->>'opened_at') COLLATE \"C\" >= $5
+                       AND (attrs->>'opened_at') COLLATE \"C\" < $6)
+                   OR ((attrs->>'merged_at') COLLATE \"C\" >= $5
+                       AND (attrs->>'merged_at') COLLATE \"C\" < $6)
+                   OR ((attrs->>'closed_at') COLLATE \"C\" >= $5
+                       AND (attrs->>'closed_at') COLLATE \"C\" < $6)
                )",
-            &[&ev_start_ts, &ev_end_ts, &as_of_str, &scope.repo_entity],
+            &[
+                &ev_start_ts,
+                &ev_end_ts,
+                &as_of_str,
+                &scope.repo_entity,
+                &prefix_from,
+                &prefix_to,
+            ],
         )
         .await
         .map_err(map_pg_err)?;
     for r in pr_rows {
         let attrs_txt: String = r.get(6);
-        let attrs = serde_json::from_str(&attrs_txt)
+        let attrs: serde_json::Value = serde_json::from_str(&attrs_txt)
             .map_err(|_| InsightsError::Unavailable("invalid event attrs JSON".to_owned()))?;
+        // Like `occurred_at`, no instant can be later than the fetch that saw it.
+        let fetched_ms: i64 = r.get(7);
+        let after_fetch = ["opened_at", "merged_at", "closed_at"].iter().any(|key| {
+            attrs
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_rfc3339_millis)
+                .is_some_and(|at| at > fetched_ms)
+        });
+        if after_fetch {
+            continue;
+        }
         events.push(GithubEventRow {
             external_id: r.get(0),
             kind: r.get(1),
@@ -1241,17 +906,167 @@ pub(crate) async fn load_work_facts<C: GenericClient>(
     })
 }
 
-/// Load wealth facts bounded to `series_from..=today_local` plus the three
-/// 6-day change anchor windows (or only `today_local` when `include_anchors == false`),
-/// and bounded valuations (all `bal:` for open manual holdings + top 10 rows per
-/// `(subject, ccy)` for market holdings). Caller must call `ensure_wealth_snapshots`
-/// first when outside a write transaction.
-pub(crate) async fn load_wealth_facts_bounded<C: GenericClient>(
+/// What [`load_wealth_facts`] reads beyond today's values.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct WealthLoad {
+    /// First day of the series. With it the three change anchors are read too.
+    pub series_from: Option<Day>,
+    /// Read every recorded balance, not only the latest of each holding.
+    pub balance_history: bool,
+}
+
+impl WealthLoad {
+    /// The days whose snapshots are needed.
+    fn days(self, today: Day) -> Result<BTreeSet<Day>, InsightsError> {
+        let mut days = BTreeSet::from([today]);
+        if let Some(from) = self.series_from {
+            let last_year = Day::from_ymd(today.year() - 1, 12, 31)
+                .map_err(|_| InsightsError::Unavailable("invalid anchor date".to_owned()))?;
+            days.extend(Day::range_inclusive(from, today));
+            for anchor in [
+                today.sub_days(1),
+                today.month().prev().last_day(),
+                last_year,
+            ] {
+                days.extend(Day::range_inclusive(anchor.sub_days(5), anchor));
+            }
+        }
+        Ok(days)
+    }
+}
+
+fn decode_snapshot(r: &tokio_postgres::Row) -> Result<SnapshotRow, InsightsError> {
+    let invalid = |what: &str| InsightsError::Unavailable(format!("invalid snapshot {what}"));
+    let day = |text: Option<String>, what: &str| {
+        text.map(|s| Day::parse(&s).map_err(|_| invalid(what)))
+            .transpose()
+    };
+    Ok(SnapshotRow {
+        day: Day::parse(&r.get::<_, String>(0)).map_err(|_| invalid("day"))?,
+        holding_id: r.get(1),
+        value_native: r
+            .get::<_, Option<String>>(2)
+            .map(|s| Money::parse_sql(&s).map_err(|_| invalid("value_native")))
+            .transpose()?,
+        ccy: r.get::<_, String>(3).trim().to_owned(),
+        usd_sgd: r
+            .get::<_, Option<String>>(4)
+            .map(|s| match Decimal::parse_sql(s.trim()) {
+                Ok(rate) => Ok((s, rate)),
+                Err(_) => Err(invalid("usd_sgd")),
+            })
+            .transpose()?,
+        fx_day: day(r.get(5), "fx_day")?,
+        input_day: day(r.get(6), "input_day")?,
+        state: r.get(7),
+    })
+}
+
+/// The formula of `wealth.rebuild_snapshots`, over inputs known at `$2` only.
+const SNAPSHOTS_AS_OF: &str = "
+    SELECT d.day::text, h.id,
+           CASE WHEN h.kind = 'manual' THEN round(bal.value, 2)
+                ELSE round(pos.quantity * px.value, 2) END::text,
+           h.ccy, fx.value::text, fx.day::text,
+           CASE WHEN h.kind = 'manual' THEN bal.day ELSE px.day END::text,
+           CASE WHEN h.kind = 'manual'
+                THEN CASE WHEN bal.value IS NOT NULL THEN 'ok' ELSE 'no_balance' END
+                ELSE CASE WHEN px.value IS NOT NULL THEN 'ok' ELSE 'price_missing' END END
+    FROM (SELECT x::date AS day FROM unnest($1::text[]) AS u(x)) d
+    JOIN wealth.holding h
+      ON h.opened_on <= d.day AND (h.closed_on IS NULL OR d.day < h.closed_on)
+    LEFT JOIN LATERAL (
+        SELECT p.quantity FROM wealth.position p
+        WHERE h.kind = 'market' AND p.holding_id = h.id AND p.as_of <= d.day
+        ORDER BY p.as_of DESC LIMIT 1
+    ) pos ON true
+    LEFT JOIN LATERAL (
+        SELECT o.value, o.day FROM activity.observation o
+        WHERE o.source = 'fx' AND o.metric = 'rate' AND o.entity = 'USD/SGD'
+          AND o.day <= d.day AND d.day - o.day <= 5
+          AND o.fetched_at <= ($2::text)::timestamptz
+        ORDER BY o.day DESC LIMIT 1
+    ) fx ON true
+    LEFT JOIN LATERAL (
+        SELECT v.value, v.day FROM wealth.valuation v
+        WHERE h.kind = 'manual' AND v.subject = 'bal:' || h.id AND v.ccy = h.ccy
+          AND v.source = 'manual' AND v.day <= d.day
+          AND v.fetched_at <= ($2::text)::timestamptz
+        ORDER BY v.day DESC LIMIT 1
+    ) bal ON true
+    LEFT JOIN LATERAL (
+        SELECT v.value, v.day FROM wealth.valuation v
+        WHERE h.kind = 'market' AND v.subject = 'px:' || h.symbol AND v.ccy = h.ccy
+          AND v.day <= d.day AND d.day - v.day <= 5
+          AND (v.source = 'manual' OR v.source = h.price_source)
+          AND v.fetched_at <= ($2::text)::timestamptz
+        ORDER BY v.day DESC, (v.source = 'manual') DESC LIMIT 1
+    ) px ON true
+    WHERE (h.kind = 'manual' OR pos.quantity > 0)
+      AND EXISTS (SELECT 1 FROM wealth.snapshot s WHERE s.day = d.day)";
+
+/// Snapshots of `days` as they stand at `as_of`.
+///
+/// Stored snapshots carry no record time. When a price, balance or rate was
+/// recorded after `as_of`, the days it can have changed are computed from the
+/// inputs known at `as_of` instead, so totals and quotes agree on one instant.
+/// A day that was never stored stays unknown either way.
+async fn load_snapshots<C: GenericClient>(
+    client: &C,
+    days: &BTreeSet<Day>,
+    as_of: &str,
+) -> Result<Vec<SnapshotRow>, InsightsError> {
+    let first_late: Option<String> = client
+        .query_one(
+            "SELECT least(
+                 (SELECT min(day) FROM wealth.valuation
+                  WHERE fetched_at > ($1::text)::timestamptz),
+                 (SELECT min(day) FROM activity.observation
+                  WHERE source = 'fx' AND metric = 'rate' AND entity = 'USD/SGD'
+                    AND fetched_at > ($1::text)::timestamptz)
+             )::text",
+            &[&as_of],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .get(0);
+    let first_late = first_late
+        .map(|s| Day::parse(&s))
+        .transpose()
+        .map_err(|_| InsightsError::Unavailable("invalid valuation day".to_owned()))?;
+    let (late, stored): (Vec<Day>, Vec<Day>) = days
+        .iter()
+        .partition(|&&d| first_late.is_some_and(|first| d >= first));
+    let text = |days: Vec<Day>| days.iter().map(Day::to_string).collect::<Vec<_>>();
+
+    let mut rows = client
+        .query(
+            "SELECT s.day::text, s.holding_id, s.value_native::text, s.ccy,
+                    s.usd_sgd::text, s.fx_day::text, s.input_day::text, s.state
+             FROM wealth.snapshot s
+             WHERE s.day = ANY (($1::text[])::date[])",
+            &[&text(stored)],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    if !late.is_empty() {
+        rows.extend(
+            client
+                .query(SNAPSHOTS_AS_OF, &[&text(late), &as_of])
+                .await
+                .map_err(map_pg_err)?,
+        );
+    }
+    rows.iter().map(decode_snapshot).collect()
+}
+
+/// Load the wealth facts known at `now_ms`. Outside a write transaction the
+/// caller must call `ensure_wealth_snapshots` first.
+pub(crate) async fn load_wealth_facts<C: GenericClient>(
     client: &C,
     today_local: Day,
-    series_from: Day,
     now_ms: i64,
-    include_anchors: bool,
+    load: WealthLoad,
 ) -> Result<WealthFacts, InsightsError> {
     let today_str = today_local.to_string();
     let as_of_str = format_utc_rfc3339(now_ms);
@@ -1334,100 +1149,19 @@ pub(crate) async fn load_wealth_facts_bounded<C: GenericClient>(
         });
     }
 
-    let snap_rows = if include_anchors {
-        let s_from = series_from.to_string();
-        let d_hi = today_local.sub_days(1);
-        let d_lo = d_hi.sub_days(5);
-        let m_hi = today_local.month().prev().last_day();
-        let m_lo = m_hi.sub_days(5);
-        let y_hi = Day::from_ymd(today_local.year() - 1, 12, 31)
-            .map_err(|_| InsightsError::Unavailable("invalid anchor date".to_owned()))?;
-        let y_lo = y_hi.sub_days(5);
-        client
-            .query(
-                "SELECT day::text, holding_id, value_native::text, ccy,
-                        usd_sgd::text, fx_day::text, input_day::text, state
-                 FROM wealth.snapshot
-                 WHERE (day BETWEEN ($1::text)::date AND ($2::text)::date)
-                    OR (day BETWEEN ($3::text)::date AND ($4::text)::date)
-                    OR (day BETWEEN ($5::text)::date AND ($6::text)::date)
-                    OR (day BETWEEN ($7::text)::date AND ($8::text)::date)",
-                &[
-                    &s_from,
-                    &today_str,
-                    &d_lo.to_string(),
-                    &d_hi.to_string(),
-                    &m_lo.to_string(),
-                    &m_hi.to_string(),
-                    &y_lo.to_string(),
-                    &y_hi.to_string(),
-                ],
-            )
-            .await
-            .map_err(map_pg_err)?
-    } else {
-        client
-            .query(
-                "SELECT day::text, holding_id, value_native::text, ccy,
-                        usd_sgd::text, fx_day::text, input_day::text, state
-                 FROM wealth.snapshot
-                 WHERE day = ($1::text)::date",
-                &[&today_str],
-            )
-            .await
-            .map_err(map_pg_err)?
-    };
-
-    let mut snapshots = Vec::with_capacity(snap_rows.len());
-    for r in snap_rows {
-        let day = Day::parse(&r.get::<_, String>(0))
-            .map_err(|_| InsightsError::Unavailable("invalid snapshot day".to_owned()))?;
-        let value_native = match r.get::<_, Option<String>>(2) {
-            Some(s) => Some(Money::parse_sql(&s).map_err(|_| {
-                InsightsError::Unavailable("invalid snapshot value_native".to_owned())
-            })?),
-            None => None,
-        };
-        let usd_sgd = match r.get::<_, Option<String>>(4) {
-            Some(s) => {
-                let d = Decimal::parse_sql(s.trim()).map_err(|_| {
-                    InsightsError::Unavailable("invalid snapshot usd_sgd".to_owned())
-                })?;
-                Some((s, d))
-            }
-            None => None,
-        };
-        let fx_day =
-            match r.get::<_, Option<String>>(5) {
-                Some(s) => Some(Day::parse(&s).map_err(|_| {
-                    InsightsError::Unavailable("invalid snapshot fx_day".to_owned())
-                })?),
-                None => None,
-            };
-        let input_day = match r.get::<_, Option<String>>(6) {
-            Some(s) => Some(Day::parse(&s).map_err(|_| {
-                InsightsError::Unavailable("invalid snapshot input_day".to_owned())
-            })?),
-            None => None,
-        };
-        snapshots.push(SnapshotRow {
-            day,
-            holding_id: r.get(1),
-            value_native,
-            ccy: r.get::<_, String>(3).trim().to_owned(),
-            usd_sgd,
-            fx_day,
-            input_day,
-            state: r.get(7),
-        });
-    }
+    let snapshots = load_snapshots(client, &load.days(today_local)?, &as_of_str).await?;
 
     let pos_rows = client
         .query(
-            "SELECT DISTINCT ON (holding_id) holding_id, quantity::text, cost_total::text
-             FROM wealth.position
-             WHERE as_of <= ($1::text)::date
-             ORDER BY holding_id, as_of DESC",
+            "SELECT h.id, p.quantity::text, p.cost_total::text
+             FROM wealth.holding h
+             CROSS JOIN LATERAL (
+                 SELECT quantity, cost_total
+                 FROM wealth.position
+                 WHERE holding_id = h.id AND as_of <= ($1::text)::date
+                 ORDER BY as_of DESC
+                 LIMIT 1
+             ) p",
             &[&today_str],
         )
         .await
@@ -1449,9 +1183,8 @@ pub(crate) async fn load_wealth_facts_bounded<C: GenericClient>(
         );
     }
 
-    // Load all bal: rows for active manual holdings + latest 10 rows per (subject, ccy)
-    // for active market holdings (covers 5 distinct days even when every day has both
-    // fetched and manual quotes, plus last_good fallback).
+    // Balances of active manual holdings, and for active market holdings the latest
+    // 5 quotes per source (enough for the 5-day walk-back and the last good price).
     let mut bal_subjects: Vec<String> = Vec::new();
     let mut px_subjects: Vec<String> = Vec::new();
     for h in &holdings {
@@ -1470,54 +1203,31 @@ pub(crate) async fn load_wealth_facts_bounded<C: GenericClient>(
         }
     }
 
+    const ALL: i64 = i64::MAX;
+    const QUOTES_PER_SOURCE: i64 = 5;
+    let balances = if load.balance_history { ALL } else { 1 };
     let mut valuations = Vec::new();
-    if !bal_subjects.is_empty() {
-        let rows = client
-            .query(
-                "SELECT subject, ccy, day::text, source, value::text,
-                        round(extract(epoch FROM fetched_at) * 1000)::bigint
-                 FROM wealth.valuation
-                 WHERE subject = ANY($1)
-                   AND source = 'manual'
-                   AND day <= ($2::text)::date
-                   AND fetched_at <= ($3::text)::timestamptz",
-                &[&bal_subjects, &today_str, &as_of_str],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        for r in rows {
-            let day = Day::parse(&r.get::<_, String>(2))
-                .map_err(|_| InsightsError::Unavailable("invalid valuation day".to_owned()))?;
-            let source = PriceSource::parse(r.get::<_, &str>(3))
-                .ok_or_else(|| InsightsError::Unavailable("invalid valuation source".to_owned()))?;
-            valuations.push(ValuationRow {
-                subject: r.get(0),
-                ccy: r.get::<_, String>(1).trim().to_owned(),
-                day,
-                source,
-                value_text: r.get(4),
-                fetched_at: r.get(5),
-            });
+    for (subjects, per_source) in [(&bal_subjects, balances), (&px_subjects, QUOTES_PER_SOURCE)] {
+        if subjects.is_empty() {
+            continue;
         }
-    }
-    if !px_subjects.is_empty() {
         let rows = client
             .query(
-                "SELECT subject, ccy, day::text, source, value::text, fetched_ms
-                 FROM (
-                     SELECT subject, ccy, day, source, value,
-                            round(extract(epoch FROM fetched_at) * 1000)::bigint AS fetched_ms,
-                            row_number() OVER (
-                                PARTITION BY subject, ccy, source
-                                ORDER BY day DESC
-                            ) AS rn
+                "SELECT s.subject, c.ccy, v.day::text, o.source, v.value::text,
+                        round(extract(epoch FROM v.fetched_at) * 1000)::bigint
+                 FROM unnest($1::text[]) AS s(subject)
+                 CROSS JOIN (VALUES ('SGD'::char(3)), ('USD'::char(3))) AS c(ccy)
+                 CROSS JOIN (VALUES ('yahoo'), ('coingecko'), ('manual')) AS o(source)
+                 CROSS JOIN LATERAL (
+                     SELECT day, value, fetched_at
                      FROM wealth.valuation
-                     WHERE subject = ANY($1)
+                     WHERE subject = s.subject AND ccy = c.ccy AND source = o.source
                        AND day <= ($2::text)::date
                        AND fetched_at <= ($3::text)::timestamptz
-                 ) ranked
-                 WHERE rn <= 5",
-                &[&px_subjects, &today_str, &as_of_str],
+                     ORDER BY day DESC
+                     LIMIT $4
+                 ) v",
+                &[subjects, &today_str, &as_of_str, &per_source],
             )
             .await
             .map_err(map_pg_err)?;
@@ -1569,6 +1279,7 @@ pub(crate) async fn get_sources(
 ) -> Result<SourcesResponse, InsightsError> {
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let today_pre = load_today_clock(&client, now_ms).await?;
+    let block_limit = effective_block_timeout(&client).await?;
     // Wealth is required on /sources (only `review` is a named block in `errors`, §2.3 & Fable 6).
     ensure_wealth_snapshots(&mut client, today_pre.local, None).await?;
 
@@ -1579,29 +1290,28 @@ pub(crate) async fn get_sources(
 
     let mut errors = BTreeMap::new();
 
-    // Isolated optional `review` block (Finding 8 / Fable 6):
-    // never synthesize dbs_csv as `not_configured` when the ledger fails!
-    tx.batch_execute("SAVEPOINT blk_review")
-        .await
-        .map_err(map_pg_err)?;
-    let (review, dbs_csv) = match load_sources_ledger_summary(&tx, today.local).await {
-        Ok((rev, src)) => {
-            tx.batch_execute("RELEASE SAVEPOINT blk_review")
-                .await
-                .map_err(map_pg_err)?;
-            (Some(rev), Some(src))
-        }
+    // The catalogue is required, `dbs_csv` included: without it the issues and the
+    // worst level would be derived from an incomplete list.
+    let as_of = format_utc_rfc3339(now_ms);
+    let dbs_csv = load_dbs_csv_source(&tx, today.local, &as_of).await?;
+
+    // The review counts are optional (§2.3).
+    let review = match run_block(
+        &tx,
+        block_limit,
+        load_review_summary(&tx, today.local, None),
+    )
+    .await?
+    {
+        Ok((summary, _)) => Some(summary),
         Err(e) => {
-            tx.batch_execute("ROLLBACK TO SAVEPOINT blk_review")
-                .await
-                .map_err(map_pg_err)?;
             errors.insert("review".to_owned(), block_error_kind(&e));
-            (None, None)
+            None
         }
     };
 
     // Today's holding exclusions for price:<holding_id> issues (required — propagates 503 on failure).
-    let wf = load_wealth_facts_bounded(&tx, today.local, today.local, now_ms, false).await?;
+    let wf = load_wealth_facts(&tx, today.local, now_ms, WealthLoad::default()).await?;
     let dummy_env = Envelope {
         as_of: now_ms,
         today,
@@ -1619,7 +1329,7 @@ pub(crate) async fn get_sources(
     .map_err(|_| InsightsError::Unavailable("wealth computation failed".to_owned()))?
     .holding_excludes_today;
 
-    let sources = assemble_all_sources(&collector, manual, dbs_csv);
+    let sources = assemble_all_sources(&collector, manual, Some(dbs_csv));
     let (issues, worst) = derive_issues(&sources, &holding_excludes_today);
     let to_check = issues.len();
 
@@ -1651,150 +1361,104 @@ pub(crate) async fn get_today(
     db: &InsightsDb,
     now_ms: i64,
 ) -> Result<TodayResponse, InsightsError> {
+    let blocks_end = Instant::now() + Duration::from_millis(TODAY_BLOCKS_MS);
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let today_pre = load_today_clock(&client, now_ms).await?;
-    let block_ms = effective_block_timeout_ms(&client).await?;
+    let block_limit = effective_block_timeout(&client).await?;
+    let allowance = || block_limit.min(blocks_end.saturating_duration_since(Instant::now()));
 
-    // Best-effort ensure_snapshots before REPEATABLE READ snapshot; failures
-    // surface only on the `assets` (and dependent `attention`) block.
-    let wealth_ensure_err = ensure_wealth_snapshots(&mut client, today_pre.local, Some(block_ms))
-        .await
-        .err()
-        .map(|e| block_error_kind(&e));
+    // Fill the snapshots before the read snapshot is taken. This belongs to the
+    // `assets` block: its failure and its time count there.
+    let ensure_started = Instant::now();
+    let ensured = ensure_wealth_snapshots(&mut client, today_pre.local, Some(allowance())).await;
+    let ensure_took = ensure_started.elapsed();
 
     let tx = begin_read_snapshot(&mut client).await?;
     let today = load_today_clock(&tx, now_ms).await?;
     let collector = load_collector_sources(&tx, today, now_ms).await?;
-    // Manual sources come from wealth tables; if wealth failed during ensure_snapshots,
-    // load them inside the assets block so a broken wealth schema cannot 503 the whole Today read.
+    let block_envelope = || Envelope {
+        as_of: now_ms,
+        today,
+        sources: Vec::new(),
+        errors: BTreeMap::new(),
+    };
     let mut errors: BTreeMap<String, BlockError> = BTreeMap::new();
 
-    // 1. GitHub (shipped + month merged PRs for work)
+    // 1. GitHub (shipped, and the month's merged PRs for work)
     let gh_pair = collector.iter().find(|(s, _)| s.id == "github").cloned();
-    let (shipped, gh_configured, gh_month_merged_prs) = match gh_pair {
-        Some((gh_src, gh_lag)) => {
-            let configured = gh_src.status != Status::NotConfigured;
-            tx.batch_execute(&format!(
-                "SAVEPOINT blk_shipped; SET LOCAL statement_timeout = '{block_ms}ms'"
-            ))
-            .await
-            .map_err(map_pg_err)?;
-            let scope = GithubLoadScope {
-                obs_from: today.utc.sub_days(6).min(today.utc.month().first_day()),
-                obs_to: today.utc,
-                ev_from: today.utc.sub_days(6).min(today.utc.month().first_day()),
-                ev_to: today.utc,
-                include_ci_runs: true,
-                include_last_commit: false,
-                repo_entity: None,
-            };
-            let res = match load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, scope)
-                .await
-            {
-                Ok(facts) => match GithubIndex::try_new(&facts, today.utc) {
-                    Ok(idx) => Ok((idx.build_shipped(), idx.month_merged_prs_if_covered())),
-                    Err(_) => Err(InsightsError::Unavailable(
-                        "invalid github event data".to_owned(),
-                    )),
-                },
-                Err(e) => Err(e),
-            };
-            match res {
-                Ok((sh, merged)) => {
-                    tx.batch_execute("RELEASE SAVEPOINT blk_shipped")
-                        .await
-                        .map_err(map_pg_err)?;
-                    (Some(sh), configured, merged)
-                }
-                Err(e) => {
-                    tx.batch_execute("ROLLBACK TO SAVEPOINT blk_shipped")
-                        .await
-                        .map_err(map_pg_err)?;
-                    errors.insert("shipped".to_owned(), block_error_kind(&e));
-                    (None, configured, None)
-                }
+    let gh_configured = gh_pair
+        .as_ref()
+        .is_some_and(|(s, _)| s.status != Status::NotConfigured);
+    let mut shipped = None;
+    let mut gh_month_merged_prs = None;
+    if let Some((gh_src, gh_lag)) = gh_pair {
+        let from = today.utc.sub_days(6).min(today.utc.month().first_day());
+        let scope = GithubLoadScope {
+            obs_from: from,
+            obs_to: today.utc,
+            ev_from: from,
+            ev_to: today.utc,
+            include_ci_runs: true,
+            include_last_commit: false,
+            repo_entity: None,
+        };
+        let block = async {
+            let facts =
+                load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, scope).await?;
+            let index = github_index(&facts, today.utc)?;
+            let shipped = index
+                .build_shipped()
+                .map_err(|e| map_activity_err(e, "range"))?;
+            Ok((shipped, index.month_merged_prs_if_covered()))
+        };
+        match run_block(&tx, allowance(), block).await? {
+            Ok((counts, merged)) => {
+                shipped = Some(counts);
+                gh_month_merged_prs = merged;
+            }
+            Err(e) => {
+                errors.insert("shipped".to_owned(), block_error_kind(&e));
             }
         }
-        None => (None, false, None),
-    };
+    }
 
     // 2. Work
-    tx.batch_execute(&format!(
-        "SAVEPOINT blk_work; SET LOCAL statement_timeout = '{block_ms}ms'"
-    ))
-    .await
-    .map_err(map_pg_err)?;
-    let work_attempt = match load_work_facts(
-        &tx,
-        &collector,
-        today,
-        now_ms,
-        today.utc.month().first_day(),
-        gh_configured,
-        gh_month_merged_prs,
-    )
-    .await
-    {
-        Ok(wf) => {
-            let dummy = Envelope {
-                as_of: now_ms,
-                today,
-                sources: Vec::new(),
-                errors: BTreeMap::new(),
-            };
-            compute_work(&wf, dummy, today.utc, "mtd", true)
-                .map_err(|_| InsightsError::Unavailable("work computation failed".to_owned()))
-        }
-        Err(e) => Err(e),
+    let block = async {
+        let facts = load_work_facts(
+            &tx,
+            &collector,
+            today,
+            now_ms,
+            today.utc.month().first_day(),
+            gh_configured,
+            gh_month_merged_prs,
+        )
+        .await?;
+        compute_work(&facts, block_envelope(), today.utc, "mtd", true)
+            .map_err(|_| InsightsError::Unavailable("work computation failed".to_owned()))
     };
-    let (work_res, work_err) = match work_attempt {
-        Ok(wc) => {
-            tx.batch_execute("RELEASE SAVEPOINT blk_work")
-                .await
-                .map_err(map_pg_err)?;
-            (Some(wc), None)
-        }
+    let (work_res, work_err) = match run_block(&tx, allowance(), block).await? {
+        Ok(work) => (Some(work), None),
         Err(e) => {
-            tx.batch_execute("ROLLBACK TO SAVEPOINT blk_work")
-                .await
-                .map_err(map_pg_err)?;
             let kind = block_error_kind(&e);
             errors.insert("work".to_owned(), kind);
             (None, Some(kind))
         }
     };
 
-    // 3. Personal & Review
-    tx.batch_execute(&format!(
-        "SAVEPOINT blk_personal; SET LOCAL statement_timeout = '{block_ms}ms'"
-    ))
-    .await
-    .map_err(map_pg_err)?;
-    let personal_attempt = match load_personal_facts(&tx, today.local, today.local.month()).await {
-        Ok((lf, src)) => {
-            let dummy = Envelope {
-                as_of: now_ms,
-                today,
-                sources: Vec::new(),
-                errors: BTreeMap::new(),
-            };
-            compute_personal(&lf, dummy, today.local, today.local.month())
-                .map(|pc| (pc, src))
-                .map_err(|_| InsightsError::Unavailable("personal computation failed".to_owned()))
-        }
-        Err(e) => Err(e),
+    // 3. Personal and review
+    let block = async {
+        let as_of = format_utc_rfc3339(now_ms);
+        let month = today.local.month();
+        let source = load_dbs_csv_source(&tx, today.local, &as_of).await?;
+        let facts = load_personal_facts(&tx, today.local, month, &as_of).await?;
+        compute_personal(&facts, block_envelope(), today.local, month)
+            .map(|personal| (personal, source))
+            .map_err(|_| InsightsError::Unavailable("personal computation failed".to_owned()))
     };
-    let (personal_res, dbs_csv, personal_err) = match personal_attempt {
-        Ok((pc, src)) => {
-            tx.batch_execute("RELEASE SAVEPOINT blk_personal")
-                .await
-                .map_err(map_pg_err)?;
-            (Some(pc), Some(src), None)
-        }
+    let (personal_res, dbs_csv, personal_err) = match run_block(&tx, allowance(), block).await? {
+        Ok((personal, source)) => (Some(personal), Some(source), None),
         Err(e) => {
-            tx.batch_execute("ROLLBACK TO SAVEPOINT blk_personal")
-                .await
-                .map_err(map_pg_err)?;
             let kind = block_error_kind(&e);
             errors.insert("personal".to_owned(), kind);
             errors.insert("review".to_owned(), kind);
@@ -1802,54 +1466,38 @@ pub(crate) async fn get_today(
         }
     };
 
-    // 4. Wealth (assets + manual sources)
-    let (wealth_res, manual_sources, assets_err) = if let Some(kind) = wealth_ensure_err {
-        errors.insert("assets".to_owned(), kind);
-        (None, Vec::new(), Some(kind))
-    } else {
-        tx.batch_execute(&format!(
-            "SAVEPOINT blk_assets; SET LOCAL statement_timeout = '{block_ms}ms'"
-        ))
-        .await
-        .map_err(map_pg_err)?;
-        let wealth_attempt = async {
-            let manual = load_manual_sources(&tx, today.local, now_ms).await?;
-            let wf =
-                load_wealth_facts_bounded(&tx, today.local, today.local.sub_days(30), now_ms, true)
-                    .await?;
-            let dummy = Envelope {
-                as_of: now_ms,
-                today,
-                sources: Vec::new(),
-                errors: BTreeMap::new(),
+    // 4. Wealth (assets and manual sources)
+    let assets = match ensured {
+        Err(e) => Err(e),
+        Ok(()) => {
+            let block = async {
+                let manual = load_manual_sources(&tx, today.local, now_ms).await?;
+                let load = WealthLoad {
+                    series_from: Some(today.local.sub_days(30)),
+                    balance_history: false,
+                };
+                let facts = load_wealth_facts(&tx, today.local, now_ms, load).await?;
+                let wealth = compute_wealth(
+                    &facts,
+                    block_envelope(),
+                    today.local,
+                    "30d",
+                    WealthCcy::Sgd,
+                    WealthScope::All,
+                )
+                .map_err(|_| InsightsError::Unavailable("wealth computation failed".to_owned()))?;
+                Ok((wealth, manual))
             };
-            let wc = compute_wealth(
-                &wf,
-                dummy,
-                today.local,
-                "30d",
-                WealthCcy::Sgd,
-                WealthScope::All,
-            )
-            .map_err(|_| InsightsError::Unavailable("wealth computation failed".to_owned()))?;
-            Ok::<_, InsightsError>((wc, manual))
+            let left = allowance().min(block_limit.saturating_sub(ensure_took));
+            run_block(&tx, left, block).await?
         }
-        .await;
-        match wealth_attempt {
-            Ok((wc, manual)) => {
-                tx.batch_execute("RELEASE SAVEPOINT blk_assets")
-                    .await
-                    .map_err(map_pg_err)?;
-                (Some(wc), manual, None)
-            }
-            Err(e) => {
-                tx.batch_execute("ROLLBACK TO SAVEPOINT blk_assets")
-                    .await
-                    .map_err(map_pg_err)?;
-                let kind = block_error_kind(&e);
-                errors.insert("assets".to_owned(), kind);
-                (None, Vec::new(), Some(kind))
-            }
+    };
+    let (wealth_res, manual_sources, assets_err) = match assets {
+        Ok((wealth, manual)) => (Some(wealth), manual, None),
+        Err(e) => {
+            let kind = block_error_kind(&e);
+            errors.insert("assets".to_owned(), kind);
+            (None, Vec::new(), Some(kind))
         }
     };
 
@@ -2045,6 +1693,27 @@ pub(crate) async fn get_today(
     })
 }
 
+fn github_index(facts: &GithubFacts, today_utc: Day) -> Result<GithubIndex<'_>, InsightsError> {
+    GithubIndex::try_new(facts, today_utc)
+        .map_err(|_| InsightsError::Unavailable("invalid github event data".to_owned()))
+}
+
+/// `field` is the request parameter an invalid span came from.
+fn map_activity_err(err: ActivityError, field: &str) -> InsightsError {
+    let bad_request = |message: &str| InsightsError::BadRequest {
+        field: Some(field.to_owned()),
+        message: message.to_owned(),
+    };
+    match err {
+        ActivityError::UnknownRepo => InsightsError::NotFound("unknown repository".to_owned()),
+        ActivityError::InvalidRange => bad_request("invalid range"),
+        ActivityError::DayOutOfSpan => bad_request("day outside heatmap span"),
+        ActivityError::Overflow => {
+            InsightsError::Unavailable("activity counts out of range".to_owned())
+        }
+    }
+}
+
 pub(crate) async fn get_activity(
     db: &InsightsDb,
     now_ms: i64,
@@ -2081,18 +1750,9 @@ pub(crate) async fn get_activity(
         repo_entity: repo.filter(|&r| r != "other").map(str::to_owned),
     };
     let facts = load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, scope).await?;
-    let idx = GithubIndex::try_new(&facts, today.utc)
-        .map_err(|_| InsightsError::Unavailable("invalid github event data".to_owned()))?;
-    idx.build_activity(envelope, range, repo).map_err(|msg| {
-        if msg == "unknown repo" {
-            InsightsError::NotFound("unknown repository".to_owned())
-        } else {
-            InsightsError::BadRequest {
-                field: Some("range".to_owned()),
-                message: msg.to_owned(),
-            }
-        }
-    })
+    let idx = github_index(&facts, today.utc)?;
+    idx.build_activity(envelope, range, repo)
+        .map_err(|e| map_activity_err(e, "range"))
 }
 
 pub(crate) async fn get_activity_day(
@@ -2133,18 +1793,9 @@ pub(crate) async fn get_activity_day(
         repo_entity: repo.filter(|&r| r != "other").map(str::to_owned),
     };
     let facts = load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, scope).await?;
-    let idx = GithubIndex::try_new(&facts, today.utc)
-        .map_err(|_| InsightsError::Unavailable("invalid github event data".to_owned()))?;
-    idx.build_activity_day(envelope, day, repo).map_err(|msg| {
-        if msg == "unknown repo" {
-            InsightsError::NotFound("unknown repository".to_owned())
-        } else {
-            InsightsError::BadRequest {
-                field: Some("day".to_owned()),
-                message: msg.to_owned(),
-            }
-        }
-    })
+    let idx = github_index(&facts, today.utc)?;
+    idx.build_activity_day(envelope, day, repo)
+        .map_err(|e| map_activity_err(e, "day"))
 }
 
 pub(crate) async fn get_activity_repo(
@@ -2183,19 +1834,9 @@ pub(crate) async fn get_activity_repo(
         repo_entity: (repo != "other").then(|| repo.to_owned()),
     };
     let facts = load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, scope).await?;
-    let idx = GithubIndex::try_new(&facts, today.utc)
-        .map_err(|_| InsightsError::Unavailable("invalid github event data".to_owned()))?;
+    let idx = github_index(&facts, today.utc)?;
     idx.build_activity_repo(envelope, repo, range)
-        .map_err(|msg| {
-            if msg == "unknown repo" {
-                InsightsError::NotFound("unknown repository".to_owned())
-            } else {
-                InsightsError::BadRequest {
-                    field: Some("range".to_owned()),
-                    message: msg.to_owned(),
-                }
-            }
-        })
+        .map_err(|e| map_activity_err(e, "range"))
 }
 
 pub(crate) async fn get_spending_work(
@@ -2232,8 +1873,7 @@ pub(crate) async fn get_spending_work(
     };
     let gh_facts =
         load_github_facts_bounded(&tx, gh_src, gh_lag, now_ms, today.utc, gh_scope).await?;
-    let gh_idx = GithubIndex::try_new(&gh_facts, today.utc)
-        .map_err(|_| InsightsError::Unavailable("invalid github event data".to_owned()))?;
+    let gh_idx = github_index(&gh_facts, today.utc)?;
     let gh_merged = gh_idx.month_merged_prs_if_covered();
 
     let work_facts = load_work_facts(
@@ -2281,7 +1921,9 @@ pub(crate) async fn get_spending_personal(
     let tx = begin_read_snapshot(&mut client).await?;
     let today = load_today_clock(&tx, now_ms).await?;
     let req_month = month.unwrap_or_else(|| today.local.month());
-    let (lf, dbs_csv) = load_personal_facts(&tx, today.local, req_month).await?;
+    let as_of = format_utc_rfc3339(now_ms);
+    let dbs_csv = load_dbs_csv_source(&tx, today.local, &as_of).await?;
+    let lf = load_personal_facts(&tx, today.local, req_month, &as_of).await?;
     let envelope = Envelope {
         as_of: now_ms,
         today,
@@ -2672,70 +2314,23 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     let period_certified = params.period.is_some() && n_rej == 0;
     let warning = (n_rej > 0).then_some(ImportWarning::RejectedRows);
 
-    // Bounded coverage_after calculation: load only batches + bank-row presence in touched months.
-    let batches = load_import_batches(client).await?;
-    let mut touched_months = BTreeSet::new();
-    if let Some((pf, pt)) = params.period {
-        let mut m = pf.month();
-        let end = pt.month();
-        while m <= end {
-            touched_months.insert(m);
-            m = m.next();
+    // Coverage after the import, for the months the period or the rows touch.
+    let touched = params
+        .period
+        .iter()
+        .flat_map(|&(from, to)| [from, to])
+        .chain(valid_days.iter().copied())
+        .map(Day::month);
+    let (batches, bank_months) = match (touched.clone().min(), touched.max()) {
+        (Some(from), Some(to)) => {
+            load_coverage_inputs(client, from, to, UNBOUNDED, UNBOUNDED).await?
         }
-    }
-    for &d in &valid_days {
-        touched_months.insert(d.month());
-    }
-    let existing_csv_in_touched: Vec<TxRow> = if let (Some(&first_m), Some(&last_m)) = (
-        touched_months.iter().next(),
-        touched_months.iter().next_back(),
-    ) {
-        let lo = first_m.first_day().to_string();
-        let hi = last_m.last_day().to_string();
-        let rows = client
-            .query(
-                "SELECT account, max(booked_on)::text
-                 FROM ledger.transaction
-                 WHERE status <> 'superseded'
-                   AND origin = 'csv'
-                   AND booked_on BETWEEN ($1::text)::date AND ($2::text)::date
-                 GROUP BY account, date_trunc('month', booked_on)",
-                &[&lo, &hi],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        let mut out = Vec::with_capacity(rows.len());
-        for r in rows {
-            let acct: String = r.get(0);
-            let day = Day::parse(&r.get::<_, String>(1))
-                .map_err(|_| InsightsError::Unavailable("invalid booked_on".to_owned()))?;
-            out.push(TxRow {
-                id: 0,
-                version: 1,
-                account: acct,
-                booked_on: day,
-                amount: Money::ZERO,
-                ccy: "SGD".to_owned(),
-                description: String::new(),
-                merchant: String::new(),
-                category: None,
-                category_by: None,
-                rule_pattern: None,
-                flow: "spend".to_owned(),
-                origin: "csv".to_owned(),
-                status: "posted".to_owned(),
-                duplicate_of: None,
-                note: String::new(),
-            });
-        }
-        out
-    } else {
-        Vec::new()
+        _ => (Vec::new(), Vec::new()),
     };
 
     let coverage_after = compute_coverage_after(
         &batches,
-        &existing_csv_in_touched,
+        &bank_months,
         &params.account,
         params.period,
         period_certified,
@@ -2848,7 +2443,11 @@ pub(crate) async fn get_wealth(
     let today = load_today_clock(&tx, now_ms).await?;
     let collector = load_collector_sources(&tx, today, now_ms).await?;
     let manual = load_manual_sources(&tx, today.local, now_ms).await?;
-    let wf = load_wealth_facts_bounded(&tx, today.local, range_info.from, now_ms, true).await?;
+    let load = WealthLoad {
+        series_from: Some(range_info.from),
+        balance_history: true,
+    };
+    let wf = load_wealth_facts(&tx, today.local, now_ms, load).await?;
 
     let all_collector: Vec<Source> = collector.iter().map(|(s, _)| s.clone()).collect();
     let mut dep_sources = filter_sources(&all_collector, &["fx", "yahoo", "coingecko"], false);

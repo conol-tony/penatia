@@ -202,7 +202,8 @@ pub fn parse_dbs_csv(account: &str, bytes: &[u8]) -> Result<Vec<ParsedRow>, CsvP
         };
 
         let signed_amount = match (debit, credit) {
-            (Some(d), None) => -d,
+            // The amount bound keeps this in range.
+            (Some(d), None) => Money(-d.cents()),
             (None, Some(c)) => c,
             (Some(_), Some(_)) => {
                 out.push(ParsedRow::Rejected {

@@ -207,7 +207,7 @@ pub enum WorstLevel {
 // GET /sources
 // ============================================================================
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSummary {
     pub total: i64,
     pub uncategorised: i64,

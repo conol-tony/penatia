@@ -2,18 +2,17 @@
 //! coverage, comparisons, categories, review queue, subscriptions, and Today
 //! personal/pace blocks (Contract §2.3 & §8.5).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 use crate::dates::{Day, Month};
 use crate::money::{Money, ratio_percent};
-use crate::rules::merchant_key;
+use crate::subscriptions::{SubscriptionFacts, compute_subscriptions};
 use crate::types::{
     AccountCoverage, Attention, AttentionLevel, CategoryBreakdown, CategorySource, Coverage,
     DayBasis, DaySpan, Envelope, MoneyTrend, MonthThrough, Pace, PaceMonth, PersonalCompared,
     PersonalCoverage, PersonalResponse, PersonalReview, PersonalState, PersonalSummary, ReviewItem,
-    ReviewSummary, SubscriptionCandidate, SubscriptionDecided, SubscriptionDecisionKind,
-    SubscriptionItem, SubscriptionsBlock, SubscriptionsState, TodayPersonal, TodayPersonalCompared,
-    Tx, TxFlow, TxOrigin,
+    ReviewSummary, SubscriptionDecisionKind, TodayPersonal, TodayPersonalCompared, Tx, TxFlow,
+    TxOrigin,
 };
 
 /// Raw import batch row from `ledger.import_batch`.
@@ -122,9 +121,9 @@ pub struct SubscriptionDecisionRow {
     pub decided_at: i64,
 }
 
-/// Optional SQL-precomputed global ledger metadata so bounded monthly reads
-/// do not need to scan the full transaction table (Finding 6 / Fable 2).
-#[derive(Clone, Debug)]
+/// Facts about the whole ledger that the transactions of a few months cannot
+/// give.
+#[derive(Clone, Debug, Default)]
 pub struct LedgerMeta {
     pub months: Vec<Month>,
     pub accounts: Vec<String>,
@@ -132,6 +131,7 @@ pub struct LedgerMeta {
     pub review_summary: ReviewSummary,
     pub next_review_month: Option<Month>,
     pub has_two_history_months: bool,
+    pub subscriptions: SubscriptionFacts,
 }
 
 /// All ledger facts needed to build Personal, TodayPersonal, Personal Pace,
@@ -144,8 +144,7 @@ pub struct LedgerFacts {
     pub categories: Vec<String>,
     /// Personal budget effective for the requested month (or current month), if any.
     pub budget: Option<Money>,
-    /// Optional SQL-computed global aggregates; when `None`, derived from `transactions` and `batches`.
-    pub meta: Option<LedgerMeta>,
+    pub meta: LedgerMeta,
 }
 
 /// Determine contributing account aliases for month `m` (§2.3 Personal):
@@ -359,293 +358,28 @@ pub fn compute_coverage_after(
         .collect()
 }
 
-/// Compute global `ReviewSummary` across all months.
-pub fn compute_review_summary(txs: &[TxRow]) -> ReviewSummary {
-    let mut uncategorised = 0_i64;
-    let mut duplicates = 0_i64;
-    let mut first_month: Option<Month> = None;
-
-    for tx in txs {
-        if tx.is_superseded() {
-            continue;
-        }
-        let needs_review = if tx.duplicate_of.is_some() {
-            duplicates += 1;
-            true
-        } else if tx.flow == "spend" && tx.category.is_none() {
-            uncategorised += 1;
-            true
-        } else {
-            false
-        };
-        if needs_review {
-            let m = tx.booked_on.month();
-            first_month = Some(match first_month {
-                None => m,
-                Some(cur) => cur.max(m), // newest review month first (matches mockup)
-            });
-        }
-    }
-
-    ReviewSummary {
-        total: uncategorised + duplicates,
-        uncategorised,
-        duplicates,
-        first_month,
-    }
+/// §2.2: whether the verified periods form one contiguous prefix of the month.
+/// A later, separate period leaves a gap, so `dbs_csv` is not `current` then;
+/// §2.3 Personal still uses the prefix alone.
+pub fn is_verified_prefix(coverage: &PersonalCoverage) -> bool {
+    coverage.through.is_some() && coverage.ranges.len() == 1
 }
 
-/// Derive the synthetic `dbs_csv` source summary (for `derive_dbs_csv_source`).
-pub fn dbs_csv_coverage_info(
+/// The latest verified day in `from..=to`, the end of the contiguous verified
+/// coverage that includes it. `batches` and `txs` must cover those months and
+/// the month before `from`.
+pub fn latest_verified_day(
     batches: &[BatchRow],
     txs: &[TxRow],
-    today_local: Day,
-) -> (bool, bool, Option<Day>, Option<i64>) {
-    let has_batches = !batches.is_empty();
-    let last_import_at = batches.iter().map(|b| b.imported_at).max();
-    if !has_batches {
-        return (false, false, None, None);
-    }
-    let cur_month = today_local.month();
-    let cur_cov = compute_month_coverage(batches, txs, cur_month);
-    let current_month_has_prefix = cur_cov.through.is_some();
-
-    // Latest verified day across any month with verified coverage
-    let mut verified_months = BTreeSet::new();
-    for b in batches {
-        if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
-            let mut m = pf.month();
-            let end = pt.month();
-            while m <= end {
-                verified_months.insert(m);
-                m = m.next();
-            }
+    from: Month,
+    to: Month,
+) -> Option<Day> {
+    let mut m = to;
+    while m >= from {
+        if let Some(range) = compute_month_coverage(batches, txs, m).ranges.last() {
+            return Some(range.to);
         }
-    }
-    // §2.2: covered_through is the end of the contiguous verified coverage
-    // that includes the latest verified day (Finding 12 / Fable minor 27).
-    let covered_through = verified_months.into_iter().rev().find_map(|m| {
-        let c = compute_month_coverage(batches, txs, m);
-        c.ranges.last().map(|r| r.to)
-    });
-
-    (
-        has_batches,
-        current_month_has_prefix,
-        covered_through,
-        last_import_at,
-    )
-}
-
-/// Compute `SubscriptionsBlock` for `viewing_month`.
-pub fn compute_subscriptions(
-    txs: &[TxRow],
-    decisions: &[SubscriptionDecisionRow],
-    viewing_month: Month,
-    explicit_decided: Option<SubscriptionDecided>,
-) -> SubscriptionsBlock {
-    compute_subscriptions_with_history(txs, decisions, viewing_month, explicit_decided, None)
-}
-
-/// Compute `SubscriptionsBlock`, optionally using a SQL-computed `has_two_history_months` flag.
-pub fn compute_subscriptions_with_history(
-    txs: &[TxRow],
-    decisions: &[SubscriptionDecisionRow],
-    viewing_month: Month,
-    explicit_decided: Option<SubscriptionDecided>,
-    has_two_history_months: Option<bool>,
-) -> SubscriptionsBlock {
-    let cutoff = viewing_month.last_day();
-    let mut decision_map: HashMap<&str, SubscriptionDecisionKind> = HashMap::new();
-    for d in decisions {
-        decision_map.insert(d.merchant_key.as_str(), d.decision);
-    }
-
-    // Group counted spend debits (amount < 0) up to viewing_month by merchant_key
-    let mut by_key: BTreeMap<String, Vec<&TxRow>> = BTreeMap::new();
-    let mut distinct_months: BTreeSet<Month> = BTreeSet::new();
-    for tx in txs {
-        if tx.booked_on <= cutoff && !tx.is_superseded() {
-            distinct_months.insert(tx.booked_on.month());
-        }
-        if tx.is_counted_spend() && tx.amount.is_negative() && tx.booked_on <= cutoff {
-            by_key
-                .entry(merchant_key(&tx.merchant))
-                .or_default()
-                .push(tx);
-        }
-    }
-    for list in by_key.values_mut() {
-        list.sort_by(|a, b| a.booked_on.cmp(&b.booked_on).then_with(|| a.id.cmp(&b.id)));
-    }
-
-    let mut items = Vec::new();
-    let mut candidate: Option<SubscriptionCandidate> = None;
-
-    for (key, charges) in &by_key {
-        let Some(latest) = charges.last() else {
-            continue;
-        };
-        let decision = decision_map.get(key.as_str()).copied();
-        let in_subs_cat = latest.category.as_deref() == Some("Subscriptions");
-
-        let months_list: Vec<Month> = {
-            let mut s: Vec<Month> = charges.iter().map(|t| t.booked_on.month()).collect();
-            s.dedup();
-            s
-        };
-        let has_two_consec = has_consecutive_months(&months_list, 2);
-
-        if decision == Some(SubscriptionDecisionKind::Confirmed)
-            || (in_subs_cat
-                && has_two_consec
-                && decision != Some(SubscriptionDecisionKind::Dismissed))
-        {
-            let latest_amt = -latest.amount;
-            let delta = if charges.len() >= 2 {
-                let prev_amt = -charges[charges.len() - 2].amount;
-                Some(latest_amt - prev_amt)
-            } else {
-                None
-            };
-            let next_expected = latest
-                .booked_on
-                .month()
-                .next()
-                .clamped_day(latest.booked_on.day());
-            items.push(SubscriptionItem {
-                merchant: latest.merchant.clone(),
-                merchant_key: key.clone(),
-                amount: latest_amt,
-                delta,
-                last_charged: latest.booked_on,
-                next_expected,
-            });
-            continue;
-        }
-
-        // Eligible candidate: NOT in "Subscriptions", undecided, 3 consecutive months,
-        // same amount within 10% of median, same day of month (±3 days).
-        if candidate.is_none()
-            && !in_subs_cat
-            && decision.is_none()
-            && let Some(cand) = check_subscription_candidate(key, charges)
-        {
-            candidate = Some(cand);
-        }
-    }
-
-    let enough_history = has_two_history_months.unwrap_or(distinct_months.len() >= 2);
-    let state = if !enough_history && items.is_empty() {
-        SubscriptionsState::NeedHistory
-    } else {
-        SubscriptionsState::Ok
-    };
-    let monthly_total = if state == SubscriptionsState::Ok {
-        let sum: i64 = items.iter().map(|i| i.amount.cents()).sum();
-        Some(Money(sum))
-    } else {
-        None
-    };
-
-    let decided = explicit_decided.or_else(|| {
-        decisions
-            .iter()
-            .max_by_key(|d| (d.decided_at, &d.merchant_key))
-            .map(|d| {
-                let merchant = by_key
-                    .get(&d.merchant_key)
-                    .and_then(|v| v.last())
-                    .map(|t| t.merchant.clone())
-                    .unwrap_or_else(|| d.merchant_key.clone());
-                SubscriptionDecided {
-                    merchant,
-                    merchant_key: d.merchant_key.clone(),
-                    decision: d.decision,
-                }
-            })
-    });
-
-    SubscriptionsBlock {
-        state,
-        monthly_total,
-        items,
-        candidate,
-        decided,
-    }
-}
-
-fn has_consecutive_months(sorted_unique: &[Month], needed: usize) -> bool {
-    if sorted_unique.len() < needed {
-        return false;
-    }
-    let mut run = 1;
-    for w in sorted_unique.windows(2) {
-        if w[1].months_since(w[0]) == 1 {
-            run += 1;
-            if run >= needed {
-                return true;
-            }
-        } else {
-            run = 1;
-        }
-    }
-    false
-}
-
-fn check_subscription_candidate(key: &str, charges: &[&TxRow]) -> Option<SubscriptionCandidate> {
-    // Keep ALL charges per calendar month so an unrelated later purchase in the
-    // same month does not hide a qualifying recurring charge (Finding 12 / Fable minor 17).
-    let mut by_month: BTreeMap<Month, Vec<&TxRow>> = BTreeMap::new();
-    for &c in charges {
-        by_month.entry(c.booked_on.month()).or_default().push(c);
-    }
-    let monthly: Vec<(Month, Vec<&TxRow>)> = by_month.into_iter().collect();
-    if monthly.len() < 3 {
-        return None;
-    }
-    // Check windows of 3 consecutive months, newest first; within each window check
-    // all combinations (newest qualifying occurrence first).
-    for w in monthly.windows(3).rev() {
-        let (m0, list0) = (&w[0].0, &w[0].1);
-        let (m1, list1) = (&w[1].0, &w[1].1);
-        let (m2, list2) = (&w[2].0, &w[2].1);
-        if m1.months_since(*m0) != 1 || m2.months_since(*m1) != 1 {
-            continue;
-        }
-        for &c2 in list2.iter().rev() {
-            for &c1 in list1.iter().rev() {
-                for &c0 in list0.iter().rev() {
-                    // Amounts within 10% of median
-                    let mut amts = [-c0.amount.cents(), -c1.amount.cents(), -c2.amount.cents()];
-                    amts.sort_unstable();
-                    let median_amt = i128::from(amts[1]);
-                    if amts
-                        .iter()
-                        .any(|&a| (i128::from(a) - median_amt).abs() * 10 > median_amt)
-                    {
-                        continue;
-                    }
-                    // Days of month within ±3 days of median day-of-month
-                    let mut doms = [
-                        i32::from(c0.booked_on.day()),
-                        i32::from(c1.booked_on.day()),
-                        i32::from(c2.booked_on.day()),
-                    ];
-                    doms.sort_unstable();
-                    let median_dom = doms[1];
-                    if doms.iter().any(|&d| (d - median_dom).abs() > 3) {
-                        continue;
-                    }
-                    return Some(SubscriptionCandidate {
-                        merchant: c2.merchant.clone(),
-                        merchant_key: key.to_owned(),
-                        amount: -c2.amount,
-                        charges: vec![c0.booked_on, c1.booked_on, c2.booked_on],
-                    });
-                }
-            }
-        }
+        m = m.prev();
     }
     None
 }
@@ -677,60 +411,17 @@ pub fn compute_personal(
     let first = requested_month.first_day();
     let last = requested_month.last_day();
 
-    // Available months: months with non-superseded rows or touched by a verified
-    // period, plus current month; newest first.
-    let months: Vec<Month> = if let Some(meta) = &facts.meta {
-        let mut month_set: BTreeSet<Month> = meta.months.iter().copied().collect();
-        month_set.insert(cur_month);
-        for b in &facts.batches {
-            if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
-                let mut m = pf.month();
-                let end = pt.month();
-                while m <= end {
-                    month_set.insert(m);
-                    m = m.next();
-                }
-            }
-        }
-        month_set.into_iter().rev().collect()
-    } else {
-        let mut month_set: BTreeSet<Month> = BTreeSet::new();
-        month_set.insert(cur_month);
-        for tx in &facts.transactions {
-            if !tx.is_superseded() {
-                month_set.insert(tx.booked_on.month());
-            }
-        }
-        for b in &facts.batches {
-            if let (Some(pf), Some(pt)) = (b.period_from, b.period_to) {
-                let mut m = pf.month();
-                let end = pt.month();
-                while m <= end {
-                    month_set.insert(m);
-                    m = m.next();
-                }
-            }
-        }
-        month_set.into_iter().rev().collect()
-    };
+    let meta = &facts.meta;
+
+    // Months with live rows or touched by a verified period, and the current
+    // month; newest first.
+    let mut month_set: BTreeSet<Month> = meta.months.iter().copied().collect();
+    month_set.insert(cur_month);
+    let months: Vec<Month> = month_set.into_iter().rev().collect();
 
     // Known account aliases, ascending
-    let accounts: Vec<String> = if let Some(meta) = &facts.meta {
-        let mut acct_set: BTreeSet<String> = meta.accounts.iter().cloned().collect();
-        for b in &facts.batches {
-            acct_set.insert(b.account.clone());
-        }
-        acct_set.into_iter().collect()
-    } else {
-        let mut acct_set: BTreeSet<String> = BTreeSet::new();
-        for tx in &facts.transactions {
-            acct_set.insert(tx.account.clone());
-        }
-        for b in &facts.batches {
-            acct_set.insert(b.account.clone());
-        }
-        acct_set.into_iter().collect()
-    };
+    let account_set: BTreeSet<&String> = meta.accounts.iter().collect();
+    let accounts: Vec<String> = account_set.into_iter().cloned().collect();
 
     // Coverage for requested month
     let coverage = compute_month_coverage(&facts.batches, &facts.transactions, requested_month);
@@ -767,7 +458,7 @@ pub fn compute_personal(
     };
 
     let percent = match (spent, facts.budget) {
-        (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents())),
+        (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents()))?,
         _ => None,
     };
 
@@ -900,10 +591,7 @@ pub fn compute_personal(
     };
 
     // Review queue
-    let review_summary = facts.meta.as_ref().map_or_else(
-        || compute_review_summary(&facts.transactions),
-        |m| m.review_summary.clone(),
-    );
+    let review_summary = meta.review_summary.clone();
     let tx_by_id: HashMap<i64, &TxRow> = facts.transactions.iter().map(|t| (t.id, t)).collect();
     let mut review_items = Vec::new();
     for tx in &month_txs {
@@ -918,23 +606,10 @@ pub fn compute_personal(
             review_items.push(ReviewItem::Uncategorised { tx: tx.to_wire() });
         }
     }
-    let next_month = match &facts.meta {
-        Some(meta) => meta.next_review_month,
-        None => facts
-            .transactions
-            .iter()
-            .filter(|t| {
-                !t.is_superseded()
-                    && t.booked_on.month() != requested_month
-                    && (t.duplicate_of.is_some() || (t.flow == "spend" && t.category.is_none()))
-            })
-            .map(|t| t.booked_on.month())
-            .max(),
-    };
     let review = PersonalReview {
         total_all_months: review_summary.total,
         in_month: review_items.len() as i64,
-        next_month,
+        next_month: meta.next_review_month,
         items: review_items,
     };
 
@@ -989,36 +664,12 @@ pub fn compute_personal(
     categories.sort_by(|a, b| b.spent.cmp(&a.spent).then_with(|| a.name.cmp(&b.name)));
 
     // Subscriptions
-    let subscriptions = compute_subscriptions_with_history(
-        &facts.transactions,
+    let subscriptions = compute_subscriptions(
+        &meta.subscriptions,
         &facts.decisions,
-        requested_month,
+        meta.has_two_history_months,
         None,
-        facts.meta.as_ref().map(|m| m.has_two_history_months),
-    );
-
-    // Recent merchants (up to 14, newest first, distinct)
-    let merchants_recent: Vec<String> = if let Some(meta) = &facts.meta {
-        meta.merchants_recent.clone()
-    } else {
-        let mut seen_m = BTreeSet::new();
-        let mut rec = Vec::new();
-        let mut all_txs_desc: Vec<&TxRow> = facts
-            .transactions
-            .iter()
-            .filter(|t| !t.is_superseded() && t.flow == "spend")
-            .collect();
-        all_txs_desc.sort_by(|a, b| b.booked_on.cmp(&a.booked_on).then_with(|| b.id.cmp(&a.id)));
-        for tx in all_txs_desc {
-            if seen_m.insert(tx.merchant.clone()) {
-                rec.push(tx.merchant.clone());
-                if rec.len() >= 14 {
-                    break;
-                }
-            }
-        }
-        rec
-    };
+    )?;
 
     // Daily spend trend for TodayPersonal (§2.3: null = day outside verified coverage with no manual row)
     let daily_end = if requested_month == cur_month {
@@ -1197,7 +848,7 @@ pub fn compute_personal(
         categories,
         subscriptions,
         category_options: facts.categories.clone(),
-        merchants_recent,
+        merchants_recent: meta.merchants_recent.clone(),
         accounts,
         transactions,
     };

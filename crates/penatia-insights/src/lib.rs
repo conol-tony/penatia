@@ -13,6 +13,7 @@ pub mod ports;
 pub mod rules;
 pub mod shares;
 pub mod status;
+pub mod subscriptions;
 pub mod types;
 pub mod wealth;
 pub mod work;

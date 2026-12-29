@@ -411,11 +411,6 @@ impl<'a> GithubIndex<'a> {
         })
     }
 
-    /// Convenience wrapper for tests with known-valid fixtures.
-    pub fn new(facts: &'a GithubFacts, today_utc: Day) -> Self {
-        Self::try_new(facts, today_utc).expect("valid GitHub facts")
-    }
-
     /// Classify a single UTC day for GitHub according to §2.2 + §3.3.
     pub fn classify(&self, day: Day) -> DayClassification {
         let cov = self.facts.coverage.get(&day).copied();
@@ -502,24 +497,39 @@ impl<'a> GithubIndex<'a> {
 
     /// Additive observation value for `(metric, repos, day)`.
     /// Returns `None` when not known (missing or no stored row on non-complete day).
-    pub fn day_metric(&self, metric: &str, repos: &[&RepoRow], day: Day) -> Option<i64> {
+    /// A sum that does not fit is an error, never an unknown value.
+    pub fn day_metric(
+        &self,
+        metric: &str,
+        repos: &[&RepoRow],
+        day: Day,
+    ) -> Result<Option<i64>, ActivityError> {
         let cls = self.classify(day);
         if !cls.include_stored_value {
-            return None;
+            return Ok(None);
         }
         let mut sum = 0_i64;
         let mut any_stored = false;
         for r in repos {
             if let Some(&v) = self.obs_map.get(&(metric, r.id.as_str(), day)) {
-                sum = sum.checked_add(v)?;
+                sum = sum.checked_add(v).ok_or(ActivityError::Overflow)?;
                 any_stored = true;
             }
         }
-        if any_stored || cls.absent_is_zero {
-            Some(sum)
-        } else {
-            None
-        }
+        Ok((any_stored || cls.absent_is_zero).then_some(sum))
+    }
+
+    /// Sum of `metric` over `days`. Callers check first that the days are covered.
+    fn span_metric(
+        &self,
+        metric: &str,
+        repos: &[&RepoRow],
+        days: &[Day],
+    ) -> Result<i64, ActivityError> {
+        days.iter().try_fold(0_i64, |sum, &d| {
+            let value = self.day_metric(metric, repos, d)?.unwrap_or(0);
+            sum.checked_add(value).ok_or(ActivityError::Overflow)
+        })
     }
 
     /// Count of PRs merged in `[from, to]` for `repo_ids`.
@@ -560,71 +570,64 @@ impl<'a> GithubIndex<'a> {
     }
 
     /// Build `TodayShipped` block for `GET /today`.
-    pub fn build_shipped(&self) -> TodayShipped {
+    pub fn build_shipped(&self) -> Result<TodayShipped, ActivityError> {
         if self.facts.source.status == Status::NotConfigured {
-            return TodayShipped {
+            return Ok(TodayShipped {
                 state: ConfigState::NotConfigured,
                 through: None,
                 yesterday: None,
                 last7: None,
                 daily: Vec::new(),
-            };
+            });
         }
         let repo_ids: HashSet<&str> = self.visible_repos.iter().map(|r| r.id.as_str()).collect();
         let yesterday_day = self.today_utc.sub_days(1);
         let last7_from = self.today_utc.sub_days(6);
 
-        let build_counts = |from: Day, to: Day| -> Option<ShipCounts> {
+        let build_counts = |from: Day, to: Day| -> Result<Option<ShipCounts>, ActivityError> {
             if !self.span_covered(from, to) {
-                return None;
+                return Ok(None);
             }
             let days = Day::range_inclusive(from, to);
-            let mut commits = 0_i64;
-            let mut reviews = 0_i64;
+            let commits = self.span_metric("commits", &self.visible_repos, &days)?;
+            let reviews = self.span_metric("reviews", &self.visible_repos, &days)?;
             let mut passed = 0_i64;
             let mut failed = 0_i64;
             for d in &days {
-                commits += self
-                    .day_metric("commits", &self.visible_repos, *d)
-                    .unwrap_or(0);
-                reviews += self
-                    .day_metric("reviews", &self.visible_repos, *d)
-                    .unwrap_or(0);
                 let (p, f) = self.day_ci_counts(&repo_ids, *d);
                 passed += p;
                 failed += f;
             }
             let prs_merged = self.merged_prs_in_span(&repo_ids, from, to);
-            let ci_pass_rate = ratio_percent(i128::from(passed), i128::from(passed + failed));
-            Some(ShipCounts {
+            let ci_pass_rate = pass_rate(passed, failed)?;
+            Ok(Some(ShipCounts {
                 commits,
                 prs_merged,
                 reviews,
                 ci_pass_rate,
                 failed_runs: failed,
-            })
+            }))
         };
 
         let daily = Day::range_inclusive(last7_from, self.today_utc)
             .into_iter()
             .map(|day| {
                 let cls = self.classify(day);
-                let commits = self.day_metric("commits", &self.visible_repos, day);
-                ShipDaily {
+                Ok(ShipDaily {
                     day,
-                    commits,
+                    commits: self.day_metric("commits", &self.visible_repos, day)?,
                     state: cls.state,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, ActivityError>>()?;
 
-        TodayShipped {
+        Ok(TodayShipped {
             state: ConfigState::Ok,
             through: self.facts.source.data_as_of,
-            yesterday: build_counts(yesterday_day, yesterday_day),
-            last7: build_counts(last7_from, self.today_utc),
+            yesterday: build_counts(yesterday_day, yesterday_day)?,
+            last7: build_counts(last7_from, self.today_utc)?,
             daily,
-        }
+        })
     }
 
     /// Build `ActivityResponse` for `GET /activity`.
@@ -633,8 +636,9 @@ impl<'a> GithubIndex<'a> {
         envelope: Envelope,
         range_token: &str,
         repo_filter: Option<&str>,
-    ) -> Result<ActivityResponse, &'static str> {
-        let range = resolve_activity_range(range_token, self.today_utc).ok_or("invalid range")?;
+    ) -> Result<ActivityResponse, ActivityError> {
+        let range = resolve_activity_range(range_token, self.today_utc)
+            .ok_or(ActivityError::InvalidRange)?;
         let repos_list = build_repo_list(&self.facts.repos);
 
         if self.facts.source.status == Status::NotConfigured {
@@ -655,7 +659,9 @@ impl<'a> GithubIndex<'a> {
             });
         }
 
-        let selected = self.select_repos(repo_filter).ok_or("unknown repo")?;
+        let selected = self
+            .select_repos(repo_filter)
+            .ok_or(ActivityError::UnknownRepo)?;
         let selected_ids: HashSet<&str> = selected.iter().map(|r| r.id.as_str()).collect();
 
         let days = Day::range_inclusive(range.from, range.to);
@@ -663,44 +669,38 @@ impl<'a> GithubIndex<'a> {
         let cur_covered = self.span_covered(range.from, range.to);
         let prev_covered = self.span_covered(range.previous_from, range.previous_to);
 
-        let sum_metric = |metric: &str, span: &[Day], covered: bool| -> Option<i64> {
-            if !covered {
-                return None;
-            }
-            Some(
-                span.iter()
-                    .map(|&d| self.day_metric(metric, &selected, d).unwrap_or(0))
-                    .sum(),
-            )
+        let sum_metric = |metric: &str, span: &[Day], covered: bool| {
+            covered
+                .then(|| self.span_metric(metric, &selected, span))
+                .transpose()
         };
 
-        let ci_rate_for =
-            |span: &[Day], covered: bool| -> (Option<i64>, Option<i64>, Option<i64>) {
-                if !covered {
-                    return (None, None, None);
-                }
-                let mut p = 0_i64;
-                let mut f = 0_i64;
-                for &d in span {
-                    let (dp, df) = self.day_ci_counts(&selected_ids, d);
-                    p += dp;
-                    f += df;
-                }
-                let rate = ratio_percent(i128::from(p), i128::from(p + f));
-                (Some(p), Some(f), rate)
-            };
+        type CiSpan = (Option<i64>, Option<i64>, Option<i64>);
+        let ci_rate_for = |span: &[Day], covered: bool| -> Result<CiSpan, ActivityError> {
+            if !covered {
+                return Ok((None, None, None));
+            }
+            let mut p = 0_i64;
+            let mut f = 0_i64;
+            for &d in span {
+                let (dp, df) = self.day_ci_counts(&selected_ids, d);
+                p += dp;
+                f += df;
+            }
+            Ok((Some(p), Some(f), pass_rate(p, f)?))
+        };
 
-        let commits_cur = sum_metric("commits", &days, cur_covered);
-        let commits_prev = sum_metric("commits", &prev_days, prev_covered);
-        let reviews_cur = sum_metric("reviews", &days, cur_covered);
-        let reviews_prev = sum_metric("reviews", &prev_days, prev_covered);
+        let commits_cur = sum_metric("commits", &days, cur_covered)?;
+        let commits_prev = sum_metric("commits", &prev_days, prev_covered)?;
+        let reviews_cur = sum_metric("reviews", &days, cur_covered)?;
+        let reviews_prev = sum_metric("reviews", &prev_days, prev_covered)?;
         let prs_cur =
             cur_covered.then(|| self.merged_prs_in_span(&selected_ids, range.from, range.to));
         let prs_prev = prev_covered.then(|| {
             self.merged_prs_in_span(&selected_ids, range.previous_from, range.previous_to)
         });
-        let (ci_passed_cur, ci_failed_cur, ci_rate_cur) = ci_rate_for(&days, cur_covered);
-        let (_, _, ci_rate_prev) = ci_rate_for(&prev_days, prev_covered);
+        let (ci_passed_cur, ci_failed_cur, ci_rate_cur) = ci_rate_for(&days, cur_covered)?;
+        let (_, _, ci_rate_prev) = ci_rate_for(&prev_days, prev_covered)?;
 
         // Heatmap: 365 days [to - 364 ..= to]
         let heat_from = self.today_utc.sub_days(364);
@@ -717,9 +717,9 @@ impl<'a> GithubIndex<'a> {
             if !cls.counts_for_activity {
                 uncovered_days += 1;
             }
-            let c = self.day_metric("commits", &selected, d);
+            let c = self.day_metric("commits", &selected, d)?;
             if let Some(v) = c {
-                heat_total += v;
+                heat_total = heat_total.checked_add(v).ok_or(ActivityError::Overflow)?;
                 any_heat_known = true;
             }
             heat_commits.push(c);
@@ -745,20 +745,28 @@ impl<'a> GithubIndex<'a> {
         let daily_states: Vec<DayState> = days.iter().map(|&d| self.classify(d).state).collect();
         let daily_series: Vec<DailyRepoSeries> = display_groups
             .iter()
-            .map(|g| DailyRepoSeries {
-                repo: g.id.clone(),
-                name: g.name.clone(),
-                slot: g.slot,
-                commits: days
-                    .iter()
-                    .map(|&d| self.day_metric("commits", &g.repos, d))
-                    .collect(),
+            .map(|g| {
+                Ok(DailyRepoSeries {
+                    repo: g.id.clone(),
+                    name: g.name.clone(),
+                    slot: g.slot,
+                    commits: days
+                        .iter()
+                        .map(|&d| self.day_metric("commits", &g.repos, d))
+                        .collect::<Result<_, _>>()?,
+                })
             })
-            .collect();
+            .collect::<Result<_, ActivityError>>()?;
         let daily = ActivityDaily {
             days: days.clone(),
             states: daily_states,
             series: daily_series,
+        };
+
+        let group_metric = |metric: &str, g: &DisplayGroup<'_>| {
+            cur_covered
+                .then(|| self.span_metric(metric, &g.repos, &days))
+                .transpose()
         };
 
         // Repositories table
@@ -766,26 +774,10 @@ impl<'a> GithubIndex<'a> {
             .iter()
             .map(|g| {
                 let g_ids: HashSet<&str> = g.repos.iter().map(|r| r.id.as_str()).collect();
-                let g_commits = cur_covered.then(|| {
-                    days.iter()
-                        .map(|&d| self.day_metric("commits", &g.repos, d).unwrap_or(0))
-                        .sum()
-                });
-                let g_additions = cur_covered.then(|| {
-                    days.iter()
-                        .map(|&d| self.day_metric("additions", &g.repos, d).unwrap_or(0))
-                        .sum()
-                });
-                let g_deletions = cur_covered.then(|| {
-                    days.iter()
-                        .map(|&d| self.day_metric("deletions", &g.repos, d).unwrap_or(0))
-                        .sum()
-                });
-                let g_reviews = cur_covered.then(|| {
-                    days.iter()
-                        .map(|&d| self.day_metric("reviews", &g.repos, d).unwrap_or(0))
-                        .sum()
-                });
+                let g_commits = group_metric("commits", g)?;
+                let g_additions = group_metric("additions", g)?;
+                let g_deletions = group_metric("deletions", g)?;
+                let g_reviews = group_metric("reviews", g)?;
                 let g_prs =
                     cur_covered.then(|| self.merged_prs_in_span(&g_ids, range.from, range.to));
                 let g_ci_rate = if cur_covered {
@@ -796,7 +788,7 @@ impl<'a> GithubIndex<'a> {
                         p += dp;
                         f += df;
                     }
-                    ratio_percent(i128::from(p), i128::from(p + f))
+                    pass_rate(p, f)?
                 } else {
                     None
                 };
@@ -821,7 +813,7 @@ impl<'a> GithubIndex<'a> {
                     .iter()
                     .filter_map(|r| self.facts.last_commit_by_repo.get(&r.id).copied())
                     .max();
-                RepoStats {
+                Ok(RepoStats {
                     repo: g.id.clone(),
                     name: g.name.clone(),
                     slot: g.slot,
@@ -833,9 +825,9 @@ impl<'a> GithubIndex<'a> {
                     ci_pass_rate: g_ci_rate,
                     median_run_s,
                     last_commit,
-                }
+                })
             })
-            .collect();
+            .collect::<Result<_, ActivityError>>()?;
 
         // PR funnel
         let pull_requests = if cur_covered {
@@ -906,17 +898,15 @@ impl<'a> GithubIndex<'a> {
         // Reviews by repo
         let reviews_by_repo: Vec<ReviewsByRepo> = display_groups
             .iter()
-            .map(|g| ReviewsByRepo {
-                repo: g.id.clone(),
-                name: g.name.clone(),
-                slot: g.slot,
-                reviews: cur_covered.then(|| {
-                    days.iter()
-                        .map(|&d| self.day_metric("reviews", &g.repos, d).unwrap_or(0))
-                        .sum()
-                }),
+            .map(|g| {
+                Ok(ReviewsByRepo {
+                    repo: g.id.clone(),
+                    name: g.name.clone(),
+                    slot: g.slot,
+                    reviews: group_metric("reviews", g)?,
+                })
             })
-            .collect();
+            .collect::<Result<_, ActivityError>>()?;
 
         // CI block
         let mut covered_count = 0usize;
@@ -929,7 +919,7 @@ impl<'a> GithubIndex<'a> {
                 let (p, f) = self.day_ci_counts(&selected_ids, d);
                 passed_daily.push(Some(p));
                 failed_daily.push(Some(f));
-                pass_rate_daily.push(ratio_percent(i128::from(p), i128::from(p + f)));
+                pass_rate_daily.push(pass_rate(p, f)?);
             } else {
                 passed_daily.push(None);
                 failed_daily.push(None);
@@ -1010,12 +1000,14 @@ impl<'a> GithubIndex<'a> {
         envelope: Envelope,
         day: Day,
         repo_filter: Option<&str>,
-    ) -> Result<ActivityDayResponse, &'static str> {
+    ) -> Result<ActivityDayResponse, ActivityError> {
         let heat_from = self.today_utc.sub_days(364);
         if day < heat_from || day > self.today_utc {
-            return Err("day outside heatmap span");
+            return Err(ActivityError::DayOutOfSpan);
         }
-        let selected = self.select_repos(repo_filter).ok_or("unknown repo")?;
+        let selected = self
+            .select_repos(repo_filter)
+            .ok_or(ActivityError::UnknownRepo)?;
         let selected_ids: HashSet<&str> = selected.iter().map(|r| r.id.as_str()).collect();
         let cls = self.classify(day);
 
@@ -1036,8 +1028,8 @@ impl<'a> GithubIndex<'a> {
             });
         }
 
-        let commits = self.day_metric("commits", &selected, day);
-        let reviews = self.day_metric("reviews", &selected, day);
+        let commits = self.day_metric("commits", &selected, day)?;
+        let reviews = self.day_metric("reviews", &selected, day)?;
         let (ci_passed, ci_failed) = if cls.counts_for_activity {
             let (p, f) = self.day_ci_counts(&selected_ids, day);
             (Some(p), Some(f))
@@ -1048,7 +1040,7 @@ impl<'a> GithubIndex<'a> {
         let display_groups = build_display_groups(&selected, repo_filter);
         let mut by_repo = Vec::new();
         for g in &display_groups {
-            if let Some(c) = self.day_metric("commits", &g.repos, day)
+            if let Some(c) = self.day_metric("commits", &g.repos, day)?
                 && c > 0
             {
                 by_repo.push(DayRepoCommits {
@@ -1101,9 +1093,12 @@ impl<'a> GithubIndex<'a> {
         envelope: Envelope,
         repo: &str,
         range_token: &str,
-    ) -> Result<ActivityRepoResponse, &'static str> {
-        let range = resolve_activity_range(range_token, self.today_utc).ok_or("invalid range")?;
-        let selected = self.select_repos(Some(repo)).ok_or("unknown repo")?;
+    ) -> Result<ActivityRepoResponse, ActivityError> {
+        let range = resolve_activity_range(range_token, self.today_utc)
+            .ok_or(ActivityError::InvalidRange)?;
+        let selected = self
+            .select_repos(Some(repo))
+            .ok_or(ActivityError::UnknownRepo)?;
         let selected_ids: HashSet<&str> = selected.iter().map(|r| r.id.as_str()).collect();
         let lists_complete = self.span_covered(range.from, range.to);
 
@@ -1147,6 +1142,21 @@ impl<'a> GithubIndex<'a> {
             lists_complete,
         })
     }
+}
+
+/// Why an Activity view could not be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActivityError {
+    InvalidRange,
+    UnknownRepo,
+    DayOutOfSpan,
+    /// Stored counts add up to more than fits: the data is unusable, not unknown.
+    Overflow,
+}
+
+fn pass_rate(passed: i64, failed: i64) -> Result<Option<i64>, ActivityError> {
+    ratio_percent(i128::from(passed), i128::from(passed) + i128::from(failed))
+        .map_err(|_| ActivityError::Overflow)
 }
 
 struct DisplayGroup<'a> {

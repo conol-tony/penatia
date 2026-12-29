@@ -12,13 +12,12 @@ use deadpool_postgres::GenericClient;
 use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
 use penatia_insights::digest::client_request_hash;
 use penatia_insights::money::{Decimal, Money};
-use penatia_insights::personal::{
-    TxRow, compute_month_coverage, compute_subscriptions_with_history,
-};
+use penatia_insights::personal::{TxRow, compute_month_coverage};
 use penatia_insights::ports::{CommitGate, ImportCommitParams, ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
     find_matching_rule, merchant_key, validate_account_alias as domain_validate_account_alias,
 };
+use penatia_insights::subscriptions::compute_subscriptions;
 use penatia_insights::types::{
     CreateTransactionRequest, DuplicateResolution, ImportCommitResponse, ImportItemResult,
     PatchField, PatchTransactionRequest, PostManualBalanceRequest, PostManualPriceRequest,
@@ -30,9 +29,13 @@ use penatia_insights::types::{
 use penatia_insights::wealth::compute_wealth;
 
 use super::duplicates::{DupSeed, reconcile_duplicates};
+use super::ledger::{
+    UNBOUNDED, decode_tx_row, find_merchant_by_key, load_accounts, load_coverage_inputs,
+    load_subscription_facts,
+};
 use super::reads::{
-    build_import_plan, decode_tx_row, load_import_batches, load_rules, load_subscription_facts,
-    load_today_clock, load_wealth_facts_bounded, preview_rule_in_client,
+    WealthLoad, build_import_plan, load_rules, load_today_clock, load_wealth_facts,
+    preview_rule_in_client,
 };
 use super::{InsightsDb, map_pg_err, map_pool_err};
 
@@ -71,6 +74,12 @@ async fn review_total_in_tx<C: GenericClient>(tx: &C) -> Result<i64, InsightsErr
         .await
         .map_err(map_pg_err)?;
     Ok(row.get(0))
+}
+
+fn negated(amount: Money) -> Result<Money, InsightsError> {
+    amount
+        .checked_neg()
+        .ok_or_else(|| InsightsError::Unavailable("amount out of range".to_owned()))
 }
 
 fn validate_text_no_controls(s: &str, field: &str) -> Result<(), InsightsError> {
@@ -251,25 +260,15 @@ pub(crate) async fn create_transaction(
         ));
     }
 
-    // Resolve account alias only for brand-new inserts (bounded LIMIT 2 query, Fable 2).
+    // Resolve account alias only for brand-new inserts.
     let account = match req.account {
         Some(a) => a,
         None => {
-            let known = tx
-                .query(
-                    "SELECT account FROM (
-                         SELECT DISTINCT account FROM ledger.import_batch
-                         UNION
-                         SELECT DISTINCT account FROM ledger.transaction
-                     ) a
-                     ORDER BY account
-                     LIMIT 2",
-                    &[],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            if known.len() == 1 {
-                known[0].get(0)
+            let mut known = load_accounts(&tx).await?;
+            known.sort_unstable();
+            known.dedup();
+            if let [only] = known.as_slice() {
+                only.clone()
             } else {
                 "personal".to_owned()
             }
@@ -277,7 +276,7 @@ pub(crate) async fn create_transaction(
     };
 
     let signed_amount = match req.flow {
-        TxFlow::Spend | TxFlow::Transfer | TxFlow::Work => -pos_amount,
+        TxFlow::Spend | TxFlow::Transfer | TxFlow::Work => negated(pos_amount)?,
         TxFlow::Refund | TxFlow::Income => pos_amount,
     };
     let stored_flow = req.flow.stored_flow();
@@ -476,7 +475,7 @@ pub(crate) async fn patch_transaction(
             None => existing.amount.abs(),
         };
         match new_wire_flow {
-            TxFlow::Spend | TxFlow::Transfer | TxFlow::Work => -mag,
+            TxFlow::Spend | TxFlow::Transfer | TxFlow::Work => negated(mag)?,
             TxFlow::Refund | TxFlow::Income => mag,
         }
     } else {
@@ -918,19 +917,7 @@ pub(crate) async fn put_subscription(
 
     let today = load_today_clock(&tx, now_ms).await?;
 
-    let known_merchant: Option<String> = tx
-        .query_opt(
-            "SELECT merchant
-             FROM ledger.transaction
-             WHERE status <> 'superseded'
-               AND upper(regexp_replace(btrim(merchant), '\\s+', ' ', 'g')) = $1
-             ORDER BY booked_on DESC, id DESC
-             LIMIT 1",
-            &[&key_norm],
-        )
-        .await
-        .map_err(map_pg_err)?
-        .map(|r| r.get(0));
+    let known_merchant = find_merchant_by_key(&tx, &key_norm).await?;
     let has_decision = tx
         .query_opt(
             "SELECT 1 FROM ledger.subscription_decision WHERE merchant_key = $1",
@@ -988,14 +975,11 @@ pub(crate) async fn put_subscription(
         }
     };
 
-    let (txs, decisions, has_two) = load_subscription_facts(&tx, today.local, month).await?;
-    let subscriptions = compute_subscriptions_with_history(
-        &txs,
-        &decisions,
-        month,
-        explicit_decided,
-        Some(has_two),
-    );
+    let (evidence, decisions, enough_history) =
+        load_subscription_facts(&tx, today.local, month).await?;
+    let subscriptions =
+        compute_subscriptions(&evidence, &decisions, enough_history, explicit_decided)
+            .map_err(InsightsError::Unavailable)?;
     let review_total = review_total_in_tx(&tx).await?;
 
     let _hold = commit_gate().await?;
@@ -1115,9 +1099,12 @@ pub(crate) async fn commit_import(
         ) {
             continue;
         }
-        let day = row.day.expect("valid row has day");
+        let (Some(day), Some(amount)) = (row.day, row.amount) else {
+            return Err(InsightsError::Unavailable(
+                "an importable row has no day or amount".to_owned(),
+            ));
+        };
         let day_str = day.to_string();
-        let amount = row.amount.expect("valid row has amount");
         let amt_str = amount.to_wire();
         let desc = row.description.as_deref().unwrap_or("");
         let ref_s = row.reference.as_deref().unwrap_or("");
@@ -1184,46 +1171,8 @@ pub(crate) async fn commit_import(
         .or_else(|| plan.preview.rows_to.map(Day::month));
 
     let coverage = if let Some(m) = cov_month {
-        let batches = load_import_batches(&tx).await?;
-        let lo = m.first_day().to_string();
-        let hi = m.last_day().to_string();
-        let rows = tx
-            .query(
-                "SELECT account, max(booked_on)::text
-                 FROM ledger.transaction
-                 WHERE status <> 'superseded'
-                   AND origin = 'csv'
-                   AND booked_on BETWEEN ($1::text)::date AND ($2::text)::date
-                 GROUP BY account",
-                &[&lo, &hi],
-            )
-            .await
-            .map_err(map_pg_err)?;
-        let mut month_csv = Vec::with_capacity(rows.len());
-        for r in rows {
-            let acct: String = r.get(0);
-            let day = Day::parse(&r.get::<_, String>(1))
-                .map_err(|_| InsightsError::Unavailable("invalid booked_on".to_owned()))?;
-            month_csv.push(TxRow {
-                id: 0,
-                version: 1,
-                account: acct,
-                booked_on: day,
-                amount: Money::ZERO,
-                ccy: "SGD".to_owned(),
-                description: String::new(),
-                merchant: String::new(),
-                category: None,
-                category_by: None,
-                rule_pattern: None,
-                flow: "spend".to_owned(),
-                origin: "csv".to_owned(),
-                status: "posted".to_owned(),
-                duplicate_of: None,
-                note: String::new(),
-            });
-        }
-        Some(compute_month_coverage(&batches, &month_csv, m))
+        let (batches, bank_months) = load_coverage_inputs(&tx, m, m, UNBOUNDED, UNBOUNDED).await?;
+        Some(compute_month_coverage(&batches, &bank_months, m))
     } else {
         None
     };
@@ -1462,7 +1411,16 @@ async fn reload_holding_in_tx<C: GenericClient>(
     today: penatia_insights::types::TodayClock,
     now_ms: i64,
 ) -> Result<penatia_insights::types::Holding, InsightsError> {
-    let wf = load_wealth_facts_bounded(tx, today.local, today.local, now_ms, false).await?;
+    let wf = load_wealth_facts(
+        tx,
+        today.local,
+        now_ms,
+        WealthLoad {
+            series_from: None,
+            balance_history: true,
+        },
+    )
+    .await?;
     let dummy_env = penatia_insights::types::Envelope {
         as_of: now_ms,
         today,

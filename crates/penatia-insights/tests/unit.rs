@@ -3,29 +3,35 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use penatia_insights::activity::{
-    GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow, event_link,
+    ActivityError, GithubEventRow, GithubFacts, GithubIndex, GithubObsRow, RepoRow, event_link,
     validated_event_url,
 };
 use penatia_insights::csv_dbs::{CsvParseError, ParsedRow, parse_dbs_csv};
 use penatia_insights::dates::{Day, Month};
 use penatia_insights::digest::{ImportDigestRow, import_preview_digest, rule_preview_digest};
-use penatia_insights::money::{Decimal, Money, convert_money, signed_percent_tenths};
+use penatia_insights::money::{
+    Decimal, Money, change_percent, convert_money, ratio_percent, signed_percent_tenths,
+};
 use penatia_insights::personal::{
-    BatchRow, LedgerFacts, TxRow, compute_personal, dbs_csv_coverage_info,
+    BatchRow, LedgerFacts, LedgerMeta, PersonalComputed, SubscriptionDecisionRow, TxRow,
+    compute_month_coverage, compute_personal, is_verified_prefix, latest_verified_day,
 };
 use penatia_insights::rules::{
     DupBank, DupBankKey, DupManual, DupTransition, RuleMatchType, StoredRule, find_matching_rule,
-    pattern_from_merchant, plan_duplicate_changes,
+    merchant_key, pattern_from_merchant, plan_duplicate_changes,
 };
 use penatia_insights::shares::distribute_shares;
 use penatia_insights::status::{
     CoverageReason, CoverageRow, CoverageState, DayClass, SourceRow, build_coverage, classify_day,
-    derive_source_status,
+    derive_dbs_csv_source, derive_source_status,
+};
+use penatia_insights::subscriptions::{
+    Charge, SubscriptionFacts, SubscriptionHistory, find_subscription_candidate,
 };
 use penatia_insights::types::{
     BudgetState, CiState, CreateTransactionRequest, DayBasis, DayState, Envelope, ErrorKind,
     ExcludeReason, Flag, HoldingKind, PatchField, PatchTransactionRequest, ProvisionalReason,
-    RunResult, SourceKind, Status, TodayClock, WealthCcy, WealthScope,
+    RunResult, SourceKind, Status, SubscriptionDecisionKind, TodayClock, WealthCcy, WealthScope,
 };
 use penatia_insights::wealth::{AccountRow, HoldingRow, SnapshotRow, WealthFacts, compute_wealth};
 use penatia_insights::work::{
@@ -49,6 +55,72 @@ fn empty_envelope(today: TodayClock) -> Envelope {
         sources: Vec::new(),
         errors: BTreeMap::new(),
     }
+}
+
+/// Compute Personal with the ledger-wide facts derived from the listed rows, as
+/// the storage layer derives them in SQL.
+fn personal_view(
+    facts: &LedgerFacts,
+    envelope: Envelope,
+    today: Day,
+    month: Month,
+) -> Result<PersonalComputed, String> {
+    let live: Vec<&TxRow> = facts
+        .transactions
+        .iter()
+        .filter(|t| !t.is_superseded())
+        .collect();
+    let decided: HashSet<&str> = facts
+        .decisions
+        .iter()
+        .map(|d| d.merchant_key.as_str())
+        .collect();
+    let mut by_key: BTreeMap<String, Vec<Charge>> = BTreeMap::new();
+    for t in &live {
+        if t.is_counted_spend() && t.amount.is_negative() && t.booked_on <= month.last_day() {
+            by_key
+                .entry(merchant_key(&t.merchant))
+                .or_default()
+                .push(Charge {
+                    id: t.id,
+                    merchant: t.merchant.clone(),
+                    booked_on: t.booked_on,
+                    amount: t.amount,
+                    category: t.category.clone(),
+                });
+        }
+    }
+    let mut subscriptions = SubscriptionFacts::default();
+    for (key, mut charges) in by_key {
+        charges.sort_by_key(|c| std::cmp::Reverse((c.booked_on, c.id)));
+        let history = SubscriptionHistory {
+            latest: charges[0].clone(),
+            previous: charges.get(1).cloned(),
+            months: charges.iter().map(|c| c.booked_on.month()).collect(),
+            key,
+        };
+        if subscriptions.candidate.is_none()
+            && !decided.contains(history.key.as_str())
+            && history.may_be_candidate()
+        {
+            subscriptions.candidate = find_subscription_candidate(&history.key, &charges)?;
+        }
+        subscriptions.histories.push(history);
+    }
+    let history_months: HashSet<Month> = live
+        .iter()
+        .filter(|t| t.booked_on <= month.last_day())
+        .map(|t| t.booked_on.month())
+        .collect();
+    let mut facts = facts.clone();
+    facts.meta = LedgerMeta {
+        months: live.iter().map(|t| t.booked_on.month()).collect(),
+        accounts: live.iter().map(|t| t.account.clone()).collect(),
+        has_two_history_months: history_months.len() >= 2,
+        subscriptions,
+        ..LedgerMeta::default()
+    };
+    compute_personal(&facts, envelope, today, month)
 }
 
 fn base_source_row(id: &str, kind: SourceKind) -> SourceRow {
@@ -457,7 +529,8 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
         ],
         last_commit_by_repo: last_commit,
     };
-    let out = GithubIndex::new(&facts, today)
+    let out = GithubIndex::try_new(&facts, today)
+        .unwrap()
         .build_activity(empty_envelope(today_t()), "7d", None)
         .unwrap();
     assert_eq!(out.summary.as_ref().unwrap().commits.value, Some(3));
@@ -504,7 +577,8 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
     cov_gap.remove(&d26);
     let mut facts_gap = facts_to.clone();
     facts_gap.coverage = cov_gap;
-    let out_gap = GithubIndex::new(&facts_gap, today)
+    let out_gap = GithubIndex::try_new(&facts_gap, today)
+        .unwrap()
         .build_activity(empty_envelope(today_t()), "7d", None)
         .unwrap();
     assert_eq!(out_gap.summary.as_ref().unwrap().commits.value, None);
@@ -521,7 +595,8 @@ fn activity_gap_new_repo_streaks_ci_and_event_links() {
         hidden: false,
         added_at: T_MS, // after fetched_at (T_MS - 300_000)
     });
-    let out_nr = GithubIndex::new(&facts_nr, today)
+    let out_nr = GithubIndex::try_new(&facts_nr, today)
+        .unwrap()
         .build_activity(empty_envelope(today_t()), "7d", None)
         .unwrap();
     let hm = out_nr.heatmap.as_ref().unwrap();
@@ -980,9 +1055,9 @@ fn shares_csv_rules_personal_and_digest_drift() {
         decisions: Vec::new(),
         categories: vec!["Shopping".to_owned()],
         budget: None,
-        meta: None,
+        meta: LedgerMeta::default(),
     };
-    let pers = compute_personal(
+    let pers = personal_view(
         &facts,
         empty_envelope(today_t()),
         today,
@@ -1304,25 +1379,33 @@ fn wealth_eth_rounding_order_and_pl_and_work_fx() {
     );
     assert_eq!(native.to_wire(), "20254.84");
     let fx = Decimal::parse_strict("1.30025").unwrap();
-    let sgd = convert_money(native, "USD", "SGD", Some(fx)).unwrap();
+    let sgd = convert_money(native, "USD", "SGD", Some(fx))
+        .unwrap()
+        .unwrap();
     assert_eq!(sgd.to_wire(), "26336.36");
 
     // P/L percentages
     assert_eq!(
-        signed_percent_tenths(589_200, 1_236_000).as_deref(),
+        signed_percent_tenths(589_200, 1_236_000)
+            .unwrap()
+            .as_deref(),
         Some("+47.7")
     );
     assert_eq!(
-        signed_percent_tenths(232_908, 647_530).as_deref(),
+        signed_percent_tenths(232_908, 647_530).unwrap().as_deref(),
         Some("+36.0")
     );
     assert_eq!(
-        signed_percent_tenths(-384_516, 2_410_000).as_deref(),
+        signed_percent_tenths(-384_516, 2_410_000)
+            .unwrap()
+            .as_deref(),
         Some("-16.0")
     );
 
     // Work indicative FX: 488.29 * 1.30025 = 634.8990725 -> 634.90
-    let work_sgd = convert_money(Money(48_829), "USD", "SGD", Some(fx)).unwrap();
+    let work_sgd = convert_money(Money(48_829), "USD", "SGD", Some(fx))
+        .unwrap()
+        .unwrap();
     assert_eq!(work_sgd.to_wire(), "634.90");
 }
 
@@ -1477,14 +1560,14 @@ fn shorter_previous_month_comparison_march_vs_february() {
         decisions: Vec::new(),
         categories: vec!["Dining".to_owned()],
         budget: None,
-        meta: None,
+        meta: LedgerMeta::default(),
     };
     let clock = TodayClock {
         utc: Day::parse("2026-03-31").unwrap(),
         local: Day::parse("2026-03-31").unwrap(),
         utc_offset_minutes: 480,
     };
-    let res = compute_personal(
+    let res = personal_view(
         &facts,
         empty_envelope(clock),
         Day::parse("2026-03-31").unwrap(),
@@ -2004,11 +2087,11 @@ fn personal_past_full_month_oct31_split_period_daily_and_subscription_candidate(
             "Dining".to_owned(),
         ],
         budget: None,
-        meta: None,
+        meta: LedgerMeta::default(),
     };
 
     // Full Nov vs full Oct includes Oct 31 in compared AND categories[].previous (Finding 12 / Fable 8)
-    let nov = compute_personal(
+    let nov = personal_view(
         &facts,
         empty_envelope(today_t()),
         today,
@@ -2028,12 +2111,33 @@ fn personal_past_full_month_oct31_split_period_daily_and_subscription_candidate(
     assert_eq!(shop.previous, Some(Money(5000)));
 
     // Split December coverage: dbs_csv covered_through reaches Dec 26 (latest verified range)
-    let (_, has_prefix, ct, _) = dbs_csv_coverage_info(&batches, &txs, today);
-    assert!(has_prefix);
-    assert_eq!(ct, Some(Day::parse("2026-12-26").unwrap()));
+    let december = Month::parse("2026-12").unwrap();
+    let coverage = compute_month_coverage(&batches, &txs, december);
+    assert_eq!(coverage.through, Some(Day::parse("2026-12-10").unwrap()));
+    let covered_through =
+        latest_verified_day(&batches, &txs, Month::parse("2026-10").unwrap(), december);
+    // The gap on 11..19 December makes the source partial (§2.2), while the
+    // latest verified day is still reported.
+    let source = derive_dbs_csv_source(
+        true,
+        is_verified_prefix(&coverage),
+        covered_through,
+        Some(4000),
+    );
+    assert_eq!(source.status, Status::Partial);
+    assert_eq!(source.flags, vec![Flag::Incomplete]);
+    assert_eq!(
+        source.covered_through,
+        Some(Day::parse("2026-12-26").unwrap())
+    );
+    // Without the later period the same prefix is current.
+    let prefix_only = compute_month_coverage(&batches[..3], &txs, december);
+    let source = derive_dbs_csv_source(true, is_verified_prefix(&prefix_only), None, Some(3000));
+    assert_eq!(source.status, Status::Current);
+    assert!(source.flags.is_empty());
 
     // December view: TodayPersonal.daily and subscription candidate despite Dec 20 unrelated charge
-    let dec = compute_personal(
+    let dec = personal_view(
         &facts,
         empty_envelope(today_t()),
         today,
@@ -2082,9 +2186,13 @@ fn csv_strict_quoting_multiline_large_bank_amount_and_serde_validation() {
         &rows[0],
         ParsedRow::Valid { merchant, amount, .. } if merchant == "Cafe Orchard" && *amount == Money(-1_500_000_000)
     ));
-    assert!(matches!(&rows[1], ParsedRow::Rejected { line: 4, .. }));
-    assert!(matches!(&rows[2], ParsedRow::Rejected { line: 5, .. }));
-    assert!(matches!(&rows[3], ParsedRow::Rejected { line: 6, .. }));
+    let rejected = |line, reason: &str| ParsedRow::Rejected {
+        line,
+        reason: reason.to_owned(),
+    };
+    assert_eq!(rows[1], rejected(4, "stray characters after closing quote"));
+    assert_eq!(rows[2], rejected(5, "unexpected quote in unquoted field"));
+    assert_eq!(rows[3], rejected(6, "unclosed quoted field"));
 
     // Non-UTF-8 -> InvalidUtf8 (not UnknownLayout)
     assert_eq!(
@@ -2422,6 +2530,31 @@ fn wealth_excludes_snapshots_outside_holding_lifetime() {
         series.values[idx], None,
         "snapshot before opened_on must be excluded"
     );
+
+    // A holding closed on the 27th has no value on that day or later, even when
+    // a snapshot was left behind.
+    let mut facts = facts;
+    let closed = Day::parse("2026-12-27").unwrap();
+    facts.holdings[0].closed_on = Some(closed);
+    for day in [closed.sub_days(1), closed] {
+        let mut left_behind = facts.snapshots[1].clone();
+        left_behind.day = day;
+        facts.snapshots.push(left_behind);
+    }
+    let res = compute_wealth(
+        &facts,
+        empty_envelope(today_t()),
+        today,
+        "30d",
+        WealthCcy::Sgd,
+        WealthScope::All,
+    )
+    .unwrap();
+    let series = res.response.series.unwrap();
+    let at = |day: Day| series.values[day.days_since(series.range.from) as usize];
+    assert_eq!(at(closed.sub_days(1)), Some(Money(100000)));
+    assert_eq!(at(closed), None, "snapshot on closed_on must be excluded");
+    assert_eq!(at(today), None, "snapshot after closed_on must be excluded");
 }
 
 #[test]
@@ -2437,4 +2570,656 @@ fn wealth_allocation_matches_contract_8_6() {
     let out = penatia_insights::shares::distribute_shares(&vals, 1000);
     let strs: Vec<&str> = out.iter().map(|o| o.as_deref().unwrap()).collect();
     assert_eq!(strs, ["40.2", "23.9", "17.1", "10.0", "8.8"]);
+}
+
+fn mk_source(id: &str, interval_s: i32, lag_s: i32) -> SourceRow {
+    SourceRow {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        kind: SourceKind::Work,
+        sort: 1,
+        configured: true,
+        interval_s,
+        lag_s,
+        day_basis: DayBasis::Utc,
+        estimated: false,
+        note: None,
+        last_attempt_at: None,
+        last_success_at: None,
+        last_failure_at: None,
+        last_incomplete_at: None,
+        next_attempt_at: None,
+        data_as_of: None,
+        covered_through: None,
+        last_error_kind: None,
+        last_error_status: None,
+        last_error: None,
+    }
+}
+
+#[test]
+fn status_rule_outcome_sequence_with_fixture_sources() {
+    let (today, t) = (today_t(), T_MS);
+
+    // 1. not_configured
+    let mut r = mk_source("github", 3600, 0);
+    r.configured = false;
+    assert_eq!(
+        derive_source_status(&r, None, today, t).status,
+        Status::NotConfigured
+    );
+
+    // 2. awaiting: configured, all three outcome timestamps null (even if attempted)
+    r.configured = true;
+    r.last_attempt_at = Some(t);
+    let s = derive_source_status(&r, None, today, t);
+    assert_eq!(s.status, Status::Partial);
+    assert_eq!(s.flags, vec![Flag::Awaiting]);
+
+    // 3. first attempt incomplete -> incomplete, NOT awaiting
+    r.last_incomplete_at = Some(t);
+    let s = derive_source_status(&r, None, today, t);
+    assert_eq!(s.status, Status::Partial);
+    assert_eq!(s.flags, vec![Flag::Incomplete]);
+
+    // 4. first failure -> error
+    let mut r2 = mk_source("openai", 3600, 0);
+    r2.last_failure_at = Some(t);
+    r2.last_error_kind = Some(ErrorKind::Auth);
+    r2.last_error_status = Some(401);
+    r2.last_error = Some("unauthorized".to_owned());
+    let s = derive_source_status(&r2, None, today, t);
+    assert_eq!(s.status, Status::Error);
+    assert_eq!(s.error.unwrap().http_status, Some(401));
+
+    // 5. failure then later success -> cleared -> current
+    r2.last_success_at = Some(t + 1000);
+    let s = derive_source_status(&r2, None, today, t + 2000);
+    assert_eq!(s.status, Status::Current);
+    assert!(s.error.is_none());
+
+    // 6. stale-aws: 49 h old beyond 48 h (2 * 86400)
+    let mut aws = mk_source("aws", 86400, 0);
+    aws.estimated = true;
+    aws.last_success_at = Some(t - 49 * 3600 * 1000);
+    aws.covered_through = Some(Day::parse("2026-12-26").unwrap());
+    let s = derive_source_status(&aws, None, today, t);
+    assert_eq!(s.status, Status::Stale);
+    assert!(s.flags.contains(&Flag::Estimated));
+
+    // 7. current with open flag
+    let mut gh = mk_source("github", 3600, 0);
+    gh.last_success_at = Some(t - 7 * 60 * 1000);
+    gh.covered_through = Some(today.utc);
+    let cov = CoverageRow {
+        day: today.utc,
+        state: CoverageState::Partial(CoverageReason::Open),
+        fetched_at: t - 7 * 60 * 1000,
+    };
+    let s = derive_source_status(&gh, Some(cov), today, t);
+    assert_eq!(s.status, Status::Current);
+    assert_eq!(s.flags, vec![Flag::Open]);
+}
+
+#[test]
+fn coverage_precedence_each_row_in_isolation() {
+    let (today, t) = (today_t(), T_MS);
+    let d28 = today.utc;
+    let d27 = d28.sub_days(1);
+    let d26 = d28.sub_days(2);
+    let d25 = d28.sub_days(3);
+
+    let mut row = mk_source("anthropic", 3600, 86400);
+    row.last_success_at = Some(t - 600_000);
+    row.covered_through = Some(d28);
+    let src = derive_source_status(&row, None, today, t);
+
+    // Row 1: missing
+    let c1 = classify_day(&src, 86400, d28, d25, None, false, false);
+    assert_eq!(c1.state, DayState::Missing);
+    assert_eq!(c1.class, DayClass::Gap(ExcludeReason::Missing));
+    assert!(!c1.counts_for_activity && !c1.absent_is_zero && !c1.include_stored_value);
+
+    // Row 2: open on a past day (outside lag window) -> incomplete
+    let cov_old_open = CoverageRow {
+        day: d26,
+        state: CoverageState::Partial(CoverageReason::Open),
+        fetched_at: t,
+    };
+    let c2 = classify_day(&src, 0, d28, d26, Some(cov_old_open), false, false);
+    assert_eq!(c2.state, DayState::Incomplete);
+    assert_eq!(c2.class, DayClass::Gap(ExcludeReason::Incomplete));
+    assert!(c2.include_stored_value && !c2.counts_for_activity);
+
+    // Row 2: settling 3 days ago with lag_s=86400 (window=1 day before today) -> incomplete
+    let cov_old_settle = CoverageRow {
+        day: d25,
+        state: CoverageState::Partial(CoverageReason::Settling),
+        fetched_at: t,
+    };
+    let c2b = classify_day(&src, 86400, d28, d25, Some(cov_old_settle), false, false);
+    assert_eq!(c2b.state, DayState::Incomplete);
+
+    // Row 3: pending inside lag window
+    let cov_pend = CoverageRow {
+        day: d28,
+        state: CoverageState::Partial(CoverageReason::Pending),
+        fetched_at: t,
+    };
+    let c3 = classify_day(&src, 0, d28, d28, Some(cov_pend), false, false);
+    assert_eq!(c3.state, DayState::Pending);
+    assert_eq!(c3.class, DayClass::Pending);
+    assert!(!c3.include_stored_value);
+
+    // Row 4: settling inside lag window
+    let cov_settle = CoverageRow {
+        day: d28,
+        state: CoverageState::Partial(CoverageReason::Settling),
+        fetched_at: t,
+    };
+    let c4 = classify_day(&src, 86400, d28, d28, Some(cov_settle), false, false);
+    assert_eq!(c4.state, DayState::Settling);
+    assert_eq!(c4.class, DayClass::Provisional(ProvisionalReason::Settling));
+    assert!(c4.include_stored_value && !c4.counts_for_activity);
+
+    // Row 5: open on today
+    let cov_open = CoverageRow {
+        day: d28,
+        state: CoverageState::Partial(CoverageReason::Open),
+        fetched_at: t,
+    };
+    let c5 = classify_day(&src, 0, d28, d28, Some(cov_open), false, false);
+    assert_eq!(c5.state, DayState::Open);
+    assert!(c5.counts_for_activity && c5.include_stored_value && !c5.absent_is_zero);
+
+    // Row 6: complete + estimated
+    let cov_comp = CoverageRow {
+        day: d27,
+        state: CoverageState::Complete,
+        fetched_at: t,
+    };
+    let c6 = classify_day(&src, 0, d28, d27, Some(cov_comp), true, false);
+    assert_eq!(c6.state, DayState::Estimated);
+    assert_eq!(c6.class, DayClass::Covered { estimated: true });
+    assert!(c6.counts_for_activity);
+
+    // Row 7: complete
+    let c7 = classify_day(&src, 0, d28, d27, Some(cov_comp), false, false);
+    assert_eq!(c7.state, DayState::Complete);
+    assert!(c7.absent_is_zero && c7.counts_for_activity);
+}
+
+#[test]
+fn fixed_only_total_is_unknown_while_no_due_bill_is_posted() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let clock = today_t();
+    let mut sources = Vec::new();
+    for id in ["anthropic", "openai", "openrouter", "aws", "fixed"] {
+        let mut row = base_source_row(id, SourceKind::Work);
+        row.configured = id == "fixed";
+        row.covered_through = Some(today);
+        sources.push((derive_source_status(&row, None, clock, T_MS), 0));
+    }
+    let coverage = Day::range_inclusive(Day::parse("2026-12-01").unwrap(), today)
+        .into_iter()
+        .map(|day| {
+            let row = CoverageRow {
+                day,
+                state: CoverageState::Complete,
+                fetched_at: T_MS,
+            };
+            (("fixed".to_owned(), day), row)
+        })
+        .collect();
+    let bill = |id: &str, day: &str| ScheduledBill {
+        bill_id: id.to_owned(),
+        name: id.to_owned(),
+        day: Day::parse(day).unwrap(),
+        amount: Money(2000),
+    };
+    let mut facts = WorkFacts {
+        sources,
+        coverage,
+        observations: Vec::new(),
+        budgets: HashMap::new(),
+        scheduled_bills: vec![bill("one", "2026-12-10")],
+        latest_fx: None,
+        github_configured: false,
+        github_month_merged_prs: None,
+    };
+    let daily = |facts: &WorkFacts| {
+        compute_work(facts, empty_envelope(clock), today, "mtd", true)
+            .unwrap()
+            .response
+            .daily
+    };
+
+    // The only bill is past due and not posted: the total is unknown, while each
+    // empty day is still a verified zero.
+    let out = daily(&facts);
+    assert_eq!(out.total, None);
+    let fixed = out.series.iter().find(|s| s.provider == "fixed").unwrap();
+    assert_eq!(fixed.values[9], None);
+    assert_eq!(fixed.values[10], Some(Money::ZERO));
+
+    // Once one of two bills is posted, its amount is the known subtotal.
+    facts.scheduled_bills.push(bill("two", "2026-12-15"));
+    facts.observations.push(WorkObsRow {
+        source: "fixed".to_owned(),
+        metric: "cost".to_owned(),
+        entity: "two".to_owned(),
+        day: Day::parse("2026-12-15").unwrap(),
+        value_text: "20.00".to_owned(),
+        unit: "USD".to_owned(),
+        estimated: false,
+    });
+    assert_eq!(daily(&facts).total, Some(Money(2000)));
+
+    // With nothing scheduled, verified empty days add up to a real zero.
+    facts.scheduled_bills.clear();
+    facts.observations.clear();
+    assert_eq!(daily(&facts).total, Some(Money::ZERO));
+}
+
+#[test]
+fn arithmetic_overflow_is_an_error_and_not_a_missing_value() {
+    let rate = Decimal::parse_strict("1.30025").unwrap();
+    assert!(convert_money(Money(i64::MAX), "USD", "SGD", Some(rate)).is_err());
+    assert_eq!(convert_money(Money(i64::MAX), "USD", "SGD", None), Ok(None));
+    assert!(ratio_percent(i128::MAX, 7).is_err());
+    assert_eq!(ratio_percent(1, 0), Ok(None));
+    assert!(change_percent(i128::MIN, 7).is_err());
+    assert!(signed_percent_tenths(i128::MAX, 7).is_err());
+
+    // A holding whose value does not fit in SGD fails the report. It must not be
+    // reported as a missing exchange rate.
+    let today = Day::parse("2026-12-28").unwrap();
+    let mut facts = WealthFacts {
+        accounts: vec![AccountRow {
+            id: "a1".to_owned(),
+            name: "Cash".to_owned(),
+            sort: 1,
+        }],
+        holdings: vec![HoldingRow {
+            id: "usd".to_owned(),
+            account_id: "a1".to_owned(),
+            name: "USD".to_owned(),
+            class: "cash".to_owned(),
+            ccy: "USD".to_owned(),
+            liquid: true,
+            kind: HoldingKind::Manual,
+            symbol: None,
+            price_source: None,
+            sort: 1,
+            opened_on: Day::parse("2026-01-01").unwrap(),
+            closed_on: None,
+        }],
+        snapshots: vec![SnapshotRow {
+            day: today,
+            holding_id: "usd".to_owned(),
+            value_native: Some(Money(i64::MAX)),
+            ccy: "USD".to_owned(),
+            usd_sgd: Some(("1.30025".to_owned(), rate)),
+            fx_day: Some(today),
+            input_day: Some(today),
+            state: "ok".to_owned(),
+        }],
+        positions_today: HashMap::new(),
+        valuations: Vec::new(),
+    };
+    let wealth = |facts: &WealthFacts| {
+        compute_wealth(
+            facts,
+            empty_envelope(today_t()),
+            today,
+            "30d",
+            WealthCcy::Sgd,
+            WealthScope::All,
+        )
+    };
+    assert!(wealth(&facts).is_err());
+    facts.snapshots[0].value_native = Some(Money(100));
+    assert!(wealth(&facts).is_ok());
+
+    // One day whose commits over two repositories do not fit fails every
+    // Activity view instead of showing the day as unknown or as zero.
+    let repo = |id: &str, slot| RepoRow {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        slot: Some(slot),
+        hidden: false,
+        added_at: 0,
+    };
+    let commits = |entity: &str, day| GithubObsRow {
+        metric: "commits".to_owned(),
+        entity: entity.to_owned(),
+        day,
+        value: i64::MAX,
+    };
+    let mut row = base_source_row("github", SourceKind::Activity);
+    row.covered_through = Some(today);
+    let mut github = GithubFacts {
+        source: derive_source_status(&row, None, today_t(), T_MS),
+        lag_s: 0,
+        repos: vec![repo("fixture/a", 1), repo("fixture/b", 2)],
+        coverage: Day::range_inclusive(today.sub_days(13), today)
+            .into_iter()
+            .map(|day| {
+                let row = CoverageRow {
+                    day,
+                    state: CoverageState::Complete,
+                    fetched_at: T_MS,
+                };
+                (day, row)
+            })
+            .collect(),
+        observations: vec![commits("fixture/a", today), commits("fixture/b", today)],
+        events: Vec::new(),
+        last_commit_by_repo: HashMap::new(),
+    };
+    let check = |facts: &GithubFacts, expect_day_error: bool| {
+        let index = GithubIndex::try_new(facts, today).unwrap();
+        let env = || empty_envelope(today_t());
+        assert_eq!(
+            index.build_activity(env(), "7d", None).err(),
+            Some(ActivityError::Overflow)
+        );
+        assert_eq!(index.build_shipped().err(), Some(ActivityError::Overflow));
+        assert_eq!(
+            index.build_activity_day(env(), today, None).err(),
+            expect_day_error.then_some(ActivityError::Overflow)
+        );
+    };
+    check(&github, true);
+    // The same over two days: each day fits, their sum does not.
+    github.observations = vec![
+        commits("fixture/a", today),
+        commits("fixture/a", today.sub_days(1)),
+    ];
+    check(&github, false);
+}
+
+#[test]
+fn subscriptions_use_the_whole_history_up_to_the_viewed_month() {
+    let today = Day::parse("2027-01-10").unwrap();
+    let mut next_id = 0;
+    let mut tx = |day: &str, cents: i64, merchant: &str, category: Option<&str>| {
+        next_id += 1;
+        TxRow {
+            id: next_id,
+            version: 1,
+            account: "dbs".to_owned(),
+            booked_on: Day::parse(day).unwrap(),
+            amount: Money(-cents),
+            ccy: "SGD".to_owned(),
+            description: String::new(),
+            merchant: merchant.to_owned(),
+            category: category.map(str::to_owned),
+            category_by: category.map(|_| "manual".to_owned()),
+            rule_pattern: None,
+            flow: "spend".to_owned(),
+            origin: "csv".to_owned(),
+            status: "posted".to_owned(),
+            duplicate_of: None,
+            note: String::new(),
+        }
+    };
+    let subs = Some("Subscriptions");
+    let mut facts = LedgerFacts {
+        batches: Vec::new(),
+        transactions: vec![
+            tx("2026-09-11", 2990, "Gym Club", None),
+            tx("2026-10-11", 2990, "Gym Club", None),
+            tx("2026-11-11", 2990, "gym  club", None),
+            tx("2026-08-03", 1000, "Stream", subs),
+            tx("2026-09-03", 1000, "Stream", subs),
+            tx("2026-10-03", 1000, "Stream", subs),
+            tx("2026-10-13", 1100, "Stream", subs),
+            tx("2026-10-23", 1300, "Stream", subs),
+        ],
+        decisions: Vec::new(),
+        categories: vec!["Subscriptions".to_owned()],
+        budget: None,
+        meta: LedgerMeta::default(),
+    };
+    let view = |facts: &LedgerFacts, month: &str| {
+        personal_view(
+            facts,
+            empty_envelope(today_t()),
+            today,
+            Month::parse(month).unwrap(),
+        )
+        .unwrap()
+        .response
+        .subscriptions
+    };
+    for month in ["2026-12", "2027-01"] {
+        let block = view(&facts, month);
+        let candidate = block.candidate.expect("September to November qualifies");
+        assert_eq!(candidate.merchant_key, "GYM CLUB");
+        assert_eq!(candidate.merchant, "gym  club");
+        assert_eq!(block.items.len(), 1, "{month}");
+        assert_eq!(block.items[0].merchant_key, "STREAM");
+        assert_eq!(block.items[0].amount, Money(1300));
+        assert_eq!(block.items[0].delta, Some(Money(200)));
+    }
+    assert!(view(&facts, "2026-10").candidate.is_none());
+
+    let decide = |decision| {
+        vec![SubscriptionDecisionRow {
+            merchant_key: "GYM CLUB".to_owned(),
+            decision,
+            decided_at: 1,
+        }]
+    };
+    facts.decisions = decide(SubscriptionDecisionKind::Confirmed);
+    let block = view(&facts, "2027-01");
+    assert_eq!(block.items.len(), 2);
+    assert_eq!(block.monthly_total, Some(Money(4290)));
+    assert!(block.candidate.is_none());
+    facts.decisions = decide(SubscriptionDecisionKind::Dismissed);
+    let block = view(&facts, "2027-01");
+    assert_eq!(block.items.len(), 1);
+    assert!(block.candidate.is_none());
+}
+
+/// The indexed search must pick the same charges as trying every combination.
+#[test]
+fn subscription_candidate_search_matches_exhaustive_search() {
+    let mut state = 7_u64;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    let mut found = 0;
+    for _ in 0..400 {
+        let count = 3 + next(14);
+        let charges: Vec<Charge> = (0..count)
+            .map(|i| Charge {
+                id: i as i64,
+                merchant: format!("m{i}"),
+                booked_on: Day::from_ymd(2026, 1 + next(5) as u8, 1 + next(28) as u8).unwrap(),
+                amount: Money(-(900 + next(400) as i64)),
+                category: None,
+            })
+            .collect();
+        let mut sorted: Vec<&Charge> = charges.iter().collect();
+        sorted.sort_by_key(|c| std::cmp::Reverse((c.booked_on, c.id)));
+        let mut expected = None;
+        'search: for c2 in &sorted {
+            for c1 in &sorted {
+                for c0 in &sorted {
+                    if c2.booked_on.month() != c1.booked_on.month().next()
+                        || c1.booked_on.month() != c0.booked_on.month().next()
+                    {
+                        continue;
+                    }
+                    let mut cents = [c0, c1, c2].map(|c| -c.amount.cents());
+                    let mut days = [c0, c1, c2].map(|c| i64::from(c.booked_on.day()));
+                    cents.sort_unstable();
+                    days.sort_unstable();
+                    if cents.iter().all(|c| (c - cents[1]).abs() * 10 <= cents[1])
+                        && days.iter().all(|d| (d - days[1]).abs() <= 3)
+                    {
+                        expected = Some((
+                            c2.merchant.clone(),
+                            vec![c0.booked_on, c1.booked_on, c2.booked_on],
+                        ));
+                        break 'search;
+                    }
+                }
+            }
+        }
+        found += usize::from(expected.is_some());
+        let actual = find_subscription_candidate("K", &charges)
+            .unwrap()
+            .map(|c| (c.merchant, c.charges));
+        assert_eq!(actual, expected);
+    }
+    assert!((50..350).contains(&found), "{found} cases had a candidate");
+}
+
+/// Contract §2.3 Work, fixed parts: a failed posting run and a coverage gap.
+#[test]
+fn fixed_parts_after_a_failed_run_and_over_a_coverage_gap() {
+    let today = Day::parse("2026-12-28").unwrap();
+    let clock = today_t();
+    let day = |s: &str| Day::parse(s).unwrap();
+    // `covered` are the days with complete coverage; `failed` is whether the last
+    // posting run failed.
+    let view = |covered: &[(&str, &str)], posted: &[(&str, &str)], failed: bool| {
+        let mut sources = Vec::new();
+        for id in ["anthropic", "openai", "openrouter", "aws", "fixed"] {
+            let mut row = base_source_row(id, SourceKind::Work);
+            row.configured = id == "fixed";
+            if id == "fixed" && failed {
+                row.last_failure_at = Some(T_MS - 60_000);
+                row.last_success_at = Some(T_MS - 9 * 86_400_000);
+                row.last_error_kind = Some(ErrorKind::Upstream);
+                row.last_error = Some("posting failed".to_owned());
+            }
+            row.covered_through = covered.last().map(|c| day(c.1));
+            sources.push((derive_source_status(&row, None, clock, T_MS), 0));
+        }
+        let mut coverage = HashMap::new();
+        for (from, to) in covered {
+            for d in Day::range_inclusive(day(from), day(to)) {
+                coverage.insert(
+                    ("fixed".to_owned(), d),
+                    CoverageRow {
+                        day: d,
+                        state: CoverageState::Complete,
+                        fetched_at: T_MS - 60_000,
+                    },
+                );
+            }
+        }
+        let facts = WorkFacts {
+            sources,
+            coverage,
+            observations: posted
+                .iter()
+                .map(|(id, on)| WorkObsRow {
+                    source: "fixed".to_owned(),
+                    metric: "cost".to_owned(),
+                    entity: (*id).to_owned(),
+                    day: day(on),
+                    value_text: "20.00".to_owned(),
+                    unit: "USD".to_owned(),
+                    estimated: false,
+                })
+                .collect(),
+            budgets: HashMap::new(),
+            scheduled_bills: [
+                ("early", "2026-12-05"),
+                ("late", "2026-12-22"),
+                ("next", "2026-12-30"),
+            ]
+            .map(|(id, on)| ScheduledBill {
+                bill_id: id.to_owned(),
+                name: id.to_owned(),
+                day: day(on),
+                amount: Money(2000),
+            })
+            .to_vec(),
+            latest_fx: None,
+            github_configured: false,
+            github_month_merged_prs: None,
+        };
+        compute_work(&facts, empty_envelope(clock), today, "mtd", true)
+            .unwrap()
+            .response
+    };
+    let check = |response: &penatia_insights::types::WorkResponse,
+                 early_posted: bool,
+                 gap: (&str, &str),
+                 reason: ExcludeReason| {
+        let fixed = response.providers.iter().find(|p| p.id == "fixed").unwrap();
+        let part = |id: &str| fixed.parts.iter().find(|p| p.id == id).unwrap();
+
+        // A posted charge is known; one that should have been posted is not.
+        let known = early_posted.then_some(Money(2000));
+        assert_eq!(part("early").spent, known);
+        assert_eq!(
+            part("early").charged_on,
+            early_posted.then(|| day("2026-12-05"))
+        );
+        assert_eq!(part("early").due, None);
+        assert_eq!(part("late").spent, None);
+        assert_eq!(part("late").charged_on, None);
+        assert_eq!(part("late").due, None);
+        // A later charge is not spent yet, and says when it is due.
+        assert_eq!(part("next").spent, Some(Money::ZERO));
+        assert_eq!(part("next").charged_on, None);
+        let due = part("next").due.as_ref().unwrap();
+        assert_eq!((due.on, due.amount), (day("2026-12-30"), Money(2000)));
+
+        assert_eq!(fixed.spent, known, "only known postings are summed");
+        let excludes: Vec<_> = response
+            .month
+            .coverage
+            .excludes
+            .iter()
+            .filter(|e| e.source == "fixed")
+            .map(|e| (e.from, e.to, e.reason))
+            .collect();
+        assert!(
+            excludes.contains(&(Some(day(gap.0)), Some(day(gap.1)), reason)),
+            "{excludes:?}"
+        );
+        assert!(response.month.coverage.partial);
+    };
+
+    // The run failed on the 20th and since: nothing after the 19th is covered.
+    let failed = view(
+        &[("2026-12-01", "2026-12-19")],
+        &[("early", "2026-12-05")],
+        true,
+    );
+    check(
+        &failed,
+        true,
+        ("2026-12-20", "2026-12-28"),
+        ExcludeReason::Error,
+    );
+
+    // The source works, but coverage has a hole around the second charge.
+    let hole = [("2026-12-01", "2026-12-20"), ("2026-12-24", "2026-12-28")];
+    let gap = view(&hole, &[("early", "2026-12-05")], false);
+    check(
+        &gap,
+        true,
+        ("2026-12-21", "2026-12-23"),
+        ExcludeReason::Missing,
+    );
+    // With no posting at all the provider's amount is unknown, not zero.
+    let unposted = view(&hole, &[], false);
+    check(
+        &unposted,
+        false,
+        ("2026-12-21", "2026-12-23"),
+        ExcludeReason::Missing,
+    );
 }

@@ -52,12 +52,14 @@ impl Day {
         }
     }
 
+    /// Stops at the first or last day there is.
     pub fn add_days(self, delta: i64) -> Self {
-        Self(self.0 + Duration::days(delta))
+        Self(self.0.saturating_add(Duration::days(delta)))
     }
 
+    /// Stops at the first or last day there is.
     pub fn sub_days(self, delta: i64) -> Self {
-        Self(self.0 - Duration::days(delta))
+        Self(self.0.saturating_sub(Duration::days(delta)))
     }
 
     /// Number of calendar days `self - other`.

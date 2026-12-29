@@ -109,29 +109,29 @@ fn class_meta(class: &str) -> (&'static str, u8) {
 }
 
 /// Convert one snapshot row to `req_ccy`, returning `(HoldingState, Option<Money>)`.
-fn eval_snapshot(snap: &SnapshotRow, req_ccy: WealthCcy) -> (HoldingState, Option<Money>) {
-    match snap.state.as_str() {
+fn eval_snapshot(
+    snap: &SnapshotRow,
+    req_ccy: WealthCcy,
+) -> Result<(HoldingState, Option<Money>), String> {
+    Ok(match snap.state.as_str() {
         "no_balance" => (HoldingState::NoBalance, None),
         "price_missing" => (HoldingState::PriceMissing, None),
         "ok" => {
             let Some(native) = snap.value_native else {
-                return (HoldingState::PriceMissing, None);
+                return Ok((HoldingState::PriceMissing, None));
             };
             if snap.ccy == req_ccy.as_str() {
                 (HoldingState::Ok, Some(native))
             } else {
-                match snap
-                    .usd_sgd
-                    .as_ref()
-                    .and_then(|(_, d)| convert_money(native, &snap.ccy, req_ccy.as_str(), Some(*d)))
-                {
+                let rate = snap.usd_sgd.as_ref().map(|(_, d)| *d);
+                match convert_money(native, &snap.ccy, req_ccy.as_str(), rate)? {
                     Some(v) => (HoldingState::Ok, Some(v)),
                     None => (HoldingState::FxMissing, None),
                 }
             }
         }
         _ => (HoldingState::PriceMissing, None),
-    }
+    })
 }
 
 /// Build `WealthResponse`, plus `TodayAssets` and Wealth `Attention` items.
@@ -265,7 +265,7 @@ pub fn compute_wealth(
                     day: fx_day,
                 });
             }
-            let (st, val) = eval_snapshot(snap, eval_ccy);
+            let (st, val) = eval_snapshot(snap, eval_ccy)?;
             if st != HoldingState::Ok {
                 all_ok = false;
             }
@@ -321,7 +321,7 @@ pub fn compute_wealth(
         }
 
         // Issues & attention items (always evaluated across all active holdings, SGD)
-        let (st_sgd, _) = eval_snapshot(snap, WealthCcy::Sgd);
+        let (st_sgd, _) = eval_snapshot(snap, WealthCcy::Sgd)?;
         match st_sgd {
             HoldingState::PriceMissing => {
                 all_excludes_for_issues.push((
@@ -383,7 +383,7 @@ pub fn compute_wealth(
             None
         };
 
-        let (state, value) = eval_snapshot(snap, ccy);
+        let (state, value) = eval_snapshot(snap, ccy)?;
         if !in_scope(h) {
             if !h.liquid
                 && let Some(m) = value
@@ -580,7 +580,7 @@ pub fn compute_wealth(
                     percent: signed_percent_tenths(
                         i128::from(diff.cents()),
                         i128::from(old.cents()),
-                    ),
+                    )?,
                 });
             }
         }
@@ -920,7 +920,7 @@ fn build_single_holding(
                         percent: signed_percent_tenths(
                             i128::from(diff.cents()),
                             i128::from(c.cents()),
-                        ),
+                        )?,
                     })
                 }
                 _ => None,

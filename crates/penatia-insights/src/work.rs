@@ -413,7 +413,7 @@ pub fn compute_work(
                 };
                 let chg = match (p_spent, prev_bill_amt) {
                     (Some(c), Some(p)) => {
-                        change_percent(i128::from(c.cents()), i128::from(p.cents()))
+                        change_percent(i128::from(c.cents()), i128::from(p.cents()))?
                     }
                     _ => None,
                 };
@@ -583,8 +583,10 @@ pub fn compute_work(
                 } else {
                     Some(Money(prev_by_entity.get(&ent).copied().unwrap_or(0)))
                 };
-                let chg = prev_ent
-                    .and_then(|p| change_percent(i128::from(m.cents()), i128::from(p.cents())));
+                let chg = match prev_ent {
+                    Some(p) => change_percent(i128::from(m.cents()), i128::from(p.cents()))?,
+                    None => None,
+                };
                 parts.push(ProviderPart {
                     id: ent.clone(),
                     name: ent,
@@ -607,13 +609,13 @@ pub fn compute_work(
         }
 
         let prov_percent = match (prov_spent, budget) {
-            (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents())),
+            (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents()))?,
             _ => None,
         };
         let prov_incomplete = cur_has_gap || matches!(src.status, Status::Stale | Status::Error);
         let budget_state = compute_budget_state(prov_spent, budget, prov_incomplete);
         let prov_chg = match (prov_spent, prev_amount) {
-            (Some(s), Some(p)) => change_percent(i128::from(s.cents()), i128::from(p.cents())),
+            (Some(s), Some(p)) => change_percent(i128::from(s.cents()), i128::from(p.cents()))?,
             _ => None,
         };
 
@@ -642,7 +644,7 @@ pub fn compute_work(
                 && i128::from(proj.cents()) * 5 >= i128::from(b.cents()) * 4
                 && let (Some(pct), Some(proj_pct)) = (
                     prov_percent,
-                    ratio_percent(i128::from(proj.cents()), i128::from(b.cents())),
+                    ratio_percent(i128::from(proj.cents()), i128::from(b.cents()))?,
                 )
             {
                 budget_attentions.push(Attention::BudgetWatch {
@@ -699,7 +701,7 @@ pub fn compute_work(
     let month_budget =
         (any_configured && all_configured_have_budget).then_some(Money(total_budget_cents));
     let month_percent = match (month_spent, month_budget) {
-        (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents())),
+        (Some(s), Some(b)) => ratio_percent(i128::from(s.cents()), i128::from(b.cents()))?,
         _ => None,
     };
     let month_left = match (month_spent, month_budget) {
@@ -714,8 +716,10 @@ pub fn compute_work(
             usage_proj_sum_cents,
             fixed_proj_cents.unwrap_or(0),
         )?);
-        let pct = month_budget
-            .and_then(|b| ratio_percent(i128::from(amt.cents()), i128::from(b.cents())));
+        let pct = match month_budget {
+            Some(b) => ratio_percent(i128::from(amt.cents()), i128::from(b.cents()))?,
+            None => None,
+        };
         Some(WorkProjection {
             amount: amt,
             percent: pct,
@@ -758,8 +762,12 @@ pub fn compute_work(
             }
         } else {
             let spent = month_spent.unwrap();
-            let per_pr =
-                Money(div_round_half_up(i128::from(spent.cents()), i128::from(merged)) as i64);
+            let per_pr = i64::try_from(div_round_half_up(
+                i128::from(spent.cents()),
+                i128::from(merged),
+            ))
+            .map(Money)
+            .map_err(|_| "cost per pull request out of range".to_owned())?;
             CostPerMergedPr {
                 amount: Some(per_pr),
                 merged_prs: Some(merged),
@@ -771,7 +779,7 @@ pub fn compute_work(
     // Indicative FX conversion (§2.3 Work)
     let fx = match (month_spent, &facts.latest_fx) {
         (Some(spent), Some(rate)) => {
-            convert_money(spent, "USD", "SGD", Some(rate.rate)).map(|converted| WorkFx {
+            convert_money(spent, "USD", "SGD", Some(rate.rate))?.map(|converted| WorkFx {
                 pair: "USD/SGD".to_owned(),
                 rate: rate.rate_text.clone(),
                 day: rate.day,
@@ -802,14 +810,32 @@ pub fn compute_work(
         }
         let mut values = Vec::with_capacity(daily_days.len());
         let mut states = Vec::with_capacity(daily_days.len());
+        let mut subtotal: Option<i64> = None;
         for &(d, c) in &classes {
             let val = day_cost(pid, d, c)?;
             if let Some(m) = val {
-                daily_total_cents = checked_add_cents(daily_total_cents, m.cents())?;
-                any_daily_val = true;
+                subtotal = Some(checked_add_cents(subtotal.unwrap_or(0), m.cents())?);
             }
             values.push(val);
             states.push(c.state);
+        }
+        // §2.2 Totals: when bills were due in the range but none is known to be
+        // posted, the empty days around them do not make the fixed spend zero.
+        if pid == "fixed" {
+            let any_due = facts
+                .scheduled_bills
+                .iter()
+                .any(|b| b.day >= daily_range.from && b.day <= daily_range.to);
+            let any_posted = classes.iter().any(|&(d, c)| {
+                c.include_stored_value && costs_by_src_day.contains_key(&("fixed", d))
+            });
+            if any_due && !any_posted {
+                subtotal = None;
+            }
+        }
+        if let Some(cents) = subtotal {
+            daily_total_cents = checked_add_cents(daily_total_cents, cents)?;
+            any_daily_val = true;
         }
         daily_cov_inputs.push((src, classes));
         daily_series.push(WorkDailySeries {

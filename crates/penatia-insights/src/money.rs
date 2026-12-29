@@ -1,7 +1,6 @@
 //! Exact decimal money and rate arithmetic without `f64`.
 
 use std::fmt;
-use std::ops::{Add, Neg, Sub};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -70,6 +69,14 @@ impl Money {
         Ok(Self(cents))
     }
 
+    /// Sum of `amounts`, or an error when it does not fit.
+    pub fn checked_sum(amounts: impl IntoIterator<Item = Self>) -> Result<Self, &'static str> {
+        amounts
+            .into_iter()
+            .try_fold(Self::ZERO, Self::checked_add)
+            .ok_or("money sum out of range")
+    }
+
     pub fn checked_add(self, rhs: Self) -> Option<Self> {
         self.0.checked_add(rhs.0).map(Self)
     }
@@ -99,27 +106,6 @@ impl Money {
 impl fmt::Display for Money {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_wire())
-    }
-}
-
-impl Add for Money {
-    type Output = Self;
-    fn add(self, rhs: Self) -> Self {
-        Self(self.0.saturating_add(rhs.0))
-    }
-}
-
-impl Sub for Money {
-    type Output = Self;
-    fn sub(self, rhs: Self) -> Self {
-        Self(self.0.saturating_sub(rhs.0))
-    }
-}
-
-impl Neg for Money {
-    type Output = Self;
-    fn neg(self) -> Self {
-        Self(-self.0)
     }
 }
 
@@ -328,18 +314,21 @@ pub fn div_round_half_up(num: i128, den: i128) -> i128 {
     if neg { -signed } else { signed }
 }
 
+const PERCENT_RANGE: &str = "percentage out of range";
+
 /// Contract §2.1 `Percent` for a non-negative ratio `num / den`:
 /// rounded half up, except `< 100%` never displays as `100` (shows `99`)
 /// and `> 100%` never displays as `100` (shows `101`).
-/// Returns `None` if `den <= 0`.
-pub fn ratio_percent(num: i128, den: i128) -> Option<i64> {
+/// Returns `Ok(None)` if `den <= 0`, and an error when the result does not fit.
+pub fn ratio_percent(num: i128, den: i128) -> Result<Option<i64>, &'static str> {
     if den <= 0 {
-        return None;
+        return Ok(None);
     }
     if num == den {
-        return Some(100);
+        return Ok(Some(100));
     }
-    let raw = div_round_half_up(num.checked_mul(100)?, den);
+    let scaled = num.checked_mul(100).ok_or(PERCENT_RANGE)?;
+    let raw = div_round_half_up(scaled, den);
     let clamped = if num < den && raw >= 100 {
         99
     } else if num > den && raw <= 100 {
@@ -347,20 +336,21 @@ pub fn ratio_percent(num: i128, den: i128) -> Option<i64> {
     } else {
         raw
     };
-    i64::try_from(clamped).ok()
+    i64::try_from(clamped).map(Some).map_err(|_| PERCENT_RANGE)
 }
 
 /// Percentage change `(current - previous) / previous` as an integer `Percent`.
-/// Returns `None` when `previous <= 0`.
-pub fn change_percent(current: i128, previous: i128) -> Option<i64> {
+/// Returns `Ok(None)` when `previous <= 0`, and an error when the result does not fit.
+pub fn change_percent(current: i128, previous: i128) -> Result<Option<i64>, &'static str> {
     if previous <= 0 {
-        return None;
+        return Ok(None);
     }
-    let diff = current - previous;
+    let diff = current.checked_sub(previous).ok_or(PERCENT_RANGE)?;
     if diff == 0 {
-        return Some(0);
+        return Ok(Some(0));
     }
-    let raw = div_round_half_up(diff.checked_mul(100)?, previous);
+    let scaled = diff.checked_mul(100).ok_or(PERCENT_RANGE)?;
+    let raw = div_round_half_up(scaled, previous);
     // Preserve the §2.1 non-100 rule on positive ratios around +100%
     let clamped = if diff > 0 && diff < previous && raw >= 100 {
         99
@@ -369,50 +359,52 @@ pub fn change_percent(current: i128, previous: i128) -> Option<i64> {
     } else {
         raw
     };
-    i64::try_from(clamped).ok()
+    i64::try_from(clamped).map(Some).map_err(|_| PERCENT_RANGE)
 }
 
 /// Signed percentage with one fractional digit (`"+47.7"`, `"-16.0"`, `"0.0"`),
 /// used by Wealth `Change.percent` and `Holding.pl.percent`.
-/// Returns `None` when `baseline == 0`.
-pub fn signed_percent_tenths(diff: i128, baseline: i128) -> Option<String> {
+/// Returns `Ok(None)` when `baseline == 0`, and an error when the result does not fit.
+pub fn signed_percent_tenths(diff: i128, baseline: i128) -> Result<Option<String>, &'static str> {
     if baseline == 0 {
-        return None;
+        return Ok(None);
     }
     // tenths of a percent = round_half_up(diff * 1000 / baseline)
-    let tenths = div_round_half_up(diff.checked_mul(1000)?, baseline);
+    let tenths = div_round_half_up(diff.checked_mul(1000).ok_or(PERCENT_RANGE)?, baseline);
     let abs = tenths.unsigned_abs();
     let whole = abs / 10;
     let frac = abs % 10;
-    if tenths > 0 {
-        Some(format!("+{whole}.{frac}"))
+    Ok(Some(if tenths > 0 {
+        format!("+{whole}.{frac}")
     } else if tenths < 0 {
-        Some(format!("-{whole}.{frac}"))
+        format!("-{whole}.{frac}")
     } else {
-        Some("0.0".to_owned())
-    }
+        "0.0".to_owned()
+    }))
 }
 
 /// Convert `amount` in `from_ccy` to `to_ccy` using `usd_sgd` rate (SGD per 1 USD),
 /// rounding half up to cents.
+///
+/// `Ok(None)` means there is no usable rate. A result that does not fit is an
+/// error, so it is never mistaken for a missing rate.
 pub fn convert_money(
     amount: Money,
     from_ccy: &str,
     to_ccy: &str,
     usd_sgd: Option<Decimal>,
-) -> Option<Money> {
+) -> Result<Option<Money>, &'static str> {
     if from_ccy == to_ccy {
-        return Some(amount);
+        return Ok(Some(amount));
     }
-    let rate = usd_sgd?;
-    if !rate.is_positive() {
-        return None;
-    }
+    let Some(rate) = usd_sgd.filter(|r| r.is_positive()) else {
+        return Ok(None);
+    };
     let src = Decimal::from_money(amount);
     match (from_ccy, to_ccy) {
-        ("USD", "SGD") => src.mul_to_money(rate).ok(),
-        ("SGD", "USD") => src.div_to_money(rate).ok(),
-        _ => None,
+        ("USD", "SGD") => src.mul_to_money(rate).map(Some),
+        ("SGD", "USD") => src.div_to_money(rate).map(Some),
+        _ => Err("unsupported currency pair"),
     }
 }
 
@@ -435,14 +427,14 @@ mod tests {
     #[test]
     fn ratio_percent_clamping() {
         // 99.6% is 99, never 100
-        assert_eq!(ratio_percent(996, 1000), Some(99));
+        assert_eq!(ratio_percent(996, 1000), Ok(Some(99)));
         // exact 100% is 100
-        assert_eq!(ratio_percent(1000, 1000), Some(100));
+        assert_eq!(ratio_percent(1000, 1000), Ok(Some(100)));
         // 100.1% is 101, never 100
-        assert_eq!(ratio_percent(1001, 1000), Some(101));
+        assert_eq!(ratio_percent(1001, 1000), Ok(Some(101)));
         // 0% is 0
-        assert_eq!(ratio_percent(0, 1000), Some(0));
+        assert_eq!(ratio_percent(0, 1000), Ok(Some(0)));
         // zero denominator is None
-        assert_eq!(ratio_percent(10, 0), None);
+        assert_eq!(ratio_percent(10, 0), Ok(None));
     }
 }

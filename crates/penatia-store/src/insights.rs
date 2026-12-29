@@ -7,6 +7,7 @@
 //!   commit serialization (`OwnerLivePort`).
 
 mod duplicates;
+mod ledger;
 mod reads;
 mod writes;
 
@@ -253,7 +254,13 @@ impl Store {
                     return;
                 }
                 res = tx.query(
-                    "SELECT (extract(epoch FROM expires_at) * 1000000)::bigint
+                    // `infinity` has no epoch value: a grant that never expires reads
+                    // as NULL, and one that was never valid as the epoch.
+                    "SELECT CASE expires_at
+                                WHEN 'infinity'::timestamptz THEN NULL
+                                WHEN '-infinity'::timestamptz THEN 0
+                                ELSE (extract(epoch FROM expires_at) * 1000000)::bigint
+                            END
                      FROM app.grants
                      WHERE principal_id = $1 AND scope = 'all' AND privilege = 'admin'
                      ORDER BY id
