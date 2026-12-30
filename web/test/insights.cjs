@@ -5173,7 +5173,7 @@ const regressionCases = [
       await page.waitForTimeout(100);
       // Back again, with the keyboard focus on a link of the shell: it stays there.
       startWorks(fix);
-      const link = page.locator("nav.rail a[href='#/']");
+      const link = page.locator("nav.rail a[href='#/devices']");
       await link.focus();
       // The wait begins when the page has drawn the failure, so the clock moves on in steps, up to the next request.
       const back = page.locator("nav.rail a[href^='#/insights/wealth']");
@@ -5227,11 +5227,12 @@ const regressionCases = [
     const { context, page, assertClean } = await openApp(browser, fix, { hash: "", height: 500 });
     await page.getByRole("button", { name: "Retry" }).waitFor();
     await page.locator(".tile").first().waitFor();
-    const link = page.locator("nav.rail a[href='#/']");
+    const link = page.locator("nav.rail a[href='#/devices']");
     await link.focus();
     await page.evaluate(() => { window.__tile = document.querySelector(".tile"); window.scrollTo(0, 200); });
-    const top = await page.evaluate(() => window.scrollY);
-    assert.ok(top > 0, "the page is scrolled");
+    const tileTop = () => page.evaluate(() => Math.round(window.__tile.getBoundingClientRect().top));
+    const [top, scrolled] = [await tileTop(), await page.evaluate(() => window.scrollY)];
+    assert.ok(scrolled > 0, "the page is scrolled");
     startWorks(fix);
     await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
     await page.locator("nav.rail a[href='#/insights']").waitFor();
@@ -5243,7 +5244,9 @@ const regressionCases = [
       "the same page, not a new one",
     );
     assert.equal(await link.evaluate((el) => document.activeElement === el), true, "the focus is not taken away");
-    assert.ok(Math.abs((await page.evaluate(() => window.scrollY)) - top) <= 60, "the place is kept, but for the line of the message");
+    // The line of the message above the page goes away; nothing else may move what is being read.
+    const moved = (await tileTop()) - top;
+    assert.ok(Math.abs(moved) <= 60, `the page moved by ${moved} px`);
     assert.equal(await page.getByText("could not be loaded").count(), 0);
     // The new pages are one click away, and the next start without an address opens Today.
     await page.locator("nav.rail a[href='#/insights']").click();
