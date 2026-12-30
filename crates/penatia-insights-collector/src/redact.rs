@@ -16,6 +16,7 @@ pub const MAX_ERROR_CHARS: usize = 300;
 /// - strips any embedded URLs (removing userinfo, query strings including `[]` and `,`, and fragments);
 /// - removes every explicitly supplied secret value (including opaque values);
 /// - redacts bearer/authorization/key-value credential fragments;
+/// - writes other control characters as `\u{0}`: PostgreSQL stores no NUL in a text;
 /// - collapses whitespace and truncates to at most 300 UTF-8 characters.
 pub fn redact_error(raw: &str, secrets: &[&str]) -> String {
     // 1. Scrub any embedded URLs first (before inserting `[REDACTED]` brackets).
@@ -31,13 +32,27 @@ pub fn redact_error(raw: &str, secrets: &[&str]) -> String {
     // 3. Scrub common credential patterns (Bearer ..., token=..., key=..., etc.).
     s = scrub_credential_tokens(&s);
 
-    // 4. Collapse control chars / whitespace to single spaces.
-    let collapsed: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    // 4. Collapse whitespace to single spaces and make other control characters visible.
+    let collapsed = printable(&s.split_whitespace().collect::<Vec<_>>().join(" "));
 
     // 5. Truncate to MAX_ERROR_CHARS UTF-8 characters.
     let mut out: String = collapsed.chars().take(MAX_ERROR_CHARS).collect();
     if out.is_empty() {
         out = "request failed".to_owned();
+    }
+    out
+}
+
+/// Write control characters as escapes. A text from the configuration can hold a NUL, which PostgreSQL
+/// refuses to store.
+pub fn printable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control() {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
     }
     out
 }
@@ -319,6 +334,17 @@ mod tests {
         assert!(looks_like_secret_token("ASIAIOSFODNN7EXAMPLE"));
         assert!(looks_like_secret_token("sk-ant-api03-1234567890abcdefghij"));
         assert!(looks_like_secret_token("CG-abcdefghijklmnopqrstuvwx"));
+    }
+
+    #[test]
+    fn control_characters_become_visible_and_the_limit_still_holds() {
+        assert_eq!(
+            redact_error("offset '\0+08\u{1b}'\n\tis wrong", &[]),
+            r"offset '\u{0}+08\u{1b}' is wrong"
+        );
+        let out = redact_error(&"\0".repeat(200), &[]);
+        assert_eq!(out.chars().count(), 300);
+        assert!(!out.contains('\0'));
     }
 
     #[test]

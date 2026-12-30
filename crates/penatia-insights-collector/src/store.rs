@@ -24,7 +24,7 @@ use crate::clock::{
     end_of_day_utc, format_date, format_rfc3339, local_date, parse_date, parse_rfc3339, sub_days,
 };
 use crate::config::InsightsConfig;
-use crate::redact::{MAX_ERROR_CHARS, redact_error};
+use crate::redact::{MAX_ERROR_CHARS, printable, redact_error};
 use crate::types::{
     DayOutcome, EventRow, FetchError, FetchedBatch, ObservationRow, PriceRow, SourceId,
 };
@@ -1180,7 +1180,7 @@ async fn update_run_status(
         LiveOutcome::Incomplete { gap } => (
             None,
             None,
-            Some(gap.chars().take(MAX_ERROR_CHARS).collect()),
+            Some(printable(gap).chars().take(MAX_ERROR_CHARS).collect()),
             None,
         ),
         LiveOutcome::Failed { error, secrets } => (

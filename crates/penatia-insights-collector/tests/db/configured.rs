@@ -1233,7 +1233,7 @@ async fn an_invalid_file_is_shown_and_the_source_runs_once_it_is_corrected() {
             let mut seen = Vec::new();
             for (nth, (_, expected)) in steps.iter().enumerate() {
                 let mut message = None;
-                for _ in 0..40 {
+                for _ in 0..EVENT_POLLS {
                     tokio::time::sleep(Duration::from_millis(50)).await;
                     message = last("last_error").await;
                     if message.as_ref().is_some_and(|text| text.contains(expected)) {
@@ -1247,7 +1247,7 @@ async fn an_invalid_file_is_shown_and_the_source_runs_once_it_is_corrected() {
                 ));
                 put(steps.get(nth + 1).map_or(Some(good), |step| step.0));
             }
-            for _ in 0..40 {
+            for _ in 0..EVENT_POLLS {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 if last("last_success_at").await.is_some() {
                     break;
@@ -1405,6 +1405,10 @@ async fn a_failed_run_names_the_open_day_not_one_that_lacks_an_added_repository(
     }
 }
 
+/// How often a test looks for an event, every 50 ms: 30 s. The first load of the history alone can
+/// take several seconds on a busy computer.
+const EVENT_POLLS: u32 = 600;
+
 /// A clock that the test moves, in seconds since 1970.
 struct MovedClock(AtomicUsize);
 
@@ -1415,99 +1419,110 @@ impl penatia_insights_collector::clock::Clock for MovedClock {
 }
 
 /// After a successful run the local offset becomes a text that is no offset, in characters that
-/// take several bytes. The status says so at the next slot, nothing is requested, and the source
-/// runs once the file is right again (Astra R9, 1).
+/// take several bytes or with a NUL, which PostgreSQL cannot store as it is. The status says so at the
+/// next slot, nothing is requested, and the source runs once the file is right again (Astra R9, 1).
 #[tokio::test]
 async fn an_offset_in_other_characters_is_refused_and_the_loop_goes_on() {
-    with_test_db("badoffset", true, |db, _ctl| async move {
-        let dir = TempDir::new().unwrap();
-        let path = dir.path().join("insights.toml");
-        let good = "[fx]\nenabled = true\n";
-        std::fs::write(&path, good).unwrap();
-        let mut rig = Rig::new(&db, good).await;
-        let asked = Switch::default();
-        let counted = asked.clone();
-        rig.serve(
-            Fx,
-            Router::new().route(
-                "/v1/{range}",
-                get(
-                    move |axum::extract::Path(range): axum::extract::Path<String>| {
-                        counted.fetch_add(1, Ordering::SeqCst);
-                        async move { fx_body(&range) }
-                    },
-                ),
-            ),
-        )
-        .await;
-        let (first, second) = ("2026-12-27T22:30:00Z", "2026-12-28T22:30:00Z");
-        let seconds = |at: &str| parse_rfc3339(at).unwrap().unix_timestamp() as usize;
-        let clock = MovedClock(AtomicUsize::new(seconds(first)));
-        let opts = RunnerOptions {
-            poll_interval: Duration::from_millis(50),
-            ..test_runner_opts()
-        };
-        let (stop, cancel) = (rig.stop.clone(), rig.cancel.clone());
-        let source = &rig;
-        let owner = &source.owner;
-        let seen = async |column: &str| {
-            text(
-                owner,
-                &format!("SELECT {column}::text FROM activity.source WHERE id = 'fx'"),
-            )
-            .await
-        };
-        // Waits until the column differs from `old`; returns what it holds at the end.
-        let changed = async |column: &str, old: Option<String>| {
-            for _ in 0..60 {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                if seen(column).await != old {
-                    break;
-                }
-            }
-            seen(column).await
-        };
-        let watch = async {
-            let success = changed("last_success_at", None).await;
-            let requests = asked.load(Ordering::SeqCst);
-            std::fs::write(&path, format!("local_utc_offset = \"东八\"\n{good}")).unwrap();
-            clock.0.store(seconds(second), Ordering::SeqCst);
-            let refused = changed("last_error", None).await;
-            let state = (
-                seen("last_error_kind").await,
-                seen("last_success_at").await,
-                asked.load(Ordering::SeqCst),
-            );
+    for (name, offset, shown) in [
+        ("badoffset", "东八", "'东八'"),
+        ("nuloffset", r"+08\u0000", r"'+08\u{0}'"),
+    ] {
+        with_test_db(name, true, move |db, _ctl| async move {
+            let dir = TempDir::new().unwrap();
+            let path = dir.path().join("insights.toml");
+            let good = "[fx]\nenabled = true\n";
             std::fs::write(&path, good).unwrap();
-            let repaired = changed("last_success_at", success.clone()).await;
-            let error = seen("last_error").await;
-            stop.send(true).unwrap();
-            (success, requests, refused, state, repaired, error)
-        };
-        let (col, http, ep) = (&mut rig_store(&db).await, &source.http, &source.ep);
-        let (ran, (success, requests, refused, state, repaired, error)) =
-            tokio::join!(run_loop(col, http, &path, ep, &clock, opts, cancel), watch);
-        ran.unwrap();
-        assert!(success.is_some() && requests > 0);
-        let refused = refused.expect("the refusal is in the status");
-        assert!(
-            refused.starts_with("insights.toml is not valid: ")
-                && refused.contains("local_utc_offset")
-                && refused.contains("±HH:MM"),
-            "{refused}"
-        );
-        assert_eq!(
-            state,
-            (Some("upstream".to_owned()), success.clone(), requests)
-        );
-        assert_ne!(repaired, success, "not run again after the correction");
-        assert_eq!(
-            rig.time(Fx, "last_success_at").await.as_deref(),
-            Some(second)
-        );
-        assert_eq!(error, None);
-    })
-    .await;
+            let mut rig = Rig::new(&db, good).await;
+            let asked = Switch::default();
+            let counted = asked.clone();
+            rig.serve(
+                Fx,
+                Router::new().route(
+                    "/v1/{range}",
+                    get(
+                        move |axum::extract::Path(range): axum::extract::Path<String>| {
+                            counted.fetch_add(1, Ordering::SeqCst);
+                            async move { fx_body(&range) }
+                        },
+                    ),
+                ),
+            )
+            .await;
+            let (first, second) = ("2026-12-27T22:30:00Z", "2026-12-28T22:30:00Z");
+            let seconds = |at: &str| parse_rfc3339(at).unwrap().unix_timestamp() as usize;
+            let clock = MovedClock(AtomicUsize::new(seconds(first)));
+            let opts = RunnerOptions {
+                poll_interval: Duration::from_millis(50),
+                ..test_runner_opts()
+            };
+            let (stop, cancel) = (rig.stop.clone(), rig.cancel.clone());
+            let source = &rig;
+            let owner = &source.owner;
+            let seen = async |column: &str| {
+                text(
+                    owner,
+                    &format!("SELECT {column}::text FROM activity.source WHERE id = 'fx'"),
+                )
+                .await
+            };
+            // Waits until the column differs from `old`; returns what it holds at the end.
+            let changed = async |column: &str, old: Option<String>| {
+                for _ in 0..EVENT_POLLS {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let now = seen(column).await;
+                    if now != old {
+                        return now;
+                    }
+                }
+                panic!(
+                    "{column} stayed {old:?}; last_error {:?}, {} requests",
+                    seen("last_error").await,
+                    asked.load(Ordering::SeqCst)
+                );
+            };
+            let watch = async {
+                let success = changed("last_success_at", None).await;
+                let requests = asked.load(Ordering::SeqCst);
+                std::fs::write(&path, format!("local_utc_offset = \"{offset}\"\n{good}")).unwrap();
+                clock.0.store(seconds(second), Ordering::SeqCst);
+                let refused = changed("last_error", None).await;
+                let state = (
+                    seen("last_error_kind").await,
+                    seen("last_success_at").await,
+                    asked.load(Ordering::SeqCst),
+                );
+                std::fs::write(&path, good).unwrap();
+                let repaired = changed("last_success_at", success.clone()).await;
+                let error = seen("last_error").await;
+                stop.send(true).unwrap();
+                (success, requests, refused, state, repaired, error)
+            };
+            let (col, http, ep) = (&mut rig_store(&db).await, &source.http, &source.ep);
+            let (ran, (success, requests, refused, state, repaired, error)) =
+                tokio::join!(run_loop(col, http, &path, ep, &clock, opts, cancel), watch);
+            ran.unwrap();
+            assert!(success.is_some() && requests > 0);
+            let refused = refused.expect("the refusal is in the status");
+            assert!(
+                refused.starts_with("insights.toml is not valid: ")
+                    && refused.contains("local_utc_offset")
+                    && refused.contains(shown)
+                    && refused.contains("±HH:MM"),
+                "{refused}"
+            );
+            assert_eq!(
+                state,
+                (Some("upstream".to_owned()), success.clone(), requests)
+            );
+            assert_ne!(repaired, success, "not run again after the correction");
+            assert_eq!(
+                rig.time(Fx, "last_success_at").await.as_deref(),
+                Some(second)
+            );
+            assert_eq!(error, None);
+        })
+        .await;
+    }
 }
 
 async fn rig_store(db: &TestDb) -> CollectorStore {
