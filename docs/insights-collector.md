@@ -69,6 +69,12 @@ sudo test -f "$PENATIA_INSIGHTS_DIR/insights.toml" && echo "insights.toml is in 
 
 The last command must print `insights.toml is in place`. If it does not, `insights.toml` is a directory that is not empty: look at what is in it, remove it, and run the block again.
 
+If the collector was already started while the file was missing, its container keeps the wrong kind of mount: it does not start, and Docker says `not a directory`. Remove that container once; step 7 makes a new one:
+
+```sh
+docker compose --profile insights rm -sf insights-collector
+```
+
 Edit `$PENATIA_INSIGHTS_DIR/insights.toml`:
 
 - Set `enabled = true` for the sources you want.
