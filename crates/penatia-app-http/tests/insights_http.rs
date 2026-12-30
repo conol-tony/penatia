@@ -4784,6 +4784,23 @@ async fn review_round6_an_unavailable_module_is_logged_without_file_names() {
         for name in ["module.js", "module.css", "web-private", "mod_log"] {
             assert!(!seen.contains(name), "{label}: {name} in {seen}");
         }
+        // Nobody else learns that a file is missing: the ordinary 404, no 503 and no list.
+        for token in [
+            Some(ADMIN2_TOKEN),
+            Some(READER_TOKEN),
+            Some("unknown"),
+            None,
+        ] {
+            let mut req = Request::builder()
+                .uri("/api/v1/modules")
+                .header(header::HOST, HOST);
+            if let Some(token) = token {
+                req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+            }
+            let (status, _, body) = h.send(req.body(Body::empty()).unwrap()).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{label}: {token:?}");
+            assert_eq!(body, br#"{"error":"not found"}"#, "{label}: {token:?}");
+        }
         if let Some(file) = file {
             std::fs::remove_file(dir.join(file)).unwrap();
         }

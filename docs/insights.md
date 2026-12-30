@@ -389,7 +389,7 @@ These conventions are fixed in the backend implementation and golden fixtures an
 - **Supported dates**: the first supported year (1900) is not in the contract, nor are the checks of the tables that refuse days outside 1900-01-01 to 9999-12-31 (section 1).
 - **No `TRUNCATE` of the ledger**: `ledger.transaction`, `ledger.import_batch` and `ledger.subscription_decision` refuse it with `22023`, because it runs no row trigger and would leave the prepared evidence wrong. Delete the rows instead.
 - **Unavailable database**: Contract §2.1 says both that its gate answers everything else with `404` and that an unreachable database gives `503`. As ruled later, it is `503 unavailable` once the parts of the owner's check that need no database have passed (section 3).
-- **Incomplete module**: Contract §2.1 answers `modules: []` without `module.js` and `style: null` without `module.css`. As ruled later, both are `503 unavailable`, because the pages could not tell them from an installation without Insights.
+- **Incomplete module**: when `module.js` or `module.css` is missing or cannot be read, the owner gets `503 unavailable` and the pages show a neutral message with Retry. Every other login, and everyone while Insights is off, gets the ordinary `404`, and the pages show nothing.
 - **Existing pairs stand**: Contract §2.3 lets the closest date win. This decides among rows that are free; a pair that already exists is not reopened by an added row, because an earlier report would change.
 
 ### Known Limits

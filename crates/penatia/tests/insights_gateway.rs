@@ -974,6 +974,9 @@ origin = "http://127.0.0.1:{PORT}"
         &[],
     );
     assert_eq_fallback(&r_a2_mod, &fallback, "admin2 /modules");
+    // The ordinary 404, never a 200 with an empty list: that would reveal the route.
+    assert_eq!(r_a2_mod.status, 404);
+    assert_eq!(r_a2_mod.body, br#"{"error":"not found"}"#);
     let r_a2_dev = http_request(
         port,
         "GET",
