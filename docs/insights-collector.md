@@ -13,7 +13,7 @@ Follow these steps in order, in the root directory of the repository. They insta
 - The gateway applies every migration, also `migrations/0007_insights.sql` with the Insights tables, each time it starts. There is no separate command for it (`penatia migrations` only lists the files).
 - The gateway opens the database logins of the collector only when Insights is enabled in its own configuration and the passwords are set.
 
-So **the gateway must have been started once with Insights enabled** before any collector command that uses the database works. Your version must contain the gateway part of Insights (penatia#17): `ls migrations/0007_insights.sql` must find the file. The gateway part is described in `docs/insights.md`.
+So **the gateway must have been started once with Insights enabled** before any collector command that uses the database works. Your version must contain the gateway part of Insights (`ls migrations/0007_insights.sql` must find the file). The gateway part is described in [insights.md](insights.md).
 
 **1. Fill in `.env`.** If there is no `.env` yet, run `cp .env.example .env` and first fill in the values of the base service as the [README](../README.md#run-with-docker) says. Then set these four:
 
@@ -26,7 +26,7 @@ PENATIA_INSIGHTS_DIR=/srv/penatia-insights
 
 Generate each password on its own with `openssl rand -hex 24`. Use only letters and digits: the passwords become part of a database address. `PENATIA_INSIGHTS_DIR` is an absolute path **outside** the repository; step 4 creates it.
 
-**When you change `.env` later:** the line `set -a; . ./.env; set +a` in the steps below copies all values into your terminal, and Compose prefers the values of the terminal to those in the file. A terminal in which you ran that line before therefore keeps using the old passwords. Run the line again in every such terminal, or open a new one, **before** the next `docker compose` command. Then run `docker compose --profile insights up -d`, so that the containers get the new values.
+**Do not start the collector before step 7**, also when you change `.env` in between: use no command with `--profile insights` until `insights.toml` exists (step 4). Docker creates a missing file of a container as an empty *directory*, and step 4 would then put the file inside it. How to change `.env` once everything runs is described after step 7.
 
 **2. Enable Insights in the gateway.** Add to `deploy/penatia.toml` (or remove the `#` when the lines are there already):
 
@@ -52,9 +52,9 @@ docker compose exec postgres psql -U penatia -d penatia -c "SELECT id, configure
 docker compose exec postgres psql -U penatia -d penatia -c "SELECT rolname, rolcanlogin FROM pg_roles WHERE rolname IN ('insights_web', 'insights_config', 'insights_collector')"
 ```
 
-If a role shows `f`, its password in `.env` was empty or Insights was not enabled: correct step 1 or 2 and run `docker compose up -d --force-recreate penatia`. If the table does not exist, look at `docker compose logs penatia`.
+If a role shows `f`, its password in `.env` was empty or Insights was not enabled: correct step 1 or 2 and run `docker compose up -d --force-recreate penatia`. If you ran `set -a; . ./.env; set +a` in this terminal before the correction, run it again first (see *Changing `.env` later*). If the table does not exist, look at `docker compose logs penatia`.
 
-**4. Write `insights.toml` and the secret files.** The collector does not run as you or as root, but as the user `penatia` of the image. That user must be able to read `insights.toml` and every secret file. These commands ask the image for its numbers and set owner and permissions:
+**4. Write `insights.toml` and the secret files.** Run these commands in the root directory of the repository too: they read `./.env` and `deploy/`. The collector does not run as you or as root, but as the user `penatia` of the image. That user must be able to read `insights.toml` and every secret file. These commands ask the image for its numbers and set owner and permissions:
 
 ```sh
 set -a; . ./.env; set +a
@@ -62,15 +62,19 @@ uid=$(docker run --rm --entrypoint id penatia:dev -u)
 gid=$(docker run --rm --entrypoint id penatia:dev -g)
 sudo install -d -m 0755 "$PENATIA_INSIGHTS_DIR"
 sudo install -d -m 0700 -o "$uid" -g "$gid" "$PENATIA_INSIGHTS_DIR/secrets"
+sudo rmdir "$PENATIA_INSIGHTS_DIR/insights.toml" 2>/dev/null   # an empty directory that Docker made, if any
 sudo install -m 0640 -o "$(id -u)" -g "$gid" deploy/insights.example.toml "$PENATIA_INSIGHTS_DIR/insights.toml"
+sudo test -f "$PENATIA_INSIGHTS_DIR/insights.toml" && echo "insights.toml is in place"
 ```
+
+The last command must print `insights.toml is in place`. If it does not, `insights.toml` is a directory that is not empty: look at what is in it, remove it, and run the block again.
 
 Edit `$PENATIA_INSIGHTS_DIR/insights.toml`:
 
 - Set `enabled = true` for the sources you want.
 - **Delete every example entry that is not yours** (`[[github.owner]]`, `pinned_repos`, `[[budget]]`, `[[bill]]`, `[[account]]`, `[[holding]]`, `[[position]]`). `sync-config` stores what it finds.
 
-Then create one file per secret. The name is the last part of `token_file` or `credentials_file`: `/run/secrets/insights/openai` in the file is `secrets/openai` here. Run the command, paste the token, press Enter and then Ctrl-D; in this way the token does not get into the history of the shell. The block works in any terminal, also when you add or replace a secret later:
+Then create one file per secret. The name is the last part of `token_file` or `credentials_file`: `/run/secrets/insights/openai` in the file is `secrets/openai` here. Run the command, paste the token, press Enter and then Ctrl-D; in this way the token does not get into the history of the shell. The block works in any terminal, also when you add or replace a secret later, but only from the root directory of the repository, because it reads `./.env`:
 
 ```sh
 set -a; . ./.env; set +a
@@ -108,7 +112,15 @@ docker compose exec postgres psql -U penatia -d penatia -c "SELECT id, configure
 
 Every source that you enabled must have `configured` = `t`. A source gets its first times when its first request range is finished, usually within a few minutes; the whole history can take longer. **Exception:** `yahoo` and `coingecko` request nothing and keep empty times as long as no `[[holding]]` uses them as `price_source` (see *Price sources without a holding* below).
 
-**After every later change** of `insights.toml` or of a secret file run step 6 again; the commands of step 4 for a new secret come first. Some editors do not change a file but replace it by a new one. A running container then still sees the old file, and the status keeps saying that the configuration differs. Restart the collector in that case; it is safe at any time:
+**Changing `.env` later.** The line `set -a; . ./.env; set +a` in the steps above copies all values into your terminal, and Compose prefers the values of the terminal to those in the file. A terminal in which you ran that line before therefore keeps using the old values. Run the line again in every such terminal, or open a new one, **before** the next `docker compose` command. Then run `docker compose --profile insights up -d`, so that the containers get the new values. The gateway sets the passwords of the three Insights logins and of its own two logins at every start, so new values for these take effect.
+
+`PENATIA_DB_OWNER_PASSWORD` is different: PostgreSQL reads it only when it creates an empty volume. For a database that exists, a new value in `.env` changes nothing in PostgreSQL, and the gateway can no longer log in. Change it in the database first, then in `.env`, then run the command above:
+
+```sh
+docker compose exec postgres psql -U penatia -d penatia -c '\password penatia'
+```
+
+**After every later change** of `insights.toml` or of a secret file run step 6 again; the commands of step 4 for a new secret come first, from the root directory of the repository. Some editors do not change a file but replace it by a new one. A running container then still sees the old file, and the status keeps saying that the configuration differs. Restart the collector in that case; it is safe at any time:
 
 ```sh
 docker compose --profile insights restart insights-collector
@@ -360,26 +372,3 @@ The smoke probe fails if zero enabled providers are configured or if any enabled
 
 **Fixture provenance and unverified live behaviour:**
 All JSON fixtures under `crates/penatia-insights-collector/tests/fixtures/` are **constructed from each provider's public API reference** (GitHub REST Commits/Pulls/Reviews/Actions, Anthropic Admin Cost & Usage Reports, OpenAI Organization Costs & Completions/Embeddings Usage, OpenRouter Activity, AWS Cost Explorer `GetCostAndUsage`, Frankfurter Time Series, Yahoo Finance v8 Chart, and CoinGecko Simple Price / Market Chart Range), not yet captured from live provider accounts. Live account scopes, pagination edge cases, and real rate-limit headers remain to be verified with the opt-in live smoke test once real keys are provisioned.
-
----
-
-## For integration
-
-### CI workflow lines (`.github/workflows/`)
-
-Add collector tests and license verification alongside the existing workspace checks (using the existing PostgreSQL 17 service container):
-
-```yaml
-- name: Test Insights collector
-  run: cargo test -p penatia-insights-collector
-  env:
-    PENATIA_TEST_DATABASE_URL: postgres://postgres:test@127.0.0.1:5432/postgres
-```
-
-Once `migrations/0007_insights.sql` is merged by penatia#17, penatia#22 should point `crates/penatia-insights-collector/tests/collector_db.rs` directly at `../../../migrations/0007_insights.sql` and delete `crates/penatia-insights-collector/tests/schema/contract_b.sql`.
-
-### README text (`README.md`)
-
-Suggested short paragraph under Services / Compose profiles:
-
-> **Insights collector (optional):** Fetches activity, spending and prices into the database. Follow the installation steps in [docs/insights-collector.md](docs/insights-collector.md): the gateway must be started once with Insights enabled first. The default `docker compose up -d` stack does not start the collector or require any Insights variables.
