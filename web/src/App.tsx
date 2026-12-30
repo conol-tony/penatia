@@ -65,7 +65,7 @@ import { AllReadings, HostView, Mark, Verdict, points, windowOf } from "./HostVi
 import { type Cursor, MiniTrend, formatBucketSpan } from "./TimeChart";
 import { RANGES, type Range, Toolbar } from "./Toolbar";
 import { useTelemetryWindow } from "./useTelemetryWindow";
-import { ModuleSlot, useShellModule } from "./shell";
+import { focusMain, ModuleSlot, useShellModule } from "./shell";
 
 const TOKEN_KEY = "penatia.token";
 const RANGE_KEY = "penatia.range";
@@ -132,10 +132,13 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const registry = usePoll("devices", 4000, (signal) => api.devices(token, signal));
   const provisioning = useProvisioning(token);
   const [hash, setHash] = useState(location.hash);
+  const focusBefore = useRef<Element | null>(null);
   const shell = useShellModule(token, onUnauthorized);
   const moduleRoute = shell.claims(hash);
 
-  useEffect(() => { if (shell.start && (hash === "" || hash === "#")) location.replace(shell.start); }, [shell.start, hash]);
+  // An address without a hash asks for no page. Where a module has a first page, it leads there.
+  const bareStart = hash === "" || hash === "#";
+  useEffect(() => { if (shell.start && bareStart) location.replace(shell.start); }, [shell.start, bareStart]);
 
   useEffect(() => {
     clearLegacyOverviewPrefs(window.sessionStorage);
@@ -143,12 +146,19 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
 
   useEffect(() => {
     const navigate = () => {
+      focusBefore.current = document.activeElement;
       setHash(location.hash);
       window.scrollTo(0, 0);
     };
     window.addEventListener("hashchange", navigate);
     return () => window.removeEventListener("hashchange", navigate);
   }, []);
+  // A link inside a page goes away with it. The keyboard focus then goes on in the page that replaced it.
+  useEffect(() => {
+    const before = focusBefore.current;
+    focusBefore.current = null;
+    if (before && before !== document.body && !before.isConnected) focusMain();
+  }, [hash]);
   useEffect(() => {
     if (unauthorized(registry.error)) onUnauthorized();
   }, [registry.error, onUnauthorized]);
@@ -499,6 +509,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 token={token}
                 healthOf={healthOf}
                 scopeAt={route.kind === "overview" ? route.at : null}
+                keepResume={bareStart && shell.state !== "none"}
                 onScopeChange={handleOverviewScopeChange}
                 discovery={
                   discoveryActive(provisioning, devices, !failed) && (
@@ -747,10 +758,12 @@ function Overview(props: {
   token: string;
   healthOf: (d: Device) => HostHealth | undefined;
   scopeAt: string | null;
+  /** Nobody chose this scope: the saved one stays. */
+  keepResume: boolean;
   onScopeChange: (nextAt: string | null) => void;
   discovery: ReactNode;
 }) {
-  const { now, connected, healthOf, scopeAt, onScopeChange } = props;
+  const { now, connected, healthOf, scopeAt, keepResume, onScopeChange } = props;
   const { catalog, index, error: catalogError, reload: reloadCatalog } = useLocations();
 
   // Validate URL scope against loaded catalog; drop unknown/stale places.
@@ -758,10 +771,10 @@ function Overview(props: {
   useEffect(() => {
     if (catalog && scopeAt !== null && validAt === null) {
       onScopeChange(null);
-    } else if (catalog) {
+    } else if (catalog && !keepResume) {
       writeOverviewResume(window.sessionStorage, validAt);
     }
-  }, [catalog, scopeAt, validAt, onScopeChange]);
+  }, [catalog, scopeAt, validAt, keepResume, onScopeChange]);
 
   // Never substitute fleet devices when an Overview scope is requested and the catalogue has not loaded (A3).
   if (scopeAt !== null && !catalog) {

@@ -216,7 +216,7 @@ type ModuleSlotProps =
   | ({ shell: ShellModuleHandle; name: "tabs" } & Omit<TabsSlotProps, "onGone">);
 
 /** The main part of the app outlives every page in it, so the next Tab goes on in whatever page appears. */
-function focusMain() {
+export function focusMain() {
   const main = document.querySelector("main");
   if (!main || (document.activeElement && document.activeElement !== document.body)) return;
   main.tabIndex = -1;
