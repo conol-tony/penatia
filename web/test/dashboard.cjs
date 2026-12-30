@@ -1648,17 +1648,27 @@ async function runTail(browser) {
   lateCorrection = false;
 
   // 5. Two boundaries per range including 15m, 6h, and 24h (with observed openBoost on 6h)!
+  // The tails follow the full window of the new range, and its reply needs a moment of real time.
+  const chooseRange = async (name) => {
+    const full = page.waitForResponse((r) => {
+      if (!new URL(r.url()).pathname.endsWith("/telemetry")) return false;
+      const info = classify(r.url());
+      return info.stream === "main" && info.buckets !== 2;
+    });
+    await page.getByRole("button", { name }).click();
+    await page.clock.runFor(50);
+    await (await full).finished();
+    await page.locator("#chart-cpu .line").first().waitFor({ state: "attached" });
+  };
   // 15m (10s buckets -> 30s crosses 2+ boundaries)
-  await page.getByRole("button", { name: "15 min" }).click();
-  await page.clock.runFor(50);
+  await chooseRange("15 min");
   const before15m = calls.length;
   for (let i = 0; i < 3; i++) await page.clock.runFor(10_000);
   const tails15m = calls.slice(before15m).filter((c) => c.stream === "main");
   assert(tails15m.length === 3 && tails15m.every((c) => c.buckets === 2 && c.bucketMs === 10_000), "15m must cross 2+ boundaries via 2-bucket tails");
 
   // 6h (120s buckets -> 250s crosses 2+ boundaries; assert changed openBoost value!)
-  await page.getByRole("button", { name: "6 hours" }).click();
-  await page.clock.runFor(50);
+  await chooseRange("6 hours");
   const before6h = calls.length;
   openBoost = 38; // 78%
   for (let i = 0; i < 25; i++) await page.clock.runFor(10_000);
