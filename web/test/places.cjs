@@ -15,6 +15,9 @@ const CASE_FILTER = (process.env.PENATIA_PLACES_CASES || "").split(",").filter(B
 // PENATIA_PLACES_KEEP_GOING=1: report every failing case instead of stopping at the first.
 const KEEP_GOING = process.env.PENATIA_PLACES_KEEP_GOING === "1";
 const FIXTURE_ORIGIN = "https://fixture.invalid";
+/** The shell asks once whether there is a module. This gateway has none, so it gives its ordinary 404. */
+const MODULES_PATH = "/api/v1/modules";
+const NO_MODULE = { status: 404, json: { error: "not found" } };
 const SHOTS_DIR = process.argv[2] || "/home/tony/.cache/penatia-swarm/shots-18";
 
 async function launchBrowser() {
@@ -70,6 +73,7 @@ function makeManifestHarness(overlay = "base", role = "admin", opts = {}) {
 
     const reply = (res) => route.fulfill({ status: res.status, json: res.json });
 
+    if (pathname === MODULES_PATH) return reply(NO_MODULE);
     if (pathname === "/api/v1/provisioning") {
       return reply({ status: 200, json: { discovered: [], paired: [] } });
     }
@@ -210,6 +214,7 @@ async function openContext(
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       const text = msg.text();
+      if (msg.location().url === FIXTURE_ORIGIN + MODULES_PATH && /status of 404/.test(text)) return;
       if (harness.expectedFailedUrls.size > 0 && /status of (403|404|409|500|503)/.test(text)) return;
       consoleErrors.push(text);
     }
@@ -217,6 +222,7 @@ async function openContext(
   page.on("response", (res) => {
     if (res.status() >= 400) {
       const p = new URL(res.url()).pathname;
+      if (p === MODULES_PATH && res.status() === NO_MODULE.status) return;
       if (!harness.expectedFailedUrls.has(p)) {
         unexpectedFailures.push(`${res.status()} ${res.url()}`);
       }
