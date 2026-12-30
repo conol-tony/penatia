@@ -40,12 +40,11 @@ services:
       PENATIA_DATABASE_URL: postgres://penatia:${PENATIA_DB_OWNER_PASSWORD}@postgres:5432/penatia
       PENATIA_APP_DB_PASSWORD: ${PENATIA_APP_DB_PASSWORD:?set it in .env}
       PENATIA_TELEMETRY_DB_PASSWORD: ${PENATIA_TELEMETRY_DB_PASSWORD:?set it in .env}
+      # Needed only if [insights] is enabled in deploy/penatia.toml.
       PENATIA_INSIGHTS_WEB_DB_PASSWORD: ${PENATIA_INSIGHTS_WEB_DB_PASSWORD:-}
       PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD: ${PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD:-}
       PENATIA_INSIGHTS_CONFIG_DB_PASSWORD: ${PENATIA_INSIGHTS_CONFIG_DB_PASSWORD:-}
       PENATIA_OWNER_TOKEN: ${PENATIA_OWNER_TOKEN:?set it in .env}
-      # Needed only if [insights] is enabled in deploy/penatia.toml.
-      PENATIA_INSIGHTS_WEB_DB_PASSWORD: ${PENATIA_INSIGHTS_WEB_DB_PASSWORD:-}
       # Non-empty: log every byte plugins exchange over host.serial.
       PENATIA_WIRE: ${PENATIA_WIRE:-}
     volumes:
