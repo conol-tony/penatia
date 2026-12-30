@@ -2134,6 +2134,11 @@ async function runMountedByteBudget(browser) {
       await page.clock.runFor(10_000);
     }
 
+    // The CPU polls start when the device list has arrived, about 0.1 s after the first main request, so the last
+    // ones are still on their way when the clock has stopped. The exact counts below are not relaxed.
+    const expectedCalls = 180 + 2 * 180 + (tc.mode === "host" ? 60 : 0);
+    for (let i = 0; i < 500 && records.length < expectedCalls; i++) await new Promise((r) => setTimeout(r, 10));
+
     assert.deepEqual(errors, [], `page errors in ${tc.mode} ${tc.range.key}`);
 
     let mainFull = 0, mainTail = 0, miniFull = 0, miniTail = 0, cpu5 = 0, cpu7 = 0;
