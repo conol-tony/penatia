@@ -200,7 +200,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [places, locations, insights]
+        suite: [places, locations, insights, combined]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
