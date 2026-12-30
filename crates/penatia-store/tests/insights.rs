@@ -6468,31 +6468,50 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
         .await
         .unwrap();
 
+    // Writes that decide nothing about SINGTEL, until nothing is queued: one write has
+    // time for a part of a long queue only.
+    let settle_only = || {
+        let (db, owner) = (&db, &owner);
+        async move {
+            let idb = db.connect_insights().await;
+            let december = Month::parse("2026-12").unwrap();
+            loop {
+                let req = PutSubscriptionRequest {
+                    decision: SubscriptionAction::Undo,
+                };
+                idb.put_subscription(T_MS, "SINGTEL", december, req, allow_commit())
+                    .await
+                    .unwrap();
+                let sql = "SELECT EXISTS (SELECT 1 FROM ledger.merchant_queue)
+                               OR EXISTS (SELECT 1 FROM ledger.month_queue)";
+                if !owner.query_one(sql, &[]).await.unwrap().get::<_, bool>(0) {
+                    break;
+                }
+            }
+            // As autovacuum does after a bulk load: the emptied queue goes too. While
+            // autovacuum itself reads any table, its snapshot keeps the dead rows.
+            let size = "SELECT pg_relation_size('ledger.merchant_queue')
+                               + pg_relation_size('ledger.month_queue')";
+            for _ in 0..100 {
+                db.exec_owner("VACUUM ANALYZE").await;
+                if owner.query_one(size, &[]).await.unwrap().get::<_, i64>(0) == 0 {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            panic!("dead rows stay in the emptied queue");
+        }
+    };
+    // The same with a new row.
     let settle = |seq: u32| {
-        let db = &db;
+        let (db, settle_only) = (&db, &settle_only);
         async move {
             let idb = db.connect_insights().await;
             let ledger = Ledger { idb: &idb };
             ledger
                 .manual(&format!("Settle {seq}"), "1.00", "2026-12-02")
                 .await;
-            // As autovacuum does after a bulk load: the emptied queue goes too.
-            db.exec_owner("VACUUM ANALYZE").await;
-        }
-    };
-    // The same without a new row: nothing is decided about SINGTEL.
-    let settle_only = || {
-        let db = &db;
-        async move {
-            let idb = db.connect_insights().await;
-            let december = Month::parse("2026-12").unwrap();
-            let req = PutSubscriptionRequest {
-                decision: SubscriptionAction::Undo,
-            };
-            idb.put_subscription(T_MS, "SINGTEL", december, req, allow_commit())
-                .await
-                .unwrap();
-            db.exec_owner("VACUUM ANALYZE").await;
+            settle_only().await;
         }
     };
     let wrong_previews = std::cell::Cell::new(0);
@@ -7749,6 +7768,269 @@ async fn review_round6_rule_previews_find_every_match() {
         .manual("Settle", "1.00", "2026-12-02")
         .await;
     compare("prepared").await;
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 16. Review Round 6: writes of any size within the time of a request
+// ============================================================================
+
+/// What the HTTP layer leaves for the work of one request. The gateway is built with
+/// optimisation; a build without it gets twice the time for its slower code.
+const REQUEST_WORK: std::time::Duration =
+    std::time::Duration::from_millis(if cfg!(debug_assertions) { 7_500 } else { 3_750 });
+
+/// The answer of one request, which must come within its time.
+async fn in_time<T>(what: &str, work: impl Future<Output = Result<T, InsightsError>>) -> T {
+    let started = std::time::Instant::now();
+    let answer = tokio::time::timeout(REQUEST_WORK, work).await;
+    println!("{what}: {:?}", started.elapsed());
+    match answer {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(e)) => panic!("{what}: {e:?}"),
+        Err(_) => panic!("{what}: not done in {REQUEST_WORK:?}"),
+    }
+}
+
+#[tokio::test]
+async fn review_round6_a_rule_for_thousands_of_rows_is_applied() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r6_rule").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+
+    const ROWS: i64 = 6_000;
+    owner
+        .execute(
+            "INSERT INTO ledger.transaction
+                 (id, account, booked_on, amount, description, merchant, origin, fingerprint, created_at, updated_at)
+             SELECT 10000 + n, 'dbs-savings', DATE '2024-01-01' + (n % 1000)::int, -(1 + n / 100.0), 'x',
+                    'Corner Shop ' || n % 700, 'csv', 'corner-' || n,
+                    TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0::bigint, $1) n",
+            &[&ROWS],
+        )
+        .await
+        .unwrap();
+    let ledger = Ledger { idb: &idb };
+    ledger.manual("Settle", "1.00", "2026-12-02").await;
+    db.exec_owner("VACUUM ANALYZE").await;
+
+    let waiting = ledger.december().await.review.total_all_months;
+    let seen = in_time("preview", idb.preview_rule(T_MS, 10_000, "Dining")).await;
+    assert_eq!(seen.pattern, "Corner Shop");
+    assert_eq!(seen.matches.len() as i64, ROWS);
+    let req = SetCategoryRequest {
+        category: "Dining".to_owned(),
+        rule: true,
+        expected_version: 1,
+        preview: Some(seen.preview),
+    };
+    let write = idb.set_transaction_category(T_MS, 10_000, req, allow_commit());
+    let done = in_time("a rule for 6,000 rows", write).await;
+    assert_eq!(done.rule_applied_to, ROWS);
+    assert_eq!(done.review_total, waiting - ROWS - 1);
+    let row = owner
+        .query_one(
+            "SELECT count(*) FILTER (WHERE category_by = 'rule' AND rule_id IS NOT NULL),
+                    count(*) FILTER (WHERE category_by = 'manual' AND rule_id IS NULL)
+             FROM ledger.transaction
+             WHERE id >= 10000 AND category = 'Dining' AND version = 2",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!((row.get::<_, i64>(0), row.get::<_, i64>(1)), (ROWS, 1));
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// Contract §2.1: a CSV body has at most 1 MiB.
+#[tokio::test]
+async fn review_round6_a_file_of_one_mebibyte_is_imported() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r6_file").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let ledger = Ledger { idb: &idb };
+    let entry = ledger
+        .manual("Shop 7 Orchard", "1.07", "2026-01-08")
+        .await
+        .tx;
+    // The planner now takes the emptied queue for empty, as it does in daily use.
+    db.exec_owner("ANALYZE").await;
+
+    // Every purchase at a merchant of its own, over a year.
+    const LIMIT: usize = 1024 * 1024;
+    let first = Day::parse("2026-01-01").unwrap();
+    let mut csv = String::from("Transaction Date,Reference,Debit Amount,Credit Amount\n");
+    let mut rows = 0_i64;
+    loop {
+        let day = first.add_days(rows % 360);
+        let line = format!(
+            "{day},Shop {rows} Orchard,{}.{:02},\n",
+            1 + rows / 100,
+            rows % 100
+        );
+        if csv.len() + line.len() > LIMIT {
+            break;
+        }
+        csv.push_str(&line);
+        rows += 1;
+    }
+    csv.push_str(&"\n".repeat(LIMIT - csv.len()));
+    assert_eq!(csv.len(), LIMIT);
+    let period = Some((first, Day::parse("2026-12-26").unwrap()));
+    let params = ImportPreviewParams {
+        account: "dbs-savings".to_owned(),
+        name: "limit.csv".to_owned(),
+        period,
+    };
+    let what = format!("preview of {rows} rows");
+    let preview = in_time(
+        &what,
+        idb.preview_import(T_MS, params, csv.clone().into_bytes()),
+    )
+    .await;
+    assert_eq!((preview.new, preview.rejected), (rows, 0));
+    let matched = preview
+        .items
+        .iter()
+        .filter(|i| i.manual_match.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(matched.len(), 1);
+    assert_eq!(matched[0].manual_match.as_ref(), Some(&entry.id));
+    let params = ImportCommitParams {
+        account: "dbs-savings".to_owned(),
+        name: "limit.csv".to_owned(),
+        period,
+        sha256: preview.sha256.clone(),
+        preview: preview.preview.clone(),
+    };
+    let write = idb.commit_import(T_MS, params, csv.into_bytes(), allow_commit());
+    let done = in_time("the import", write).await;
+    assert_eq!((done.rows_new, done.rows_duplicate), (rows, 0));
+
+    // The rows have ascending ids in the order of the file, and the pages work.
+    let owner = db.connect_owner().await;
+    let ordered: bool = owner
+        .query_one(
+            "SELECT bool_and(split_part(merchant, ' ', 2)::int = id - (SELECT min(id) FROM ledger.transaction WHERE batch_id = $1))
+             FROM ledger.transaction WHERE batch_id = $1",
+            &[&done.batch_id.parse::<i64>().unwrap()],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(ordered);
+    let november = Some(Month::parse("2026-11").unwrap());
+    let view = in_time("Personal", idb.get_spending_personal(T_MS, november)).await;
+    assert!(view.transactions.len() > 1_000);
+    assert_eq!(view.review.total_all_months, done.review_total);
+
+    drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// A load by SQL queues what it touches. Every write judges a part of the queue, and
+/// every answer is the same before, between and after.
+#[tokio::test]
+async fn review_round6_writes_work_through_a_long_queue() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r6_queue").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+    let owner = db.connect_owner().await;
+    let ledger = Ledger { idb: &idb };
+    ledger.manual("Settle", "1.00", "2026-12-02").await;
+
+    // Merchants seen once and merchants charged for months, in two spellings.
+    owner
+        .batch_execute(
+            "INSERT INTO ledger.transaction
+                 (account, booked_on, amount, description, merchant, category, category_by, origin, fingerprint, created_at, updated_at)
+             SELECT 'dbs-savings', DATE '2023-01-01' + n % 1300, -(1 + n / 100.0), 'x', 'Seen Once ' || n,
+                    'Shopping', 'manual', 'csv', 'once-' || n, TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(1, 32000) n
+             UNION ALL
+             SELECT 'dbs-savings', (DATE '2026-05-10' + make_interval(months => m))::date, -9.90, 'x',
+                    CASE WHEN m % 2 = 0 THEN 'Plan ' ELSE 'PLAN  ' END || n,
+                    CASE WHEN n % 2 = 0 THEN 'Subscriptions' ELSE 'Shopping' END, 'manual', 'csv', 'plan-' || m || '-' || n,
+                    TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 6) m, generate_series(1, 100) n;
+             ANALYZE",
+        )
+        .await
+        .unwrap();
+    let queued = || async {
+        let sql = "SELECT count(*) FROM ledger.merchant_queue";
+        owner.query_one(sql, &[]).await.unwrap().get::<_, i64>(0)
+    };
+    let december = Month::parse("2026-12").unwrap();
+    let page = |stage: String| {
+        let idb = &idb;
+        async move {
+            let read = idb.get_spending_personal(T_MS, Some(december));
+            let view = in_time(&format!("Personal, {stage}"), read).await;
+            serde_json::to_value(view).unwrap()
+        }
+    };
+    let mut left = queued().await;
+    assert!(left >= 16_000, "{left}");
+    let before = page(format!("{left} queued")).await;
+    let items = before["subscriptions"]["items"].as_array().unwrap();
+    assert!(items.iter().any(|i| i["merchant_key"] == "PLAN 100"));
+
+    let mut writes = 0;
+    while left > 0 {
+        let what = format!("a write with {left} queued");
+        // Writes that change nothing, so that the page must stay the same.
+        let req = PutSubscriptionRequest {
+            decision: SubscriptionAction::Undo,
+        };
+        let write = idb.put_subscription(T_MS, "SINGTEL", december, req, allow_commit());
+        let answer = in_time(&what, write).await;
+        let block = serde_json::to_value(answer.subscriptions).unwrap();
+        assert_eq!(block, before["subscriptions"], "{what}");
+        let now = queued().await;
+        assert!(now < left, "{what}: no progress");
+        left = now;
+        writes += 1;
+        assert_eq!(page(format!("{left} queued")).await, before);
+    }
+    println!("the queue took {writes} writes");
+    assert!(writes > 1, "one write judged everything");
 
     drop((owner, idb));
     lock.release().await;

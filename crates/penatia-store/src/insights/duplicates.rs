@@ -1,8 +1,8 @@
 //! Loading and applying pending-duplicate pairs (Contract §2.3).
 //!
 //! CSV preview, CSV commit, manual creation, and manual edit all go through
-//! [`plan_for_seeds`], so a preview and its confirmation cannot choose different
-//! pairs.
+//! [`plan_for_seeds`], and a commit stores the pairs of the plan it compared with the
+//! preview, so the two cannot choose different pairs.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -173,26 +173,24 @@ pub(crate) async fn plan_for_seeds<C: GenericClient>(
         banks: pending,
         ..Neighbourhood::default()
     };
-    // Rows whose surroundings are needed, and the days already loaded.
+    // Rows whose surroundings are needed, and the ranges of days already loaded.
     let mut wanted: BTreeSet<(Money, Day)> =
         seeds.iter().map(|s| (s.amount, s.booked_on)).collect();
-    let mut loaded: HashSet<(Money, Day)> = HashSet::new();
+    let mut loaded: HashMap<Money, Vec<(Day, Day)>> = HashMap::new();
     let mut radius = 2 * DUPLICATE_MAX_DAYS;
     loop {
         let mut ranges: Vec<(Money, Day, Day)> = Vec::new();
         for &(amount, day) in &wanted {
             let (from, to) = (day.sub_days(radius), day.add_days(radius));
-            loaded.extend(
-                Day::range_inclusive(from, to)
-                    .into_iter()
-                    .map(|d| (amount, d)),
-            );
             match ranges.last_mut() {
                 Some((a, _, last)) if *a == amount && from <= last.add_days(1) => *last = to,
                 _ => ranges.push((amount, from, to)),
             }
         }
         load_near(client, account, &keys, &ranges, &mut found).await?;
+        for (amount, from, to) in ranges {
+            loaded.entry(amount).or_default().push((from, to));
+        }
 
         let manual_ids: Vec<i64> = found.manuals.iter().map(|m| m.id).collect();
         let rows = client
@@ -204,9 +202,21 @@ pub(crate) async fn plan_for_seeds<C: GenericClient>(
             .map_err(map_pg_err)?;
         let excluded: HashSet<(i64, i64)> =
             rows.into_iter().map(|r| (r.get(0), r.get(1))).collect();
+        // Of a large file, few rows can be paired with an entry at all.
+        let entered: HashSet<(Money, &str)> = found
+            .manuals
+            .iter()
+            .map(|m| (m.amount, m.merchant_key.as_str()))
+            .collect();
+        let banks: Vec<DupBank> = found
+            .banks
+            .iter()
+            .filter(|b| entered.contains(&(b.amount, b.merchant_key.as_str())))
+            .cloned()
+            .collect();
         let plan = plan_duplicates(
             &found.manuals,
-            &found.banks,
+            &banks,
             &excluded,
             touched_manuals,
             touched_banks,
@@ -220,9 +230,8 @@ pub(crate) async fn plan_for_seeds<C: GenericClient>(
                     day.sub_days(DUPLICATE_MAX_DAYS),
                     day.add_days(DUPLICATE_MAX_DAYS),
                 );
-                Day::range_inclusive(from, to)
-                    .into_iter()
-                    .any(|d| !loaded.contains(&(amount, d)))
+                let ranges = loaded.get(&amount).map(Vec::as_slice).unwrap_or_default();
+                !ranges.iter().any(|(low, high)| *low <= from && to <= *high)
             })
             .collect();
         if wanted.is_empty() {
@@ -262,17 +271,27 @@ pub(crate) async fn reconcile_duplicates<C: GenericClient>(
         &touched_banks,
     )
     .await?;
+    let changes: Vec<(i64, Option<i64>)> = changes
+        .iter()
+        .map(|c| match c.bank {
+            Some(DupBankKey::Existing(id)) => (c.manual_id, Some(id)),
+            _ => (c.manual_id, None),
+        })
+        .collect();
+    store_pairs(client, &changes, already_bumped, now_ms).await
+}
+
+/// Store the new bank row, or none, of each of these manual rows.
+pub(crate) async fn store_pairs<C: GenericClient>(
+    client: &C,
+    changes: &[(i64, Option<i64>)],
+    already_bumped: Option<i64>,
+    now_ms: i64,
+) -> Result<(), InsightsError> {
     if changes.is_empty() {
         return Ok(());
     }
-    let ids: Vec<i64> = changes.iter().map(|c| c.manual_id).collect();
-    let banks: Vec<Option<i64>> = changes
-        .iter()
-        .map(|c| match c.bank {
-            Some(DupBankKey::Existing(id)) => Some(id),
-            _ => None,
-        })
-        .collect();
+    let (ids, banks): (Vec<i64>, Vec<Option<i64>>) = changes.iter().copied().unzip();
     // Release every changing row first: a bank row may move from one manual row
     // to another, and at most one row may claim it at any time.
     client

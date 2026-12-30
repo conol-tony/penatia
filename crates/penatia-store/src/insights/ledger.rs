@@ -23,7 +23,9 @@ use penatia_insights::status::derive_dbs_csv_source;
 use penatia_insights::subscriptions::SubscriptionFacts;
 use penatia_insights::types::{ReviewSummary, Source};
 
-use super::evidence::{load_last_verified_day, load_recent_merchants, load_subscription_evidence};
+use super::evidence::{
+    load_last_verified_day, load_recent_merchants, load_subscription_evidence, load_unjudged,
+};
 use super::map_pg_err;
 
 /// A date or timestamp bound that excludes nothing.
@@ -544,7 +546,9 @@ pub(crate) async fn load_subscription_facts<C: GenericClient>(
     as_of: &AsOf,
 ) -> Result<(SubscriptionFacts, Vec<SubscriptionDecisionRow>, bool), InsightsError> {
     let hidden = load_hidden(client, as_of).await?;
-    let (evidence, decisions) = load_subscription_evidence(client, month, as_of, &hidden).await?;
+    let unjudged = load_unjudged(client, as_of, &hidden).await?;
+    let (evidence, decisions) =
+        load_subscription_evidence(client, month, as_of, &hidden, unjudged).await?;
     let enough = has_two_history_months(client, month, as_of, &hidden).await?;
     Ok((evidence, decisions, enough))
 }
@@ -674,6 +678,7 @@ pub(crate) async fn load_personal_facts<C: GenericClient>(
         return Ok(facts);
     }
 
+    let unjudged = load_unjudged(client, as_of, &hidden).await?;
     let categories = async {
         let rows = client
             .query("SELECT name FROM ledger.category ORDER BY sort, name", &[])
@@ -684,9 +689,9 @@ pub(crate) async fn load_personal_facts<C: GenericClient>(
     let (mut months, accounts, recent, two_months, (evidence, decisions), categories) = tokio::try_join!(
         load_months(client, as_of),
         load_accounts(client, as_of),
-        load_recent_merchants(client, as_of, &hidden),
+        load_recent_merchants(client, as_of, &hidden, &unjudged),
         has_two_history_months(client, req_month, as_of, &hidden),
-        load_subscription_evidence(client, req_month, as_of, &hidden),
+        load_subscription_evidence(client, req_month, as_of, &hidden, unjudged.clone()),
         categories,
     )?;
     months.extend(hidden.restored.iter().map(|t| t.booked_on.month()));

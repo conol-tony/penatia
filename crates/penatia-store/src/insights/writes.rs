@@ -6,7 +6,8 @@
 //! freshly sampled clock), commits the `insights_web` transaction while the
 //! share lock is held, and then releases the share lock (§2.1 step 3).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::Instant;
 
 use deadpool_postgres::GenericClient;
 use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
@@ -15,7 +16,8 @@ use penatia_insights::money::{Decimal, Money};
 use penatia_insights::personal::{TxRow, compute_month_coverage};
 use penatia_insights::ports::{CommitGate, ImportCommitParams, ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
-    find_matching_rule, merchant_key, validate_account_alias as domain_validate_account_alias,
+    DupBankKey, find_matching_rule, merchant_key,
+    validate_account_alias as domain_validate_account_alias,
 };
 use penatia_insights::subscriptions::compute_subscriptions;
 use penatia_insights::types::{
@@ -28,15 +30,15 @@ use penatia_insights::types::{
 };
 use penatia_insights::wealth::compute_wealth;
 
-use super::duplicates::{DupSeed, reconcile_duplicates};
+use super::duplicates::{DupSeed, reconcile_duplicates, store_pairs};
 use super::evidence::{find_merchant_by_key, settle};
 use super::ledger::{
     AsOf, decode_tx_row, load_accounts, load_coverage_inputs, load_hidden, load_review_summary,
     load_subscription_facts,
 };
 use super::reads::{
-    WealthLoad, build_import_plan, load_rules, load_today_clock, load_wealth_facts,
-    preview_rule_in_client,
+    PlannedImportRow, WealthLoad, build_import_plan, load_rules, load_today_clock,
+    load_wealth_facts, preview_rule_in_client,
 };
 use super::{InsightsDb, map_pg_err, map_pool_err};
 
@@ -69,8 +71,9 @@ async fn load_tx_row<C: GenericClient>(tx: &C, id: i64) -> Result<Option<TxRow>,
 async fn settle_and_count_review<C: GenericClient>(
     tx: &C,
     today: Day,
+    started: Instant,
 ) -> Result<i64, InsightsError> {
-    settle(tx, today).await?;
+    settle(tx, today, started).await?;
     let hidden = load_hidden(tx, &AsOf::recorded(today)).await?;
     let (summary, _) = load_review_summary(tx, &hidden, None).await?;
     Ok(summary.total)
@@ -169,6 +172,7 @@ pub(crate) async fn create_transaction(
         validate_account_alias(acct)?;
     }
 
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -246,7 +250,7 @@ pub(crate) async fn create_transaction(
         let row = load_tx_row(&tx, target_id)
             .await?
             .ok_or_else(|| InsightsError::Unavailable("missing existing row".to_owned()))?;
-        let review_total = settle_and_count_review(&tx, today.local).await?;
+        let review_total = settle_and_count_review(&tx, today.local, started).await?;
         let _hold = commit_gate().await?;
         tx.commit().await.map_err(map_pg_err)?;
         let possible_duplicate = row.duplicate_of.is_some();
@@ -346,7 +350,7 @@ pub(crate) async fn create_transaction(
     let row = load_tx_row(&tx, new_id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("inserted row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -369,6 +373,7 @@ pub(crate) async fn patch_transaction(
     req: PatchTransactionRequest,
     commit_gate: CommitGate,
 ) -> Result<TransactionMutationResponse, InsightsError> {
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -600,7 +605,7 @@ pub(crate) async fn patch_transaction(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -627,6 +632,7 @@ pub(crate) async fn set_transaction_category(
         });
     }
 
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -711,22 +717,20 @@ pub(crate) async fn set_transaction_category(
             }
         };
 
-        for mid in match_ids {
-            let n = tx
-                .execute(
-                    "UPDATE ledger.transaction
-                     SET version = version + 1,
-                         category = $2,
-                         category_by = 'rule',
-                         rule_id = $3,
-                         updated_at = ($4::text)::timestamptz
-                     WHERE id = $1 AND category IS NULL AND status <> 'superseded'",
-                    &[&mid, &req.category, &rule_id, &now_str],
-                )
-                .await
-                .map_err(map_pg_err)?;
-            rule_applied_to += n as i64;
-        }
+        let n = tx
+            .execute(
+                "UPDATE ledger.transaction
+                 SET version = version + 1,
+                     category = $2,
+                     category_by = 'rule',
+                     rule_id = $3,
+                     updated_at = ($4::text)::timestamptz
+                 WHERE id = ANY($1) AND category IS NULL AND status <> 'superseded'",
+                &[&match_ids, &req.category, &rule_id, &now_str],
+            )
+            .await
+            .map_err(map_pg_err)?;
+        rule_applied_to = n as i64;
     }
 
     // Set target row's category as manual
@@ -746,7 +750,7 @@ pub(crate) async fn set_transaction_category(
     let updated = load_tx_row(&tx, id)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
@@ -765,6 +769,7 @@ pub(crate) async fn resolve_duplicate(
     req: ResolveDuplicateRequest,
     commit_gate: CommitGate,
 ) -> Result<ResolveDuplicateResponse, InsightsError> {
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -895,7 +900,7 @@ pub(crate) async fn resolve_duplicate(
         }
     };
 
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;
 
@@ -915,6 +920,7 @@ pub(crate) async fn put_subscription(
         return Err(InsightsError::NotFound("unknown merchant key".to_owned()));
     }
 
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -980,7 +986,7 @@ pub(crate) async fn put_subscription(
     };
 
     // The answer below is built from the evidence, so it must be up to date.
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
     let (evidence, decisions, enough_history) =
         load_subscription_facts(&tx, month, &AsOf::recorded(today.local)).await?;
     let subscriptions =
@@ -1003,6 +1009,7 @@ pub(crate) async fn commit_import(
     csv_bytes: Vec<u8>,
     commit_gate: CommitGate,
 ) -> Result<ImportCommitResponse, InsightsError> {
+    let started = Instant::now();
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = client.transaction().await.map_err(map_pg_err)?;
     lock_ledger_state(&tx).await?;
@@ -1010,7 +1017,7 @@ pub(crate) async fn commit_import(
     let today = load_today_clock(&tx, now_ms).await?;
 
     let actual_sha_bytes = penatia_insights::digest::sha256_bytes(&csv_bytes);
-    let actual_sha_hex = penatia_insights::digest::sha256_hex(&csv_bytes);
+    let actual_sha_hex = hex::encode(actual_sha_bytes);
     if !actual_sha_hex.eq_ignore_ascii_case(&params.sha256) {
         return Err(InsightsError::BadRequest {
             field: Some("sha256".to_owned()),
@@ -1092,81 +1099,97 @@ pub(crate) async fn commit_import(
         .map_err(map_pg_err)?
         .get(0);
 
-    // Insert ONLY new rows in ascending file order so duplicates never burn
-    // identity sequence ids (§8.5 a15-success) and lowest-ID tie-breaking matches
-    // `PendingLine(line)` in `build_import_plan` (Finding 2 / Fable 3).
-    let mut seeds = Vec::new();
-    let mut new_ids = HashSet::new();
-    for row in &plan.rows {
-        if !matches!(
-            row.result,
-            ImportItemResult::New | ImportItemResult::NewManualMatch
-        ) {
-            continue;
-        }
+    // Insert ONLY new rows, in one statement and in ascending file order, so that
+    // duplicates never burn identity ids (§8.5 a15-success) and the lowest id is the
+    // lowest line, as the plan of the pairs assumes.
+    let new_rows: Vec<&PlannedImportRow> = plan
+        .rows
+        .iter()
+        .filter(|r| {
+            matches!(
+                r.result,
+                ImportItemResult::New | ImportItemResult::NewManualMatch
+            )
+        })
+        .collect();
+    let mut days = Vec::with_capacity(new_rows.len());
+    let mut amounts = Vec::with_capacity(new_rows.len());
+    for row in &new_rows {
         let (Some(day), Some(amount)) = (row.day, row.amount) else {
             return Err(InsightsError::Unavailable(
                 "an importable row has no day or amount".to_owned(),
             ));
         };
-        let day_str = day.to_string();
-        let amt_str = amount.to_wire();
-        let desc = row.description.as_deref().unwrap_or("");
-        let ref_s = row.reference.as_deref().unwrap_or("");
-        let merch = row.merchant.as_deref().unwrap_or("");
-        let fp = row.fingerprint.as_deref().unwrap_or("");
-        let stored_flow = row.stored_flow.as_deref().unwrap_or("spend");
-        // Finding 16: preserve rule provenance (`category_by = 'rule'`) for flow-only
-        // rules as well as category rules.
-        let cat_by: Option<&str> = row.rule_id.map(|_| "rule");
-
-        let new_id: i64 = tx
-            .query_one(
-                "INSERT INTO ledger.transaction
+        days.push(day.to_string());
+        amounts.push(amount.to_wire());
+    }
+    let texts = |of: fn(&PlannedImportRow) -> Option<&str>, missing: &'static str| {
+        let texts = new_rows.iter().map(|r| of(r).unwrap_or(missing));
+        texts.collect::<Vec<&str>>()
+    };
+    let descriptions = texts(|r| r.description.as_deref(), "");
+    let references = texts(|r| r.reference.as_deref(), "");
+    let merchants = texts(|r| r.merchant.as_deref(), "");
+    let fingerprints = texts(|r| r.fingerprint.as_deref(), "");
+    let flows = texts(|r| r.stored_flow.as_deref(), "spend");
+    let categories: Vec<Option<&str>> = new_rows.iter().map(|r| r.category.as_deref()).collect();
+    let rules: Vec<Option<i64>> = new_rows.iter().map(|r| r.rule_id).collect();
+    // Finding 16: `category_by = 'rule'` for flow-only rules as well as category rules.
+    let inserted = tx
+        .query(
+            "INSERT INTO ledger.transaction
                 (account, booked_on, amount, ccy, description, reference, merchant,
                  category, category_by, rule_id, flow, origin, status, fingerprint,
                  batch_id, note, created_at, updated_at)
-             VALUES ($1, ($2::text)::date, ($3::text)::numeric, 'SGD', $4, $5, $6,
-                     $7, $8, $9, $10, 'csv', 'posted', $11,
-                     $12, '', ($13::text)::timestamptz, ($13::text)::timestamptz)
+             SELECT $1, q.booked_on::date, q.amount::numeric, 'SGD', q.description, q.reference,
+                    q.merchant, q.category, CASE WHEN q.rule_id IS NOT NULL THEN 'rule' END,
+                    q.rule_id, q.flow, 'csv', 'posted', q.fingerprint,
+                    $11, '', ($12::text)::timestamptz, ($12::text)::timestamptz
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+                         $7::text[], $8::bigint[], $9::text[], $10::text[]) WITH ORDINALITY
+                 AS q(booked_on, amount, description, reference, merchant, category, rule_id,
+                      flow, fingerprint, line)
+             ORDER BY q.line
              RETURNING id",
-                &[
-                    &params.account,
-                    &day_str,
-                    &amt_str,
-                    &desc,
-                    &ref_s,
-                    &merch,
-                    &row.category,
-                    &cat_by,
-                    &row.rule_id,
-                    &stored_flow,
-                    &fp,
-                    &batch_id,
-                    &now_str,
-                ],
-            )
-            .await
-            .map_err(map_pg_err)?
-            .get(0);
-        new_ids.insert(new_id);
-        seeds.push(DupSeed {
-            booked_on: day,
-            amount,
-            merchant_key: merchant_key(merch),
-        });
-    }
-
-    reconcile_duplicates(
-        &tx,
-        &params.account,
-        &seeds,
-        &HashSet::new(),
-        &new_ids,
-        None,
-        now_ms,
-    )
-    .await?;
+            &[
+                &params.account,
+                &days,
+                &amounts,
+                &descriptions,
+                &references,
+                &merchants,
+                &categories,
+                &rules,
+                &flows,
+                &fingerprints,
+                &batch_id,
+                &now_str,
+            ],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let id_of_line: HashMap<usize, i64> = new_rows
+        .iter()
+        .zip(&inserted)
+        .map(|(row, r)| (row.line, r.get(0)))
+        .collect();
+    let pairs = plan
+        .pairs
+        .iter()
+        .map(|c| {
+            let bank = match c.bank {
+                None => None,
+                Some(DupBankKey::Existing(id)) => Some(id),
+                Some(DupBankKey::PendingLine(line)) => {
+                    Some(id_of_line.get(&line).copied().ok_or_else(|| {
+                        InsightsError::Unavailable("a paired line was not stored".to_owned())
+                    })?)
+                }
+            };
+            Ok((c.manual_id, bank))
+        })
+        .collect::<Result<Vec<_>, InsightsError>>()?;
+    store_pairs(&tx, &pairs, None, now_ms).await?;
 
     // Compute coverage for target month using bounded SQL (§2.3 & Fable 2).
     let cov_month = params
@@ -1182,7 +1205,7 @@ pub(crate) async fn commit_import(
         None
     };
 
-    let review_total = settle_and_count_review(&tx, today.local).await?;
+    let review_total = settle_and_count_review(&tx, today.local, started).await?;
 
     let _hold = commit_gate().await?;
     tx.commit().await.map_err(map_pg_err)?;

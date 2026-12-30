@@ -15,15 +15,13 @@ use penatia_insights::activity::{
 };
 use penatia_insights::csv_dbs::{CsvParseError, PARSER_ID, ParsedRow, parse_dbs_csv};
 use penatia_insights::dates::{Day, Month, format_utc_rfc3339};
-use penatia_insights::digest::{
-    ImportDigestRow, import_preview_digest, rule_preview_digest, sha256_hex,
-};
+use penatia_insights::digest::{ImportDigestRow, import_preview_digest, rule_preview_digest};
 use penatia_insights::money::{Decimal, Money};
 use penatia_insights::personal::{compute_coverage_after, compute_personal};
 use penatia_insights::ports::{ImportPreviewParams, InsightsError};
 use penatia_insights::rules::{
-    DupBank, DupBankKey, RuleMatchType, StoredRule, find_matching_rule, merchant_key,
-    pattern_from_merchant,
+    DupBank, DupBankKey, DupTransition, RuleMatchType, StoredRule, find_matching_rule,
+    merchant_key, pattern_from_merchant,
 };
 use penatia_insights::status::{
     CoverageReason, CoverageRow, CoverageState, SourceRow, derive_issues, derive_manual_source,
@@ -2075,6 +2073,8 @@ pub(crate) struct PlannedImportRow {
 pub(crate) struct ImportPlan {
     pub preview: ImportPreview,
     pub rows: Vec<PlannedImportRow>,
+    /// The manual rows whose pair changes, and the bank row each one gets.
+    pub pairs: Vec<DupTransition>,
     pub file_sha256_bytes: [u8; 32],
 }
 
@@ -2115,7 +2115,7 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     })?;
 
     let file_sha256_bytes = penatia_insights::digest::sha256_bytes(csv_bytes);
-    let file_sha256 = sha256_hex(csv_bytes);
+    let file_sha256 = hex::encode(file_sha256_bytes);
 
     let rules = load_rules(client).await?;
 
@@ -2280,25 +2280,27 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
         }
     }
 
-    // Pass 2: the same loader and planner that `commit_import` uses, with the
-    // file's new rows standing in for the bank rows they will become.
+    // Pass 2: the file's new rows stand in for the bank rows they will become.
+    // `commit_import` stores these pairs.
+    let mut pairs = Vec::new();
     if !new_row_indices.is_empty() {
         let mut seeds = Vec::with_capacity(new_row_indices.len());
         let mut pending = Vec::with_capacity(new_row_indices.len());
         for &idx in &new_row_indices {
             let row = &planned[idx];
             if let (Some(day), Some(amount), Some(merch)) = (row.day, row.amount, &row.merchant) {
+                let key = merchant_key(merch);
                 seeds.push(DupSeed {
                     booked_on: day,
                     amount,
-                    merchant_key: merchant_key(merch),
+                    merchant_key: key.clone(),
                 });
                 pending.push(DupBank {
                     key: DupBankKey::PendingLine(row.line),
                     account: params.account.clone(),
                     booked_on: day,
                     amount,
-                    merchant_key: merchant_key(merch),
+                    merchant_key: key,
                 });
             }
         }
@@ -2326,6 +2328,7 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
                 planned[idx].manual_match_version = manual_versions.get(&manual_id).copied();
             }
         }
+        pairs = changes;
     }
 
     let period_certified = params.period.is_some() && n_rej == 0;
@@ -2419,6 +2422,7 @@ pub(crate) async fn build_import_plan<C: GenericClient>(
     Ok(ImportPlan {
         preview,
         rows: planned,
+        pairs,
         file_sha256_bytes,
     })
 }
