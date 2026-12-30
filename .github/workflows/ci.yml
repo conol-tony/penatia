@@ -55,6 +55,14 @@ jobs:
           cargo clippy --locked --target wasm32-unknown-unknown
           -p penatia-plugin-daikin-remote -p penatia-plugin-host-monitor -p penatia-plugin-test-fixture
           -- -D warnings
+      # The gateway tests serve the web app as it is built.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: npm --prefix web run build
       - name: test
         run: cargo test --workspace --locked
       - name: build
@@ -179,6 +187,26 @@ jobs:
           psql -d postgres -c "CREATE DATABASE penatia_au;"
           PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_au" \
             NODE_PATH="$PWD/web/node_modules" node web/test/agent-updates.cjs
+
+  web-browser:
+    name: web pages (${{ matrix.suite }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [places, locations, insights]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm --prefix web ci --no-audit --no-fund
+      - run: npm --prefix web run build
+      - run: npm install --prefix web --no-save --package-lock=false playwright@1.63.0
+      # Every answer is recorded; no gateway and no database.
+      - run: NODE_PATH="$PWD/web/node_modules" node web/test/${{ matrix.suite }}.cjs
 
   licenses:
     name: dependency licences
