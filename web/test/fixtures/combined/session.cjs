@@ -9,14 +9,17 @@ const { T, createWorld } = require("../places/engine.cjs");
 
 const TICKET = "c".repeat(64);
 
+/** `session.modules` says how the module list is answered: "owner", "404" (another login, or Insights off) or "empty". */
 function createSession({ origin, publicDir, privateDir }) {
   const recorded = insights.loadManifest(path.join(__dirname, "../insights"));
   const recordedPlaces = places.loadManifest();
   const world = createWorld("combined-devices", "admin");
-  const session = { world, requests: [], problems: [], writes: 0 };
+  const session = { world, requests: [], problems: [], writes: 0, modules: "owner" };
 
   function answer({ method, pathname, query, search, body }) {
     if (pathname === "/api/v1/modules") {
+      if (session.modules === "404") return { status: 404, json: { error: "not found" } };
+      if (session.modules === "empty") return { status: 200, json: { modules: [] } };
       const file = (name) => `/api/v1/modules/a/${TICKET}/module.${name}`;
       return { status: 200, json: { modules: [{ id: "insights", home: "#/insights", script: file("js"), style: file("css") }] } };
     }

@@ -222,6 +222,23 @@ async function baseAppOnly(role, what) {
     await text(app.page, "NAS");
   }
   assert.equal(app.seen.filter((p) => p === "/api/v1/modules").length, 1, `${what}: the module list is asked for once`);
+  // A start at the root shows all locations and leaves the room that was chosen for Overview.
+  const room = () => app.page.evaluate(() => sessionStorage.getItem("penatia.overview.at"));
+  await app.page.evaluate(() => { location.hash = "#/devices?at=1/1"; });
+  await until(`${what}: the saved room`, async () => (await room()) === "1/1");
+  for (const bare of ["/", "/#"]) {
+    await app.page.goto("about:blank");
+    const polled = app.page.waitForResponse((r) => new URL(r.url()).pathname === "/api/v1/locations");
+    await app.page.goto(origin + bare);
+    await polled;
+    await app.page.locator("main h1", { hasText: "Overview" }).waitFor();
+    await text(app.page, "NAS");
+    await app.page.waitForTimeout(300);
+    assert.deepEqual([await room(), await app.page.evaluate(() => location.hash)], ["1/1", ""], `${what}: a start at ${bare}`);
+    assert.equal(decodeURIComponent(await app.page.locator('nav.rail a[href^="#/devices"]').first().getAttribute("href")), "#/devices?at=1/1", what);
+  }
+  await app.page.evaluate(() => { location.hash = "#/devices"; });
+  await until(`${what}: all locations chosen`, async () => (await room()) === null);
   await app.page.goto(`${origin}/#/insights/wealth`);
   await app.page.reload();
   await text(app.page, "NAS");

@@ -85,6 +85,52 @@ const cases = {
     await page.waitForFunction((key) => sessionStorage.getItem(key) === null, RESUME);
   },
 
+  async "a start at the root without the module keeps the saved room"(open) {
+    const { page, go, hash, saved, session } = await open({ hash: "#/devices?at=1/1" });
+    const main = page.locator("main");
+    const asked = (what) => session.requests.filter((r) => r === `GET /api/v1/${what}`).length;
+    await page.waitForFunction((key) => sessionStorage.getItem(key) === "1/1", RESUME);
+    for (const modules of ["404", "empty"]) {
+      for (const bare of ["/", "/#"]) {
+        const label = `${modules}, ${bare}`;
+        session.modules = modules;
+        await page.goto("about:blank");
+        const [lists, polls] = [asked("modules"), asked("devices")];
+        await page.goto(ORIGIN + bare);
+        // All locations: zspace-t2 stands in another room than the saved one.
+        const everything = async () => {
+          await main.locator("h1", { hasText: "Overview" }).waitFor();
+          await main.getByText("zspace-t2").first().waitFor();
+          await main.getByText("tony-minipc").first().waitFor();
+          assert.equal(await hash(), "", label);
+          assert.equal(await saved(), "1/1", label);
+        };
+        await everything();
+        // The same after the next answers have drawn the page again.
+        await page.clock.fastForward(5_000);
+        for (let i = 0; i < 50 && asked("devices") < polls + 2; i++) await page.waitForTimeout(50);
+        assert(asked("devices") >= polls + 2, `${label}: no second poll`);
+        await page.waitForTimeout(100);
+        await everything();
+        assert.equal(asked("modules"), lists + 1, label);
+
+        // The navigation leads to the saved room.
+        const overview = page.locator('nav.rail a[href^="#/devices"]').first();
+        assert.equal(decodeURIComponent(await overview.getAttribute("href")), "#/devices?at=1/1", label);
+        await overview.click();
+        await main.getByText("zspace-t2").first().waitFor({ state: "detached" });
+        await main.getByText("tony-minipc").first().waitFor();
+        assert.equal(await saved(), "1/1", label);
+      }
+      // An address that names all locations still clears the choice.
+      await go("#/devices");
+      await main.getByText("zspace-t2").first().waitFor();
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === null, RESUME);
+      await go("#/devices?at=1/1");
+      await page.waitForFunction((key) => sessionStorage.getItem(key) === "1/1", RESUME);
+    }
+  },
+
   async "the keyboard goes on in the page a link opened"(open) {
     const { page, go } = await open({ hash: "#/locations/1/2" });
     const focused = () => page.evaluate(() => document.activeElement.tagName);
@@ -179,8 +225,9 @@ async function main() {
           page.setDefaultTimeout(15_000);
           await page.clock.install({ time: T });
           page.on("pageerror", (e) => session.problems.push(`page error: ${e.message}`));
-          page.on("console", (m) => m.type() === "error" && session.problems.push(`console: ${m.text()}`));
-          page.on("response", (r) => r.status() >= 400 && session.problems.push(`${r.status()} ${r.url()}`));
+          const allowed = (url) => session.modules === "404" && url === `${ORIGIN}/api/v1/modules`;
+          page.on("console", (m) => m.type() === "error" && !allowed(m.location().url) && session.problems.push(`console: ${m.text()}`));
+          page.on("response", (r) => r.status() >= 400 && !(r.status() === 404 && allowed(r.url())) && session.problems.push(`${r.status()} ${r.url()}`));
           await page.route("**/*", session.route);
           await page.addInitScript((entries) => {
             if (location.protocol === "about:") return;

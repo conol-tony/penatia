@@ -509,7 +509,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                 token={token}
                 healthOf={healthOf}
                 scopeAt={route.kind === "overview" ? route.at : null}
-                keepResume={bareStart && shell.state !== "none"}
+                keepResume={bareStart}
                 onScopeChange={handleOverviewScopeChange}
                 discovery={
                   discoveryActive(provisioning, devices, !failed) && (
