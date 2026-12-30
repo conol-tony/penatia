@@ -67,6 +67,12 @@ export function parseModuleDescriptor(body: unknown, baseOrigin: string): Module
   return { id, script, style: validStyle };
 }
 
+/** Only this body says that there is no module for the login. Any other body without a valid module is a failure. */
+export function isEmptyModuleList(body: unknown): boolean {
+  const modules = body && typeof body === "object" ? (body as { modules?: unknown }).modules : undefined;
+  return Array.isArray(modules) && modules.length === 0;
+}
+
 /** Validate the loaded ES module's default export contract, including optional slots. */
 export function isValidShellModule(candidate: unknown): candidate is ShellModule {
   if (!candidate || typeof candidate !== "object") return false;
@@ -268,16 +274,16 @@ export class ModuleSession {
       });
       if (this.disposed) return;
 
-      // Reject cross-origin redirects on discovery.
+      // Another origin answered (a sign-in page of a proxy, for example): that is no answer of the gateway.
       if (response.url) {
         try {
           const finalUrl = new URL(response.url, this.env.origin);
           if (finalUrl.origin !== this.env.origin) {
-            this.fail("none");
+            this.fail("unavailable");
             return;
           }
         } catch {
-          this.fail("none");
+          this.fail("unavailable");
           return;
         }
       }
@@ -307,13 +313,13 @@ export class ModuleSession {
     try {
       parsed = JSON.parse(rawText);
     } catch {
-      this.fail("none");
+      this.fail("unavailable");
       return;
     }
 
     const descriptor = parseModuleDescriptor(parsed, this.env.origin);
     if (!descriptor) {
-      this.fail("none");
+      this.fail(isEmptyModuleList(parsed) ? "none" : "unavailable");
       return;
     }
 

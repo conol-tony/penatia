@@ -103,11 +103,7 @@ test("shell/loader: every answer that there is no module resolves to none with z
   const cases = [
     ["404", async () => makeResponse({ status: 404, body: { error: "not found" } })],
     ["404 with the code of an outage", async () => makeResponse({ status: 404, body: { error: "not found", code: "unavailable" } })],
-    ["200 HTML", async () => makeResponse({ status: 200, body: "<!doctype html><html></html>" })],
-    ["200 empty object", async () => makeResponse({ status: 200, body: {} })],
     ["200 empty modules", async () => makeResponse({ status: 200, body: { modules: [] } })],
-    ["script outside /api/v1/modules/", async () => makeResponse({ status: 200, body: { modules: [{ id: "x", script: "/evil.js", style: null }] } })],
-    ["cross-origin redirect", async () => makeResponse({ status: 200, url: "https://other.example/api/v1/modules", body: { modules: [{ id: "x", script: VALID_SCRIPT, style: null }] } })],
   ];
 
   for (const [label, fetchImpl] of cases) {
@@ -148,6 +144,18 @@ test("shell/loader: a discovery that fails is unavailable, claims the pages and 
     ["500", async () => makeResponse({ status: 500, body: { error: "boom" } })],
     ["502", async () => makeResponse({ status: 502, body: "<!doctype html><html></html>" })],
     ["429", async () => makeResponse({ status: 429 })],
+    // A usable status with a body that is no list of modules: something between the gateway and the page answered.
+    ["200 HTML", async () => makeResponse({ body: "<!doctype html><html></html>" })],
+    ["200 without a body", async () => makeResponse({ body: "" })],
+    ["200 cut off", async () => makeResponse({ body: '{"modules":[' })],
+    ["200 empty object", async () => makeResponse({ body: {} })],
+    ["200 null", async () => makeResponse({ body: "null" })],
+    ["200 empty list without its name", async () => makeResponse({ body: [] })],
+    ["200 modules that are no list", async () => makeResponse({ body: { modules: {} } })],
+    ["200 module without a script", async () => makeResponse({ body: { modules: [{}] } })],
+    ["script outside /api/v1/modules/", async () => makeResponse({ body: { modules: [{ id: "x", script: "/evil.js", style: null }] } })],
+    ["cross-origin redirect", async () => makeResponse({ url: "https://other.example/api/v1/modules", body: { modules: [{ id: "x", script: VALID_SCRIPT, style: null }] } })],
+    ["cross-origin redirect to an empty list", async () => makeResponse({ url: "https://other.example/api/v1/modules", body: { modules: [] } })],
   ];
   for (const [label, fetchImpl] of cases) {
     let imported = 0;
