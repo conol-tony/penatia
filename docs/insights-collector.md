@@ -10,7 +10,7 @@ Follow these steps in order, in the root directory of the repository. They insta
 
 **What must be there first.** The collector creates no table and no database login. Both come from the gateway:
 
-- The gateway applies every migration, also `migrations/0007_insights.sql` with the Insights tables, each time it starts. There is no separate command for it (`penatia migrations` only lists the files).
+- The gateway applies every migration that is still pending, also `migrations/0007_insights.sql` with the Insights tables, when it starts. There is no separate command for it (`penatia migrations` only lists the files).
 - The gateway opens the database logins of the collector only when Insights is enabled in its own configuration and the passwords are set.
 
 So **the gateway must have been started once with Insights enabled** before any collector command that uses the database works. Your version must contain the gateway part of Insights (`ls migrations/0007_insights.sql` must find the file). The gateway part is described in [insights.md](insights.md).

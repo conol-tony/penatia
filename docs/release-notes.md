@@ -7,6 +7,7 @@ New: [placement history and place readings](locations-api.md), the new [Location
 ### Before you update
 
 - The gateway applies `0007_insights.sql` and `0008_placement_history.sql` at its first start. Both only go forward, also when Insights stays off: `0007` then creates the Insights schemas and three database roles that cannot log in.
+- `0008` builds an index over all stored telemetry at that first start and then drops the one it replaces. The gateway answers only when it is done, and the disk needs room for both indexes meanwhile. For 3 million rows it took 2.2 s and the new index has 142 MB.
 - **A database that already has an earlier build of `0007` must be created again.** The file was changed in place while it was reviewed, and the gateway does not apply a migration of the same name twice. This concerns only databases that ran a development build of these branches. A database of a released version is updated normally.
 - Placement history begins with the record of migration `0005`. What happened before it is shown as unknown.
 - Insights needs the directory `web-private` beside the web root. The container image has it. An installation by hand must copy `web/dist-private` too ([where](insights.md#the-private-web-module)).
