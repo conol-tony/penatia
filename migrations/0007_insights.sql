@@ -698,11 +698,6 @@ CREATE INDEX IF NOT EXISTS ledger_transaction_charge_booked
     WHERE status <> 'superseded' AND flow = 'spend'
       AND duplicate_of IS NULL AND amount < 0;
 
-CREATE INDEX IF NOT EXISTS ledger_transaction_subscription_merchant
-    ON ledger.transaction (merchant)
-    WHERE status <> 'superseded' AND flow = 'spend'
-      AND duplicate_of IS NULL AND amount < 0 AND category = 'Subscriptions';
-
 CREATE INDEX IF NOT EXISTS ledger_transaction_category_booked
     ON ledger.transaction (category, booked_on);
 
@@ -795,28 +790,26 @@ CREATE INDEX IF NOT EXISTS ledger_merchant_run_complete
     ON ledger.merchant_run (merchant_key, month)
     WHERE amount IS NOT NULL;
 
--- One row per merchant key that has a row in `merchant_run`, with what decides
--- whether it can be listed as a subscription or offered as one. The two indexes
--- hold only the merchants that can, so a report never steps over the others.
+-- In which months a merchant key is listed as a subscription (it was charged in
+-- consecutive months, and its newest charge is in the category Subscriptions), and
+-- in which it can be offered as one (it had a complete run, and its newest charge is
+-- in another category). `node` stands for a block of 1, 2, 4 … 131072 months, counted
+-- like the nodes of a binary tree over the months from January 1900 on. Every month
+-- lies in 18 blocks, one of each size, so a report for any month finds its merchants
+-- in key order with one step per block and never steps over the others.
 CREATE TABLE IF NOT EXISTS ledger.regular_merchant (
-    merchant_key text COLLATE "C" PRIMARY KEY,
-    -- The first month in `merchant_run`, and the first one with a complete run.
-    since        date NOT NULL,
-    run_since    date CHECK (run_since >= since),
-    -- Whether any live charge is in the category Subscriptions.
+    merchant_key text COLLATE "C" NOT NULL,
+    node         int NOT NULL CHECK (node BETWEEN 1 AND 262143),
+    -- Listed in these months, or else offered.
     subscription boolean NOT NULL,
     -- Whether the owner has decided; a trigger keeps it.
-    decided      boolean NOT NULL
+    decided      boolean NOT NULL,
+    PRIMARY KEY (merchant_key, node)
 );
 
-CREATE INDEX IF NOT EXISTS ledger_regular_merchant_listed
-    ON ledger.regular_merchant (merchant_key)
-    WHERE subscription AND NOT decided;
-
-CREATE INDEX IF NOT EXISTS ledger_regular_merchant_candidate
-    ON ledger.regular_merchant (merchant_key)
-    INCLUDE (run_since)
-    WHERE run_since IS NOT NULL AND NOT subscription AND NOT decided;
+CREATE INDEX IF NOT EXISTS ledger_regular_merchant_undecided
+    ON ledger.regular_merchant (node, subscription, merchant_key)
+    WHERE NOT decided;
 
 -- The last verified day of every month that has one.
 CREATE TABLE IF NOT EXISTS ledger.month_coverage (
@@ -982,11 +975,21 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ledger, pg_temp
 AS $$
+DECLARE
+    changed text;
+    now_decided boolean;
 BEGIN
-    UPDATE ledger.regular_merchant r
-    SET decided = EXISTS (
-        SELECT 1 FROM ledger.subscription_decision d WHERE d.merchant_key = r.merchant_key)
-    WHERE r.merchant_key IN (OLD.merchant_key, NEW.merchant_key);
+    -- One key at a time, so that each is looked up and no table is read in full.
+    FOR changed IN
+        SELECT DISTINCT k FROM unnest(ARRAY[OLD.merchant_key, NEW.merchant_key]) AS k
+        WHERE k IS NOT NULL
+    LOOP
+        now_decided := EXISTS (
+            SELECT 1 FROM ledger.subscription_decision d WHERE d.merchant_key = changed);
+        UPDATE ledger.regular_merchant r
+        SET decided = now_decided
+        WHERE r.merchant_key = changed AND r.decided <> now_decided;
+    END LOOP;
     RETURN NULL;
 END;
 $$;

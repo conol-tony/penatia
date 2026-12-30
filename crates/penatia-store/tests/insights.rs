@@ -6490,6 +6490,14 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
             })
             .await;
             reads.push(("Personal", n));
+            // Before any merchant was charged three months in a row.
+            let (n, old) = ledger_rows_read(db, owner, |idb| async move {
+                let month = Month::parse("2022-12").unwrap();
+                idb.get_spending_personal(T_MS, Some(month)).await.unwrap()
+            })
+            .await;
+            assert!(old.subscriptions.candidate.is_none());
+            reads.push(("Personal for an old month", n));
             let (n, _) = ledger_rows_read(db, owner, |idb| async move {
                 idb.get_today(T_MS).await.unwrap()
             })
@@ -6571,7 +6579,9 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
         .unwrap();
     // Merchants that can never be listed or offered: charged once in the category
     // Subscriptions, or in months apart; charged every month but dismissed, in that
-    // category or not; and dismissed without any charge.
+    // category or not; and dismissed without any charge. Then merchants that left
+    // the category again, and merchants that became regular in 2024 and come after
+    // the candidate.
     owner
         .batch_execute(
             "INSERT INTO ledger.transaction
@@ -6587,7 +6597,12 @@ async fn review_round3_reads_do_not_grow_with_unrelated_history() {
              SELECT 'dbs-savings', (DATE '2024-05-10' + make_interval(months => m))::date, -19.90, 'x', 'A Dismissed ' || n,
                     CASE WHEN n % 2 = 0 THEN 'Subscriptions' ELSE 'Shopping' END, 'manual', 'csv', 'dismissed-' || m || '-' || n,
                     TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
-             FROM generate_series(0, 3) m, generate_series(1, 1000) n;
+             FROM generate_series(0, 3) m, generate_series(1, 1000) n
+             UNION ALL
+             SELECT 'dbs-savings', (DATE '2024-05-10' + make_interval(months => m))::date, -19.90, 'x', kind || n,
+                    CASE WHEN m = 0 AND kind = 'Z Reclassified ' THEN 'Subscriptions' ELSE 'Shopping' END, 'manual', 'csv', kind || m || '-' || n,
+                    TIMESTAMPTZ '2026-12-27T00:00:00Z', TIMESTAMPTZ '2026-12-27T00:00:00Z'
+             FROM generate_series(0, 3) m, generate_series(1, 1000) n, unnest(ARRAY['Z Reclassified ', 'Later ']) kind;
              INSERT INTO ledger.subscription_decision (merchant_key, decision, decided_at)
              SELECT kind || n, 'dismissed', TIMESTAMPTZ '2026-01-01T00:00:00Z' + make_interval(mins => n)
              FROM generate_series(1, 1000) n, unnest(ARRAY['A DISMISSED ', 'GONE ']) kind;",
@@ -6841,8 +6856,9 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
     check("a pair kept apart").await;
 
     // The category decides whether a regular merchant is listed or offered.
-    let shown = || async {
-        let view = idb.get_spending_personal(LATER_MS, december).await.unwrap();
+    let shown_in = |month: &'static str| async {
+        let month = Some(Month::parse(month).unwrap());
+        let view = idb.get_spending_personal(LATER_MS, month).await.unwrap();
         let block = view.subscriptions;
         let listed = block.items.iter().any(|i| i.merchant_key == "AAA PLAN");
         let offered = block
@@ -6850,13 +6866,13 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             .is_some_and(|c| c.merchant_key == "AAA PLAN");
         (listed, offered)
     };
-    for day in ["2026-10-02", "2026-11-02"] {
-        ledger.manual("AAA Plan", "8.00", day).await;
-    }
+    let shown = || shown_in("2026-12");
+    ledger.manual("AAA Plan", "8.00", "2026-10-02").await;
+    let second = ledger.manual("AAA Plan", "8.00", "2026-11-02").await.tx;
     let newest = ledger.manual("AAA Plan", "8.00", "2026-12-02").await.tx;
     assert_eq!(shown().await, (false, true));
-    let categorise = |category: &'static str, version: i32| {
-        let (idb, id) = (&idb, newest.id.parse().unwrap());
+    let set_category = |id: &str, category: &'static str, version: i32| {
+        let (idb, id) = (&idb, id.parse().unwrap());
         async move {
             let req = SetCategoryRequest {
                 category: category.to_owned(),
@@ -6868,12 +6884,20 @@ async fn review_round3_prepared_evidence_equals_a_fresh_judgement() {
             done.await.unwrap().tx.version
         }
     };
+    let categorise = |category, version| set_category(&newest.id, category, version);
     let version = categorise("Subscriptions", newest.version).await;
     assert_eq!(shown().await, (true, false));
     check("a charge moved to Subscriptions").await;
     let version = categorise("Shopping", version).await;
     assert_eq!(shown().await, (false, true));
     check("a charge moved out of Subscriptions").await;
+    // Each month follows the newest charge up to it.
+    let back = set_category(&second.id, "Subscriptions", second.version).await;
+    assert_eq!(shown_in("2026-11").await, (true, false));
+    assert_eq!(shown().await, (false, true));
+    check("an older charge in Subscriptions").await;
+    set_category(&second.id, "Shopping", back).await;
+    assert_eq!(shown_in("2026-11").await, (false, false));
     categorise("Subscriptions", version).await;
     for (decision, expected) in [
         (SubscriptionAction::Dismissed, (false, false)),

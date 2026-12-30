@@ -2,15 +2,16 @@
 //!
 //! Whether a merchant is a subscription, and which day was verified last, are
 //! questions about the whole ledger. The answers per merchant and month are kept
-//! in `ledger.merchant_run` and `ledger.month_coverage`, and summed up per merchant
-//! in `ledger.regular_merchant`, so that a report looks up what it shows. Triggers queue what a change of the ledger touches.
+//! in `ledger.merchant_run` and `ledger.month_coverage`. `ledger.regular_merchant`
+//! sums them up: in which months a merchant is listed or can be offered. So a report
+//! looks up what it shows. Triggers queue what a change of the ledger touches.
 //! [`settle`] judges the queue at the end of every write; a read judges what is
 //! queued, or not yet known at its instant, by the same functions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use deadpool_postgres::GenericClient;
-use penatia_insights::dates::{Day, Month};
+use penatia_insights::dates::{Day, MIN_YEAR, Month};
 use penatia_insights::money::Money;
 use penatia_insights::personal::{SubscriptionDecisionRow, TxRow, latest_verified_day};
 use penatia_insights::ports::InsightsError;
@@ -397,7 +398,44 @@ async fn store_runs<C: GenericClient>(
     Ok(())
 }
 
-/// Sum up the stored runs of these keys, after [`store_runs`].
+/// The months are the leaves of a binary tree whose root has the number 1 and whose
+/// node `n` has the children `2n` and `2n + 1`. A leaf for every supported month fits.
+const LEAVES: i32 = 1 << 17;
+
+fn leaf(month: Month) -> i32 {
+    let first = Month {
+        year: MIN_YEAR,
+        month: 1,
+    };
+    (LEAVES + month.months_since(first)).clamp(LEAVES, 2 * LEAVES - 1)
+}
+
+/// The nodes whose block of months contains this one.
+fn nodes_over(month: Month) -> Vec<i32> {
+    std::iter::successors(Some(leaf(month)), |n| (*n > 1).then_some(n / 2)).collect()
+}
+
+/// The fewest nodes that together stand for the months from `from` until before
+/// `until`, or for all months from `from` on.
+fn nodes_of(from: Month, until: Option<Month>) -> Vec<i32> {
+    let (mut low, mut high) = (leaf(from), until.map_or(2 * LEAVES, leaf));
+    let mut nodes = Vec::new();
+    while low < high {
+        if low % 2 == 1 {
+            nodes.push(low);
+            low += 1;
+        }
+        if high % 2 == 1 {
+            high -= 1;
+            nodes.push(high);
+        }
+        low /= 2;
+        high /= 2;
+    }
+    nodes
+}
+
+/// Sum up the stored runs and the categories of these keys, after [`store_runs`].
 async fn store_regular_merchants<C: GenericClient>(
     client: &C,
     keys: &UnjudgedKeys,
@@ -410,24 +448,13 @@ async fn store_regular_merchants<C: GenericClient>(
         )
         .await
         .map_err(map_pg_err)?;
-    client
-        .execute(
-            "INSERT INTO ledger.regular_merchant (merchant_key, since, run_since, subscription, decided)
-             SELECT q.merchant_key, first.month,
+    // The first month charged like the month before, and the first complete run.
+    let rows = client
+        .query(
+            "SELECT q.merchant_key, first.month::text,
                     (SELECT r.month FROM ledger.merchant_run r
                      WHERE r.merchant_key = q.merchant_key AND r.amount IS NOT NULL
-                     ORDER BY r.month LIMIT 1),
-                    EXISTS (
-                        SELECT 1
-                        FROM ledger.merchant m
-                        JOIN ledger.transaction t ON t.merchant = m.merchant
-                        WHERE m.merchant_key = q.merchant_key
-                          AND t.status <> 'superseded' AND t.flow = 'spend'
-                          AND t.duplicate_of IS NULL AND t.amount < 0
-                          AND t.category = 'Subscriptions'),
-                    EXISTS (
-                        SELECT 1 FROM ledger.subscription_decision d
-                        WHERE d.merchant_key = q.merchant_key)
+                     ORDER BY r.month LIMIT 1)::text
              FROM unnest($1::text[]) AS q(merchant_key)
              CROSS JOIN LATERAL (
                  SELECT r.month FROM ledger.merchant_run r
@@ -435,6 +462,115 @@ async fn store_regular_merchants<C: GenericClient>(
                  ORDER BY r.month LIMIT 1
              ) first",
             &[&keys],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut regular: BTreeMap<String, (Month, Option<Month>)> = BTreeMap::new();
+    for r in &rows {
+        let since = parse_day(&r.get::<_, String>(1), "run month")?.month();
+        let run_since = r
+            .get::<_, Option<String>>(2)
+            .map(|d| parse_day(&d, "run month"))
+            .transpose()?
+            .map(Day::month);
+        regular.insert(r.get(0), (since, run_since));
+    }
+
+    // The newest charge of every month from then on, by stepping from month to month.
+    let (names, since): (Vec<&String>, Vec<String>) = regular
+        .iter()
+        .map(|(key, (since, _))| (key, since.first_day().to_string()))
+        .unzip();
+    let rows = client
+        .query(
+            "WITH RECURSIVE spelling AS MATERIALIZED (
+                 SELECT q.merchant_key, q.since::date AS since, m.merchant
+                 FROM unnest($1::text[], $2::text[]) AS q(merchant_key, since)
+                 JOIN ledger.merchant m ON m.merchant_key = q.merchant_key
+             ), newest AS (
+                 SELECT s.merchant_key, s.since, s.merchant, c.booked_on, c.id, c.category
+                 FROM spelling s
+                 CROSS JOIN LATERAL (
+                     SELECT t.booked_on, t.id, t.category
+                     FROM ledger.transaction t
+                     WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                       AND t.duplicate_of IS NULL AND t.amount < 0
+                       AND t.merchant = s.merchant AND t.booked_on >= s.since
+                     ORDER BY t.booked_on DESC, t.id DESC
+                     LIMIT 1
+                 ) c
+                 UNION ALL
+                 SELECT n.merchant_key, n.since, n.merchant, c.booked_on, c.id, c.category
+                 FROM newest n
+                 CROSS JOIN LATERAL (
+                     SELECT t.booked_on, t.id, t.category
+                     FROM ledger.transaction t
+                     WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                       AND t.duplicate_of IS NULL AND t.amount < 0
+                       AND t.merchant = n.merchant AND t.booked_on >= n.since
+                       AND t.booked_on < date_trunc('month', n.booked_on::timestamp)::date
+                     ORDER BY t.booked_on DESC, t.id DESC
+                     LIMIT 1
+                 ) c
+             )
+             SELECT merchant_key, booked_on::text, id, category FROM newest",
+            &[&names, &since],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    type Newest = ((Day, i64), bool);
+    let mut categories: BTreeMap<(String, Month), Newest> = BTreeMap::new();
+    for r in &rows {
+        let booked_on = parse_day(&r.get::<_, String>(1), "charge day")?;
+        let subscription = r.get::<_, Option<&str>>(3) == Some(SUBSCRIPTIONS_CATEGORY);
+        let charge = ((booked_on, r.get(2)), subscription);
+        categories
+            .entry((r.get(0), booked_on.month()))
+            .and_modify(|known| *known = charge.max(*known))
+            .or_insert(charge);
+    }
+
+    let rows = client
+        .query(
+            "SELECT merchant_key FROM ledger.subscription_decision WHERE merchant_key = ANY($1)",
+            &[&names],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let decided: HashSet<String> = rows.iter().map(|r| r.get(0)).collect();
+
+    let (mut names, mut nodes, mut listed) = (Vec::new(), Vec::new(), Vec::new());
+    let mut settled = Vec::new();
+    let mut changes: BTreeMap<&String, Vec<(Month, bool)>> = BTreeMap::new();
+    for ((key, month), (_, subscription)) in &categories {
+        let known = changes.entry(key).or_default();
+        if known.last().is_none_or(|(_, last)| last != subscription) {
+            known.push((*month, *subscription));
+        }
+    }
+    for (key, changes) in changes {
+        let Some((_, run_since)) = regular.get(key) else {
+            continue;
+        };
+        for (n, (from, subscription)) in changes.iter().enumerate() {
+            let from = match (subscription, run_since) {
+                (true, _) => *from,
+                (false, Some(run_since)) => *from.max(run_since),
+                (false, None) => continue,
+            };
+            for node in nodes_of(from, changes.get(n + 1).map(|c| c.0)) {
+                names.push(key);
+                nodes.push(node);
+                listed.push(*subscription);
+                settled.push(decided.contains(key));
+            }
+        }
+    }
+    client
+        .execute(
+            "INSERT INTO ledger.regular_merchant (merchant_key, node, subscription, decided)
+             SELECT * FROM unnest($1::text[], $2::int[], $3::bool[], $4::bool[])",
+            &[&names, &nodes, &listed, &settled],
         )
         .await
         .map_err(map_pg_err)?;
@@ -643,28 +779,21 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
 
     // Listed are the confirmed merchants and the regular ones in the category
     // "Subscriptions". The last decision is shown by name.
+    let nodes = nodes_over(month);
     let rows = client
         .query(
-            "SELECT merchant_key, coalesce(run_since <= ($1::text)::date, false)
-             FROM ledger.regular_merchant
-             WHERE subscription AND NOT decided AND since <= ($1::text)::date
+            "SELECT merchant_key FROM ledger.regular_merchant
+             WHERE node = ANY($1) AND subscription AND NOT decided
              UNION ALL
-             SELECT merchant_key, coalesce(run_since <= ($1::text)::date, false)
-             FROM ledger.regular_merchant
-             WHERE merchant_key = ANY($2) AND decided
-               AND subscription AND since <= ($1::text)::date",
-            &[&month_first, &decided_later],
+             SELECT merchant_key FROM ledger.regular_merchant
+             WHERE merchant_key = ANY($2) AND node = ANY($1) AND subscription AND decided",
+            &[&nodes, &decided_later],
         )
         .await
         .map_err(map_pg_err)?;
     let mut wanted: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut with_run: Vec<String> = Vec::new();
     for r in &rows {
-        let key: String = r.get(0);
-        if r.get(1) && !unjudged.contains_key(&key) {
-            with_run.push(key.clone());
-        }
-        wanted.entry(key).or_default();
+        wanted.entry(r.get(0)).or_default();
     }
     for d in &decisions {
         wanted.entry(d.merchant_key.clone()).or_default();
@@ -743,13 +872,7 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
             }
         }
     }
-    // A merchant that has left the category "Subscriptions" may be offered again.
-    let left = with_run.into_iter().filter(|key| {
-        let latest = newest.get(key).and_then(|c| c.first());
-        latest.is_some_and(|c| c.category.as_deref() != Some(SUBSCRIPTIONS_CATEGORY))
-    });
-    let never = find_uncategorised_run(client, &month_first, &decided_later, &unjudged).await?;
-    let stored = left.chain(never).min();
+    let stored = find_offered(client, &nodes, &decided_later, &unjudged).await?;
     if let Some(key) = stored
         && candidate.as_ref().is_none_or(|c| key < c.merchant_key)
         && let Some(run) = load_newest_run(client, &key, &month_first).await?
@@ -776,28 +899,30 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
     Ok((facts, decisions))
 }
 
-/// The first undecided merchant key that has a stored run up to the month and was
-/// never charged in the category "Subscriptions". For an old month this steps over
-/// the merchants that became regular later.
-async fn find_uncategorised_run<C: GenericClient>(
+/// The first undecided merchant key that can be offered in the month of these nodes.
+async fn find_offered<C: GenericClient>(
     client: &C,
-    month_first: &str,
+    nodes: &[i32],
     decided_later: &[String],
     unjudged: &UnjudgedKeys,
 ) -> Result<Option<String>, InsightsError> {
     let skipped: Vec<&String> = unjudged.keys().collect();
     let rows = client
         .query(
-            "(SELECT merchant_key FROM ledger.regular_merchant
-              WHERE run_since IS NOT NULL AND NOT subscription AND NOT decided
-                AND run_since <= ($1::text)::date AND merchant_key <> ALL($3)
-              ORDER BY merchant_key LIMIT 1)
+            "SELECT first.merchant_key
+             FROM unnest($1::int[]) AS n(node)
+             CROSS JOIN LATERAL (
+                 SELECT g.merchant_key FROM ledger.regular_merchant g
+                 WHERE g.node = n.node AND NOT g.subscription AND NOT g.decided
+                   AND g.merchant_key <> ALL($3)
+                 ORDER BY g.merchant_key LIMIT 1
+             ) first
              UNION ALL
              (SELECT merchant_key FROM ledger.regular_merchant
-              WHERE merchant_key = ANY($2) AND decided AND NOT subscription
-                AND run_since <= ($1::text)::date AND merchant_key <> ALL($3)
+              WHERE merchant_key = ANY($2) AND node = ANY($1)
+                AND NOT subscription AND decided AND merchant_key <> ALL($3)
               ORDER BY merchant_key LIMIT 1)",
-            &[&month_first, &decided_later, &skipped],
+            &[&nodes, &decided_later, &skipped],
         )
         .await
         .map_err(map_pg_err)?;
@@ -919,4 +1044,39 @@ pub(crate) async fn find_merchant_by_key<C: GenericClient>(
         .await
         .map_err(map_pg_err)?;
     Ok(row.map(|r| r.get(0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nodes_stand_for_exactly_the_months_of_a_span() {
+        let month = |s: &str| Month::parse(s).unwrap();
+        let spans = [
+            ("1900-01", None),
+            ("1900-01", Some("1900-02")),
+            ("2024-05", Some("2024-06")),
+            ("2024-05", Some("2026-12")),
+            ("2025-01", Some("2025-01")),
+            ("2026-12", None),
+            ("9999-12", None),
+        ];
+        let probes = [
+            "1900-01", "1900-02", "2024-04", "2024-05", "2024-06", "2025-01", "2026-11", "2026-12",
+            "2027-01", "9999-11", "9999-12",
+        ];
+        for (from, until) in spans {
+            let (from, until) = (month(from), until.map(month));
+            let nodes = nodes_of(from, until);
+            assert!(nodes.len() <= 34, "{from} {until:?}: {nodes:?}");
+            for probe in probes.map(month) {
+                let over = nodes_over(probe);
+                assert_eq!(over.len(), 18);
+                let shared = nodes.iter().filter(|n| over.contains(n)).count();
+                let inside = from <= probe && until.is_none_or(|u| probe < u);
+                assert_eq!(shared, usize::from(inside), "{probe} in {from} {until:?}");
+            }
+        }
+    }
 }
