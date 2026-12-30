@@ -394,7 +394,7 @@ These conventions are fixed in the backend implementation and golden fixtures an
 
 ### Known Limits
 
-- **Dates**: only days from 1900-01-01 to 9999-12-31 (section 1). The tables check this for every column that a request, a file or the configuration can fill.
+- **Dates**: only days from 1900-01-01 to 9999-12-31 (section 1). The tables check the columns named there; what writes the other date columns directly must keep to the limit.
 - **Large rules**: a categorisation rule that matches about 45,000 rows or more exceeds the 4 s of a request. It answers `503` on every retry and stores nothing. Up to 20,000 rows fit on a busy machine.
 - **Files of very many short lines**: an import of a file near 1 MiB with short lines (about 28,000 to 65,000 rows) can be refused with `503` while the machine is busy. Nothing is stored: repeat it, or split the file between two days (endpoint 15).
 - **A very large queue**: with several hundred thousand merchants and months queued, for example after loading a ledger with SQL, the page Personal can answer `503` until the queue is shorter. Run `drain_queue` above.
