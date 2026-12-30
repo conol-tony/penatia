@@ -902,7 +902,7 @@ async fn startup_waits_for_schema_login_password_and_refuses_owner_role() {
         ));
 
         // 4. Disabled login (NOLOGIN): retries politely and fails without leaking password.
-        owner.batch_execute(CONTRACT_B_SQL).await.unwrap();
+        owner.batch_execute(INSIGHTS_MIGRATION).await.unwrap();
         ctl.disable_all_logins().await.unwrap();
         let nologin_err = CollectorStore::connect(&db.collector_url(), fast_startup())
             .await

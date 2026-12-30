@@ -86,7 +86,7 @@ const BASE_MIGRATIONS: [&str; 6] = [
     include_str!("../../../migrations/0005_locations.sql"),
     include_str!("../../../migrations/0006_agent_updates.sql"),
 ];
-const CONTRACT_B_SQL: &str = include_str!("schema/contract_b.sql");
+const INSIGHTS_MIGRATION: &str = include_str!("../../../migrations/0007_insights.sql");
 
 fn replace_db_name(raw_url: &str, new_db: &str) -> String {
     let mut url = Url::parse(raw_url).expect("valid PENATIA_TEST_DATABASE_URL");
@@ -167,7 +167,7 @@ impl RoleControl {
 /// Panic-safe test harness (Astra #14): holds both local mutex and cluster advisory lock
 /// `7310017`, runs the test body inside a spawned task so panics are caught, ALWAYS restores
 /// `NOLOGIN`, drops the disposable DB, unlocks `7310017`, and surfaces cleanup errors.
-async fn with_test_db<F, Fut>(tag: &str, apply_contract_b: bool, f: F)
+async fn with_test_db<F, Fut>(tag: &str, with_insights: bool, f: F)
 where
     F: FnOnce(TestDb, Arc<RoleControl>) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -210,8 +210,8 @@ where
     for sql in BASE_MIGRATIONS {
         owner.batch_execute(sql).await.unwrap();
     }
-    if apply_contract_b {
-        owner.batch_execute(CONTRACT_B_SQL).await.unwrap();
+    if with_insights {
+        owner.batch_execute(INSIGHTS_MIGRATION).await.unwrap();
         role_ctl.enable_test_logins().await;
     }
     drop(owner);
@@ -853,9 +853,9 @@ async fn privilege_matrix_schema_checks_and_canonical_event_links() {
         assert_sqlstate(
             &col_client,
             "INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
-             VALUES ('aws', 'cost', 'S3', '2026-12-27', 10.000, 'USD', true, '2026-12-28T01:00:00Z')",
+             VALUES ('aws', 'cost', 'S3', '2026-12-27', 10.001, 'USD', true, '2026-12-28T01:00:00Z')",
             "23514",
-            "cost observation excess trailing scale 10.000",
+            "cost observation with a third decimal",
         )
         .await;
 
@@ -2068,7 +2068,7 @@ async fn startup_pre_connect_role_rejection_no_url_in_logs_and_cli_checks() {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let owner = db.connect_owner().await;
-        owner.batch_execute(CONTRACT_B_SQL).await.unwrap();
+        owner.batch_execute(INSIGHTS_MIGRATION).await.unwrap();
         ctl.disable_all_logins().await.unwrap();
         let nologin_err = CollectorStore::connect(&db.collector_url(), fast_startup())
             .await
