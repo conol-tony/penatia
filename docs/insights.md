@@ -166,7 +166,7 @@ After seeding, `insights_state` verifies again that the resolved owner ID is the
 
 ### Starting the Gateway
 
-**With Compose**: uncomment the block above, add `PENATIA_INSIGHTS_WEB_DB_PASSWORD=` with a value of its own (`openssl rand -hex 24`) to `.env`, and run `docker compose up -d --build`. Compose passes the variable on; without it an enabled gateway stops with `PENATIA_INSIGHTS_WEB_DB_PASSWORD must be set and non-empty`. The two optional passwords are not passed on.
+**With Compose**: uncomment the block above, add `PENATIA_INSIGHTS_WEB_DB_PASSWORD=` with a value of its own (`openssl rand -hex 24`) to `.env`, and run `docker compose up -d --build`. Compose passes the variable on; without it an enabled gateway stops with `PENATIA_INSIGHTS_WEB_DB_PASSWORD must be set and non-empty`. It passes on the two optional passwords as well; [the collector's guide](insights-collector.md#installation) uses them.
 
 **By hand**, with a PostgreSQL 17 that has an empty database `penatia`, and the web application built into `web/dist` (`npm ci && npm run build` in `web/`). `gateway.toml` holds the principal and the block, here with `origin = "http://127.0.0.1:8080"`:
 
@@ -203,12 +203,13 @@ The pages of Insights are not part of the public web application. They are a mod
 | `/usr/share/penatia/web` (container image) | `/usr/share/penatia/web-private` |
 
 - Without a web root, or if the web root has no `index.html`, there is no private module directory either.
-- The build of the web application produces the module. `penatia#20` adds that build, and the image gets the directory with `penatia#19`; before that the directory does not exist, the API works, and `GET /api/v1/modules` answers `503`.
+- `npm run build` in `web/` produces both directories; [the guide of the pages](insights-ui.md#build-outputs-and-installation) describes them. The container image contains both. For an installation by hand copy both, side by side.
+- If a file is missing or cannot be read, or if there is no web root, the API still works, but the owner gets `503` from `GET /api/v1/modules` and the pages say that a part of the app could not be loaded. The gateway then logs `the private web module cannot be served` at every such request. The line names no file and no directory (Contract A19): compare the two directories above.
 - The directory must not be below the web root, where anyone could load the files.
 
 ### Turning Insights Off & Revoking Database Logins
 
-1. If the collector is installed, stop it first; it keeps running until it is stopped. The profile `insights` and the service `insights-collector` exist only once the collector (`penatia#19`) is part of `compose.yaml`. Before that, skip this step:
+1. If the collector is installed, stop it first; it keeps running until it is stopped:
 
 ```bash
 docker compose --profile insights stop insights-collector
@@ -235,13 +236,19 @@ Because `penatia.toml` re-seeds principals and grants at every start, a database
 
 Only a ledger write through the gateway empties the queues of the prepared evidence. A write judges the queue for about a second and leaves the rest to the next one, so it completes however long the queue is. Until the queue is empty, every read judges what is left itself: the reports are right, but slower.
 
-- **Rows loaded with SQL** as the owner: load up to 100,000 rows at a time. Then run `ANALYZE` and the function below, before the next portion. It repeats a write that changes no figure until nothing is queued: it gives the oldest transaction the note it already has, which only raises the `version` of that row. Run `VACUUM ANALYZE` at the end. Set `origin` to the `origin` of `[insights]` in your `penatia.toml`; the gateway refuses any other address.
+- **Rows loaded with SQL** as the owner: load up to 100,000 rows at a time. Then run `ANALYZE` and the function below, before the next portion. It repeats a write that changes no figure until nothing is queued: it gives the oldest transaction the note it already has, which only raises the `version` of that row. Run `VACUUM ANALYZE` at the end. Set `origin` to the `origin` of `[insights]` in your `penatia.toml`; the gateway refuses any other address. The function needs `PENATIA_OWNER_TOKEN`. **With Compose** the database has no port on the host, so the function runs `psql` in the container of the database: leave `PENATIA_DATABASE_URL` unset and start it in the root directory of the repository after `set -a; . ./.env; set +a`. **By hand** it uses `psql` with the `PENATIA_DATABASE_URL` of the gateway.
 
 <!-- A test in crates/penatia/src/serve.rs runs this block. -->
 ```bash
 drain_queue() (
   origin=http://127.0.0.1:18080
-  sql() { psql -XAtq -v ON_ERROR_STOP=1 "$PENATIA_DATABASE_URL" -c "$1"; }
+  sql() {
+    if [ -n "${PENATIA_DATABASE_URL:-}" ]; then
+      psql -XAtq -v ON_ERROR_STOP=1 "$PENATIA_DATABASE_URL" -c "$1"
+    else
+      docker compose exec -T postgres psql -U penatia -d penatia -XAtq -v ON_ERROR_STOP=1 -c "$1"
+    fi </dev/null
+  }
   stop() { echo "stopped: $1" >&2; exit 1; }
   least='' idle=0
   while :; do
@@ -362,7 +369,7 @@ Structured errors from admitted Insights routes return `{ "error": "...", "code"
 
 ### Response Conventions for Web Integration
 
-These conventions are fixed in the backend implementation and golden fixtures so the Insights web module (`#20`) and integration suite (`#22`) match byte-for-byte:
+These conventions are fixed in the backend implementation and golden fixtures and the Insights web module relies on them:
 
 1. **`Holding.price_source` on balance (`kind: "manual"`) holdings**: `"manual"` when at least one balance entry exists (`snap.input_day` is set), `null` when `state == "no_balance"`. `price_configured` is always `null` for balance holdings.
 2. **`WealthSeries.manual_updates[].holdings`**: Holding **display names** (`wealth.holding.name`, e.g. `"SGD cash"`, `"Home equity"`), ordered by account/holding display order and deduplicated per day.
@@ -374,16 +381,26 @@ These conventions are fixed in the backend implementation and golden fixtures so
 
 ### Additions to the Contract
 
-- **Attention item for a newly connected source**: Contract §2.3 does not list the `source:github` item described in convention 7 above. It was approved by the orchestrator, is part of the recorded `new-repo` response, and is to be written into the contract at integration. `GET /sources` does not raise an issue for it, because the source's status is `current`; in this one case Today lists one item more than the `to_check` count.
+- **Attention item for a newly connected source**: Contract §2.3 does not list the `source:github` item described in convention 7 above. It is an approved addition, is part of the recorded `new-repo` response, and is written there. `GET /sources` does not raise an issue for it, because the source's status is `current`; in this one case Today lists one item more than the `to_check` count.
 - **`jit = off` for `insights_web`**: Contract §3.2 lists only `statement_timeout = '5s'` for this role. Migration `0007` also turns just-in-time compilation off for it.
 - **Merged bank rows are not offered again**: Once a manual entry was merged into a bank row (`same`), that bank row is not proposed as the duplicate of another entry. Contract §2.3 skips only superseded rows and pairs resolved as `both`; a merged bank row is neither. A second equal purchase entered by hand is therefore a purchase of its own.
 - **Prepared evidence**: the tables `ledger.month_review`, `merchant`, `merchant_run`, `regular_merchant`, `month_coverage`, `merchant_queue` and `month_queue`, their triggers and their grants to `insights_web`, and the column `ledger.state.prepared_to` with its trigger, are not in Contract §3.2 and §3.3.
 - **First recorded**: the column `wealth.valuation.known_since`, the table `activity.rate_day` (`insights_web` may read it) and the triggers that keep them are not in Contract §3.3. They only say since when a day has a value; no earlier value is kept.
 - **Supported dates**: the first supported year (1900) is not in the contract, nor are the checks of the tables that refuse days outside 1900-01-01 to 9999-12-31 (section 1).
 - **No `TRUNCATE` of the ledger**: `ledger.transaction`, `ledger.import_batch` and `ledger.subscription_decision` refuse it with `22023`, because it runs no row trigger and would leave the prepared evidence wrong. Delete the rows instead.
-- **Unavailable database**: Contract §2.1 says both that its gate answers everything else with `404` and that an unreachable database gives `503`. By the orchestrator's ruling it is `503 unavailable` once the parts of the owner's check that need no database have passed (section 3).
-- **Incomplete module**: Contract §2.1 answers `modules: []` without `module.js` and `style: null` without `module.css`. By the orchestrator's ruling both are `503 unavailable`, because the pages could not tell them from an installation without Insights.
+- **Unavailable database**: Contract §2.1 says both that its gate answers everything else with `404` and that an unreachable database gives `503`. As ruled later, it is `503 unavailable` once the parts of the owner's check that need no database have passed (section 3).
+- **Incomplete module**: Contract §2.1 answers `modules: []` without `module.js` and `style: null` without `module.css`. As ruled later, both are `503 unavailable`, because the pages could not tell them from an installation without Insights.
 - **Existing pairs stand**: Contract §2.3 lets the closest date win. This decides among rows that are free; a pair that already exists is not reopened by an added row, because an earlier report would change.
+
+### Known Limits
+
+- **Dates**: only days from 1900-01-01 to 9999-12-31 (section 1). The tables check this for every column that a request, a file or the configuration can fill.
+- **Large rules**: a categorisation rule that matches about 45,000 rows or more exceeds the 4 s of a request. It answers `503` on every retry and stores nothing. Up to 20,000 rows fit on a busy machine.
+- **Files of very many short lines**: an import of a file near 1 MiB with short lines (about 28,000 to 65,000 rows) can be refused with `503` while the machine is busy. Nothing is stored: repeat it, or split the file between two days (endpoint 15).
+- **A very large queue**: with several hundred thousand merchants and months queued, for example after loading a ledger with SQL, the page Personal can answer `503` until the queue is shorter. Run `drain_queue` above.
+- **An import without a verified period**: the report shows the rows, but the response has no value for the time after the verified days (`summary.later` is `null`), because without a verified day there is no such time.
+- **Source status for an earlier moment**: after a correction, the source list computed for an earlier moment shows the later time as the last success of a manual or bank source, because the entry carries only the time of its latest value. No route lets a user ask `/sources` for an earlier moment, so nobody sees this.
+- **Names that look like keys**: a workflow name that a provider sends is stored and shown as it is, also when it resembles a key. A secret that is mounted into the collector is never stored: it fails the run ([its guide](insights-collector.md#failure-states-and-operator-actions)).
 
 ---
 
@@ -395,29 +412,16 @@ These conventions are fixed in the backend implementation and golden fixtures so
 
 ---
 
-## 7. For Integration
-
-### Code Surface Implemented by `#17`
+## 7. Where the Code Is
 
 - **`crates/penatia-insights`**: Pure domain types (`penatia_insights::types::*`), exact money/decimal arithmetic (`money`), calendar dates (`dates`), DBS CSV parser (`csv_dbs`), rule & duplicate planner (`rules`), status/coverage rules (`status`), view computers (`activity`, `work`, `personal`, `wealth`), digests (`digest`), and object-safe port traits (`ports::{InsightsStore, OwnerLivePort}`).
 - **`crates/penatia-store/src/insights.rs`**: `InsightsDb` (dedicated `insights_web` pool implementing `InsightsStore`) and `Store` (`OwnerLivePort` on `penatia_app`: `insights_owner_rows`, `insights_owner_live`, `insights_owner_hold`).
 - **`crates/penatia-app-http/src/insights.rs`**: `parse_canonical_origin`, `InsightsState`, and `insights::router(state)` mounting all 18 `/api/v1/insights/*` routes plus `/api/v1/modules` and `/api/v1/modules/a/{ticket}/{file}` behind one fail-closed gate middleware.
 - **`crates/penatia/src/serve.rs`**: Pre-seed `insights_precheck` and post-seed `insights_state`. Only when `insights_state` returns a state is `penatia_app_http::insights::router(state)` merged into `penatia_app_http::router(app)`; the result is served by `penatia_app_http::serve_router`.
+- **`web/src/insights/`** and **`web/src/shell/`**: the pages and the loader of the private module; see [insights-ui.md](insights-ui.md).
+- **`crates/penatia-insights-collector`**: the separate process that fills `activity` and the fetched prices; see [insights-collector.md](insights-collector.md).
 
-### For the Collector (`#19`)
+### What a Writer to the Tables Must Expect
 
 - A `market` holding that has positions cannot be changed to `manual`: `wealth.holding_kind_guard` raises `22023`. `sync-config` must expect this code and report it, since `insights_config` may not delete positions. The manual price and balance functions raise `P0002` (`not_found: …`) for a holding that is unknown, closed, not open yet or of the wrong kind, and for a `market` holding without a live position. They raise `22023` only for a bad value or day.
 - Days outside 1900-01-01 to 9999-12-31 are refused by the tables too, with `23514` (check violation): `wealth.holding.opened_on` and `closed_on`, `activity.bill.starts_on` and `ends_on`, `activity.source.covered_through`, `ledger.transaction.booked_on` and the period of `ledger.import_batch`. The other dates in the configuration must keep to the same limits.
-
-### Shared-File Updates Deferred to `#22`
-
-To keep parallel task branches conflict-free, the following shared-file updates are deferred to the integration step (`penatia#22`):
-
-1. **`README.md`**: Add a short bullet under Features noting optional single-owner Insights (`docs/insights.md`) — off by default, enabled via `[insights]` in `penatia.toml` and `PENATIA_INSIGHTS_WEB_DB_PASSWORD`.
-2. **`migrations/README.md`**: Add row for `0007_insights.sql`.
-3. **`docs/SKELETON.md`**: List `crates/penatia-insights`, `crates/penatia-store/src/insights.rs`, and `crates/penatia-app-http/src/insights.rs`.
-4. **Compose / CI / Dockerfile notes**:
-   - `compose.yaml` already passes `PENATIA_INSIGHTS_WEB_DB_PASSWORD` to the gateway. Add the variable to `.env.example`, pass on the optional `PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD` / `PENATIA_INSIGHTS_CONFIG_DB_PASSWORD` with the collector, and copy the private web directory into the image beside `web` (`/usr/share/penatia/web-private`).
-   - CI's `migrations` job automatically picks up `migrations/0007_insights.sql` via `migrations/0*.sql`.
-   - The test `crates/penatia/tests/insights_gateway.rs` checks the built public web UI. It uses `web/dist` if it exists and otherwise builds a copy of `web/` with `npm`; the Rust job of CI can build `web/` first to save that time.
-   - Run `cargo build --workspace && cargo deny check licenses` after reconciling `Cargo.lock` between `#17` and `#19`.

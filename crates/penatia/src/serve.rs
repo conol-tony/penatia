@@ -1543,7 +1543,7 @@ mod tests {
         let row = r#"7 {"expected_version" : 3, "note" : "a \"b\""}"#;
 
         // Queue lengths, the row to write to, answers, whether it succeeds, requests.
-        for (what, queue, row, answers, ends_well, requests) in [
+        for (compose, (what, queue, row, answers, ends_well, requests)) in [
             ("nothing queued", "0", row, "200", true, 0),
             ("drained", "9\n5\n0", row, "200", true, 2),
             ("busy at first", "9\n9\n9\n0", row, "503\n409\n200", true, 3),
@@ -1553,7 +1553,10 @@ mod tests {
             ("wrong address", "9", row, "404", false, 1),
             ("no gateway", "9", row, "000", false, 1),
             ("no database", "", row, "200", false, 0),
-        ] {
+        ]
+        .into_iter()
+        .flat_map(|case| [(false, case), (true, case)])
+        {
             let dir = tempfile::tempdir().unwrap();
             let file = |name: &str, text: &str| {
                 let path = dir.path().join(name);
@@ -1577,15 +1580,23 @@ mod tests {
                 "#!/bin/sh\ncd \"$STUBS\"\necho \"$*\" >>log\n./next answers\n",
             );
             file("sleep", "#!/bin/sh\n");
+            // Without a database address, `psql` runs in the container of Compose.
+            file(
+                "docker",
+                "#!/bin/sh\n[ \"$1 $2 $3 $4 $5\" = \"compose exec -T postgres psql\" ] || exit 1\nshift 5\nexec psql \"$@\"\n",
+            );
             let path = std::env::var("PATH").unwrap();
-            let done = std::process::Command::new("timeout")
-                .args(["60", "bash", "-c", &block])
+            let mut run = std::process::Command::new("timeout");
+            run.args(["60", "bash", "-c", &block])
                 .env("PATH", format!("{}:{path}", dir.path().display()))
                 .env("STUBS", dir.path())
-                .env("PENATIA_DATABASE_URL", "x")
-                .env("PENATIA_OWNER_TOKEN", "t")
-                .output()
-                .unwrap();
+                .env("PENATIA_OWNER_TOKEN", "t");
+            if compose {
+                run.env_remove("PENATIA_DATABASE_URL");
+            } else {
+                run.env("PENATIA_DATABASE_URL", "x");
+            }
+            let done = run.output().unwrap();
             assert_ne!(done.status.code(), Some(124), "{what}: does not end");
             assert_eq!(done.status.success(), ends_well, "{what}: {done:?}");
             let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
