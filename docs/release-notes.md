@@ -1,5 +1,7 @@
 # Release notes
 
+0.2.1 is the first release with the agent release signing key embedded (key id `394a536d8315b75d`).
+
 ## Locations and Insights (penatia#22)
 
 New: [placement history and place readings](locations-api.md), the new [Locations pages](locations-ui.md), and, off by default, [Insights](insights.md) with its [pages](insights-ui.md) and its [collector](insights-collector.md).

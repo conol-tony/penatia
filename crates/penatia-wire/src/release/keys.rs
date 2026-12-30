@@ -17,9 +17,13 @@ use super::ReleaseError;
 pub const MAX_TRUSTED_KEYS: usize = 4;
 
 /// Built-in Ed25519 public verifying keys trusted for production agent
-/// releases. Empty until a production release key is provisioned on the
-/// publisher host; an empty anchor set disables automatic updates and uploads.
-pub const TRUSTED_KEYS: &[[u8; 32]] = &[];
+/// releases. An empty anchor set disables automatic updates and uploads.
+///
+/// `agent-v1`, key id `394a536d8315b75d`; its seed is on the publisher host only.
+pub const TRUSTED_KEYS: &[[u8; 32]] = &[[
+    0xa1, 0x43, 0x58, 0xc4, 0x82, 0x28, 0xd3, 0xe8, 0x14, 0x79, 0x6d, 0x91, 0x7f, 0x6e, 0xa8, 0xdf,
+    0x18, 0x90, 0xa0, 0x67, 0xb7, 0xbf, 0xf5, 0x81, 0x8d, 0xe8, 0x6b, 0x52, 0xdb, 0x2a, 0x25, 0x25,
+]];
 
 /// Short identifier for a verifying key: first 16 lowercase hex characters
 /// (8 bytes) of SHA-256 of the 32-byte public key. Used for selection and
