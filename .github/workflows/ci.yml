@@ -188,7 +188,7 @@ jobs:
           psql -d postgres -c "CREATE DATABASE penatia_au;"
           PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_au" \
             NODE_PATH="$PWD/web/node_modules" node web/test/agent-updates.cjs
-      # Last: it makes and drops a database of its own.
+      # Last: it makes and drops databases of its own.
       - name: Insights and Locations journey
         run: |
           PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" \
