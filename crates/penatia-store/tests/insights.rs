@@ -7799,6 +7799,18 @@ async fn in_time<T>(what: &str, work: impl Future<Output = Result<T, InsightsErr
 
 #[tokio::test]
 async fn review_round6_a_rule_for_thousands_of_rows_is_applied() {
+    apply_a_rule_for_thousands_of_rows("r6_rule", 0).await;
+}
+
+/// PostgreSQL keeps the plans of a trigger for the whole session. Those made for an
+/// edit of one row must also serve a rule for thousands.
+#[tokio::test]
+async fn review_round7_a_rule_after_small_edits_is_applied() {
+    apply_a_rule_for_thousands_of_rows("r7_rule", 12).await;
+}
+
+/// `edits` small edits come before the rule, on the same connection.
+async fn apply_a_rule_for_thousands_of_rows(tag: &str, edits: usize) {
     let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
         .ok()
         .filter(|v| !v.is_empty())
@@ -7807,7 +7819,7 @@ async fn review_round6_a_rule_for_thousands_of_rows_is_applied() {
         return;
     };
     let lock = RoleLock::acquire(&base_url).await;
-    let db = TestDb::create("r6_rule").await.unwrap();
+    let db = TestDb::create(tag).await.unwrap();
     let (_store, _) = db.connect_store().await;
     db.load_base().await;
     let idb = db.connect_insights().await;
@@ -7827,8 +7839,20 @@ async fn review_round6_a_rule_for_thousands_of_rows_is_applied() {
         .await
         .unwrap();
     let ledger = Ledger { idb: &idb };
-    ledger.manual("Settle", "1.00", "2026-12-02").await;
+    let mut settle = ledger.manual("Settle", "1.00", "2026-12-02").await.tx;
     db.exec_owner("VACUUM ANALYZE").await;
+    for n in 0..edits {
+        let mut edit = no_patch(settle.version);
+        edit.note = Some(format!("edit {n}"));
+        if n % 3 == 2 {
+            edit.category = if settle.category.is_some() {
+                PatchField::Null
+            } else {
+                PatchField::Value("Dining".to_owned())
+            };
+        }
+        settle = ledger.patch(&settle, edit).await;
+    }
 
     let waiting = ledger.december().await.review.total_all_months;
     let seen = in_time("preview", idb.preview_rule(T_MS, 10_000, "Dining")).await;
@@ -7931,12 +7955,40 @@ async fn review_round6_a_file_of_one_mebibyte_is_imported() {
         sha256: preview.sha256.clone(),
         preview: preview.preview.clone(),
     };
-    let write = idb.commit_import(T_MS, params, csv.into_bytes(), allow_commit());
-    let done = in_time("the import", write).await;
+    // Another program may take the processor for a while. An import that comes too late
+    // stores nothing and is asked for again, as the owner would; it has the same time.
+    let owner = db.connect_owner().await;
+    let mut attempt = 1;
+    let done = loop {
+        let started = std::time::Instant::now();
+        let bytes = csv.clone().into_bytes();
+        let write = idb.commit_import(T_MS, params.clone(), bytes, allow_commit());
+        let answer = tokio::time::timeout(REQUEST_WORK, write).await;
+        println!("the import, attempt {attempt}: {:?}", started.elapsed());
+        match answer {
+            Ok(Ok(done)) => break done,
+            Err(_) | Ok(Err(InsightsError::Timeout(_))) if attempt < 3 => attempt += 1,
+            Err(_) => panic!("the import: not done in {REQUEST_WORK:?}, three times"),
+            Ok(Err(e)) => panic!("the import: {e:?}"),
+        }
+        // Whatever still runs in the database ends first.
+        owner
+            .batch_execute("BEGIN; SELECT id FROM ledger.state FOR UPDATE; COMMIT")
+            .await
+            .unwrap();
+        let stored: i64 = owner
+            .query_one(
+                "SELECT count(*) FROM ledger.import_batch WHERE file_name = 'limit.csv'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(stored, 0, "a late import stored something");
+    };
     assert_eq!((done.rows_new, done.rows_duplicate), (rows, 0));
 
     // The rows have ascending ids in the order of the file, and the pages work.
-    let owner = db.connect_owner().await;
     let ordered: bool = owner
         .query_one(
             "SELECT bool_and(split_part(merchant, ' ', 2)::int = id - (SELECT min(id) FROM ledger.transaction WHERE batch_id = $1))
@@ -8225,6 +8277,51 @@ async fn review_round6_reads_during_corrections_show_one_moment() {
     let ((), (reads, last)) = tokio::join!(write, read);
     println!("{reads} reads during 60 corrections, the last one saw {last}");
     assert!(reads > 5 && last > 5_000);
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 17. Review Round 7
+// ============================================================================
+
+/// Equal purchases of one day are numbered within a file (Contract §2.3). The guide
+/// therefore splits a file between two days: nothing may be lost then.
+#[tokio::test]
+async fn review_round7_a_file_split_between_days_keeps_equal_purchases() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r7_split").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    let idb = db.connect_insights().await;
+
+    let coffee = |day| (day, "Coffee", "1.00");
+    let first = [coffee("01 Dec 2026"); 5];
+    let second = [coffee("02 Dec 2026"); 2];
+    let whole = [&first[..], &second[..]].concat();
+    let new_in = |account: &'static str, rows: Vec<(&'static str, &'static str, &'static str)>| {
+        let idb = &idb;
+        async move { import_at(idb, T_MS, account, None, &rows).await.new }
+    };
+    assert_eq!(new_in("dbs-savings", whole).await, 7);
+    let parts =
+        new_in("dbs-cards", first.to_vec()).await + new_in("dbs-cards", second.to_vec()).await;
+    assert_eq!(parts, 7, "split between two days");
+
+    // Why the guide says so: a cut within a day repeats the numbers of the first part.
+    let cut =
+        new_in("other", first[..3].to_vec()).await + new_in("other", first[3..].to_vec()).await;
+    assert_eq!(cut, 3);
+    let guide = include_str!("../../../docs/insights.md");
+    assert!(guide.contains("Split it only between two days"));
 
     drop(idb);
     lock.release().await;

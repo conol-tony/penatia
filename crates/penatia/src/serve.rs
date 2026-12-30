@@ -1142,6 +1142,79 @@ mod tests {
         );
     }
 
+    /// The guide's way to empty the queue ends in every case. `psql` and `curl` are
+    /// replaced: each reads its next answer from a file, whose last line repeats.
+    #[cfg(unix)]
+    #[test]
+    fn insights_queue_procedure_always_ends() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let guide = include_str!("../../../docs/insights.md");
+        let (_, rest) = guide.split_once("```bash\ndrain_queue() (").unwrap();
+        let (block, _) = rest.split_once("```").unwrap();
+        let block = format!("drain_queue() ({block}");
+        let row = r#"7 {"expected_version" : 3, "note" : "a \"b\""}"#;
+
+        // Queue lengths, the row to write to, answers, whether it succeeds, requests.
+        for (what, queue, row, answers, ends_well, requests) in [
+            ("nothing queued", "0", row, "200", true, 0),
+            ("drained", "9\n5\n0", row, "200", true, 2),
+            ("busy at first", "9\n9\n9\n0", row, "503\n409\n200", true, 3),
+            ("no transaction", "1", "", "200", false, 0),
+            ("no progress", "9", row, "200", false, 20),
+            ("always busy", "9", row, "503", false, 20),
+            ("wrong address", "9", row, "404", false, 1),
+            ("no gateway", "9", row, "000", false, 1),
+            ("no database", "", row, "200", false, 0),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = |name: &str, text: &str| {
+                let path = dir.path().join(name);
+                std::fs::write(&path, text).unwrap();
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            };
+            file("queue", &format!("{queue}\n"));
+            file("row", &format!("{row}\n"));
+            file("answers", &format!("{answers}\n"));
+            file("log", "");
+            file(
+                "next",
+                "#!/bin/sh\nhead -n 1 \"$1\"\nif [ $(wc -l <\"$1\") -gt 1 ]; then sed -i 1d \"$1\"; fi\n",
+            );
+            file(
+                "psql",
+                "#!/bin/sh\ncd \"$STUBS\"\ncase \"$*\" in\n*merchant_queue*) [ -n \"$(cat queue)\" ] && ./next queue ;;\n*) cat row ;;\nesac\n",
+            );
+            file(
+                "curl",
+                "#!/bin/sh\ncd \"$STUBS\"\necho \"$*\" >>log\n./next answers\n",
+            );
+            file("sleep", "#!/bin/sh\n");
+            let path = std::env::var("PATH").unwrap();
+            let done = std::process::Command::new("timeout")
+                .args(["60", "bash", "-c", &block])
+                .env("PATH", format!("{}:{path}", dir.path().display()))
+                .env("STUBS", dir.path())
+                .env("PENATIA_DATABASE_URL", "x")
+                .env("PENATIA_OWNER_TOKEN", "t")
+                .output()
+                .unwrap();
+            assert_ne!(done.status.code(), Some(124), "{what}: does not end");
+            assert_eq!(done.status.success(), ends_well, "{what}: {done:?}");
+            let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+            assert_eq!(log.lines().count(), requests, "{what}: {log}");
+            for request in log.lines() {
+                assert!(
+                    request.contains(r#"{"expected_version" : 3, "note" : "a \"b\""}"#)
+                        && request.ends_with(
+                            "http://127.0.0.1:18080/api/v1/insights/ledger/transactions/7"
+                        ),
+                    "{what}: {request}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn insights_origin_validation_matches_contract() {
         use penatia_app_http::insights::parse_canonical_origin;

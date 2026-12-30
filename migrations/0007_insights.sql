@@ -884,6 +884,8 @@ RETURNS trigger
 LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ledger, pg_temp
+-- A plan made while a table was small must not read the whole of it later.
+SET enable_seqscan = off
 AS $$
 DECLARE
     covered date;
@@ -951,47 +953,58 @@ BEGIN
         WHERE origin = 'csv' AND booked_on <= covered
         ON CONFLICT DO NOTHING;
     ELSE
+        -- The rows before and after are compared as sets, never joined: a session keeps
+        -- the plans it made for its first update, and a join planned for one row takes
+        -- the square of the time for thousands. Each part gives what is gone and what
+        -- is new.
+
         -- A note changes no evidence, and a category only if it is Subscriptions.
         INSERT INTO ledger.merchant_queue (merchant, month)
-        SELECT DISTINCT side.merchant, date_trunc('month', side.booked_on::timestamp)::date
-        FROM old_rows o
-        JOIN new_rows n USING (id)
-        CROSS JOIN LATERAL (VALUES (o.merchant, o.booked_on), (n.merchant, n.booked_on))
-            AS side (merchant, booked_on)
-        WHERE side.booked_on <= covered
-          AND ((o.merchant, o.booked_on, o.amount, o.flow, o.status, o.duplicate_of)
-               IS DISTINCT FROM (n.merchant, n.booked_on, n.amount, n.flow, n.status, n.duplicate_of)
-               OR (o.category IS NOT DISTINCT FROM 'Subscriptions')
-                  <> (n.category IS NOT DISTINCT FROM 'Subscriptions'))
+        SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
+        FROM (
+            (SELECT id, merchant, booked_on, amount, flow, status, duplicate_of,
+                    category IS NOT DISTINCT FROM 'Subscriptions' FROM old_rows
+             EXCEPT
+             SELECT id, merchant, booked_on, amount, flow, status, duplicate_of,
+                    category IS NOT DISTINCT FROM 'Subscriptions' FROM new_rows)
+            UNION ALL
+            (SELECT id, merchant, booked_on, amount, flow, status, duplicate_of,
+                    category IS NOT DISTINCT FROM 'Subscriptions' FROM new_rows
+             EXCEPT
+             SELECT id, merchant, booked_on, amount, flow, status, duplicate_of,
+                    category IS NOT DISTINCT FROM 'Subscriptions' FROM old_rows)
+        ) side
+        WHERE booked_on <= covered
         ON CONFLICT DO NOTHING;
 
         -- What else a category changes: whether the merchant still waits for one.
         UPDATE ledger.merchant m
-        SET waiting = now_waiting.waiting
-        FROM (
-            SELECT changed.merchant, EXISTS (
+        SET waiting = NOT m.waiting
+        WHERE m.merchant = ANY (ARRAY(
+                SELECT DISTINCT merchant
+                FROM (
+                    SELECT id, merchant, category IS NULL FROM new_rows
+                    EXCEPT
+                    SELECT id, merchant, category IS NULL FROM old_rows
+                ) changed))
+          AND m.waiting <> EXISTS (
                 SELECT 1 FROM ledger.transaction t
-                WHERE t.merchant = changed.merchant AND t.booked_on <= covered
+                WHERE t.merchant = m.merchant AND t.booked_on <= covered
                   AND t.status <> 'superseded' AND t.duplicate_of IS NULL
-                  AND t.flow = 'spend' AND t.category IS NULL) AS waiting
-            FROM (
-                SELECT DISTINCT n.merchant
-                FROM old_rows o
-                JOIN new_rows n USING (id)
-                WHERE (o.category IS NULL) <> (n.category IS NULL)
-            ) changed
-        ) now_waiting
-        WHERE m.merchant = now_waiting.merchant AND m.waiting <> now_waiting.waiting;
+                  AND t.flow = 'spend' AND t.category IS NULL);
 
         INSERT INTO ledger.month_queue (month)
-        SELECT DISTINCT date_trunc('month', side.booked_on::timestamp)::date
-        FROM old_rows o
-        JOIN new_rows n USING (id)
-        CROSS JOIN LATERAL (VALUES (o.origin, o.booked_on), (n.origin, n.booked_on))
-            AS side (origin, booked_on)
-        WHERE side.origin = 'csv' AND side.booked_on <= covered
-          AND (o.account, o.booked_on, o.origin, o.status)
-              IS DISTINCT FROM (n.account, n.booked_on, n.origin, n.status)
+        SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
+        FROM (
+            (SELECT id, account, booked_on, origin, status FROM old_rows
+             EXCEPT
+             SELECT id, account, booked_on, origin, status FROM new_rows)
+            UNION ALL
+            (SELECT id, account, booked_on, origin, status FROM new_rows
+             EXCEPT
+             SELECT id, account, booked_on, origin, status FROM old_rows)
+        ) side
+        WHERE origin = 'csv' AND booked_on <= covered
         ON CONFLICT DO NOTHING;
     END IF;
     RETURN NULL;

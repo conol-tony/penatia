@@ -8,6 +8,8 @@ Penatia Insights is an optional, single-owner analytics and personal-finance mod
 
 Migration [`migrations/0007_insights.sql`](../migrations/0007_insights.sql) creates three dedicated schemas owned by the non-login role `penatia_insights_owner` and completely isolated from the existing `app` and `telemetry` schemas.
 
+**Release note:** `0007` is one migration until it is released, and it changed again: `ledger.transaction_changed()` no longer joins the rows before and after an update. A database made with an earlier build of this migration must be created again; there is no upgrade between those builds.
+
 ### Schemas & Tables
 
 1. **`activity`** — Development activity, work-spending observations, coverage, FX rates, and recurring bills:
@@ -233,24 +235,46 @@ Because `penatia.toml` re-seeds principals and grants at every start, a database
 
 Only a ledger write through the gateway empties the queues of the prepared evidence. A write judges the queue for about a second and leaves the rest to the next one, so it completes however long the queue is. Until the queue is empty, every read judges what is left itself: the reports are right, but slower.
 
-- **Rows loaded with SQL** as the owner: load up to 100,000 rows at a time. Then run `ANALYZE` and the loop below, before the next portion. It repeats a write that changes no figure until nothing is queued: it sets the empty note of one transaction to an empty note, which only raises the `version` of that row. Run `VACUUM ANALYZE` at the end.
+- **Rows loaded with SQL** as the owner: load up to 100,000 rows at a time. Then run `ANALYZE` and the function below, before the next portion. It repeats a write that changes no figure until nothing is queued: it gives the oldest transaction the note it already has, which only raises the `version` of that row. Run `VACUUM ANALYZE` at the end. Set `origin` to the `origin` of `[insights]` in your `penatia.toml`; the gateway refuses any other address.
 
+<!-- A test in crates/penatia/src/serve.rs runs this block. -->
 ```bash
-sql() { psql -XAt "$PENATIA_DATABASE_URL" -c "$1"; }
-id=$(sql "SELECT max(id) FROM ledger.transaction WHERE note = '' AND status <> 'superseded' AND booked_on < current_date")
-while left=$(sql "SELECT (SELECT count(*) FROM ledger.merchant_queue) + (SELECT count(*) FROM ledger.month_queue)") && [ "$left" -gt 0 ]; do
-  echo "$left queued"
-  version=$(sql "SELECT version FROM ledger.transaction WHERE id = $id")
-  curl -sS -o /dev/null -w '%{http_code}\n' -X PATCH -H "Authorization: Bearer $PENATIA_OWNER_TOKEN" \
-    -H 'Content-Type: application/json' -d "{\"expected_version\":$version,\"note\":\"\"}" \
-    "http://127.0.0.1:8080/api/v1/insights/ledger/transactions/$id"
-done
+drain_queue() (
+  origin=http://127.0.0.1:18080
+  sql() { psql -XAtq -v ON_ERROR_STOP=1 "$PENATIA_DATABASE_URL" -c "$1"; }
+  stop() { echo "stopped: $1" >&2; exit 1; }
+  least='' idle=0
+  while :; do
+    left=$(sql "SELECT (SELECT count(*) FROM ledger.merchant_queue) + (SELECT count(*) FROM ledger.month_queue)") ||
+      stop "the database gave no answer"
+    echo "$left queued"
+    [ "$left" -eq 0 ] && exit 0
+    if [ -z "$least" ] || [ "$left" -lt "$least" ]; then
+      least=$left idle=0
+    else
+      idle=$((idle + 1))
+      [ "$idle" -lt 20 ] || stop "20 writes in a row did not shorten the queue"
+    fi
+    edit=$(sql "SELECT id || ' ' || json_build_object('expected_version', version, 'note', note) FROM ledger.transaction WHERE status <> 'superseded' AND char_length(note) <= 200 ORDER BY booked_on, id LIMIT 1") ||
+      stop "the database gave no answer"
+    [ -n "$edit" ] || stop "no transaction to write to; add one in the application, which shortens the queue too"
+    code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' -X PATCH -H "Authorization: Bearer $PENATIA_OWNER_TOKEN" \
+      -H 'Content-Type: application/json' --data-raw "${edit#* }" \
+      "$origin/api/v1/insights/ledger/transactions/${edit%% *}")
+    case $code in
+      200) ;;
+      409 | 503) sleep 1 ;;
+      *) stop "the gateway answered $code; check origin, PENATIA_OWNER_TOKEN and that Insights is on" ;;
+    esac
+  done
+)
+drain_queue
 ```
 
-  Every `200` has judged a part. A `503` stores nothing and loses nothing; the loop tries again. If the number stops going down, the database is too busy: let other work finish, run `ANALYZE`, and start the loop again. With several hundred thousand merchants and months queued, a report or a decision about a subscription can answer `503` until the loop has shortened the queue, because it judges all of the rest itself; with 100,000 queued the page Personal took 2 s on a busy machine.
+  Every `200` has judged a part. A `503` stores nothing and loses nothing, and a `409` means that the row was edited meanwhile; both are tried again. Any other answer ends the function, and so do 20 writes in a row that do not shorten the queue. In that case the database is too busy: let other work finish, run `ANALYZE`, and start it again. With several hundred thousand merchants and months queued, a report or a decision about a subscription can answer `503` until the queue is shorter, because it judges all of the rest itself; with 100,000 queued the page Personal took 2 to 3 s on a busy machine.
 - **A full backup** (`pg_dump` and `pg_restore` with schema and data) needs nothing: the evidence is restored like every other table, and the triggers are created after the data.
 - **A restore of data only** into an existing schema must use `--disable-triggers`. Otherwise the triggers count every row in `ledger.month_review` a second time.
-- **Rebuilding the evidence**, if it was damaged or a restore went wrong: run this as the owner in one transaction. Reports are correct as soon as the whole block is committed, and the next ledger write stores the evidence. Afterwards the whole ledger is queued: run the loop above.
+- **Rebuilding the evidence**, if it was damaged or a restore went wrong: run this as the owner in one transaction. Reports are correct as soon as the whole block is committed, and the next ledger write stores the evidence. Afterwards the whole ledger is queued: run the function above.
 
 <!-- The storage tests run this block. -->
 ```sql
@@ -317,11 +341,11 @@ All Insights endpoints live under `/api/v1/insights`, return `application/json; 
 |---|---|---|---|
 | 9 | `POST /api/v1/insights/ledger/transactions` | JSON `{ client_id, merchant, amount, day, flow, category, note, account? }` (`category` is required and nullable; `note` is required; `account` is optional and non-null if sent) | `201 Created` (or `200 OK` on identical `client_id` retry returning the current row, independent of default account drift). |
 | 10 | `PATCH /api/v1/insights/ledger/transactions/{id}` | JSON `{ expected_version, merchant?, amount?, day?, flow?, category?, note? }` (explicit `null` allowed only for `category`) | `200 OK`; `409 conflict` on stale version; `422 invalid_transition` on disallowed bank-row flow change. |
-| 11 | `POST /api/v1/insights/ledger/transactions/{id}/category` | JSON `{ category, rule, expected_version, preview? }` (`rule` is required boolean; `preview` required when `rule = true`) | `200 OK`; `409 conflict`, `409 preview_changed`, or `409 rule_exists`. A rule updates all its matching rows in one request or none: 45,000 rows took 2.4 s on an idle machine, 60,000 did not fit into the 4 s (`503`, nothing stored). |
-| 12 | `POST /api/v1/insights/ledger/transactions/{id}/duplicate` | JSON `{ resolution: "same" \| "both", expected_version, original_expected_version }` | `200 OK`; `same` merges non-empty notes as `bank_note + " · " + manual_note` (up to 500 chars; omits `" · "` when either side is empty) and supersedes the manual row; `both` clears `duplicate_of` and records the pair in `ledger.duplicate_pair`. |
+| 11 | `POST /api/v1/insights/ledger/transactions/{id}/category` | JSON `{ category, rule, expected_version, preview? }` (`rule` is required boolean; `preview` required when `rule = true`) | `200 OK`; `409 conflict`, `409 preview_changed`, or `409 rule_exists`. A rule updates all the previewed rows in one request or none. Up to 20,000 rows fit into the 4 s on a busy machine (2.4 to 3.2 s). 30,000 took about 3 s in the database alone and pass only when the machine is less busy. A rule for 45,000 to 60,000 rows exceeds the time: expect `503` on every retry, with nothing stored. |
+| 12 | `POST /api/v1/insights/ledger/transactions/{id}/duplicate` | JSON `{ resolution: "same" \| "both", expected_version, original_expected_version }` | `200 OK`; `same` merges non-empty notes as `bank_note + " · " + manual_note` (up to 500 chars; omits `" · "` when either side is empty) and supersedes the manual row; `both` clears `duplicate_of` and records the pair in `ledger.duplicate_pair`. `409 conflict` as long as the bank row is booked ahead: until its day the entry stands alone everywhere, also in the answers of the other writes (`possible_duplicate: false`), and can be decided from that day on. |
 | 13 | `PUT /api/v1/insights/ledger/subscriptions/{merchant_key}` | Query `month` (`YYYY-MM`, **required**); JSON `{ decision: "confirmed" \| "dismissed" \| "undo" }` | `200 OK`; returns `{ subscriptions, review_total }`. |
 | 14 | `POST /api/v1/insights/ledger/imports/preview` | Query `account`, `name`, optional `period_from` & `period_to` (`period_to <= today.local`, span `<= 366` days); body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `200 OK`; parses `dbs-v1` CSV with strict RFC 4180 quoting, computes `sha256`, deterministic closest-match manual pairings, and `preview` digest; `422 unknown_layout` on unrecognised headers; writes nothing. A bank row that was already merged with a manual row is not offered to another one. |
-| 15 | `POST /api/v1/insights/ledger/imports` | Query `account`, `name`, optional `period_from` & `period_to`, required `sha256`, `preview`; body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `201 Created`; applies the exact previewed duplicate plan, bumping `version` on any existing manual row whose pairing changes; `409 already_imported` or `409 preview_changed`. A file of 1 MiB fits into the 4 s: 28,169 rows of ordinary length took 3.2 s on a busy machine. 65,532 rows, the most that fit into a file, took 2.8 s on an idle machine, but did not fit into the 4 s on a busy one (`503`); nothing is stored then, and the import can be repeated, or split into files of up to 30,000 rows. |
+| 15 | `POST /api/v1/insights/ledger/imports` | Query `account`, `name`, optional `period_from` & `period_to`, required `sha256`, `preview`; body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `201 Created`; applies the exact previewed duplicate plan, bumping `version` on any existing manual row whose pairing changes; `409 already_imported` or `409 preview_changed`. Whether a large file fits into the 4 s depends on its number of rows and on the load: a full 1 MiB at the bank's usual line length (about 12,500 rows) took 1.7 to 2.5 s on a busy machine. With short lines, 28,169 rows took 2 to 3.3 s but also failed under load, and 65,532 rows, the most that fit into a file, only pass on an idle machine. A `503` stores nothing: repeat the import of the same file when the machine is less busy. If it still does not fit, split it. **Split it only between two days**: equal purchases of one day are numbered within a file, so the second part of a day cut in two would count as already imported and be lost. Give each part its own period, which must not reach into the days of another part, and compare the previews: the `new` rows of the parts must add up to the `new` rows of the preview of the whole file. A single day too large for one file cannot be split; repeat the whole file. |
 | 17 | `POST /api/v1/insights/wealth/balances` | JSON `{ holding_id, day, amount }` | `200 OK`; updates manual balance and snapshots, returns `{ "holding": Holding }`. `404 not_found` when the holding is unknown, not a balance holding, closed, or not yet open; `422 invalid` for a bad `amount` or `day` on an eligible holding. |
 | 18 | `POST /api/v1/insights/wealth/prices` | JSON `{ holding_id, day, price }` | `200 OK`; returns `{ "holding": Holding }`. `404 not_found` when the holding is unknown, not a market holding, closed, not yet open, or without a positive position today or on `day`; `422 invalid` for a bad `price` or `day` on an eligible holding. |
 
