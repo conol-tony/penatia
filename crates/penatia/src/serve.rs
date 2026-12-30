@@ -1111,6 +1111,37 @@ mod tests {
         assert!(parse_config("[insights]\nenabled = true\nextra = 1\n").is_err());
     }
 
+    /// The guide's example, the commented block of the shipped configuration and the
+    /// Compose file belong together: uncommenting the block must be enough.
+    #[test]
+    fn insights_example_starts_from_the_shipped_files() {
+        let shipped = include_str!("../../../deploy/penatia.toml");
+        let guide = include_str!("../../../docs/insights.md");
+        let (_, rest) = guide.split_once("```toml\n[insights]").unwrap();
+        let (example, _) = rest.split_once("```").unwrap();
+        let example = format!("[insights]{example}");
+
+        let (kept, block) = shipped.split_once("# [insights]").unwrap();
+        let block = format!("\n# [insights]{block}").replace("\n# ", "\n");
+        for (what, insights) in [("the guide", &example), ("the shipped block", &block)] {
+            let config = parse_config(&format!("{kept}{insights}")).unwrap();
+            assert!(config.insights.enabled, "{what}");
+            let owner = config.insights.owner.as_deref().unwrap();
+            assert_eq!(owner, config.principals[0].name, "{what}");
+            // The port that Compose publishes unless PENATIA_HTTP_PORT says otherwise.
+            let origin = config.insights.origin.as_deref();
+            assert_eq!(origin, Some("http://127.0.0.1:18080"), "{what}");
+        }
+
+        let compose = include_str!("../../../compose.yaml");
+        assert!(compose.contains("127.0.0.1:${PENATIA_HTTP_PORT:-18080}:8080"));
+        assert!(
+            compose.contains(
+                "PENATIA_INSIGHTS_WEB_DB_PASSWORD: ${PENATIA_INSIGHTS_WEB_DB_PASSWORD:-}"
+            )
+        );
+    }
+
     #[test]
     fn insights_origin_validation_matches_contract() {
         use penatia_app_http::insights::parse_canonical_origin;

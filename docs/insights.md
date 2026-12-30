@@ -138,9 +138,11 @@ Uncomment and populate the `[insights]` block in `deploy/penatia.toml`:
 ```toml
 [insights]
 enabled = true
-owner = "tony"
-origin = "http://127.0.0.1:8080"
+owner = "owner"
+origin = "http://127.0.0.1:18080"
 ```
+
+`owner` is the name of the principal in the shipped file. `origin` is exactly what the browser's address bar shows: Compose publishes port 18080 unless `PENATIA_HTTP_PORT` says otherwise; a gateway started by hand listens on port 8080 unless `--listen` says otherwise.
 
 Required environment variable when `enabled = true`:
 
@@ -160,9 +162,51 @@ Optional environment variables (when set and non-empty, enable login for the cor
 
 After seeding, `insights_state` verifies again that the resolved owner ID is the sole active row and satisfies condition (e) before opening `InsightsDb` and mounting the router.
 
+### Starting the Gateway
+
+**With Compose**: uncomment the block above, add `PENATIA_INSIGHTS_WEB_DB_PASSWORD=` with a value of its own (`openssl rand -hex 24`) to `.env`, and run `docker compose up -d --build`. Compose passes the variable on; without it an enabled gateway stops with `PENATIA_INSIGHTS_WEB_DB_PASSWORD must be set and non-empty`. The two optional passwords are not passed on.
+
+**By hand**, with a PostgreSQL 17 that has an empty database `penatia`, and the web application built into `web/dist` (`npm ci && npm run build` in `web/`). `gateway.toml` holds the principal and the block, here with `origin = "http://127.0.0.1:8080"`:
+
+```toml
+[[principal]]
+name = "owner"
+kind = "user"
+token_env = "PENATIA_OWNER_TOKEN"
+grant = "admin"
+
+[insights]
+enabled = true
+owner = "owner"
+origin = "http://127.0.0.1:8080"
+```
+
+```bash
+export PENATIA_DATABASE_URL=postgres://postgres:<password>@127.0.0.1:5432/penatia   # runs the migrations
+export PENATIA_APP_DB_PASSWORD=<secret> PENATIA_TELEMETRY_DB_PASSWORD=<secret>
+export PENATIA_INSIGHTS_WEB_DB_PASSWORD=<secret>
+export PENATIA_OWNER_TOKEN=<secret>
+penatia serve --config gateway.toml --web-dir web/dist --listen 127.0.0.1:8080
+```
+
+`curl -H "Authorization: Bearer $PENATIA_OWNER_TOKEN" http://127.0.0.1:8080/api/v1/insights/sources` answers `200` when everything is in place. Any `404` means that the address, the token or the owner does not match (section 3).
+
+### The Private Web Module
+
+The pages of Insights are not part of the public web application. They are a module of two files, `module.js` and `module.css`, which the gateway reads from the directory **beside the web root, named like it plus `-private`**:
+
+| Web root (`--web-dir` or `PENATIA_WEB_DIR`) | Private module directory |
+|---|---|
+| `web/dist` | `web/dist-private` |
+| `/usr/share/penatia/web` (container image) | `/usr/share/penatia/web-private` |
+
+- Without a web root, or if the web root has no `index.html`, there is no private module directory either.
+- The build of the web application produces the module. `penatia#20` adds that build, and the image gets the directory with `penatia#19`; before that the directory does not exist, the API works, and `GET /api/v1/modules` answers `503`.
+- The directory must not be below the web root, where anyone could load the files.
+
 ### Turning Insights Off & Revoking Database Logins
 
-1. Stop any running collector container first (a separately started collector keeps running until stopped):
+1. If the collector is installed, stop it first; it keeps running until it is stopped. The profile `insights` and the service `insights-collector` exist only once the collector (`penatia#19`) is part of `compose.yaml`. Before that, skip this step:
 
 ```bash
 docker compose --profile insights stop insights-collector
@@ -187,12 +231,26 @@ Because `penatia.toml` re-seeds principals and grants at every start, a database
 
 ### Loading or Restoring Large Amounts of Ledger Data
 
-Only a ledger write through the gateway empties the queues of the prepared evidence. Until then every read judges the whole queue again, within the statement limit of 5 seconds.
+Only a ledger write through the gateway empties the queues of the prepared evidence. A write judges the queue for about a second and leaves the rest to the next one, so it completes however long the queue is. Until the queue is empty, every read judges what is left itself: the reports are right, but slower.
 
-- **Rows loaded with SQL** as the owner: load at most about 20,000 rows at a time, and after each portion make one ledger write through the gateway, for example set a category. This write judges the queue, within the 4 seconds of a request. Run `VACUUM ANALYZE` afterwards.
+- **Rows loaded with SQL** as the owner: load up to 100,000 rows at a time. Then run `ANALYZE` and the loop below, before the next portion. It repeats a write that changes no figure until nothing is queued: it sets the empty note of one transaction to an empty note, which only raises the `version` of that row. Run `VACUUM ANALYZE` at the end.
+
+```bash
+sql() { psql -XAt "$PENATIA_DATABASE_URL" -c "$1"; }
+id=$(sql "SELECT max(id) FROM ledger.transaction WHERE note = '' AND status <> 'superseded' AND booked_on < current_date")
+while left=$(sql "SELECT (SELECT count(*) FROM ledger.merchant_queue) + (SELECT count(*) FROM ledger.month_queue)") && [ "$left" -gt 0 ]; do
+  echo "$left queued"
+  version=$(sql "SELECT version FROM ledger.transaction WHERE id = $id")
+  curl -sS -o /dev/null -w '%{http_code}\n' -X PATCH -H "Authorization: Bearer $PENATIA_OWNER_TOKEN" \
+    -H 'Content-Type: application/json' -d "{\"expected_version\":$version,\"note\":\"\"}" \
+    "http://127.0.0.1:8080/api/v1/insights/ledger/transactions/$id"
+done
+```
+
+  Every `200` has judged a part. A `503` stores nothing and loses nothing; the loop tries again. If the number stops going down, the database is too busy: let other work finish, run `ANALYZE`, and start the loop again. With several hundred thousand merchants and months queued, a report or a decision about a subscription can answer `503` until the loop has shortened the queue, because it judges all of the rest itself; with 100,000 queued the page Personal took 2 s on a busy machine.
 - **A full backup** (`pg_dump` and `pg_restore` with schema and data) needs nothing: the evidence is restored like every other table, and the triggers are created after the data.
 - **A restore of data only** into an existing schema must use `--disable-triggers`. Otherwise the triggers count every row in `ledger.month_review` a second time.
-- **Rebuilding the evidence**, if it was damaged or a restore went wrong: run this as the owner in one transaction. Reports are correct as soon as the whole block is committed, and the next ledger write stores the evidence. Above about 20,000 rows, queue the months in portions, with a ledger write after each. Until the last portion is done, the months that are not queued yet have no evidence, so reports miss their merchants and verified days.
+- **Rebuilding the evidence**, if it was damaged or a restore went wrong: run this as the owner in one transaction. Reports are correct as soon as the whole block is committed, and the next ledger write stores the evidence. Afterwards the whole ledger is queued: run the loop above.
 
 <!-- The storage tests run this block. -->
 ```sql
@@ -259,11 +317,11 @@ All Insights endpoints live under `/api/v1/insights`, return `application/json; 
 |---|---|---|---|
 | 9 | `POST /api/v1/insights/ledger/transactions` | JSON `{ client_id, merchant, amount, day, flow, category, note, account? }` (`category` is required and nullable; `note` is required; `account` is optional and non-null if sent) | `201 Created` (or `200 OK` on identical `client_id` retry returning the current row, independent of default account drift). |
 | 10 | `PATCH /api/v1/insights/ledger/transactions/{id}` | JSON `{ expected_version, merchant?, amount?, day?, flow?, category?, note? }` (explicit `null` allowed only for `category`) | `200 OK`; `409 conflict` on stale version; `422 invalid_transition` on disallowed bank-row flow change. |
-| 11 | `POST /api/v1/insights/ledger/transactions/{id}/category` | JSON `{ category, rule, expected_version, preview? }` (`rule` is required boolean; `preview` required when `rule = true`) | `200 OK`; `409 conflict`, `409 preview_changed`, or `409 rule_exists`. |
+| 11 | `POST /api/v1/insights/ledger/transactions/{id}/category` | JSON `{ category, rule, expected_version, preview? }` (`rule` is required boolean; `preview` required when `rule = true`) | `200 OK`; `409 conflict`, `409 preview_changed`, or `409 rule_exists`. A rule updates all its matching rows in one request or none: 45,000 rows took 2.4 s on an idle machine, 60,000 did not fit into the 4 s (`503`, nothing stored). |
 | 12 | `POST /api/v1/insights/ledger/transactions/{id}/duplicate` | JSON `{ resolution: "same" \| "both", expected_version, original_expected_version }` | `200 OK`; `same` merges non-empty notes as `bank_note + " · " + manual_note` (up to 500 chars; omits `" · "` when either side is empty) and supersedes the manual row; `both` clears `duplicate_of` and records the pair in `ledger.duplicate_pair`. |
 | 13 | `PUT /api/v1/insights/ledger/subscriptions/{merchant_key}` | Query `month` (`YYYY-MM`, **required**); JSON `{ decision: "confirmed" \| "dismissed" \| "undo" }` | `200 OK`; returns `{ subscriptions, review_total }`. |
 | 14 | `POST /api/v1/insights/ledger/imports/preview` | Query `account`, `name`, optional `period_from` & `period_to` (`period_to <= today.local`, span `<= 366` days); body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `200 OK`; parses `dbs-v1` CSV with strict RFC 4180 quoting, computes `sha256`, deterministic closest-match manual pairings, and `preview` digest; `422 unknown_layout` on unrecognised headers; writes nothing. A bank row that was already merged with a manual row is not offered to another one. |
-| 15 | `POST /api/v1/insights/ledger/imports` | Query `account`, `name`, optional `period_from` & `period_to`, required `sha256`, `preview`; body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `201 Created`; applies the exact previewed duplicate plan, bumping `version` on any existing manual row whose pairing changes; `409 already_imported` or `409 preview_changed`. |
+| 15 | `POST /api/v1/insights/ledger/imports` | Query `account`, `name`, optional `period_from` & `period_to`, required `sha256`, `preview`; body raw UTF-8 CSV (`text/csv`, ≤ 1 MiB) | `201 Created`; applies the exact previewed duplicate plan, bumping `version` on any existing manual row whose pairing changes; `409 already_imported` or `409 preview_changed`. A file of 1 MiB fits into the 4 s: 28,169 rows of ordinary length took 3.2 s on a busy machine. 65,532 rows, the most that fit into a file, took 2.8 s on an idle machine, but did not fit into the 4 s on a busy one (`503`); nothing is stored then, and the import can be repeated, or split into files of up to 30,000 rows. |
 | 17 | `POST /api/v1/insights/wealth/balances` | JSON `{ holding_id, day, amount }` | `200 OK`; updates manual balance and snapshots, returns `{ "holding": Holding }`. `404 not_found` when the holding is unknown, not a balance holding, closed, or not yet open; `422 invalid` for a bad `amount` or `day` on an eligible holding. |
 | 18 | `POST /api/v1/insights/wealth/prices` | JSON `{ holding_id, day, price }` | `200 OK`; returns `{ "holding": Holding }`. `404 not_found` when the holding is unknown, not a market holding, closed, not yet open, or without a positive position today or on `day`; `422 invalid` for a bad `price` or `day` on an eligible holding. |
 
@@ -335,7 +393,7 @@ To keep parallel task branches conflict-free, the following shared-file updates 
 2. **`migrations/README.md`**: Add row for `0007_insights.sql`.
 3. **`docs/SKELETON.md`**: List `crates/penatia-insights`, `crates/penatia-store/src/insights.rs`, and `crates/penatia-app-http/src/insights.rs`.
 4. **Compose / CI / Dockerfile notes**:
-   - Ensure the gateway service in `compose.yaml` receives `PENATIA_INSIGHTS_WEB_DB_PASSWORD` (and optional `PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD` / `PENATIA_INSIGHTS_CONFIG_DB_PASSWORD`) when the `insights` profile is active, and mounts or copies the private web directory beside `web` (`/usr/share/penatia/web-private`).
+   - `compose.yaml` already passes `PENATIA_INSIGHTS_WEB_DB_PASSWORD` to the gateway. Add the variable to `.env.example`, pass on the optional `PENATIA_INSIGHTS_COLLECTOR_DB_PASSWORD` / `PENATIA_INSIGHTS_CONFIG_DB_PASSWORD` with the collector, and copy the private web directory into the image beside `web` (`/usr/share/penatia/web-private`).
    - CI's `migrations` job automatically picks up `migrations/0007_insights.sql` via `migrations/0*.sql`.
    - The test `crates/penatia/tests/insights_gateway.rs` checks the built public web UI. It uses `web/dist` if it exists and otherwise builds a copy of `web/` with `npm`; the Rust job of CI can build `web/` first to save that time.
    - Run `cargo build --workspace && cargo deny check licenses` after reconciling `Cargo.lock` between `#17` and `#19`.
