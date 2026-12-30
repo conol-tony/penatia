@@ -522,16 +522,16 @@ async fn read_json_body<T: DeserializeOwned>(
 // M1 & M2 — Module routes
 // ============================================================================
 
-/// The first file of the module that is not a file the gateway may read.
-async fn first_unservable(dir: &std::path::Path) -> Option<&'static str> {
+/// Whether the gateway can read both files of the module.
+async fn can_serve_module(dir: &std::path::Path) -> bool {
     for file in ["module.js", "module.css"] {
         let path = dir.join(file);
         let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
         if !is_file || tokio::fs::File::open(&path).await.is_err() {
-            return Some(file);
+            return false;
         }
     }
-    None
+    true
 }
 
 pub(crate) async fn modules_descriptor(
@@ -547,19 +547,21 @@ pub(crate) async fn modules_descriptor(
 
     // The owner's module is both files. Without one of them it is unavailable: an
     // empty list would look like an installation without Insights.
-    let missing = match &state.private_dir {
+    let served = match &state.private_dir {
         Some(dir) => {
-            let check = first_unservable(dir);
-            match tokio::time::timeout_at(owner.work_deadline(), check).await {
-                Ok(None) => None,
-                Ok(Some(file)) => {
-                    tracing::warn!(file, "the private web directory cannot serve this file");
-                    Some(data_unavailable())
-                }
-                Err(_) => Some(InsightsError::Timeout("request timed out".to_owned())),
-            }
+            let check = can_serve_module(dir);
+            tokio::time::timeout_at(owner.work_deadline(), check).await
         }
-        None => Some(data_unavailable()),
+        None => Ok(false),
+    };
+    let missing = match served {
+        Ok(true) => None,
+        Ok(false) => {
+            // The log names no file (Contract A19); the guide says where the files belong.
+            tracing::warn!("the private web module cannot be served");
+            Some(data_unavailable())
+        }
+        Err(_) => Some(InsightsError::Timeout("request timed out".to_owned())),
     };
     if let Some(e) = missing {
         return finalize_response(&state, &owner, map_error(e)).await;

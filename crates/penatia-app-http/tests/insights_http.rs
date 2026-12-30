@@ -4740,3 +4740,59 @@ async fn review_round3_dates_at_the_ends_of_the_calendar() {
     h.teardown().await;
     lock.release().await;
 }
+/// A module that cannot be served is one line in the log, which names neither a file
+/// nor a directory (Contract A19). The guide quotes the line.
+#[tokio::test]
+async fn review_round6_an_unavailable_module_is_logged_without_file_names() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    const LINE: &str = "the private web module cannot be served";
+    let lock = RoleLock::acquire(&base_url).await;
+    let web = TempDir::new("mod_log");
+    let dir = web.path().join("web-private");
+    std::fs::create_dir(&dir).unwrap();
+    let with_dir = Harness::build("r6_log_dir", true, None, Some(dir.clone()), None)
+        .await
+        .unwrap();
+    let without_root = Harness::build("r6_log_none", true, None, None, None)
+        .await
+        .unwrap();
+
+    let logs = Arc::new(Mutex::new(Vec::<String>::new()));
+    let _guard = tracing::subscriber::set_default(LogCollector {
+        lines: logs.clone(),
+    });
+    for (label, h, file) in [
+        ("no file", &with_dir, None),
+        ("no script", &with_dir, Some("module.css")),
+        ("no style sheet", &with_dir, Some("module.js")),
+        ("no web root", &without_root, None),
+    ] {
+        if let Some(file) = file {
+            std::fs::write(dir.join(file), "x").unwrap();
+        }
+        logs.lock().unwrap().clear();
+        let answer = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
+        assert_unavailable(&answer, label);
+        let seen = logs.lock().unwrap().join("\n");
+        assert_eq!(seen.matches(LINE).count(), 1, "{label}: {seen}");
+        for name in ["module.js", "module.css", "web-private", "mod_log"] {
+            assert!(!seen.contains(name), "{label}: {name} in {seen}");
+        }
+        if let Some(file) = file {
+            std::fs::remove_file(dir.join(file)).unwrap();
+        }
+    }
+
+    let guide = include_str!("../../../docs/insights.md");
+    assert!(guide.contains(&format!("`{LINE}`")));
+
+    with_dir.teardown().await;
+    without_root.teardown().await;
+    lock.release().await;
+}
