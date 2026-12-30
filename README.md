@@ -289,6 +289,22 @@ capability IDs on two endpoints, command targets and value types, offline
 and recovery states, a removed device, 36 devices and an empty registry.
 Screenshots go to the supplied directory (default `/tmp/penatia-dashboard`).
 
+### Check Insights and Locations together
+
+`web/test/journey.cjs` drives the real gateway, collector and PostgreSQL in
+Chrome: Insights off and on, other logins, provider stubs, an import, a restart
+and moving devices. It needs a **disposable PostgreSQL cluster** and `psql`,
+makes a database of its own there and drops it at the end. Do not run it
+together with the two suites below; they share device ports.
+
+```sh
+cargo build -p penatia -p penatia-insights-collector
+cargo build -p penatia-insights-collector --example testbed
+cargo xtask plugins
+npm --prefix web run build
+PENATIA_TEST_DATABASE_URL=postgres://… node web/test/journey.cjs
+```
+
 ### Check provisioning without a board
 
 Use a fresh **disposable PostgreSQL cluster**. The test changes the two

@@ -142,7 +142,7 @@ jobs:
           test "$extracted_sha" = "$standalone_sha"
 
   e2e-browser:
-    name: provisioning & agent-updates e2e
+    name: provisioning, agent-updates & journey e2e
     runs-on: ubuntu-24.04
     services:
       postgres:
@@ -172,6 +172,7 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
       - run: cargo build --locked -p penatia -p penatia-agent
+      - run: cargo build --locked -p penatia-insights-collector --bins --example testbed
       - run: cargo xtask plugins
       - run: cargo xtask agent-fixtures
       - run: npm --prefix web ci --no-audit --no-fund
@@ -187,6 +188,11 @@ jobs:
           psql -d postgres -c "CREATE DATABASE penatia_au;"
           PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/penatia_au" \
             NODE_PATH="$PWD/web/node_modules" node web/test/agent-updates.cjs
+      # Last: it makes and drops a database of its own.
+      - name: Insights and Locations journey
+        run: |
+          PENATIA_TEST_DATABASE_URL="postgres://postgres:postgres@localhost:5432/postgres" \
+            NODE_PATH="$PWD/web/node_modules" node web/test/journey.cjs
 
   web-browser:
     name: web pages (${{ matrix.suite }})
