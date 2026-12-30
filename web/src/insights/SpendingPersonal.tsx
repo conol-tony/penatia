@@ -90,7 +90,7 @@ export function SpendingPersonal({
   const hide = store.hide;
   const [loaded, setLoaded] = useState<{ key: string; data: PersonalResponse } | null>(null);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<{ key: string; err: unknown } | null>(null);
+  const [failure, setError] = useState<{ key: string; err: unknown } | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
   const [importNotice, setImportNotice] = useState<string | null>(null);
 
@@ -249,6 +249,9 @@ export function SpendingPersonal({
   const data = loaded?.data ?? null;
   const dataAsOf = loaded?.data.as_of ?? null;
   const isStaleMonth = Boolean(loaded && month && loaded.data.month !== month);
+  // A failure belongs to the month that was asked for. After Keep or Back it says nothing about the month on screen.
+  const error =
+    failure && (failure.key === (month ?? "") || (failure.key === "" && loaded?.data.month === month)) ? failure : null;
 
   const updateRoute = (
     patch: Partial<{ month: Month | null; category: string; all: boolean; focus: "review" | null }>,

@@ -802,7 +802,7 @@ const PRIVATE_WORDS = /Insights|Money & work|Wealth|Spending|Budget|Ledger|Activ
 async function runDiscoverySuite(browser) {
   console.log("Suite 1: Discovery negative states, 401, CSS/JS failures & public shell preservation");
 
-  for (const mode of ["404", "empty-obj", "html-200", "empty-modules", "malformed"]) {
+  for (const mode of ["404", "empty-modules"]) {
     const expectedFails = mode === "404" ? ["/api/v1/modules"] : [];
     const fix = makeFixture({ moduleMode: mode, expectedFailPaths: expectedFails });
     const { context, page, assertClean } = await openApp(browser, fix, {
@@ -831,21 +831,22 @@ async function runDiscoverySuite(browser) {
     await context.close();
   }
 
-  // A network error does not say that there is no module: the shell says so in neutral words and stays usable.
-  {
-    const fix = makeFixture({ moduleMode: "abort", expectedFailPaths: ["/api/v1/modules"] });
+  // A network error or an unusable body does not say that there is no module: the shell says so in neutral words and
+  // stays usable.
+  for (const mode of ["abort", "empty-obj", "html-200", "malformed"]) {
+    const fix = makeFixture({ moduleMode: mode, expectedFailPaths: mode === "abort" ? ["/api/v1/modules"] : [] });
     const { context, page, assertClean } = await openApp(browser, fix, { width: 390, height: 844, hash: "#/insights" });
     await page.getByRole("heading", { name: "This page could not be loaded" }).waitFor({ timeout: 5000 });
     await page.waitForTimeout(200);
     const count = (prefix) => fix.state.requests.filter((r) => r.pathname.startsWith(prefix)).length;
-    assert.equal(count("/api/v1/modules"), 1, "mode=abort: expected exactly 1 M1 request and no M2 request");
-    assert.equal(count("/api/v1/insights/"), 0, "mode=abort: expected 0 Insights API requests");
+    assert.equal(count("/api/v1/modules"), 1, `mode=${mode}: expected exactly 1 M1 request and no M2 request`);
+    assert.equal(count("/api/v1/insights/"), 0, `mode=${mode}: expected 0 Insights API requests`);
     const text = await page.locator("body").innerText();
-    assert.ok(!PRIVATE_WORDS.test(text), `mode=abort: Insights UI leaked into public shell: ${text}`);
-    assert.equal(await page.locator(".switcher-row").isVisible(), true, "mode=abort: .switcher-row must stay visible");
+    assert.ok(!PRIVATE_WORDS.test(text), `mode=${mode}: Insights UI leaked into public shell: ${text}`);
+    assert.equal(await page.locator(".switcher-row").isVisible(), true, `mode=${mode}: .switcher-row must stay visible`);
     await page.evaluate(() => { location.hash = "#/"; });
     await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
-    await assertClean("discovery:abort");
+    await assertClean(`discovery:${mode}`);
     await context.close();
   }
 
@@ -4693,6 +4694,38 @@ const regressionCases = [
     }
   }],
 
+  ["r6-8 Keep and Back after a month that failed leave no warning about the month on screen", async (browser) => {
+    let fail = "2026-12";
+    const fix = makeFixture({
+      expectedFailPaths: [PERSONAL],
+      customInsightsHandler: ({ pathname, rawQuery }) => (fail && pathname === PERSONAL && rawQuery.includes(fail) ? { status: 503, body: { error: "unavailable" } } : null),
+    });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "#/insights/spending/personal?month=2026-11" });
+    const reads = () => fix.state.requests.filter((r) => r.pathname === PERSONAL).length;
+    const alert = page.locator('main [role="alert"]');
+    await page.waitForSelector("#ins-month-select");
+    await settled(page);
+    let count = reads();
+    for (const leave of [() => page.getByRole("button", { name: "Keep November 2026" }).click(), () => page.goBack()]) {
+      await page.locator("#ins-month-select").selectOption("2026-12");
+      await waitText(page, "Could not load December 2026 · showing November 2026");
+      await leave();
+      await page.waitForFunction(() => location.hash.includes("month=2026-11"));
+      await settled(page);
+      assert.equal(await alert.count(), 0, "nothing about November failed");
+      assert.equal(reads(), ++count, "only December was read");
+    }
+    // A refresh of November itself that fails still says so.
+    fail = "2026-11";
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await waitText(page, "Refresh failed · showing data from");
+    fail = null;
+    await alert.getByRole("button", { name: "Retry" }).click();
+    await alert.waitFor({ state: "detached" });
+    await assertClean("r6:month-keep");
+    await context.close();
+  }],
+
   ["r5-2 the review badge counts one transaction in the singular", async (browser) => {
     const { SOURCES, TODAY, TWO, report, open } = reviewQueue(browser);
     const ONE = { total: 1, uncategorised: 1, duplicates: 0, first_month: "2026-12" };
@@ -5036,6 +5069,8 @@ const regressionCases = [
     ["a 500", { moduleMode: "500" }],
     ["a 502 of a proxy", { moduleMode: "502" }],
     ["a 503 of a proxy", { moduleMode: "503-proxy" }],
+    ["a page of a proxy with status 200", { moduleMode: "html-200" }],
+    ["an empty object with status 200", { moduleMode: "empty-obj" }],
     ["a network error for the module file", { jsStatus: "abort" }],
     ["a 503 for the module file", { jsStatus: 503 }],
     ["no answer for the module file", { jsStatus: "hang" }, 10],
@@ -5185,6 +5220,40 @@ const regressionCases = [
     await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
     await assertClean("r7:no-hash");
     await context.close();
+  }],
+
+  ["r7-5 an automatic recovery leaves the first page in place, and only a fresh start opens Today", async (browser) => {
+    const fix = makeFixture({ moduleMode: "503", expectedFailPaths: START_PATHS });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "", height: 500 });
+    await page.getByRole("button", { name: "Retry" }).waitFor();
+    await page.locator(".tile").first().waitFor();
+    const link = page.locator("nav.rail a[href='#/']");
+    await link.focus();
+    await page.evaluate(() => { window.__tile = document.querySelector(".tile"); window.scrollTo(0, 200); });
+    const top = await page.evaluate(() => window.scrollY);
+    assert.ok(top > 0, "the page is scrolled");
+    startWorks(fix);
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    await page.locator("nav.rail a[href='#/insights']").waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await page.locator("header.page-title h1").innerText(), "Overview");
+    assert.deepEqual(
+      await page.evaluate(() => [location.hash, window.__tile.isConnected, document.querySelectorAll(".ins-page").length]),
+      ["", true, 0],
+      "the same page, not a new one",
+    );
+    assert.equal(await link.evaluate((el) => document.activeElement === el), true, "the focus is not taken away");
+    assert.ok(Math.abs((await page.evaluate(() => window.scrollY)) - top) <= 60, "the place is kept, but for the line of the message");
+    assert.equal(await page.getByText("could not be loaded").count(), 0);
+    // The new pages are one click away, and the next start without an address opens Today.
+    await page.locator("nav.rail a[href='#/insights']").click();
+    await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
+    await assertClean("r7:recovery stays");
+    await context.close();
+    const fresh = makeFixture({});
+    const second = await openApp(browser, fresh, { hash: "" });
+    await second.page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
+    await second.context.close();
   }],
 
   ["r7-5 a shell without the module asks once and says nothing", async (browser) => {
