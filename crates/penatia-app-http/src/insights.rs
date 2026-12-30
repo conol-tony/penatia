@@ -447,7 +447,7 @@ impl InsightsState {
                 Err(InsightsError::GateRejected)
             }
             // No check failed: keep the tickets.
-            Ok(Err(_)) | Err(_) => Err(owner_check_unavailable()),
+            Ok(Err(_)) | Err(_) => Err(data_unavailable()),
         }
     }
 
@@ -477,7 +477,7 @@ impl InsightsState {
                 {
                     Ok(Ok(h)) => h,
                     // No check was made, so none failed: keep the tickets.
-                    Ok(Err(_)) | Err(_) => return Err(owner_check_unavailable()),
+                    Ok(Err(_)) | Err(_) => return Err(data_unavailable()),
                 };
                 match held {
                     Some((sampled_ms, guard)) => {
@@ -508,10 +508,10 @@ impl InsightsState {
     }
 }
 
-/// The database did not say whether the owner still has access: it failed, or did
-/// not answer in time. This refuses nobody, so it must not look like the fallback,
-/// which the web application takes to mean that Insights is switched off.
-fn owner_check_unavailable() -> InsightsError {
+/// Something fails that the owner should get: the database did not say whether they
+/// still have access, or a file of the module cannot be served. This refuses nobody,
+/// so it must not look like an installation without Insights.
+fn data_unavailable() -> InsightsError {
     InsightsError::Unavailable("insights data temporarily unavailable".to_owned())
 }
 
@@ -625,7 +625,7 @@ async fn gate_middleware(
             return fallback_not_found();
         }
         // Everything the request itself proves has passed, so this is the owner.
-        Ok(Err(_)) | Err(_) => return handlers::map_error(owner_check_unavailable()),
+        Ok(Err(_)) | Err(_) => return handlers::map_error(data_unavailable()),
     }
 
     req.extensions_mut().insert(verified);

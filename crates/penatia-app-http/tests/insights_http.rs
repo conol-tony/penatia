@@ -1864,6 +1864,7 @@ async fn gate_matrix_recheck_lock_expiry_and_revocation() {
     {
         let pdir = TempDir::new("gate_priv");
         std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+        std::fs::write(pdir.path().join("module.css"), ".a {}").unwrap();
         let h = Harness::build("gate", false, None, Some(pdir.path().to_path_buf()), None)
             .await
             .unwrap();
@@ -2451,7 +2452,7 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
     };
     let lock = RoleLock::acquire(&base_url).await;
 
-    // A. Empty private dir -> modules: []
+    // A. Empty private dir -> unavailable, for the owner
     {
         let empty_dir = TempDir::new("empty_mod");
         let h = Harness::build(
@@ -2463,10 +2464,8 @@ async fn module_routes_tickets_redaction_block_errors_and_validation() {
         )
         .await
         .unwrap();
-        let (st, _, raw) = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
-        assert_eq!(st, StatusCode::OK);
-        let v: Value = serde_json::from_slice(&raw).unwrap();
-        assert_eq!(v, json!({"modules": []}));
+        let resp = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
+        assert_unavailable(&resp, "empty private directory");
         h.teardown().await;
     }
 
@@ -3526,6 +3525,7 @@ async fn review_round1_http_security_deadlines_origins_and_wire_errors() {
     {
         let pdir = TempDir::new("r1_wire");
         std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+        std::fs::write(pdir.path().join("module.css"), ".a {}").unwrap();
         let h = Harness::build("r1_wire", true, None, Some(pdir.path().to_path_buf()), None)
             .await
             .unwrap();
@@ -4122,6 +4122,7 @@ async fn review_round2_endless_grant_and_lock_timeout_keep_the_owner() {
     let lock = RoleLock::acquire(&base_url).await;
     let pdir = TempDir::new("mod_lock");
     std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    std::fs::write(pdir.path().join("module.css"), ".a {}").unwrap();
     let dir = Some(pdir.path().to_path_buf());
     let h = Harness::build("r2_lock", true, None, dir, None)
         .await
@@ -4290,6 +4291,7 @@ async fn review_round4_a_database_without_an_answer_is_unavailable_not_absent() 
     let lock = RoleLock::acquire(&base_url).await;
     let pdir = TempDir::new("mod_down");
     std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    std::fs::write(pdir.path().join("module.css"), ".a {}").unwrap();
     let mut h = Harness::build("r4_down", true, None, None, None)
         .await
         .unwrap();
@@ -4419,6 +4421,108 @@ async fn review_round4_a_database_without_an_answer_is_unavailable_not_absent() 
     lock.release().await;
 }
 
+/// The owner is told when a file of the module cannot be served, whichever it is,
+/// and gets the module as soon as both files are there. Nobody else learns of it.
+#[tokio::test]
+async fn review_round5_an_incomplete_module_is_unavailable_for_the_owner_alone() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let web = TempDir::new("mod_parts");
+    let dir = web.path().join("web-private");
+    let (script, style) = (dir.join("module.js"), dir.join("module.css"));
+    let h = Harness::build("r5_module", true, None, Some(dir.clone()), None)
+        .await
+        .unwrap();
+    // The same gateway with Insights switched off.
+    let off = penatia_app_http::router(h.app.clone());
+    let fallback = h.send(h.owner_req(Method::GET, "/api/v1/nope")).await;
+    assert_eq!(fallback.0, StatusCode::NOT_FOUND);
+
+    let request = |host: &str, token: Option<&str>| {
+        let mut req = Request::builder()
+            .uri("/api/v1/modules")
+            .header(header::HOST, host);
+        if let Some(token) = token {
+            req = req.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        req.body(Body::empty()).unwrap()
+    };
+    let check = |label: &'static str, served: bool| {
+        let (h, off, fallback, request) = (&h, &off, &fallback, &request);
+        async move {
+            let owner = h.send(request(HOST, Some(OWNER_TOKEN))).await;
+            if served {
+                assert_eq!(owner.0, StatusCode::OK, "{label}");
+                let body: Value = serde_json::from_slice(&owner.2).unwrap();
+                let module = &body["modules"][0];
+                for (field, content) in [("script", "export default {};"), ("style", ".a {}")] {
+                    let path = module[field].as_str().unwrap();
+                    let (status, _, bytes) = h.send(h.owner_req(Method::GET, path)).await;
+                    assert_eq!(status, StatusCode::OK, "{label} {field}");
+                    assert_eq!(bytes, content.as_bytes(), "{label} {field}");
+                }
+            } else {
+                assert_unavailable(&owner, label);
+            }
+            for (who, host, token) in [
+                ("no token", HOST, None),
+                ("wrong token", HOST, Some("wrong")),
+                ("second admin", HOST, Some(ADMIN2_TOKEN)),
+                ("reader", HOST, Some(READER_TOKEN)),
+                ("foreign host", "example.org", Some(OWNER_TOKEN)),
+            ] {
+                let resp = h.send(request(host, token)).await;
+                assert_eq_fallback(&resp, fallback, &format!("{label}, {who}"));
+            }
+            for token in [None, Some(OWNER_TOKEN), Some(ADMIN2_TOKEN)] {
+                let resp = off.clone().oneshot(request(HOST, token)).await.unwrap();
+                let (parts, body) = resp.into_parts();
+                let bytes = body.collect().await.unwrap().to_bytes().to_vec();
+                let resp = (parts.status, parts.headers, bytes);
+                assert_eq_fallback(&resp, fallback, &format!("{label}, switched off"));
+            }
+        }
+    };
+
+    check("no directory", false).await;
+    std::fs::create_dir(&dir).unwrap();
+    check("no file", false).await;
+    std::fs::write(&style, ".a {}").unwrap();
+    check("no script", false).await;
+    std::fs::write(&script, "export default {};").unwrap();
+    check("both files", true).await;
+    for file in [&script, &style] {
+        let content = std::fs::read(file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        check("a file was taken away", false).await;
+        std::fs::create_dir(file).unwrap();
+        check("a directory instead of a file", false).await;
+        std::fs::remove_dir(file).unwrap();
+        std::fs::write(file, &content).unwrap();
+        check("the file is back", true).await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |mode| std::fs::set_permissions(file, PermissionsExt::from_mode(mode));
+            mode(0o000).unwrap();
+            // The system administrator can read it all the same.
+            let served = std::fs::read(file).is_ok();
+            check("a file that may not be read", served).await;
+            mode(0o644).unwrap();
+            check("a file that may be read again", true).await;
+        }
+    }
+
+    h.teardown().await;
+    lock.release().await;
+}
+
 /// Without a database, only a request that a route supports is unavailable. A
 /// method without a handler, and an owner without a grant in memory, get the
 /// fallback before the database is asked.
@@ -4435,6 +4539,7 @@ async fn review_round5_refusals_do_not_wait_for_the_database() {
     let lock = RoleLock::acquire(&base_url).await;
     let pdir = TempDir::new("mod_methods");
     std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    std::fs::write(pdir.path().join("module.css"), ".a {}").unwrap();
     let mut h = Harness::build("r5_methods", true, None, None, None)
         .await
         .unwrap();
@@ -4537,7 +4642,9 @@ async fn review_round5_refusals_do_not_wait_for_the_database() {
             core.grants_mut().revoke(id);
         }
     }
-    for (method, path) in &routes {
+    // The module file goes first, while its ticket still exists.
+    let file = std::iter::once(&routes[1]);
+    for (method, path) in file.chain(&routes) {
         port.set(Broken, Broken, Broken);
         let resp = h.send(request(method, path)).await;
         assert_eq_fallback(&resp, &fallback, &format!("no grant {method} {path}"));

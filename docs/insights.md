@@ -268,7 +268,7 @@ All Insights endpoints live under `/api/v1/insights`, return `application/json; 
 
 | # | Method & Path | Response & Behaviour |
 |---|---|---|
-| M1 | `GET /api/v1/modules` | Returns `{ "modules": [ { "id": "insights", "script": "/api/v1/modules/a/<ticket>/module.js", "style": "/api/v1/modules/a/<ticket>/module.css" } ] }` when `module.js` exists in the private web directory (`style` is `null` if `module.css` is absent; `modules: []` if the directory is missing or empty). Issues a fresh 256-bit (32-byte, 64-hex) random ticket (`120 s` TTL, `16`-entry **FIFO / oldest-dropped** cap per gateway instance). |
+| M1 | `GET /api/v1/modules` | Returns `{ "modules": [ { "id": "insights", "script": "/api/v1/modules/a/<ticket>/module.js", "style": "/api/v1/modules/a/<ticket>/module.css" } ] }` when `module.js` and `module.css` can both be read in the private web directory. If one of them is missing or unreadable, or there is no web root, the owner gets `503 {"error":"insights data temporarily unavailable","code":"unavailable"}`, and the gateway's log names the file. The files are checked at every request, so no restart is needed once they are back. Issues a fresh 256-bit (32-byte, 64-hex) random ticket (`120 s` TTL, `16`-entry **FIFO / oldest-dropped** cap per gateway instance). |
 | M2 | `GET /api/v1/modules/a/{ticket}/{file}` | Serves only `module.js` (`text/javascript; charset=utf-8`) or `module.css` (`text/css; charset=utf-8`) from the private web directory with `Cache-Control: no-store` and `X-Content-Type-Options: nosniff`. Any other filename is refused with the fallback `404` before the ticket is looked up, and does not affect the ticket. An expired or evicted ticket gets the same fallback, and a failed live owner check also discards the ticket permanently. |
 
 ### Error Envelope
@@ -295,6 +295,7 @@ These conventions are fixed in the backend implementation and golden fixtures so
 - **Prepared evidence**: the tables `ledger.month_review`, `merchant`, `merchant_run`, `regular_merchant`, `month_coverage`, `merchant_queue` and `month_queue`, their triggers and their grants to `insights_web` are not in Contract §3.2 and §3.3.
 - **Supported dates**: the first supported year (1900) is not in the contract.
 - **Unavailable database**: Contract §2.1 says both that its gate answers everything else with `404` and that an unreachable database gives `503`. By the orchestrator's ruling it is `503 unavailable` once the parts of the owner's check that need no database have passed (section 3).
+- **Incomplete module**: Contract §2.1 answers `modules: []` without `module.js` and `style: null` without `module.css`. By the orchestrator's ruling both are `503 unavailable`, because the pages could not tell them from an installation without Insights.
 - **Existing pairs stand**: Contract §2.3 lets the closest date win. This decides among rows that are free; a pair that already exists is not reopened by an added row, because an earlier report would change.
 
 ---

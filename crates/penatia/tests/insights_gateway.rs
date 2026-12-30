@@ -1306,7 +1306,7 @@ origin = "http://127.0.0.1:{PORT}"
         enabled_toml,
         Some((
             &[("index.html", "<!doctype html><h1>Public</h1>")],
-            &[("module.js", "export default {};")],
+            &[("module.js", "export default {};"), ("module.css", ".a {}")],
         )),
         &[("PENATIA_INSIGHTS_WEB_DB_PASSWORD", WEB_PASSWORD)],
         &[],

@@ -21,7 +21,7 @@ use serde::de::{DeserializeOwned, DeserializeSeed, IntoDeserializer, MapAccess, 
 use serde_json::{Value, json};
 use tokio::time::Instant;
 
-use super::{InsightsState, VerifiedOwner, fallback_not_found, with_no_store};
+use super::{InsightsState, VerifiedOwner, data_unavailable, fallback_not_found, with_no_store};
 
 const MAX_JSON_BYTES: usize = 32 * 1024;
 const MAX_CSV_BYTES: usize = 1024 * 1024;
@@ -522,6 +522,18 @@ async fn read_json_body<T: DeserializeOwned>(
 // M1 & M2 — Module routes
 // ============================================================================
 
+/// The first file of the module that is not a file the gateway may read.
+async fn first_unservable(dir: &std::path::Path) -> Option<&'static str> {
+    for file in ["module.js", "module.css"] {
+        let path = dir.join(file);
+        let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
+        if !is_file || tokio::fs::File::open(&path).await.is_err() {
+            return Some(file);
+        }
+    }
+    None
+}
+
 pub(crate) async fn modules_descriptor(
     State(state): State<InsightsState>,
     req: Request,
@@ -533,57 +545,29 @@ pub(crate) async fn modules_descriptor(
         return finalize_response(&state, &owner, resp).await;
     }
 
-    let work_deadline = owner.work_deadline();
-    let (has_js, has_css) = match &state.private_dir {
+    // The owner's module is both files. Without one of them it is unavailable: an
+    // empty list would look like an installation without Insights.
+    let missing = match &state.private_dir {
         Some(dir) => {
-            let js_res =
-                tokio::time::timeout_at(work_deadline, tokio::fs::metadata(dir.join("module.js")))
-                    .await;
-            let js = match js_res {
-                Ok(Ok(m)) => m.is_file(),
-                Ok(Err(_)) => false,
-                Err(_) => {
-                    return finalize_response(
-                        &state,
-                        &owner,
-                        map_error(InsightsError::Timeout("request timed out".to_owned())),
-                    )
-                    .await;
+            let check = first_unservable(dir);
+            match tokio::time::timeout_at(owner.work_deadline(), check).await {
+                Ok(None) => None,
+                Ok(Some(file)) => {
+                    tracing::warn!(file, "the private web directory cannot serve this file");
+                    Some(data_unavailable())
                 }
-            };
-            let css = if js {
-                match tokio::time::timeout_at(
-                    work_deadline,
-                    tokio::fs::metadata(dir.join("module.css")),
-                )
-                .await
-                {
-                    Ok(Ok(m)) => m.is_file(),
-                    Ok(Err(_)) => false,
-                    Err(_) => {
-                        return finalize_response(
-                            &state,
-                            &owner,
-                            map_error(InsightsError::Timeout("request timed out".to_owned())),
-                        )
-                        .await;
-                    }
-                }
-            } else {
-                false
-            };
-            (js, css)
+                Err(_) => Some(InsightsError::Timeout("request timed out".to_owned())),
+            }
         }
-        None => (false, false),
+        None => Some(data_unavailable()),
     };
+    if let Some(e) = missing {
+        return finalize_response(&state, &owner, map_error(e)).await;
+    }
 
     // Recheck (c)-(e) BEFORE publishing any ticket (§2.1 step 3)
     if let Err(e) = state.recheck_read(&owner).await {
         return map_error(e);
-    }
-
-    if !has_js {
-        return with_no_store((StatusCode::OK, Json(json!({ "modules": [] }))).into_response());
     }
 
     let now_ms = state.now_ms();
@@ -592,7 +576,7 @@ pub(crate) async fn modules_descriptor(
         Err(e) => return map_error(e),
     };
     let script = format!("/api/v1/modules/a/{ticket}/module.js");
-    let style = has_css.then(|| format!("/api/v1/modules/a/{ticket}/module.css"));
+    let style = format!("/api/v1/modules/a/{ticket}/module.css");
     with_no_store(
         (
             StatusCode::OK,
