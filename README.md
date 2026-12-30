@@ -275,6 +275,8 @@ node web/test/locations.cjs
 # The Locations pages and the Insights pages, from the build and without a server
 node web/test/places.cjs
 node web/test/insights.cjs
+# Both together in one session
+node web/test/combined.cjs
 env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
 ```
@@ -292,9 +294,11 @@ Screenshots go to the supplied directory (default `/tmp/penatia-dashboard`).
 ### Check Insights and Locations together
 
 `web/test/journey.cjs` drives the real gateway, collector and PostgreSQL in
-Chrome: Insights off and on, other logins, provider stubs, an import, a restart
-and moving devices. It needs a **disposable PostgreSQL cluster** and `psql`,
-makes a database of its own there and drops it at the end. Do not run it
+Chrome: Insights off and on, other logins, provider stubs, an import, duplicates
+and rules, a restart, moving devices, access withdrawn while a page is open, the
+keyboard alone and touch. It then replays all nine sources at fixed instants in
+two more databases. It takes about a minute. It needs a **disposable PostgreSQL cluster** and `psql`,
+makes databases of its own there and drops them at the end. Do not run it
 together with the two suites below; they share device ports.
 
 ```sh

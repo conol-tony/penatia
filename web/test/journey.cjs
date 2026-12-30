@@ -6,12 +6,12 @@
 // `cargo build -p penatia -p penatia-insights-collector`, `cargo build -p penatia-insights-collector --example testbed`
 // and `cargo xtask plugins`:
 //   PENATIA_TEST_DATABASE_URL=postgres://… node web/test/journey.cjs [screenshot directory]
-// The address must belong to the superuser of a DISPOSABLE cluster: the journey makes a database of its own there,
-// drops it at the end, and sets the passwords of the Penatia roles. PENATIA_TEST_BIN_DIR is the directory of the
+// The address must belong to the superuser of a DISPOSABLE cluster: the journey makes databases of its own there,
+// drops them at the end, and sets the passwords of the Penatia roles. PENATIA_TEST_BIN_DIR is the directory of the
 // binaries (default target/debug). It uses the same device ports as provisioning.cjs; do not run both at once.
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
-const { randomBytes, createHmac, createECDH, hkdfSync } = require("node:crypto");
+const { randomBytes, randomUUID, createHmac, createECDH, hkdfSync } = require("node:crypto");
 const { spawn, execFileSync, execFile } = require("node:child_process");
 const { once } = require("node:events");
 const fs = require("node:fs");
@@ -22,6 +22,7 @@ const readline = require("node:readline");
 const { promisify } = require("node:util");
 const { setTimeout: sleep } = require("node:timers/promises");
 const { startStub } = require("./journey-stub.cjs");
+const { replay } = require("./journey-replay.cjs");
 const { loadManifest } = require("./fixtures/places/manifest.cjs");
 const { T } = require("./fixtures/places/engine.cjs");
 
@@ -41,7 +42,9 @@ fs.mkdirSync(shots, { recursive: true });
 
 const tokens = { owner: random(), second: random(), reader: random() };
 const secret = { app: random(), telemetry: random(), web: random(), config: random(), collector: random() };
-const dbName = `penatia_journey_${process.pid}_${Date.now()}`;
+const mainDb = `penatia_journey_${process.pid}_${Date.now()}`;
+const databases = new Set([mainDb]);
+let dbName = mainDb;
 const database = (name, user, password) => {
   const url = new URL(cluster);
   url.pathname = `/${name}`;
@@ -50,6 +53,14 @@ const database = (name, user, password) => {
 };
 const sql = (text, name = dbName) =>
   execFileSync("psql", ["-XAtq", "-v", "ON_ERROR_STOP=1", database(name), "-c", text], { encoding: "utf8" }).trim();
+/** From now on everything works on this database. `template` makes it: null means that it is there. */
+function useDatabase(name, template) {
+  dbName = name ? `${mainDb}_${name}` : mainDb;
+  if (name && template !== null) {
+    sql(`CREATE DATABASE "${dbName}"${template ? ` TEMPLATE "${mainDb}_${template}"` : ""}`, "postgres");
+    databases.add(dbName);
+  }
+}
 const logins = () => sql(`SELECT string_agg(rolname || '=' || rolcanlogin, ' ' ORDER BY rolname) FROM pg_roles WHERE rolname IN ('${ROLES.join("','")}')`);
 
 let gateway, browser, lock, stub, port, origin, current;
@@ -162,9 +173,14 @@ async function api(url, options = {}) {
 }
 
 /** A signed-in browser that records what it asked for and what went wrong. */
-async function open(role, { hash = "", width = 1440, height = 900, colorScheme = "dark", module = role === "owner" } = {}) {
-  const context = await browser.newContext({ viewport: { width, height }, colorScheme, reducedMotion: "reduce", timezoneId: "Asia/Singapore", locale: "en-GB" });
-  await context.addInitScript((token) => localStorage.setItem("penatia.token", token), tokens[role]);
+async function open(role, { hash = "", width = 1440, height = 900, colorScheme = "dark", touch = false, module = role === "owner" } = {}) {
+  const context = await browser.newContext({ viewport: { width, height }, hasTouch: touch, isMobile: touch, colorScheme, reducedMotion: "reduce", timezoneId: "Asia/Singapore", locale: "en-GB" });
+  // Only at the first start: a later one finds what the page left, also a changed token.
+  await context.addInitScript((token) => {
+    if (location.protocol === "about:" || sessionStorage.getItem("journey.signed-in")) return;
+    sessionStorage.setItem("journey.signed-in", "1");
+    localStorage.setItem("penatia.token", token);
+  }, tokens[role]);
   const page = (current = await context.newPage());
   page.setDefaultTimeout(10_000);
   const seen = [], errors = [];
@@ -499,15 +515,78 @@ async function insights() {
   console.log("Collector: configuration, provider stubs, a refused key and the recovery reach the page");
 }
 
+/** The two rows of one purchase stand as a pair until the owner decides; the bank's row and the note stay. */
+async function duplicate(page, personal) {
+  const pair = () => sql("SELECT string_agg(origin || ' ' || booked_on || ' ' || status || ' ' || coalesce(superseded_by::text, '-'), ', ' ORDER BY booked_on) FROM ledger.transaction WHERE amount = -186.20 AND account = 'dbs-savings'");
+  const before = await personal();
+  const [manual, bank] = ["2026-12-24", "2026-12-25"].map((day) => before.transactions.find((t) => t.merchant === "Burnt Ends" && t.day === day));
+  assert.equal(manual?.duplicate_of, bank?.id, `the pair: ${JSON.stringify([manual, bank])}`);
+  assert.equal(sql("SELECT count(*) FROM ledger.transaction WHERE duplicate_of IS NOT NULL"), "1", pair());
+  const row = page.locator(".ins-row", { hasText: "Burnt Ends" }).filter({ hasText: "Possible duplicate" });
+  await row.getByRole("button", { name: "Compare" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Same purchase" }).click();
+  await dialog.waitFor({ state: "detached" });
+  await row.waitFor({ state: "detached" });
+  const after = await personal();
+  const left = after.transactions.filter((t) => t.merchant === "Burnt Ends");
+  assert.deepEqual(left.map((t) => [t.id, t.day, t.note, t.provisional]), [[bank.id, "2026-12-25", "Dinner", false]], pair());
+  assert.equal(after.summary.spent, before.summary.spent, "the purchase counts once before and after");
+}
+
+/** A rule made in the browser changes the rows its preview named; a rule that stands is not replaced. */
+async function rules(page, add) {
+  const count = () => sql("SELECT count(*) FROM ledger.rule");
+  const seeded = count();
+  const review = (merchant) => page.locator(".ins-row", { hasText: merchant }).getByRole("button", { name: /^Choose category/ }).first();
+  const dialog = page.getByRole("dialog");
+  await review("SQ *KIOSK").click();
+  await dialog.locator('select[name="category"]').selectOption("Dining");
+  await dialog.getByRole("checkbox", { name: "Apply to future matches" }).check();
+  await dialog.getByText("Also changes 1 existing transaction").waitFor();
+  assert.match(await dialog.innerText(), /Contains “SQ \*KIOSK” → Dining/);
+  await dialog.getByRole("button", { name: "Save category and rule" }).click();
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(sql("SELECT string_agg(category || ' ' || category_by, ', ' ORDER BY category_by) FROM ledger.transaction WHERE description LIKE 'SQ *KIOSK%'"), "Dining manual, Dining rule");
+  assert.equal(Number(count()), Number(seeded) + 1);
+
+  // The seeded rule GRAB → Transport rests while the entry is made; otherwise the entry has its category already and
+  // the page does not offer to choose one.
+  sql("UPDATE ledger.rule SET enabled = false WHERE pattern = 'GRAB'");
+  await add({ merchant: "GRAB 123", amount: "5.00", day: "2026-12-26" });
+  sql("UPDATE ledger.rule SET enabled = true WHERE pattern = 'GRAB'");
+  const state = () => sql(`SELECT coalesce(t.category, '-') || '|' || coalesce(t.category_by, '-') || '|' || t.version || '|' || (SELECT string_agg(r::text, ' ' ORDER BY id) FROM ledger.rule r) FROM ledger.transaction t WHERE merchant = 'GRAB 123'`);
+  const before = state();
+  await review("GRAB 123").click();
+  await dialog.locator('select[name="category"]').selectOption("Shopping");
+  await dialog.getByRole("checkbox", { name: "Apply to future matches" }).check();
+  await dialog.getByText("Contains “GRAB” → Shopping").waitFor();
+  const refused = page.waitForResponse((r) => r.request().method() === "POST" && /\/transactions\/\d+\/category$/.test(new URL(r.url()).pathname));
+  await dialog.getByRole("button", { name: "Save category and rule" }).click();
+  const answer = await refused;
+  const body = await answer.json();
+  assert.deepEqual([answer.status(), body.code, body.category, body.flow], [409, "rule_exists", "Transport", null], JSON.stringify(body));
+  await dialog.getByText("A rule for this pattern already exists for category “Transport”.").waitFor();
+  assert.equal(state(), before, "a refused rule writes nothing");
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  console.log("Duplicate resolved, a file with a bad row, a new rule and a refused one, all in the browser");
+}
+
 async function money() {
+  // The categories come with the migration, the rules from the fixtures (CONTRACT.md §8.5); no transaction.
+  const base = fs.readFileSync(path.join(ROOT, "crates/penatia-store/tests/fixtures/insights/base.sql"), "utf8");
+  const seed = base.split("\n").filter((line) => line.startsWith("INSERT INTO ledger.rule ") || /setval.*'ledger\.rule'/.test(line));
+  assert.equal(seed.length, 29);
+  sql(seed.join("\n"));
   const app = await open("owner", { hash: "#/insights/spending/personal?month=2026-12" });
   const { page } = app;
-  const csv = path.join(__dirname, "fixtures/insights/requests/dbs-savings-dec-clean.csv");
-  async function choose() {
+  const file = (name) => path.join(__dirname, "fixtures/insights/requests", name);
+  async function choose(csv = file("dbs-savings-dec-clean.csv"), account = "dbs-savings") {
     await page.getByRole("button", { name: "Import CSV" }).first().click();
     const dialog = page.locator(".ins-dialog");
     await dialog.locator('input[type="file"]').setInputFiles(csv);
-    await dialog.locator('input[name="account"]').fill("dbs-savings");
+    await dialog.locator('input[name="account"]').fill(account);
     const period = dialog.locator('input[type="checkbox"]');
     if (!(await period.isChecked())) await period.check();
     await dialog.locator('input[name="period_from"]').fill("2026-12-24");
@@ -515,19 +594,52 @@ async function money() {
     await dialog.getByRole("button", { name: /Preview/i }).click();
     return dialog;
   }
+  const personal = () => api("insights/spending/personal?month=2026-12");
+  async function add(fields) {
+    await page.getByRole("button", { name: "Add transaction" }).click();
+    const form = page.getByRole("dialog");
+    for (const [name, value] of Object.entries(fields)) await form.locator(`input[name="${name}"]`).fill(value);
+    await form.getByRole("button", { name: "Save transaction" }).click();
+    await form.waitFor({ state: "detached" });
+  }
+
+  // On an empty ledger: a purchase entered by hand, and later the bank's row of the same purchase. The form offers
+  // only accounts that have a row or an import, so this first entry names its account in a request (§8.5).
+  await text(page, "Add transaction");
+  assert.equal((await personal()).transactions.length, 0, "the ledger is empty");
+  const entry = { client_id: randomUUID(), merchant: "Burnt Ends", amount: "186.20", day: "2026-12-24", flow: "spend", category: null, note: "Dinner", account: "dbs-savings" };
+  const added = await request("/api/v1/insights/ledger/transactions", { token: tokens.owner, method: "POST", body: entry });
+  assert.equal(added.status, 201, added.text);
+  await page.reload();
+  await text(page, "Manual · provisional");
   let dialog = await choose();
   await dialog.getByRole("button", { name: /Import \d+ new/i }).click();
   await dialog.waitFor({ state: "detached" });
   await text(page, "Burnt Ends");
   const rows = sql("SELECT count(*) FROM ledger.transaction WHERE account = 'dbs-savings'");
   assert(Number(rows) >= 8, `${rows} rows`);
-  app.expect((p, status) => status === 409 && p.startsWith("/api/v1/insights/ledger/imports"));
+  await duplicate(page, personal);
+  app.expect((p, status) => status === 409 && /^\/api\/v1\/insights\/ledger\/(imports|transactions\/\d+\/category)$/.test(p));
   dialog = await choose();
   await text(page, "8 duplicates");
   await dialog.getByRole("button", { name: "Confirm import" }).click();
   await text(page, "already imported");
   assert.equal(sql("SELECT count(*) FROM ledger.transaction WHERE account = 'dbs-savings'"), rows, "a second import adds nothing");
   await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+
+  // A file with a row that cannot be read stores the other rows and certifies no day.
+  dialog = await choose(file("dbs-savings-dec.csv"), "dbs-second");
+  await text(page, "Statement period will not be recorded because 1 row could not be read");
+  await dialog.getByRole("button", { name: /Import \d+ new|Confirm import/ }).click();
+  await dialog.waitFor({ state: "detached" });
+  await text(page, "statement period was not recorded because a row could not be read");
+  assert.equal(
+    sql("SELECT string_agg(account || ' ' || rows_new || ' ' || rows_rejected || ' ' || coalesce(period_from || '..' || period_to, 'none'), ', ' ORDER BY account) FROM ledger.import_batch"),
+    "dbs-savings 8 0 2026-12-24..2026-12-28, dbs-second 8 1 none",
+  );
+  assert.equal((await personal()).coverage.accounts.find((a) => a.account === "dbs-second").rows_only, true);
+  await rules(page, add);
 
   await page.evaluate(() => { location.hash = "#/insights/wealth"; });
   await page.getByRole("button", { name: "Update a balance" }).click();
@@ -617,6 +729,17 @@ async function places(b) {
   await text(page, "43%");
   await page.evaluate(() => { location.hash = "#/devices?at=1/1"; });
   await text(page, "Journey box");
+  // A start at the root opens Today and leaves the chosen room for Overview.
+  const room = () => page.evaluate(() => sessionStorage.getItem("penatia.overview.at"));
+  await until("the saved room", async () => (await room()) === "1/1");
+  await page.goto("about:blank");
+  await page.goto(`${origin}/`);
+  await page.waitForFunction(() => location.hash === "#/insights" && document.querySelector("h1")?.textContent.includes("Today"));
+  await page.locator('main a[href="#/locations/1/1"]').first().waitFor();
+  assert.equal(await room(), "1/1", "the room after a start at the root");
+  await page.locator('nav.rail a[href^="#/devices"]').first().click();
+  await text(page, "Journey box");
+  assert.equal(decodeURIComponent(await page.evaluate(() => location.hash)), "#/devices?at=1/1");
   app.clean("Locations with Insights");
 
   // Both halves at every size, in both colours.
@@ -651,6 +774,214 @@ async function places(b) {
   console.log("Locations: move, Undo across the private pages, bulk move, a live computer, a reader, every size");
 }
 
+// ---- Withdrawal and sign-in while the page is open ----
+
+async function access() {
+  const own = "kind = 'user' AND name = 'owner'";
+  const owner = sql(`SELECT id FROM app.principals WHERE ${own} AND revoked_at IS NULL`);
+  const digest = sql(`SELECT encode(token_sha256, 'hex') FROM app.principals WHERE id = ${owner}`);
+  const written = () => sql("SELECT count(*) || '|' || coalesce(max(id), 0) FROM ledger.transaction");
+  const nothingPrivate = async (page, what) => {
+    await page.waitForFunction(() => !document.querySelector('[class*="ins-"], link[href*="/modules/a/"]')).catch(() => assert.fail(`${what}: a private element stays`));
+    assert(!/money & work|wealth|spending/i.test(await page.locator("body").innerText()), `${what}: a private word stays`);
+  };
+  for (const [what, withdraw, restore] of [
+    ["revoked", `UPDATE app.principals SET revoked_at = now() WHERE id = ${owner}`, `UPDATE app.principals SET revoked_at = NULL WHERE id = ${owner}`],
+    ["grant expired", `UPDATE app.grants SET expires_at = now() - interval '1 minute' WHERE principal_id = ${owner}`, `UPDATE app.grants SET expires_at = NULL WHERE principal_id = ${owner}`],
+    ["token replaced", `UPDATE app.principals SET token_sha256 = decode(repeat('ab', 32), 'hex') WHERE id = ${owner}`, `UPDATE app.principals SET token_sha256 = decode('${digest}', 'hex') WHERE id = ${owner}`],
+  ]) {
+    const app = await open("owner", { hash: "#/insights/spending/personal?month=2026-12" });
+    await text(app.page, "Burnt Ends");
+    await app.page.getByRole("button", { name: "Add transaction" }).click();
+    const form = app.page.getByRole("dialog");
+    await form.locator('input[name="merchant"]').fill("Too late");
+    await form.locator('input[name="amount"]').fill("1.00");
+    const ticket = (await api("modules")).modules[0].script;
+    assert.equal((await request(ticket)).status, 200);
+    const before = written();
+    app.expect((p, status) => status === 404 && /^\/api\/v1\/(insights\/|modules$)/.test(p));
+    try {
+      sql(withdraw);
+      await form.getByRole("button", { name: "Save transaction" }).click();
+      await nothingPrivate(app.page, what);
+      assert.equal(written(), before, `${what}: the write did not land`);
+      const nope = await request("/api/v1/nope", { token: tokens.owner });
+      for (const url of ["/api/v1/modules", "/api/v1/insights/today", ticket]) assert.deepEqual(await request(url, { token: tokens.owner }), nope, `${what}: ${url}`);
+      // The monitoring app goes on, and asks for nothing private any more.
+      const asked = app.seen.length;
+      await app.page.locator('a[href="#/locations"]').first().click();
+      await text(app.page, "Studio");
+      await app.page.waitForTimeout(500);
+      assert.deepEqual(app.seen.slice(asked).filter((p) => p.startsWith("/api/v1/insights")), [], what);
+    } finally {
+      sql(restore);
+    }
+    app.clean(what);
+    await app.context.close();
+    const back = await open("owner");
+    await text(back.page, "Money & work");
+    back.clean(`${what}, then restored`);
+    await back.context.close();
+  }
+
+  // The same browser window goes from the owner to another admin.
+  const app = await open("owner", { hash: "#/insights/wealth" });
+  await text(app.page, "S$51,010.00");
+  await app.page.getByLabel("Gateway menu").click();
+  await app.page.getByRole("button", { name: "Sign out" }).click();
+  await app.page.locator('input[type="password"]').waitFor();
+  await nothingPrivate(app.page, "signed out");
+  const asked = app.seen.length;
+  app.expect((p, status) => status === 404 && p === "/api/v1/modules");
+  await app.page.locator('input[type="password"]').fill(tokens.second);
+  await app.page.keyboard.press("Enter");
+  await text(app.page, "NAS");
+  await app.page.evaluate(() => { location.hash = "#/insights/wealth"; });
+  await text(app.page, "NAS");
+  await app.page.waitForTimeout(500);
+  await nothingPrivate(app.page, "another admin after the owner");
+  const later = app.seen.slice(asked);
+  assert.equal(later.filter((p) => p === "/api/v1/modules").length, 1);
+  assert.deepEqual(later.filter((p) => p.startsWith("/api/v1/insights") || p.startsWith("/api/v1/modules/")), []);
+  assert(!(await app.page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, history.state]))).includes("51,010"));
+  app.clean("a change of the login");
+  await app.context.close();
+  console.log("Access withdrawn in three ways with a form open, and another admin after the owner: nothing private stays");
+}
+
+// ---- Without a mouse, and with a finger ----
+
+async function keyboard() {
+  const app = await open("owner");
+  const { page } = app;
+  await text(page, "Machines");
+  /** Tab until `selector` has the focus; everything on the way must show that it has it. */
+  async function tabTo(selector, name) {
+    for (let i = 0; i < 200; i++) {
+      await page.keyboard.press("Tab");
+      const at = await page.evaluate(([css, label]) => {
+        const el = document.activeElement;
+        if (!el || el === document.body) return { outside: true };
+        const visible = (e) => { const s = getComputedStyle(e); return (s.outlineStyle !== "none" && parseFloat(s.outlineWidth) > 0) || s.boxShadow !== "none"; };
+        const text = (el.getAttribute("aria-label") || el.innerText || "").trim();
+        return { hit: el.matches(css) && (!label || text.includes(label)), shown: visible(el) || (el.parentElement && visible(el.parentElement)), text: `${el.tagName} ${text.slice(0, 40)}` };
+      }, [selector, name]);
+      if (at.outside) continue;
+      assert(at.shown, `the focus on ${at.text} cannot be seen`);
+      if (at.hit) return;
+    }
+    assert.fail(`the keyboard does not reach ${selector} ${name ?? ""} on ${page.url()}`);
+  }
+  const press = async (selector, name) => {
+    await tabTo(selector, name);
+    await page.keyboard.press("Enter");
+  };
+  const heading = (value) => page.waitForFunction((v) => document.querySelector("main h1")?.textContent.includes(v), value);
+  const closes = async (label) => {
+    const dialog = page.getByRole("dialog");
+    await dialog.waitFor();
+    for (let i = 0; i < 25; i++) {
+      await page.keyboard.press("Tab");
+      assert(await page.evaluate(() => Boolean(document.activeElement.closest('[role="dialog"], dialog'))), `${label}: the focus left the dialog`);
+    }
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await page.evaluate(() => (document.activeElement.getAttribute("aria-label") || document.activeElement.innerText).trim()), label, "the focus returns to the button");
+  };
+  await press("nav.rail a", "Spending");
+  await heading("Spending");
+  await press("main :is(a, button)", "Personal");
+  await text(page, "Add transaction");
+  await press("main button", "Add transaction");
+  await closes("Add transaction");
+  await page.keyboard.press("Control+Home");
+  await press('a[href="#/locations"]');
+  await heading("Locations");
+  await press('main a[href^="#/locations/1/4"]');
+  await heading("Bedroom");
+  await page.getByRole("button", { name: "Move for NAS" }).waitFor();
+  await press("main button", "Move for NAS");
+  await closes("Move for NAS");
+  app.clean("the keyboard alone");
+  await app.context.close();
+  console.log("Keyboard: from Today to a dialog of each half and back, the focus always visible");
+}
+
+async function touch() {
+  const app = await open("owner", { width: 390, height: 844, touch: true });
+  const { page } = app;
+  await text(page, "Machines");
+  const tabs = page.locator("nav.ins-tabs");
+  for (const [tab, title] of [["Activity", "Activity"], ["Wealth", "Wealth"], ["Spending", "Spending"], ["Today", "Today"]]) {
+    await tabs.getByText(tab, { exact: true }).tap();
+    await page.locator("main h1", { hasText: title }).waitFor();
+  }
+  await page.locator(".ins-sources-btn").tap();
+  await page.getByRole("dialog").getByText("GitHub").first().waitFor();
+  await page.getByRole("dialog").getByRole("button", { name: /close/i }).first().tap();
+  await page.getByRole("dialog").waitFor({ state: "detached" });
+  await tabs.getByText("Monitoring", { exact: true }).tap();
+  await page.getByRole("dialog").getByRole("link", { name: "Locations" }).first().tap();
+  await page.locator("main h1", { hasText: "Locations" }).waitFor();
+  await page.locator('main a[href^="#/locations/1/4"]').first().tap();
+  await page.locator("main h1", { hasText: "Bedroom" }).waitFor();
+  await page.getByRole("button", { name: "Move for NAS" }).tap();
+  await page.getByRole("dialog").getByRole("button", { name: "Cancel" }).tap();
+  await page.getByRole("dialog").waitFor({ state: "hidden" });
+  const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth);
+  assert(wide <= 0, `${wide} px too wide`);
+  app.clean("touch");
+  await app.context.close();
+  console.log("Touch at 390 px: the tabs, Source status, the Monitoring drawer, a room and its dialog");
+}
+
+/** Insights off again keeps the logins until the operator closes them; on again opens them. */
+async function offAndOn() {
+  const connects = (role, password) => {
+    try {
+      return execFileSync("psql", ["-XAtq", database(dbName, role, password), "-c", "SELECT 1"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() === "1";
+    } catch {
+      return false;
+    }
+  };
+  const all = () => [connects("insights_web", secret.web), connects("insights_config", secret.config), connects("insights_collector", secret.collector)];
+  await stop();
+  await start({ insights: false });
+  await baseAppOnly("owner", "Insights off again");
+  assert.deepEqual(all(), [true, true, true], "off alone closes no login");
+  for (const role of ROLES) sql(`ALTER ROLE ${role} NOLOGIN`);
+  assert.deepEqual(all(), [false, false, false]);
+  await stop();
+  await start({ insights: true });
+  assert.deepEqual(all(), [true, true, true]);
+  const app = await open("owner", { hash: "#/insights/wealth" });
+  await text(app.page, "S$51,010.00");
+  app.clean("on again");
+  await app.context.close();
+  console.log("Insights off, the logins closed, and on again with the same data");
+}
+
+/** The function of docs/insights.md that empties the queue after rows were loaded with SQL, as it stands there. */
+async function drainQueue() {
+  const guide = fs.readFileSync(path.join(ROOT, "docs/insights.md"), "utf8");
+  const block = /```bash\n(drain_queue\(\) \([\s\S]*?)```/.exec(guide)[1].replace("http://127.0.0.1:18080", origin);
+  // The oldest row gets a note that the gateway would refuse, and that must stay as it is.
+  sql(`INSERT INTO ledger.transaction (account, booked_on, amount, description, merchant, origin, fingerprint, note, created_at, updated_at)
+       VALUES ('dbs-savings', '2026-11-02', -1, 'LOADED', 'LOADED', 'manual', 'journey-loaded', E'\\t loaded  ', now(), now())`);
+  const row = () => sql("SELECT version || '|' || (updated_at > created_at) || '|' || amount || '|' || replace(note, E'\\t', '<tab>') || '|' FROM ledger.transaction WHERE fingerprint = 'journey-loaded'");
+  const queued = () => Number(sql("SELECT (SELECT count(*) FROM ledger.merchant_queue) + (SELECT count(*) FROM ledger.month_queue)"));
+  assert(queued() > 0, "the loaded row is queued");
+  assert.equal(row(), "1|false|-1.00|<tab> loaded  |");
+  const env = { PATH: process.env.PATH, HOME: dir, PENATIA_OWNER_TOKEN: tokens.owner, PENATIA_DATABASE_URL: database(dbName) };
+  await promisify(execFile)("bash", ["-c", block], { env, timeout: 60_000 });
+  assert.equal(queued(), 0);
+  assert.match(row(), /^[2-9]\|true\|-1\.00\|<tab> loaded  \|$/);
+  console.log("The guide's function empties the queue and leaves a note as it is");
+}
+
+const testbed = (args, role) =>
+  runCollector("examples/testbed", args, { [role === "config" ? "PENATIA_INSIGHTS_CONFIG_DATABASE_URL" : "PENATIA_INSIGHTS_DATABASE_URL"]: database(dbName, `insights_${role}`, secret[role]) });
+
 async function main() {
   // The lock lives as long as this session.
   lock = spawn("psql", ["-XAtq", database("postgres")], { stdio: ["pipe", "pipe", "inherit"] });
@@ -679,7 +1010,13 @@ async function main() {
   await insights();
   await money();
   await places(b);
+  await access();
+  await keyboard();
+  await touch();
+  await offAndOn();
+  await drainQueue();
   await stop();
+  await replay({ dir, random, sql, api, open, text, testbed, start, stop, useDatabase });
   const log = fs.readFileSync(gatewayLog, "utf8");
   for (const value of [...Object.values(tokens), ...Object.values(secret)]) assert(!log.includes(value), "a secret is in the log of the gateway");
   assert(!/module\.(js|css)/.test(log), "the log names a module file");
@@ -698,7 +1035,7 @@ main()
     stub?.close();
     if (lock) {
       sql(ROLES.map((r) => `DO $$BEGIN IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${r}') THEN ALTER ROLE ${r} NOLOGIN PASSWORD NULL; END IF; END$$;`).join(" "), "postgres");
-      sql(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`, "postgres");
+      for (const name of databases) sql(`DROP DATABASE IF EXISTS "${name}" WITH (FORCE)`, "postgres");
       lock.stdin.end();
     }
   });
