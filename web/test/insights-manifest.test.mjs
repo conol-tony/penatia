@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRequire } from "node:module";
+import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -82,6 +83,26 @@ describe("insights fixture manifest (§8.1)", () => {
       () => loader.lookup({ overlay: "does-not-exist", method: "GET", path: "/api/v1/insights/today" }),
       /Missing fixture manifest entry/,
     );
+  });
+});
+
+describe("join with the answers the gateway's own tests record (§8.1)", () => {
+  it("uses every recorded answer to a request both trees hold, and holds every shared script read", () => {
+    const goldenDir = path.join(here, "../../crates/penatia-app-http/tests/golden/insights");
+    const key = (e) => JSON.stringify([e.overlay, e.role, e.method, e.path, e.query, e.step]);
+    const web = new Map(loadManifest(fixtureDir).manifest.entries.map((e) => [key(e), e]));
+    const read = (dir, file) => JSON.parse(fs.readFileSync(path.join(dir, "bodies", file), "utf8"));
+    const golden = JSON.parse(fs.readFileSync(path.join(goldenDir, "manifest.json"), "utf8")).entries;
+    assert.equal(golden.filter((e) => e.step && web.has(key(e))).length, 18, "the 18 shared reads of §8.5");
+    let joined = 0;
+    for (const entry of golden) {
+      const mine = web.get(key(entry));
+      if (!mine) continue;
+      joined += 1;
+      assert.equal(mine.status, entry.status, key(entry));
+      assert.deepEqual(read(fixtureDir, mine.file), read(goldenDir, entry.file), key(entry));
+    }
+    assert.ok(joined >= 88, `${joined} joined`);
   });
 });
 

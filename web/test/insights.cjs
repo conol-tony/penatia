@@ -1675,7 +1675,7 @@ async function runOverlaysSuite(browser) {
     { overlay: "no-prs", hash: "#/insights/spending/work", mustInclude: ["No merged PRs"] },
     { overlay: "ci-mixed", hash: "#/insights/activity", mustInclude: ["91%", "Timed out"], openTableAndCheck: ["No runs"] },
     { overlay: "awaiting-github", hash: "#/insights/activity", mustInclude: ["Waiting for the first run"] },
-    { overlay: "first-failure", hash: "#/insights/activity", mustInclude: ["connection refused"] },
+    { overlay: "first-failure", hash: "#/insights/activity", mustInclude: ["connection timed out"] },
     { overlay: "new-repo", hash: "#/insights/activity", mustInclude: ["No coverage"] },
     { overlay: "partial-search", hash: "#/insights/activity?range=30d&day=2026-12-27", mustInclude: ["Event lists may be incomplete", "At least 1 commit", "27 Dec"] },
     { overlay: "gap-day", hash: "#/insights/spending/work", mustInclude: ["Partial", "Anthropic"] },

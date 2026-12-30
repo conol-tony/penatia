@@ -2,11 +2,15 @@
 // runs them on every state it writes and insights-manifest.test.mjs on every recorded body. They read only what a body
 // says (ranges, rows, dates) and share no code with the builders.
 
+const { isDeepStrictEqual } = require("node:util");
+
 const sorted = (list) => [...list].sort();
 const cents = (money) => Math.round(Number(money) * 100);
 const nextDay = (day) => new Date(Date.parse(`${day}T00:00:00Z`) + 86_400_000).toISOString().slice(0, 10);
 const lastDayOf = (month) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)), 0)).toISOString().slice(0, 10);
-const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+/** What §2.3 adds up as spending. A counted income row is no spending. */
+const spending = (t) => t.counted && (t.flow === "spend" || t.flow === "refund");
+const same = isDeepStrictEqual;
 
 /** Contradictions inside one /spending/personal body. */
 function personalProblems(body) {
@@ -35,7 +39,7 @@ function personalProblems(body) {
     if (!accounts.some((a) => a.account === account)) out.push(`${account} has bank rows but is not a contributing account`);
   }
 
-  const counted = transactions.filter((t) => t.counted);
+  const counted = transactions.filter(spending);
   const later = prefix ? counted.filter((t) => t.day > prefix).reduce((s, t) => s - cents(t.amount), 0) : null;
   if ((summary.later === null ? null : cents(summary.later)) !== later) out.push(`later is ${summary.later}, must be ${later === null ? null : later / 100}`);
   if ((summary.spent === null) !== (state === "empty")) out.push(`spent is ${summary.spent} in state ${state}`);
@@ -78,7 +82,7 @@ function stateProblems({ sources, today, personal }) {
     for (const value of block.daily.values) {
       const rows = personal.transactions.filter((t) => t.day === day);
       const known = ranges.some((r) => r.from <= day && day <= r.to) || rows.some((t) => t.origin === "manual");
-      const expected = known ? rows.filter((t) => t.counted).reduce((s, t) => s - cents(t.amount), 0) : null;
+      const expected = known ? rows.filter(spending).reduce((s, t) => s - cents(t.amount), 0) : null;
       if ((value === null ? null : cents(value)) !== expected) {
         out.push(`Today's daily value for ${day} is ${value}, must be ${expected === null ? "null: the day is not verified" : expected / 100}`);
       }

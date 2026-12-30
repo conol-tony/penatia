@@ -1,91 +1,91 @@
 {
   "as_of": 1798420320000,
-  "today": {
-    "utc": "2026-12-28",
-    "local": "2026-12-28",
-    "utc_offset_minutes": 480
-  },
-  "sources": [
-    {
-      "id": "github",
-      "name": "GitHub",
-      "kind": "activity",
-      "status": "current",
-      "flags": [
-        "open"
-      ],
-      "day_basis": "utc",
-      "covered_through": "2026-12-28",
-      "data_as_of": 1798419900000,
-      "last_attempt_at": 1798419900000,
-      "last_success_at": 1798419900000,
-      "last_failure_at": null,
-      "last_incomplete_at": null,
-      "next_attempt_at": 1798423500000,
-      "error": null,
-      "note": null
-    }
-  ],
-  "errors": {},
-  "day": "2026-12-28",
-  "repo": null,
-  "state": "open",
-  "commits": 5,
-  "reviews": 0,
-  "ci_passed": 3,
-  "ci_failed": 0,
   "by_repo": [
     {
-      "repo": "fixture/penatia",
+      "commits": 4,
       "name": "penatia",
-      "slot": 1,
-      "commits": 4
+      "repo": "fixture/penatia",
+      "slot": 1
     },
     {
-      "repo": "fixture/conol",
+      "commits": 1,
       "name": "conol",
-      "slot": 2,
-      "commits": 1
+      "repo": "fixture/conol",
+      "slot": 2
     }
   ],
+  "ci_failed": 0,
+  "ci_passed": 3,
+  "commits": 5,
+  "day": "2026-12-28",
+  "errors": {},
+  "lists_complete": true,
   "pull_requests": [],
+  "repo": null,
+  "reviews": 0,
   "runs": [
     {
+      "duration_s": 269,
+      "finished_at": 1798417440000,
       "id": "run:7300000778",
       "repo": "fixture/conol",
       "repo_name": "conol",
-      "workflow": "build",
-      "run_number": 41778,
       "result": "passed",
+      "run_number": 41778,
       "timed_out": false,
-      "duration_s": 269,
-      "finished_at": 1798417440000,
-      "url": "https://github.com/fixture/conol/actions/runs/7300000778"
+      "url": "https://github.com/fixture/conol/actions/runs/7300000778",
+      "workflow": "build"
     },
     {
+      "duration_s": 222,
+      "finished_at": 1798417380000,
       "id": "run:7300000777",
       "repo": "fixture/penatia",
       "repo_name": "penatia",
-      "workflow": "web",
-      "run_number": 41777,
       "result": "passed",
+      "run_number": 41777,
       "timed_out": false,
-      "duration_s": 222,
-      "finished_at": 1798417380000,
-      "url": "https://github.com/fixture/penatia/actions/runs/7300000777"
+      "url": "https://github.com/fixture/penatia/actions/runs/7300000777",
+      "workflow": "web"
     },
     {
+      "duration_s": 216,
+      "finished_at": 1798416420000,
       "id": "run:7300000776",
       "repo": "fixture/penatia",
       "repo_name": "penatia",
-      "workflow": "web",
-      "run_number": 41776,
       "result": "passed",
+      "run_number": 41776,
       "timed_out": false,
-      "duration_s": 216,
-      "finished_at": 1798416420000,
-      "url": "https://github.com/fixture/penatia/actions/runs/7300000776"
+      "url": "https://github.com/fixture/penatia/actions/runs/7300000776",
+      "workflow": "web"
     }
   ],
-  "lists_complete": true
+  "sources": [
+    {
+      "covered_through": "2026-12-28",
+      "data_as_of": 1798419900000,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [
+        "open"
+      ],
+      "id": "github",
+      "kind": "activity",
+      "last_attempt_at": 1798419900000,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": 1798419900000,
+      "name": "GitHub",
+      "next_attempt_at": 1798423500000,
+      "note": null,
+      "status": "current"
+    }
+  ],
+  "state": "open",
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  }
 }

@@ -955,6 +955,18 @@ function makeBaseSources(opts = {}) {
   ];
 
   if (opts.patch) opts.patch(base);
+  // A balance or an import has a time too: that of the entry (12:00 local on its day, or now) and of the file.
+  for (const src of base.filter((x) => x.kind === "manual" || x.kind === "ledger")) {
+    const day = src.covered_through;
+    const imported = { "2026-12-26": "2026-12-27T02:00:00Z", "2026-11-30": "2026-12-01T02:00:00Z" }[day];
+    const at =
+      src.status === "not_configured" || (src.kind === "manual" && !day)
+        ? null
+        : src.kind === "ledger"
+          ? Date.parse(imported ?? T_ISO)
+          : Date.parse(day === TODAY_LOCAL ? T_ISO : `${day}T04:00:00Z`);
+    Object.assign(src, { last_attempt_at: at, last_success_at: at });
+  }
   return base;
 }
 
@@ -1886,7 +1898,7 @@ function toWireTx(r) {
     origin: r.origin,
     provisional: r.provisional,
     duplicate_of: r.duplicate_of,
-    counted: !r.superseded && !r.duplicate_of && (r.flow === "spend" || r.flow === "refund"),
+    counted: !r.superseded && !r.duplicate_of && ["spend", "refund", "income"].includes(r.flow), // §2.3; income is no spending
     note: r.note,
   };
 }
@@ -2427,7 +2439,7 @@ function buildTodayResponse(opts = {}) {
   // Personal daily spend bars
   const pDays = daysRange("2026-12-01", "2026-12-28");
   const personalDailyVals = pDays.map((d) => {
-    const dayRows = personal.transactions.filter((t) => t.day === d && t.counted);
+    const dayRows = personal.transactions.filter((t) => t.day === d && t.counted && t.flow !== "income");
     // §2.3: bank rows prove nothing about their day. Outside the verified ranges only a manual row makes a day known.
     const verified = personal.coverage.ranges.some((r) => r.from <= d && d <= r.to);
     if (!verified && !personal.transactions.some((t) => t.day === d && t.origin === "manual")) return null;
@@ -2444,7 +2456,7 @@ function buildTodayResponse(opts = {}) {
         if (k + 1 > maxD) return null;
         const dStr = `${resp.month}-${String(k + 1).padStart(2, "0")}`;
         for (const t of resp.transactions) {
-          if (t.day === dStr && t.counted) acc -= BigInt(Math.round(Number(t.amount) * 100));
+          if (t.day === dStr && t.counted && t.flow !== "income") acc -= BigInt(Math.round(Number(t.amount) * 100));
         }
         return centsToStr(acc);
       });
@@ -3821,6 +3833,26 @@ const NEW_CSV_ROWS = [
   assert.equal(roa.summary.compared, null, "rows-only-alias must disable month comparison");
 }
 
+// The join of §8.1: where the gateway's own HTTP tests record the answer to the same request, that answer replaces the
+// one made here. The other entries (writes, errors, browser-only states) stay.
+const GOLDEN_DIR = path.join(DIR, "../../../../crates/penatia-app-http/tests/golden/insights");
+let joined = 0;
+{
+  const key = (e) => JSON.stringify([e.overlay, e.role, e.method, e.path, e.query, e.step]);
+  const mine = new Map(entries.map((e) => [key(e), e]));
+  for (const golden of JSON.parse(fs.readFileSync(path.join(GOLDEN_DIR, "manifest.json"), "utf8")).entries) {
+    const entry = mine.get(key(golden));
+    if (!entry) {
+      assert.equal(golden.step, "", `the shared script step ${golden.step} has no entry here`);
+      continue;
+    }
+    assert.deepEqual([golden.method, golden.status, entry.status, entry.file], ["GET", 200, 200, golden.file], key(golden));
+    const body = JSON.parse(fs.readFileSync(path.join(GOLDEN_DIR, "bodies", golden.file), "utf8"));
+    fs.writeFileSync(path.join(BODIES_DIR, entry.file), `${JSON.stringify(body, null, 2)}\n`, "utf8");
+    joined += 1;
+  }
+}
+
 // Sort manifest entries strictly by overlay, role, path, query, method, step (§8.1)
 entries.sort((a, b) =>
   a.overlay.localeCompare(b.overlay) ||
@@ -3837,4 +3869,4 @@ fs.writeFileSync(
   "utf8",
 );
 
-console.log(`Generated ${entries.length} Insights fixture entries into ${DIR}`);
+console.log(`Generated ${entries.length} Insights fixture entries into ${DIR}, ${joined} of them recorded by the gateway`);

@@ -15,8 +15,8 @@
       "day_basis": "local",
       "covered_through": "2026-12-26",
       "data_as_of": null,
-      "last_attempt_at": null,
-      "last_success_at": null,
+      "last_attempt_at": 1798336800000,
+      "last_success_at": 1798336800000,
       "last_failure_at": null,
       "last_incomplete_at": null,
       "next_attempt_at": null,
@@ -617,7 +617,7 @@
       "origin": "csv",
       "provisional": false,
       "duplicate_of": null,
-      "counted": false,
+      "counted": true,
       "note": ""
     },
     {

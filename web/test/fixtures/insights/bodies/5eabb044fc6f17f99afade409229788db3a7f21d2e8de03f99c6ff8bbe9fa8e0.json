@@ -1,40 +1,71 @@
 {
   "as_of": 1798420320000,
-  "today": {
-    "utc": "2026-12-28",
-    "local": "2026-12-28",
-    "utc_offset_minutes": 480
-  },
-  "sources": [
+  "ci": null,
+  "daily": null,
+  "errors": {},
+  "heatmap": null,
+  "latest_runs": null,
+  "pull_requests": null,
+  "range": null,
+  "repo": null,
+  "repos": [
     {
-      "id": "github",
-      "name": "GitHub",
-      "kind": "activity",
-      "status": "not_configured",
-      "flags": [],
-      "day_basis": "utc",
-      "covered_through": null,
-      "data_as_of": null,
-      "last_attempt_at": null,
-      "last_success_at": null,
-      "last_failure_at": null,
-      "last_incomplete_at": null,
-      "next_attempt_at": 1798423500000,
-      "error": null,
-      "note": null
+      "id": "fixture/penatia",
+      "name": "penatia",
+      "slot": 1
+    },
+    {
+      "id": "fixture/conol",
+      "name": "conol",
+      "slot": 2
+    },
+    {
+      "id": "fixture/homelab",
+      "name": "homelab",
+      "slot": 3
+    },
+    {
+      "id": "fixture/daikin-ir",
+      "name": "daikin-ir",
+      "slot": 4
+    },
+    {
+      "id": "fixture/dotfiles",
+      "name": "dotfiles",
+      "slot": 5
+    },
+    {
+      "id": "other",
+      "name": "Other",
+      "slot": null
     }
   ],
-  "errors": {},
-  "state": "not_configured",
-  "range": null,
-  "repos": [],
-  "repo": null,
-  "summary": null,
-  "heatmap": null,
-  "daily": null,
   "repositories": null,
-  "pull_requests": null,
   "reviews_by_repo": null,
-  "ci": null,
-  "latest_runs": null
+  "sources": [
+    {
+      "covered_through": null,
+      "data_as_of": null,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [],
+      "id": "github",
+      "kind": "activity",
+      "last_attempt_at": null,
+      "last_failure_at": null,
+      "last_incomplete_at": null,
+      "last_success_at": null,
+      "name": "GitHub",
+      "next_attempt_at": null,
+      "note": null,
+      "status": "not_configured"
+    }
+  ],
+  "state": "not_configured",
+  "summary": null,
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  }
 }

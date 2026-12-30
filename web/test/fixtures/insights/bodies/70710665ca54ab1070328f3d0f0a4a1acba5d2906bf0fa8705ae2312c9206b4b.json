@@ -1,40 +1,40 @@
 {
   "as_of": 1798420320000,
-  "today": {
-    "utc": "2026-12-28",
-    "local": "2026-12-28",
-    "utc_offset_minutes": 480
-  },
+  "ci": null,
+  "daily": null,
+  "errors": {},
+  "heatmap": null,
+  "latest_runs": null,
+  "pull_requests": null,
+  "range": null,
+  "repo": null,
+  "repos": [],
+  "repositories": null,
+  "reviews_by_repo": null,
   "sources": [
     {
-      "id": "github",
-      "name": "GitHub",
-      "kind": "activity",
-      "status": "not_configured",
-      "flags": [],
-      "day_basis": "utc",
       "covered_through": null,
       "data_as_of": null,
+      "day_basis": "utc",
+      "error": null,
+      "flags": [],
+      "id": "github",
+      "kind": "activity",
       "last_attempt_at": null,
-      "last_success_at": null,
       "last_failure_at": null,
       "last_incomplete_at": null,
+      "last_success_at": null,
+      "name": "GitHub",
       "next_attempt_at": null,
-      "error": null,
-      "note": null
+      "note": null,
+      "status": "not_configured"
     }
   ],
-  "errors": {},
   "state": "not_configured",
-  "range": null,
-  "repos": [],
-  "repo": null,
   "summary": null,
-  "heatmap": null,
-  "daily": null,
-  "repositories": null,
-  "pull_requests": null,
-  "reviews_by_repo": null,
-  "ci": null,
-  "latest_runs": null
+  "today": {
+    "local": "2026-12-28",
+    "utc": "2026-12-28",
+    "utc_offset_minutes": 480
+  }
 }
