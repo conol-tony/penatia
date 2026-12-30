@@ -1696,6 +1696,8 @@ async function runTail(browser) {
   failMain = false;
   const beforeRec = calls.length;
   await page.clock.runFor(10_000);
+  // The clock has sent the request; its reply still needs a moment of real time.
+  await page.locator(".toolbar .paused").first().waitFor({ state: "detached", timeout: 5_000 });
   assert.equal(await page.locator(".toolbar .paused").count(), 0, "recovery full must clear pause banner");
   const recMain = calls.slice(beforeRec).find((c) => c.stream === "main");
   assert(recMain && recMain.buckets === 120, "recovery after error must fetch full window");
