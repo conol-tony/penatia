@@ -281,6 +281,34 @@ pub fn pattern_from_merchant(merchant: &str) -> String {
     trimmed.to_owned()
 }
 
+/// The runs of `length` characters in `upper`, each packed into a number of its own.
+fn runs(upper: &[char], length: usize) -> impl Iterator<Item = i64> + '_ {
+    // A character takes at most 21 bits, so three of them fit.
+    upper.windows(length).map(|run| {
+        run.iter()
+            .fold(0, |packed, c| (packed << 21) | i64::from(u32::from(*c)))
+    })
+}
+
+/// Every one, two and three characters in a row of the upper-cased merchant,
+/// ascending. A merchant contains a pattern only if it has all of its
+/// [`pattern_grams`], so an index on these finds the few merchants to look at.
+pub fn merchant_grams(merchant: &str) -> Vec<i64> {
+    let upper: Vec<char> = merchant.to_uppercase().chars().collect();
+    let grams: BTreeSet<i64> = (1..=3).flat_map(|length| runs(&upper, length)).collect();
+    grams.into_iter().collect()
+}
+
+/// The longest grams of an upper-cased pattern: three characters, or all it has.
+pub fn pattern_grams(pattern_key: &str) -> Vec<i64> {
+    let upper: Vec<char> = pattern_key.chars().collect();
+    let Some(length) = (1..=3).rev().find(|length| *length <= upper.len()) else {
+        return Vec::new();
+    };
+    let grams: BTreeSet<i64> = runs(&upper, length).collect();
+    grams.into_iter().collect()
+}
+
 /// A ledger rule stored in `ledger.rule`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredRule {

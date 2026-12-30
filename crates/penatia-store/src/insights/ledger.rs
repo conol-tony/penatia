@@ -18,6 +18,7 @@ use penatia_insights::personal::{
     is_verified_prefix,
 };
 use penatia_insights::ports::InsightsError;
+use penatia_insights::rules::DUPLICATE_MAX_DAYS;
 use penatia_insights::status::derive_dbs_csv_source;
 use penatia_insights::subscriptions::SubscriptionFacts;
 use penatia_insights::types::{ReviewSummary, Source};
@@ -32,7 +33,7 @@ const UNBOUNDED: &str = "infinity";
 pub(crate) struct AsOf {
     /// Rows recorded after this are not known yet.
     pub at: String,
-    /// Bank rows booked after this day do not count yet.
+    /// Rows booked after this day do not count yet.
     pub today: String,
 }
 
@@ -53,7 +54,7 @@ impl AsOf {
         }
     }
 
-    /// Everything in the ledger. Writes decide and prepare on this.
+    /// Everything in the ledger, also what is booked ahead. Imports decide on this.
     pub(crate) fn latest() -> Self {
         Self {
             at: UNBOUNDED.to_owned(),
@@ -267,9 +268,11 @@ pub(crate) async fn load_dbs_csv_source<C: GenericClient>(
     ))
 }
 
-/// How the ledger at an instant differs from the rows as they are now, because
-/// of bank rows that are recorded later or booked after today.
+/// How the ledger at an instant differs from the rows as they are now and from the
+/// prepared evidence, because of rows that are recorded later or booked after today.
 pub(crate) struct Hidden {
+    /// The day up to which the evidence covers the booked rows.
+    pub prepared_to: String,
     /// Entries that such a bank row replaced or was paired with. At that instant
     /// they stood alone, and are given here as they stood.
     pub restored: Vec<TxRow>,
@@ -277,21 +280,41 @@ pub(crate) struct Hidden {
     review: BTreeMap<Month, (i64, i64)>,
 }
 
-/// Normally there is nothing to find; both lookups use an index.
+/// The day up to which the prepared evidence covers the booked rows.
+pub(crate) async fn load_prepared_to<C: GenericClient>(
+    client: &C,
+) -> Result<String, InsightsError> {
+    let row = client
+        .query_one("SELECT prepared_to::text FROM ledger.state", &[])
+        .await
+        .map_err(map_pg_err)?;
+    Ok(row.get(0))
+}
+
+/// Normally there is nothing to find. The lookups use an index and never touch a row
+/// that is booked ahead: a pair is at most [`DUPLICATE_MAX_DAYS`] apart, so only the
+/// entries of the last days can have a partner there.
 pub(crate) async fn load_hidden<C: GenericClient>(
     client: &C,
     as_of: &AsOf,
 ) -> Result<Hidden, InsightsError> {
+    let prepared_to = load_prepared_to(client).await?;
     let restored = client
         .query(
-            "WITH hidden AS (
+            "WITH later AS (
                  SELECT id FROM ledger.transaction WHERE created_at > ($1::text)::timestamptz
-                 UNION
-                 SELECT id FROM ledger.transaction WHERE origin = 'csv' AND booked_on > ($2::text)::date
              ), entry AS (
-                 SELECT t.id FROM hidden h JOIN ledger.transaction t ON t.duplicate_of = h.id
+                 SELECT t.id FROM later h JOIN ledger.transaction t ON t.duplicate_of = h.id
                  UNION
-                 SELECT t.id FROM hidden h JOIN ledger.transaction t ON t.superseded_by = h.id
+                 SELECT t.id FROM later h JOIN ledger.transaction t ON t.superseded_by = h.id
+                 UNION
+                 SELECT t.id
+                 FROM ledger.transaction t
+                 JOIN ledger.transaction bank ON bank.id = coalesce(t.duplicate_of, t.superseded_by)
+                 WHERE (t.duplicate_of IS NOT NULL OR t.superseded_by IS NOT NULL)
+                   AND t.booked_on > ($2::text)::date - $3::int
+                   AND t.booked_on <= ($2::text)::date
+                   AND bank.booked_on > ($2::text)::date
              )
              SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
                     t.description, t.merchant, t.category, t.category_by, r.pattern,
@@ -300,27 +323,38 @@ pub(crate) async fn load_hidden<C: GenericClient>(
              JOIN ledger.transaction t ON t.id = entry.id
              LEFT JOIN ledger.rule r ON r.id = t.rule_id
              WHERE t.created_at <= ($1::text)::timestamptz
-               AND NOT (t.origin = 'csv' AND t.booked_on > ($2::text)::date)",
-            &[&as_of.at, &as_of.today],
+               AND t.booked_on <= ($2::text)::date",
+            &[&as_of.at, &as_of.today, &(DUPLICATE_MAX_DAYS as i32)],
         )
         .await
         .map_err(map_pg_err)?;
+    // The stored counts cover the rows up to `prepared_to`, whenever recorded.
     let counted = client
         .query(
-            "WITH hidden AS (
-                 SELECT id FROM ledger.transaction WHERE created_at > ($1::text)::timestamptz
-                 UNION
-                 SELECT id FROM ledger.transaction WHERE origin = 'csv' AND booked_on > ($2::text)::date
+            "WITH day AS (
+                 SELECT least(($2::text)::date, ($3::text)::date) AS low,
+                        greatest(($2::text)::date, ($3::text)::date) AS high,
+                        ($2::text)::date > ($3::text)::date AS come
+             ), change AS (
+                 SELECT t.id, CASE WHEN day.come THEN 1 ELSE -1 END AS n
+                 FROM day
+                 JOIN ledger.transaction t ON t.booked_on > day.low AND t.booked_on <= day.high
+                 WHERE NOT day.come OR t.created_at <= ($1::text)::timestamptz
+                 UNION ALL
+                 SELECT t.id, -1
+                 FROM day
+                 JOIN ledger.transaction t ON t.booked_on <= day.low
+                 WHERE t.created_at > ($1::text)::timestamptz
              )
              SELECT date_trunc('month', t.booked_on::timestamp)::date::text,
-                    count(*) FILTER (WHERE t.duplicate_of IS NULL),
-                    count(*) FILTER (WHERE t.duplicate_of IS NOT NULL)
-             FROM hidden h
-             JOIN ledger.transaction t ON t.id = h.id
+                    coalesce(sum(change.n) FILTER (WHERE t.duplicate_of IS NULL), 0),
+                    coalesce(sum(change.n) FILTER (WHERE t.duplicate_of IS NOT NULL), 0)
+             FROM change
+             JOIN ledger.transaction t ON t.id = change.id
              WHERE t.status <> 'superseded'
                AND (t.duplicate_of IS NOT NULL OR (t.flow = 'spend' AND t.category IS NULL))
              GROUP BY 1",
-            &[&as_of.at, &as_of.today],
+            &[&as_of.at, &as_of.today, &prepared_to],
         )
         .await
         .map_err(map_pg_err)?;
@@ -329,8 +363,8 @@ pub(crate) async fn load_hidden<C: GenericClient>(
     for r in &counted {
         let month = parse_day(&r.get::<_, String>(0), "review month")?.month();
         let change = review.entry(month).or_default();
-        change.0 -= r.get::<_, i64>(1);
-        change.1 -= r.get::<_, i64>(2);
+        change.0 += r.get::<_, i64>(1);
+        change.1 += r.get::<_, i64>(2);
     }
     let mut rows = Vec::with_capacity(restored.len());
     for r in &restored {
@@ -345,6 +379,7 @@ pub(crate) async fn load_hidden<C: GenericClient>(
         rows.push(row);
     }
     Ok(Hidden {
+        prepared_to,
         restored: rows,
         review,
     })
@@ -404,7 +439,7 @@ async fn load_months<C: GenericClient>(
                           WHERE t.status <> 'superseded'
                             AND t.booked_on < m.first
                             AND t.created_at <= ($2::text)::timestamptz
-                            AND NOT (t.origin = 'csv' AND t.booked_on > ($1::text)::date)
+                            AND t.booked_on <= ($1::text)::date
                           ORDER BY t.booked_on DESC LIMIT 1),
                          (SELECT m.first - 1
                           WHERE EXISTS (
@@ -479,12 +514,12 @@ async fn has_two_history_months<C: GenericClient>(
             "SELECT (SELECT t.booked_on::text FROM ledger.transaction t
                      WHERE status <> 'superseded' AND booked_on <= ($1::text)::date
                        AND created_at <= ($3::text)::timestamptz
-                       AND NOT (origin = 'csv' AND booked_on > ($2::text)::date)
+                       AND booked_on <= ($2::text)::date
                      ORDER BY t.booked_on LIMIT 1),
                     (SELECT t.booked_on::text FROM ledger.transaction t
                      WHERE status <> 'superseded' AND booked_on <= ($1::text)::date
                        AND created_at <= ($3::text)::timestamptz
-                       AND NOT (origin = 'csv' AND booked_on > ($2::text)::date)
+                       AND booked_on <= ($2::text)::date
                      ORDER BY t.booked_on DESC LIMIT 1)",
             &[&month.last_day().to_string(), &as_of.today, &as_of.at],
         )
@@ -531,6 +566,7 @@ async fn load_month_transactions<C: GenericClient>(
                  FROM ledger.transaction t
                  WHERE t.status <> 'superseded'
                    AND t.booked_on BETWEEN ($1::text)::date AND ($3::text)::date
+                   AND t.booked_on <= ($4::text)::date
              ),
              ids AS (
                  SELECT id FROM live
@@ -547,7 +583,7 @@ async fn load_month_transactions<C: GenericClient>(
              JOIN ledger.transaction t ON t.id = ids.id
              LEFT JOIN ledger.rule r ON r.id = t.rule_id
              WHERE t.created_at <= ($5::text)::timestamptz
-               AND NOT (t.origin = 'csv' AND t.booked_on > ($4::text)::date)
+               AND t.booked_on <= ($4::text)::date
              ORDER BY t.booked_on DESC, t.id DESC",
             &[
                 &from.to_string(),

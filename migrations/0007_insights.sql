@@ -561,7 +561,11 @@ ON CONFLICT (key) DO NOTHING;
 -- ============================================================================
 
 CREATE TABLE IF NOT EXISTS ledger.state (
-    id boolean PRIMARY KEY DEFAULT true CHECK (id)
+    id          boolean PRIMARY KEY DEFAULT true CHECK (id),
+    -- The prepared evidence below covers the rows booked up to this day. Every
+    -- ledger write moves it to its own today, so a row booked ahead costs nothing
+    -- until its day has come.
+    prepared_to date NOT NULL DEFAULT 'infinity'
 );
 
 INSERT INTO ledger.state (id) VALUES (true) ON CONFLICT (id) DO NOTHING;
@@ -679,9 +683,10 @@ CREATE INDEX IF NOT EXISTS ledger_transaction_bank_booked
     ON ledger.transaction (account, booked_on DESC)
     WHERE origin = 'csv' AND status <> 'superseded';
 
-CREATE INDEX IF NOT EXISTS ledger_transaction_future_bank
+-- Entries that a bank row was paired with or has replaced.
+CREATE INDEX IF NOT EXISTS ledger_transaction_linked_booked
     ON ledger.transaction (booked_on)
-    WHERE origin = 'csv';
+    WHERE duplicate_of IS NOT NULL OR superseded_by IS NOT NULL;
 
 CREATE INDEX IF NOT EXISTS ledger_transaction_merchant_booked
     ON ledger.transaction (merchant, booked_on DESC, id DESC)
@@ -720,6 +725,12 @@ CREATE INDEX IF NOT EXISTS ledger_transaction_review_partial
     WHERE status <> 'superseded'
       AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL));
 
+-- What a categorisation rule can apply to, by merchant.
+CREATE INDEX IF NOT EXISTS ledger_transaction_waiting_merchant
+    ON ledger.transaction (merchant, booked_on DESC, id DESC)
+    WHERE status <> 'superseded' AND duplicate_of IS NULL
+      AND flow = 'spend' AND category IS NULL;
+
 CREATE TABLE IF NOT EXISTS ledger.duplicate_pair (
     manual_id  bigint NOT NULL REFERENCES ledger.transaction (id),
     bank_id    bigint NOT NULL REFERENCES ledger.transaction (id),
@@ -733,16 +744,14 @@ CREATE TABLE IF NOT EXISTS ledger.subscription_decision (
     decided_at   timestamptz NOT NULL
 );
 
--- A report names the confirmed merchants and the last decision, not every one.
+-- A report names the last decision, and the confirmed merchants by
+-- `ledger_merchant_confirmed`.
 CREATE INDEX IF NOT EXISTS ledger_subscription_decision_newest
     ON ledger.subscription_decision (decided_at DESC, merchant_key DESC);
 
-CREATE INDEX IF NOT EXISTS ledger_subscription_decision_confirmed
-    ON ledger.subscription_decision (merchant_key)
-    WHERE decision = 'confirmed';
-
 -- Prepared evidence, so that a report does not read the whole ledger again. It
--- holds nothing that the rows above do not say. Two parts:
+-- holds nothing that the rows above do not say, and leaves out the rows booked after
+-- `ledger.state.prepared_to`. Two parts:
 --
 -- * `month_review` counts what waits for review; the triggers below keep it.
 -- * `merchant`, `merchant_run`, `regular_merchant` and `month_coverage` are judged
@@ -757,10 +766,19 @@ CREATE TABLE IF NOT EXISTS ledger.month_review (
 
 -- Every spelling, its merchant key and its newest live spend row.
 CREATE TABLE IF NOT EXISTS ledger.merchant (
-    merchant      text PRIMARY KEY,
-    merchant_key  text COLLATE "C" NOT NULL,
-    last_spend_on date,
-    last_spend_id bigint,
+    merchant        text PRIMARY KEY,
+    merchant_key    text COLLATE "C" NOT NULL,
+    last_spend_on   date,
+    last_spend_id   bigint,
+    -- The first charge, and whether the owner confirmed the key as a subscription;
+    -- a trigger keeps `confirmed`.
+    first_charge_on date,
+    confirmed       boolean NOT NULL,
+    -- Whether a row of this spelling waits for a category. A trigger keeps it.
+    waiting         boolean NOT NULL,
+    -- Every one, two and three characters in a row of the upper-cased spelling, as
+    -- numbers. A text contains a pattern only if it has all of the pattern's.
+    grams           bigint[] NOT NULL,
     CHECK ((last_spend_on IS NULL) = (last_spend_id IS NULL))
 );
 
@@ -770,6 +788,15 @@ CREATE INDEX IF NOT EXISTS ledger_merchant_key
 CREATE INDEX IF NOT EXISTS ledger_merchant_last_spend
     ON ledger.merchant (last_spend_on DESC, last_spend_id DESC)
     WHERE last_spend_on IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS ledger_merchant_confirmed
+    ON ledger.merchant (first_charge_on)
+    WHERE confirmed AND first_charge_on IS NOT NULL;
+
+-- The preview of a rule finds the spellings that contain its pattern here.
+CREATE INDEX IF NOT EXISTS ledger_merchant_waiting_grams
+    ON ledger.merchant USING gin (grams) WITH (gin_pending_list_limit = 256)
+    WHERE waiting;
 
 -- One row per month in which a merchant key was charged, as it was the month
 -- before. `amount` and the days are set when a run of three qualifying charges
@@ -833,7 +860,13 @@ LANGUAGE plpgsql
 SECURITY DEFINER
 SET search_path = ledger, pg_temp
 AS $$
+DECLARE
+    covered date;
 BEGIN
+    -- The day must not move before this change is committed: whoever moves it
+    -- judges the rows between the old and the new day as it finds them.
+    SELECT prepared_to INTO covered FROM ledger.state FOR SHARE;
+
     IF TG_OP <> 'INSERT' THEN
         UPDATE ledger.month_review r
         SET uncategorised = r.uncategorised - gone.uncategorised,
@@ -843,7 +876,7 @@ BEGIN
                    count(*) FILTER (WHERE duplicate_of IS NULL) AS uncategorised,
                    count(*) FILTER (WHERE duplicate_of IS NOT NULL) AS duplicates
             FROM old_rows
-            WHERE status <> 'superseded'
+            WHERE status <> 'superseded' AND booked_on <= covered
               AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
             GROUP BY 1
         ) gone
@@ -856,7 +889,7 @@ BEGIN
                count(*) FILTER (WHERE duplicate_of IS NULL),
                count(*) FILTER (WHERE duplicate_of IS NOT NULL)
         FROM new_rows
-        WHERE status <> 'superseded'
+        WHERE status <> 'superseded' AND booked_on <= covered
           AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
         GROUP BY 1
         ON CONFLICT (month) DO UPDATE
@@ -872,23 +905,25 @@ BEGIN
         INSERT INTO ledger.merchant_queue (merchant, month)
         SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
         FROM new_rows
+        WHERE booked_on <= covered
         ON CONFLICT DO NOTHING;
 
         INSERT INTO ledger.month_queue (month)
         SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
         FROM new_rows
-        WHERE origin = 'csv'
+        WHERE origin = 'csv' AND booked_on <= covered
         ON CONFLICT DO NOTHING;
     ELSIF TG_OP = 'DELETE' THEN
         INSERT INTO ledger.merchant_queue (merchant, month)
         SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
         FROM old_rows
+        WHERE booked_on <= covered
         ON CONFLICT DO NOTHING;
 
         INSERT INTO ledger.month_queue (month)
         SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
         FROM old_rows
-        WHERE origin = 'csv'
+        WHERE origin = 'csv' AND booked_on <= covered
         ON CONFLICT DO NOTHING;
     ELSE
         -- A note changes no evidence, and a category only if it is Subscriptions.
@@ -898,11 +933,30 @@ BEGIN
         JOIN new_rows n USING (id)
         CROSS JOIN LATERAL (VALUES (o.merchant, o.booked_on), (n.merchant, n.booked_on))
             AS side (merchant, booked_on)
-        WHERE (o.merchant, o.booked_on, o.amount, o.flow, o.status, o.duplicate_of)
-              IS DISTINCT FROM (n.merchant, n.booked_on, n.amount, n.flow, n.status, n.duplicate_of)
-           OR (o.category IS NOT DISTINCT FROM 'Subscriptions')
-              <> (n.category IS NOT DISTINCT FROM 'Subscriptions')
+        WHERE side.booked_on <= covered
+          AND ((o.merchant, o.booked_on, o.amount, o.flow, o.status, o.duplicate_of)
+               IS DISTINCT FROM (n.merchant, n.booked_on, n.amount, n.flow, n.status, n.duplicate_of)
+               OR (o.category IS NOT DISTINCT FROM 'Subscriptions')
+                  <> (n.category IS NOT DISTINCT FROM 'Subscriptions'))
         ON CONFLICT DO NOTHING;
+
+        -- What else a category changes: whether the merchant still waits for one.
+        UPDATE ledger.merchant m
+        SET waiting = now_waiting.waiting
+        FROM (
+            SELECT changed.merchant, EXISTS (
+                SELECT 1 FROM ledger.transaction t
+                WHERE t.merchant = changed.merchant AND t.booked_on <= covered
+                  AND t.status <> 'superseded' AND t.duplicate_of IS NULL
+                  AND t.flow = 'spend' AND t.category IS NULL) AS waiting
+            FROM (
+                SELECT DISTINCT n.merchant
+                FROM old_rows o
+                JOIN new_rows n USING (id)
+                WHERE (o.category IS NULL) <> (n.category IS NULL)
+            ) changed
+        ) now_waiting
+        WHERE m.merchant = now_waiting.merchant AND m.waiting <> now_waiting.waiting;
 
         INSERT INTO ledger.month_queue (month)
         SELECT DISTINCT date_trunc('month', side.booked_on::timestamp)::date
@@ -910,7 +964,7 @@ BEGIN
         JOIN new_rows n USING (id)
         CROSS JOIN LATERAL (VALUES (o.origin, o.booked_on), (n.origin, n.booked_on))
             AS side (origin, booked_on)
-        WHERE side.origin = 'csv'
+        WHERE side.origin = 'csv' AND side.booked_on <= covered
           AND (o.account, o.booked_on, o.origin, o.status)
               IS DISTINCT FROM (n.account, n.booked_on, n.origin, n.status)
         ON CONFLICT DO NOTHING;
@@ -933,6 +987,69 @@ CREATE OR REPLACE TRIGGER ledger_transaction_deleted
     AFTER DELETE ON ledger.transaction
     REFERENCING OLD TABLE AS old_rows
     FOR EACH STATEMENT EXECUTE FUNCTION ledger.transaction_changed();
+
+-- A new day: count and queue the rows whose day has come. If the day moves back,
+-- take out those that lie ahead again.
+CREATE OR REPLACE FUNCTION ledger.prepared_day_changed()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ledger, pg_temp
+AS $$
+DECLARE
+    after_day date := least(OLD.prepared_to, NEW.prepared_to);
+    up_to     date := greatest(OLD.prepared_to, NEW.prepared_to);
+BEGIN
+    IF NEW.prepared_to > OLD.prepared_to THEN
+        INSERT INTO ledger.month_review AS r (month, uncategorised, duplicates)
+        SELECT date_trunc('month', booked_on::timestamp)::date,
+               count(*) FILTER (WHERE duplicate_of IS NULL),
+               count(*) FILTER (WHERE duplicate_of IS NOT NULL)
+        FROM ledger.transaction
+        WHERE booked_on > after_day AND booked_on <= up_to
+          AND status <> 'superseded'
+          AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
+        GROUP BY 1
+        ON CONFLICT (month) DO UPDATE
+            SET uncategorised = r.uncategorised + EXCLUDED.uncategorised,
+                duplicates = r.duplicates + EXCLUDED.duplicates;
+    ELSE
+        UPDATE ledger.month_review r
+        SET uncategorised = r.uncategorised - ahead.uncategorised,
+            duplicates = r.duplicates - ahead.duplicates
+        FROM (
+            SELECT date_trunc('month', booked_on::timestamp)::date AS month,
+                   count(*) FILTER (WHERE duplicate_of IS NULL) AS uncategorised,
+                   count(*) FILTER (WHERE duplicate_of IS NOT NULL) AS duplicates
+            FROM ledger.transaction
+            WHERE booked_on > after_day AND booked_on <= up_to
+              AND status <> 'superseded'
+              AND (duplicate_of IS NOT NULL OR (flow = 'spend' AND category IS NULL))
+            GROUP BY 1
+        ) ahead
+        WHERE r.month = ahead.month;
+        DELETE FROM ledger.month_review WHERE uncategorised = 0 AND duplicates = 0;
+    END IF;
+
+    INSERT INTO ledger.merchant_queue (merchant, month)
+    SELECT DISTINCT merchant, date_trunc('month', booked_on::timestamp)::date
+    FROM ledger.transaction
+    WHERE booked_on > after_day AND booked_on <= up_to
+    ON CONFLICT DO NOTHING;
+
+    INSERT INTO ledger.month_queue (month)
+    SELECT DISTINCT date_trunc('month', booked_on::timestamp)::date
+    FROM ledger.transaction
+    WHERE booked_on > after_day AND booked_on <= up_to AND origin = 'csv'
+    ON CONFLICT DO NOTHING;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER ledger_state_prepared_day_changed
+    AFTER UPDATE OF prepared_to ON ledger.state
+    FOR EACH ROW WHEN (OLD.prepared_to <> NEW.prepared_to)
+    EXECUTE FUNCTION ledger.prepared_day_changed();
 
 -- A verified period decides its own months, and which accounts contribute to the
 -- month after it.
@@ -978,6 +1095,7 @@ AS $$
 DECLARE
     changed text;
     now_decided boolean;
+    now_confirmed boolean;
 BEGIN
     -- One key at a time, so that each is looked up and no table is read in full.
     FOR changed IN
@@ -989,6 +1107,12 @@ BEGIN
         UPDATE ledger.regular_merchant r
         SET decided = now_decided
         WHERE r.merchant_key = changed AND r.decided <> now_decided;
+        now_confirmed := EXISTS (
+            SELECT 1 FROM ledger.subscription_decision d
+            WHERE d.merchant_key = changed AND d.decision = 'confirmed');
+        UPDATE ledger.merchant m
+        SET confirmed = now_confirmed
+        WHERE m.merchant_key = changed AND m.confirmed <> now_confirmed;
     END LOOP;
     RETURN NULL;
 END;

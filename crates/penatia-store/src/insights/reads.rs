@@ -44,6 +44,7 @@ use penatia_insights::work::{FxRate, ScheduledBill, WorkFacts, WorkObsRow, compu
 use tokio_postgres::NoTls;
 
 use super::duplicates::{DupSeed, plan_for_seeds};
+use super::evidence::find_waiting_merchants;
 use super::ledger::{
     AsOf, PersonalScope, decode_tx_row, load_coverage_inputs, load_dbs_csv_source, load_hidden,
     load_personal_facts, load_review_summary,
@@ -423,34 +424,36 @@ pub(crate) async fn load_manual_sources<C: GenericClient>(
     Ok(out)
 }
 
+const RULE_COLUMNS: &str =
+    "SELECT id, priority, match_type, pattern, pattern_key, category, flow, enabled
+     FROM ledger.rule";
+
+fn decode_rule(r: &tokio_postgres::Row) -> Result<StoredRule, InsightsError> {
+    let match_type = RuleMatchType::parse(r.get(2))
+        .ok_or_else(|| InsightsError::Unavailable("invalid rule match_type".to_owned()))?;
+    Ok(StoredRule {
+        id: r.get(0),
+        priority: r.get(1),
+        match_type,
+        pattern: r.get(3),
+        pattern_key: r.get(4),
+        category: r.get(5),
+        flow: r.get(6),
+        enabled: r.get(7),
+    })
+}
+
 pub(crate) async fn load_rules<C: GenericClient>(
     client: &C,
 ) -> Result<Vec<StoredRule>, InsightsError> {
     let rows = client
         .query(
-            "SELECT id, priority, match_type, pattern, pattern_key, category, flow, enabled
-             FROM ledger.rule
-             ORDER BY priority ASC, id ASC",
+            &format!("{RULE_COLUMNS} ORDER BY priority ASC, id ASC"),
             &[],
         )
         .await
         .map_err(map_pg_err)?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let mt = RuleMatchType::parse(r.get::<_, &str>(2))
-            .ok_or_else(|| InsightsError::Unavailable("invalid rule match_type".to_owned()))?;
-        out.push(StoredRule {
-            id: r.get(0),
-            priority: r.get(1),
-            match_type: mt,
-            pattern: r.get(3),
-            pattern_key: r.get(4),
-            category: r.get(5),
-            flow: r.get(6),
-            enabled: r.get(7),
-        });
-    }
-    Ok(out)
+    rows.iter().map(decode_rule).collect()
 }
 
 /// Query scope for bounded GitHub reads (Finding 6 / Fable 2).
@@ -1926,6 +1929,7 @@ pub(crate) async fn preview_rule_in_client<C: GenericClient>(
     client: &C,
     transaction_id: i64,
     category: &str,
+    as_of: &AsOf,
 ) -> Result<(RulePreviewResponse, Option<StoredRule>, Vec<i64>), InsightsError> {
     // Verify category exists in ledger.category
     let cat_exists = client
@@ -1943,54 +1947,79 @@ pub(crate) async fn preview_rule_in_client<C: GenericClient>(
         });
     }
 
+    // The rows as a report at this instant shows them.
+    let hidden = load_hidden(client, as_of).await?;
     let target = client
         .query_opt(
-            "SELECT id, merchant, status FROM ledger.transaction WHERE id = $1",
-            &[&transaction_id],
+            "SELECT merchant, status FROM ledger.transaction
+             WHERE id = $1
+               AND created_at <= ($2::text)::timestamptz
+               AND booked_on <= ($3::text)::date",
+            &[&transaction_id, &as_of.at, &as_of.today],
         )
         .await
         .map_err(map_pg_err)?
+        .filter(|r| {
+            r.get::<_, &str>(1) != "superseded"
+                || hidden.restored.iter().any(|t| t.id == transaction_id)
+        })
         .ok_or_else(|| InsightsError::NotFound("transaction not found".to_owned()))?;
-    let status: &str = target.get(2);
-    if status == "superseded" {
-        return Err(InsightsError::NotFound("transaction not found".to_owned()));
-    }
-    let merchant: String = target.get(1);
+    let merchant: String = target.get(0);
     let pattern = pattern_from_merchant(&merchant);
     let pattern_key = pattern.to_uppercase();
 
-    // Existing contains rule with this pattern_key (if any)
-    let rules = load_rules(client).await?;
-    let existing = rules
-        .into_iter()
-        .find(|r| r.match_type == RuleMatchType::Contains && r.pattern_key == pattern_key);
+    // Existing contains rule with this pattern (if any), by its unique key.
+    let existing = client
+        .query_opt(
+            &format!("{RULE_COLUMNS} WHERE match_type = 'contains' AND pattern_key = upper($1)"),
+            &[&pattern],
+        )
+        .await
+        .map_err(map_pg_err)?
+        .map(|r| decode_rule(&r))
+        .transpose()?;
 
-    // Push substring predicate into SQL (backed by partial index ledger_transaction_review_partial)
-    let rows = client
+    let spellings = find_waiting_merchants(client, &pattern_key, as_of, &hidden).await?;
+    let found = client
         .query(
             "SELECT t.id, t.version, t.account, t.booked_on::text, t.amount::text, t.ccy,
                     t.description, t.merchant, t.category, t.category_by, r.pattern,
                     t.flow, t.origin, t.status, t.duplicate_of, t.note
-             FROM ledger.transaction t
+             FROM unnest($2::text[]) AS s(merchant)
+             CROSS JOIN LATERAL (
+                 SELECT w.*
+                 FROM ledger.transaction w
+                 WHERE w.merchant = s.merchant
+                   AND w.status <> 'superseded'
+                   AND w.duplicate_of IS NULL
+                   AND w.flow = 'spend'
+                   AND w.category IS NULL
+                   AND w.booked_on <= ($4::text)::date
+             ) t
              LEFT JOIN ledger.rule r ON r.id = t.rule_id
-             WHERE t.id <> $1
-               AND t.status <> 'superseded'
-               AND t.duplicate_of IS NULL
-               AND t.flow = 'spend'
-               AND t.category IS NULL
-               AND position($2 IN upper(t.merchant)) > 0
-             ORDER BY t.booked_on DESC, t.id DESC",
-            &[&transaction_id, &pattern_key],
+             WHERE t.id <> $1 AND t.created_at <= ($3::text)::timestamptz",
+            &[&transaction_id, &spellings, &as_of.at, &as_of.today],
         )
         .await
         .map_err(map_pg_err)?;
+    let mut rows = found
+        .iter()
+        .map(decode_tx_row)
+        .collect::<Result<Vec<_>, _>>()?;
+    let alone = hidden.restored.into_iter().filter(|t| {
+        t.id != transaction_id
+            && t.flow == "spend"
+            && t.category.is_none()
+            && t.merchant.to_uppercase().contains(&pattern_key)
+    });
+    rows.extend(alone);
+    rows.sort_by_key(|t| std::cmp::Reverse((t.booked_on, t.id)));
 
     let mut matches = Vec::with_capacity(rows.len());
     let mut digest_pairs = Vec::with_capacity(rows.len());
     let mut match_ids = Vec::with_capacity(rows.len());
 
-    for r in &rows {
-        let tx_row = decode_tx_row(r)?;
+    for tx_row in &rows {
         digest_pairs.push((tx_row.id, tx_row.version));
         match_ids.push(tx_row.id);
         matches.push(tx_row.to_wire());
@@ -2010,13 +2039,15 @@ pub(crate) async fn preview_rule_in_client<C: GenericClient>(
 
 pub(crate) async fn preview_rule(
     db: &InsightsDb,
-    _now_ms: i64,
+    now_ms: i64,
     transaction_id: i64,
     category: &str,
 ) -> Result<RulePreviewResponse, InsightsError> {
     let mut client = db.pool.get().await.map_err(map_pool_err)?;
     let tx = begin_read_snapshot(&mut client).await?;
-    let (resp, _, _) = preview_rule_in_client(&tx, transaction_id, category).await?;
+    let today = load_today_clock(&tx, now_ms).await?;
+    let as_of = AsOf::report(now_ms, today.local);
+    let (resp, _, _) = preview_rule_in_client(&tx, transaction_id, category, &as_of).await?;
     Ok(resp)
 }
 

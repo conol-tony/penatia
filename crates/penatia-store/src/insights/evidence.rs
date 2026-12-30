@@ -7,6 +7,10 @@
 //! looks up what it shows. Triggers queue what a change of the ledger touches.
 //! [`settle`] judges the queue at the end of every write; a read judges what is
 //! queued, or not yet known at its instant, by the same functions.
+//!
+//! The evidence covers the rows booked up to the day of the last write,
+//! `ledger.state.prepared_to`. Rows booked ahead of it are not looked at. When their
+//! day has come, reads judge them until the next write moves the day.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -15,14 +19,16 @@ use penatia_insights::dates::{Day, MIN_YEAR, Month};
 use penatia_insights::money::Money;
 use penatia_insights::personal::{SubscriptionDecisionRow, TxRow, latest_verified_day};
 use penatia_insights::ports::InsightsError;
-use penatia_insights::rules::merchant_key;
+use penatia_insights::rules::{merchant_grams, merchant_key, pattern_grams};
 use penatia_insights::subscriptions::{
     Charge, SUBSCRIPTIONS_CATEGORY, SubscriptionFacts, SubscriptionHistory, SubscriptionRun,
     find_subscription_run,
 };
 use penatia_insights::types::{SubscriptionCandidate, SubscriptionDecisionKind};
 
-use super::ledger::{AsOf, Hidden, corrupt, load_coverage_inputs, month_ranges, parse_day};
+use super::ledger::{
+    AsOf, Hidden, corrupt, load_coverage_inputs, load_prepared_to, month_ranges, parse_day,
+};
 use super::map_pg_err;
 
 const RECENT_MERCHANTS: usize = 14;
@@ -121,7 +127,8 @@ async fn complete_spellings<C: GenericClient>(
 }
 
 /// What the stored evidence does not say yet, or says too early for `as_of`:
-/// queued rows, and the rows a report at `as_of` must not or must additionally see.
+/// queued rows, rows recorded later, and rows booked between the day the evidence
+/// covers and the day of the report.
 async fn load_unjudged<C: GenericClient>(
     client: &C,
     as_of: &AsOf,
@@ -134,11 +141,13 @@ async fn load_unjudged<C: GenericClient>(
              SELECT merchant, date_trunc('month', booked_on::timestamp)::date::text
              FROM ledger.transaction
              WHERE created_at > ($1::text)::timestamptz
+               AND booked_on <= greatest(($2::text)::date, ($3::text)::date)
              UNION
              SELECT merchant, date_trunc('month', booked_on::timestamp)::date::text
              FROM ledger.transaction
-             WHERE origin = 'csv' AND booked_on > ($2::text)::date",
-            &[&as_of.at, &as_of.today],
+             WHERE booked_on > least(($2::text)::date, ($3::text)::date)
+               AND booked_on <= greatest(($2::text)::date, ($3::text)::date)",
+            &[&as_of.at, &as_of.today, &hidden.prepared_to],
         )
         .await
         .map_err(map_pg_err)?;
@@ -202,7 +211,7 @@ async fn judge_runs<C: GenericClient>(
                    AND t.merchant = q.merchant
                    AND t.booked_on BETWEEN q.lo::date AND q.hi::date
                    AND t.created_at <= ($4::text)::timestamptz
-                   AND NOT (t.origin = 'csv' AND t.booked_on > ($5::text)::date)
+                   AND t.booked_on <= ($5::text)::date
              ) t",
             &[&merchants, &from, &to, &as_of.at, &as_of.today],
         )
@@ -240,10 +249,20 @@ async fn judge_runs<C: GenericClient>(
     Ok(judged)
 }
 
-/// Judge everything that is queued and store the result. Every ledger write
-/// calls this before it commits, holding the ledger lock.
-pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsError> {
-    let latest = AsOf::latest();
+/// Judge everything that is queued, and the rows whose day has come by `today`, and
+/// store the result. Every ledger write calls this before it commits, holding the
+/// ledger lock.
+pub(crate) async fn settle<C: GenericClient>(client: &C, today: Day) -> Result<(), InsightsError> {
+    let recorded = AsOf::recorded(today);
+    // A trigger queues the rows between the two days.
+    client
+        .execute(
+            "UPDATE ledger.state SET prepared_to = ($1::text)::date
+             WHERE prepared_to <> ($1::text)::date",
+            &[&recorded.today],
+        )
+        .await
+        .map_err(map_pg_err)?;
     let queued = client
         .query(
             "DELETE FROM ledger.merchant_queue RETURNING merchant, month::text",
@@ -260,11 +279,11 @@ pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsE
             })
             .collect::<Result<Vec<_>, InsightsError>>()?;
         let mut keys = collect_unjudged(rows);
-        store_merchants(client, &keys).await?;
+        store_merchants(client, &keys, &recorded).await?;
         complete_spellings(client, &mut keys).await?;
-        let judged = judge_runs(client, &keys, &latest, &[]).await?;
+        let judged = judge_runs(client, &keys, &recorded, &[]).await?;
         store_runs(client, &keys, &judged).await?;
-        store_regular_merchants(client, &keys).await?;
+        store_regular_merchants(client, &keys, &recorded).await?;
     }
 
     let queued = client
@@ -276,7 +295,7 @@ pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsE
             .iter()
             .map(|r| Ok(parse_day(&r.get::<_, String>(0), "queued month")?.month()))
             .collect::<Result<BTreeSet<_>, InsightsError>>()?;
-        let verified = judge_coverage(client, &months, &latest).await?;
+        let verified = judge_coverage(client, &months, &recorded).await?;
         let all: Vec<String> = months.iter().map(|m| m.first_day().to_string()).collect();
         client
             .execute(
@@ -301,36 +320,71 @@ pub(crate) async fn settle<C: GenericClient>(client: &C) -> Result<(), InsightsE
     Ok(())
 }
 
-/// Store the key and the newest spend row of the queued spellings.
+/// Store what is known about each of the queued spellings.
 async fn store_merchants<C: GenericClient>(
     client: &C,
     keys: &UnjudgedKeys,
+    as_of: &AsOf,
 ) -> Result<(), InsightsError> {
     let (spellings, keys): (Vec<&String>, Vec<&String>) = keys
         .iter()
         .flat_map(|(key, u)| u.spellings.iter().map(move |s| (s, key)))
         .unzip();
+    // PostgreSQL has no arrays of different lengths, so these travel as text.
+    let grams: Vec<String> = spellings
+        .iter()
+        .map(|s| array_text(&merchant_grams(s)))
+        .collect();
     client
         .execute(
-            "INSERT INTO ledger.merchant (merchant, merchant_key, last_spend_on, last_spend_id)
-             SELECT q.merchant, q.merchant_key, latest.booked_on, latest.id
-             FROM unnest($1::text[], $2::text[]) AS q(merchant, merchant_key)
+            "INSERT INTO ledger.merchant
+                 (merchant, merchant_key, last_spend_on, last_spend_id, first_charge_on,
+                  confirmed, waiting, grams)
+             SELECT q.merchant, q.merchant_key, latest.booked_on, latest.id,
+                    (SELECT t.booked_on
+                     FROM ledger.transaction t
+                     WHERE t.status <> 'superseded' AND t.flow = 'spend'
+                       AND t.duplicate_of IS NULL AND t.amount < 0
+                       AND t.merchant = q.merchant AND t.booked_on <= ($4::text)::date
+                     ORDER BY t.booked_on, t.id
+                     LIMIT 1),
+                    EXISTS (
+                        SELECT 1 FROM ledger.subscription_decision d
+                        WHERE d.merchant_key = q.merchant_key AND d.decision = 'confirmed'),
+                    EXISTS (
+                        SELECT 1 FROM ledger.transaction t
+                        WHERE t.status <> 'superseded' AND t.duplicate_of IS NULL
+                          AND t.flow = 'spend' AND t.category IS NULL
+                          AND t.merchant = q.merchant AND t.booked_on <= ($4::text)::date),
+                    q.grams::bigint[]
+             FROM unnest($1::text[], $2::text[], $3::text[]) AS q(merchant, merchant_key, grams)
              LEFT JOIN LATERAL (
                  SELECT t.booked_on, t.id
                  FROM ledger.transaction t
                  WHERE t.status <> 'superseded' AND t.flow = 'spend' AND t.merchant = q.merchant
+                   AND t.booked_on <= ($4::text)::date
                  ORDER BY t.booked_on DESC, t.id DESC
                  LIMIT 1
              ) latest ON true
              ON CONFLICT (merchant) DO UPDATE
                  SET merchant_key = EXCLUDED.merchant_key,
                      last_spend_on = EXCLUDED.last_spend_on,
-                     last_spend_id = EXCLUDED.last_spend_id",
-            &[&spellings, &keys],
+                     last_spend_id = EXCLUDED.last_spend_id,
+                     first_charge_on = EXCLUDED.first_charge_on,
+                     confirmed = EXCLUDED.confirmed,
+                     waiting = EXCLUDED.waiting,
+                     grams = EXCLUDED.grams",
+            &[&spellings, &keys, &grams, &as_of.today],
         )
         .await
         .map_err(map_pg_err)?;
     Ok(())
+}
+
+/// These numbers as a PostgreSQL array.
+fn array_text(numbers: &[i64]) -> String {
+    let numbers: Vec<String> = numbers.iter().map(i64::to_string).collect();
+    format!("{{{}}}", numbers.join(","))
 }
 
 async fn store_runs<C: GenericClient>(
@@ -439,6 +493,7 @@ fn nodes_of(from: Month, until: Option<Month>) -> Vec<i32> {
 async fn store_regular_merchants<C: GenericClient>(
     client: &C,
     keys: &UnjudgedKeys,
+    as_of: &AsOf,
 ) -> Result<(), InsightsError> {
     let keys: Vec<&String> = keys.keys().collect();
     client
@@ -496,6 +551,7 @@ async fn store_regular_merchants<C: GenericClient>(
                      WHERE t.status <> 'superseded' AND t.flow = 'spend'
                        AND t.duplicate_of IS NULL AND t.amount < 0
                        AND t.merchant = s.merchant AND t.booked_on >= s.since
+                       AND t.booked_on <= ($3::text)::date
                      ORDER BY t.booked_on DESC, t.id DESC
                      LIMIT 1
                  ) c
@@ -514,7 +570,7 @@ async fn store_regular_merchants<C: GenericClient>(
                  ) c
              )
              SELECT merchant_key, booked_on::text, id, category FROM newest",
-            &[&names, &since],
+            &[&names, &since, &as_of.today],
         )
         .await
         .map_err(map_pg_err)?;
@@ -595,6 +651,7 @@ pub(crate) async fn load_last_verified_day<C: GenericClient>(
     client: &C,
     as_of: &AsOf,
 ) -> Result<Option<Day>, InsightsError> {
+    let prepared_to = load_prepared_to(client).await?;
     let rows = client
         .query(
             "SELECT month::text FROM ledger.month_queue
@@ -611,11 +668,14 @@ pub(crate) async fn load_last_verified_day<C: GenericClient>(
              SELECT date_trunc('month', booked_on::timestamp)::date::text
              FROM ledger.transaction
              WHERE origin = 'csv' AND created_at > ($1::text)::timestamptz
+               AND booked_on <= greatest(($2::text)::date, ($3::text)::date)
              UNION
              SELECT date_trunc('month', booked_on::timestamp)::date::text
              FROM ledger.transaction
-             WHERE origin = 'csv' AND booked_on > ($2::text)::date",
-            &[&as_of.at, &as_of.today],
+             WHERE origin = 'csv'
+               AND booked_on > least(($2::text)::date, ($3::text)::date)
+               AND booked_on <= greatest(($2::text)::date, ($3::text)::date)",
+            &[&as_of.at, &as_of.today, &prepared_to],
         )
         .await
         .map_err(map_pg_err)?;
@@ -664,7 +724,7 @@ async fn load_newest_charges<C: GenericClient>(
                    AND t.merchant = s.merchant
                    AND t.booked_on <= ($2::text)::date
                    AND t.created_at <= ($3::text)::timestamptz
-                   AND NOT (t.origin = 'csv' AND t.booked_on > ($4::text)::date)
+                   AND t.booked_on <= ($4::text)::date
                  ORDER BY t.booked_on DESC, t.id DESC
                  LIMIT 2
              ) c",
@@ -709,11 +769,12 @@ fn decode_run(r: &tokio_postgres::Row, at: usize) -> Result<RunMonth, InsightsEr
     }))
 }
 
-/// The decisions a report at `as_of` needs: every confirmed merchant, the last
-/// decision, and those about `keys`.
+/// The decisions a report on `month` at `as_of` needs: the merchants confirmed and
+/// charged by the end of the month, the last decision, and those about `keys`.
 async fn load_decisions<C: GenericClient>(
     client: &C,
     keys: &UnjudgedKeys,
+    month: Month,
     as_of: &AsOf,
 ) -> Result<Vec<SubscriptionDecisionRow>, InsightsError> {
     let keys: Vec<&String> = keys.keys().collect();
@@ -722,8 +783,8 @@ async fn load_decisions<C: GenericClient>(
             "SELECT d.merchant_key, d.decision,
                     round(extract(epoch FROM d.decided_at) * 1000)::bigint
              FROM (
-                 SELECT merchant_key FROM ledger.subscription_decision
-                 WHERE decision = 'confirmed'
+                 SELECT merchant_key FROM ledger.merchant
+                 WHERE confirmed AND first_charge_on <= ($3::text)::date
                  UNION
                  (SELECT merchant_key FROM ledger.subscription_decision
                   WHERE decided_at <= ($1::text)::timestamptz
@@ -735,7 +796,7 @@ async fn load_decisions<C: GenericClient>(
              JOIN ledger.subscription_decision d USING (merchant_key)
              WHERE d.decided_at <= ($1::text)::timestamptz
              ORDER BY d.merchant_key",
-            &[&as_of.at, &keys],
+            &[&as_of.at, &keys, &month.last_day().to_string()],
         )
         .await
         .map_err(map_pg_err)?;
@@ -764,7 +825,7 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
     hidden: &Hidden,
 ) -> Result<(SubscriptionFacts, Vec<SubscriptionDecisionRow>), InsightsError> {
     let unjudged = load_unjudged(client, as_of, hidden).await?;
-    let decisions = load_decisions(client, &unjudged, as_of).await?;
+    let decisions = load_decisions(client, &unjudged, month, as_of).await?;
     let month_first = month.first_day().to_string();
     // Merchants that were not decided yet at that instant.
     let rows = client
@@ -899,6 +960,29 @@ pub(crate) async fn load_subscription_evidence<C: GenericClient>(
     Ok((facts, decisions))
 }
 
+/// The spellings that rows waiting for a category may have and that contain the
+/// upper-cased `pattern_key`.
+pub(crate) async fn find_waiting_merchants<C: GenericClient>(
+    client: &C,
+    pattern_key: &str,
+    as_of: &AsOf,
+    hidden: &Hidden,
+) -> Result<Vec<String>, InsightsError> {
+    let rows = client
+        .query(
+            "SELECT merchant FROM ledger.merchant WHERE waiting AND grams @> $1",
+            &[&pattern_grams(pattern_key)],
+        )
+        .await
+        .map_err(map_pg_err)?;
+    let mut spellings: BTreeSet<String> = rows.iter().map(|r| r.get(0)).collect();
+    for unjudged in load_unjudged(client, as_of, hidden).await?.into_values() {
+        spellings.extend(unjudged.spellings);
+    }
+    spellings.retain(|s| s.to_uppercase().contains(pattern_key));
+    Ok(spellings.into_iter().collect())
+}
+
 /// The first undecided merchant key that can be offered in the month of these nodes.
 async fn find_offered<C: GenericClient>(
     client: &C,
@@ -973,7 +1057,7 @@ pub(crate) async fn load_recent_merchants<C: GenericClient>(
                  WHERE t.status <> 'superseded' AND t.flow = 'spend'
                    AND t.merchant = s.merchant
                    AND t.created_at <= ($2::text)::timestamptz
-                   AND NOT (t.origin = 'csv' AND t.booked_on > ($3::text)::date)
+                   AND t.booked_on <= ($3::text)::date
                  ORDER BY t.booked_on DESC, t.id DESC
                  LIMIT 1
              ) latest",
@@ -1010,13 +1094,22 @@ pub(crate) async fn load_recent_merchants<C: GenericClient>(
         .collect())
 }
 
-/// The newest spelling of the merchant with key `key`, if a live row has it.
+/// The newest spelling of the merchant with key `key`, if a live row booked up to
+/// `today` has it.
 pub(crate) async fn find_merchant_by_key<C: GenericClient>(
     client: &C,
     key: &str,
+    today: Day,
 ) -> Result<Option<String>, InsightsError> {
     let rows = client
-        .query("SELECT DISTINCT merchant FROM ledger.merchant_queue", &[])
+        .query(
+            "SELECT merchant FROM ledger.merchant_queue
+             UNION
+             SELECT t.merchant FROM ledger.state s
+             JOIN ledger.transaction t
+               ON t.booked_on > s.prepared_to AND t.booked_on <= ($1::text)::date",
+            &[&today.to_string()],
+        )
         .await
         .map_err(map_pg_err)?;
     let queued = rows.iter().map(|r| r.get::<_, String>(0));
@@ -1034,12 +1127,13 @@ pub(crate) async fn find_merchant_by_key<C: GenericClient>(
                  SELECT t.merchant, t.booked_on, t.id
                  FROM ledger.transaction t
                  WHERE t.status <> 'superseded' AND t.merchant = s.merchant
+                   AND t.booked_on <= ($2::text)::date
                  ORDER BY t.booked_on DESC, t.id DESC
                  LIMIT 1
              ) latest
              ORDER BY latest.booked_on DESC, latest.id DESC
              LIMIT 1",
-            &[&spellings],
+            &[&spellings, &today.to_string()],
         )
         .await
         .map_err(map_pg_err)?;

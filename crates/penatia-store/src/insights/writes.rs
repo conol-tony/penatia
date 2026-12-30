@@ -64,13 +64,13 @@ async fn load_tx_row<C: GenericClient>(tx: &C, id: i64) -> Result<Option<TxRow>,
 }
 
 /// Prepare the evidence for what this write changed (see [`super::evidence`])
-/// and count what waits for review, as the pages do: without bank rows booked
-/// after `today`.
+/// and count what waits for review, as the pages do: without rows booked after
+/// `today`.
 async fn settle_and_count_review<C: GenericClient>(
     tx: &C,
     today: Day,
 ) -> Result<i64, InsightsError> {
-    settle(tx).await?;
+    settle(tx, today).await?;
     let hidden = load_hidden(tx, &AsOf::recorded(today)).await?;
     let (summary, _) = load_review_summary(tx, &hidden, None).await?;
     Ok(summary.total)
@@ -669,8 +669,10 @@ pub(crate) async fn set_transaction_category(
     let mut rule_applied_to = 0_i64;
 
     if req.rule {
+        // The same rows as in the preview, seen from now.
+        let as_of = AsOf::report(now_ms, today.local);
         let (preview_resp, existing_rule, match_ids) =
-            preview_rule_in_client(&tx, id, &req.category).await?;
+            preview_rule_in_client(&tx, id, &req.category, &as_of).await?;
         let sent_preview = req.preview.as_deref().unwrap_or("");
         if preview_resp.preview != sent_preview {
             return Err(InsightsError::PreviewChanged(
@@ -919,7 +921,7 @@ pub(crate) async fn put_subscription(
 
     let today = load_today_clock(&tx, now_ms).await?;
 
-    let known_merchant = find_merchant_by_key(&tx, &key_norm).await?;
+    let known_merchant = find_merchant_by_key(&tx, &key_norm, today.local).await?;
     let has_decision = tx
         .query_opt(
             "SELECT 1 FROM ledger.subscription_decision WHERE merchant_key = $1",

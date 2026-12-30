@@ -3679,3 +3679,36 @@ fn pull_requests_are_seen_as_they_were_at_the_instant_of_the_report() {
         ]
     );
 }
+
+#[test]
+fn grams_of_a_pattern_are_grams_of_every_merchant_that_contains_it() {
+    use penatia_insights::rules::{merchant_grams, pattern_grams};
+    let has = |merchant: &str, pattern: &str| {
+        let grams = merchant_grams(merchant);
+        pattern_grams(&pattern.to_uppercase())
+            .iter()
+            .all(|g| grams.contains(g))
+    };
+    for (merchant, pattern) in [
+        ("SQ *Kiosk 5555", "sq *kiosk"),
+        ("SQ *Kiosk 5555", "K"),
+        ("SQ *Kiosk 5555", "k 5"),
+        ("Smart", "ART"),
+        ("Straße 7", "strasse"),
+        (
+            "Caf\u{e9} \u{10ffff}\u{10fffe}\u{10fffd}",
+            "\u{e9} \u{10ffff}\u{10fffe}\u{10fffd}",
+        ),
+        ("7", "7"),
+    ] {
+        assert!(merchant.to_uppercase().contains(&pattern.to_uppercase()));
+        assert!(has(merchant, pattern), "{pattern} in {merchant}");
+    }
+    for (merchant, pattern) in [("AB", "BA"), ("A", "AA"), ("ABC", "ABCD")] {
+        assert!(!has(merchant, pattern), "{pattern} not in {merchant}");
+    }
+    let grams = merchant_grams("aaaa");
+    assert_eq!(grams.len(), 3, "each gram once");
+    assert!(grams.is_sorted());
+    assert!(pattern_grams("").is_empty());
+}
