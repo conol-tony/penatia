@@ -57,6 +57,10 @@ const BLOCK_TIMEOUT_MS: u64 = 1_200;
 /// the required reads and the owner check inside the 4-second request deadline.
 const TODAY_BLOCKS_MS: u64 = 3_000;
 
+/// How much longer than PostgreSQL the gateway waits for a block, so that normally the
+/// statement timeout ends it and no cancel request is needed.
+const BLOCK_GRACE: Duration = Duration::from_millis(50);
+
 async fn begin_read_snapshot(
     client: &mut deadpool_postgres::Object,
 ) -> Result<deadpool_postgres::Transaction<'_>, InsightsError> {
@@ -138,12 +142,12 @@ async fn run_block<T>(
     ))
     .await
     .map_err(map_pg_err)?;
-    let result = match tokio::time::timeout(allowance, block).await {
-        Ok(result) => result,
+    let (result, cancelled) = match tokio::time::timeout(allowance + BLOCK_GRACE, block).await {
+        Ok(result) => (result, false),
         Err(_) => {
             // The statement in flight still runs on the server.
             let _ = tx.cancel_token().cancel_query(NoTls).await;
-            Err(timed_out())
+            (Err(timed_out()), true)
         }
     };
     if result.is_ok() {
@@ -153,7 +157,12 @@ async fn run_block<T>(
         return Ok(result);
     }
     const ROLLBACK: &str = "ROLLBACK TO SAVEPOINT insights_block; RELEASE SAVEPOINT insights_block";
-    // A cancel request can arrive after its statement ended and hit this one.
+    // Nothing tells when a cancel request arrives. If its statement ended before, it
+    // must hit this pause and not the next block.
+    const PAUSE: &str = "ROLLBACK TO SAVEPOINT insights_block; SELECT pg_sleep(0.05)";
+    if cancelled {
+        let _ = tx.batch_execute(PAUSE).await;
+    }
     if tx.batch_execute(ROLLBACK).await.is_err() {
         tx.batch_execute(ROLLBACK).await.map_err(map_pg_err)?;
     }
