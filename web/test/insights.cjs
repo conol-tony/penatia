@@ -5313,6 +5313,48 @@ const regressionCases = [
       await context.close();
     }
   }],
+
+  ["r8-1 no separator stands on a line of its own", async (browser) => {
+    let boxes = 0;
+    for (const width of [390, 1024, 1280, 1440]) {
+      for (const hash of ["#/insights", "#/insights/spending/work", "#/insights/wealth"]) {
+        const fix = makeFixture({ overlay: "combined-insights" });
+        const { context, page } = await openApp(browser, fix, { hash, width });
+        await page.waitForSelector(".ins-page h1");
+        await settled(page);
+        await page.locator(".ins-fragments").first().waitFor();
+        // The separator is generated after an item: its line is a line of the item below everything the item holds.
+        const items = await page.locator(".ins-fragments > span:not(:last-child)").evaluateAll((spans) =>
+          spans.filter((span) => span.getClientRects().length).map((span) => {
+            const range = document.createRange();
+            range.selectNodeContents(span);
+            const content = Math.max(...[...range.getClientRects()].map((r) => r.bottom));
+            return { text: span.innerText, box: Boolean(span.firstElementChild), below: Math.max(...[...span.getClientRects()].map((r) => r.bottom)) - content };
+          }),
+        );
+        boxes += items.filter((i) => i.box).length;
+        assert.deepEqual(items.filter((i) => i.below > 8), [], `${hash} at ${width} px`);
+        await assertNoOverflow(page, `r8-1 ${hash} ${width}`);
+        await context.close();
+      }
+    }
+    assert.ok(boxes >= 12, `only ${boxes} items that are boxes were seen`);
+  }],
+
+  ["r8-2 a failed start at the root keeps the saved room too", async (browser) => {
+    const room = () => sessionStorage.getItem("penatia.overview.at");
+    const fix = makeFixture({ moduleMode: "503", expectedFailPaths: START_PATHS });
+    const { context, page, assertClean } = await openApp(browser, fix, { hash: "", preSession: { "penatia.overview.at": "10/20" } });
+    await page.locator("header.page-title h1", { hasText: "Overview" }).waitFor();
+    await page.waitForTimeout(300);
+    assert.equal(await page.evaluate(room), "10/20", "while the module is missing");
+    startWorks(fix);
+    await page.getByRole("button", { name: "Retry" }).click();
+    await page.locator(".ins-page h1", { hasText: "Today" }).waitFor();
+    assert.equal(await page.evaluate(room), "10/20", "after Retry");
+    await assertClean("r8:failed-start-room");
+    await context.close();
+  }],
 ];
 
 const REGRESSION_WORKERS = 5;

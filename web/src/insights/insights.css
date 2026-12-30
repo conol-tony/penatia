@@ -732,9 +732,15 @@
 }
 
 .ins-fragments > span:not(:last-child)::after {
-  content: " ·";
+  content: "\00a0·";
   margin-inline-start: 0.3em;
   color: var(--muted);
+}
+
+/* An item that is a box of its own takes the middot beside it, else the middot wraps onto a line of its own. */
+.ins-fragments > span:not(:last-child):has(> .ins-inline, > .ins-status) {
+  display: inline-flex;
+  align-items: last baseline;
 }
 
 .ins-count-warn {
