@@ -275,8 +275,21 @@ pub fn format_utc_rfc3339(ms: i64) -> String {
 
 /// Parse an ISO-8601 / RFC 3339 timestamp string into Unix milliseconds.
 pub fn parse_rfc3339_millis(s: &str) -> Option<i64> {
-    let dt = OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok()?;
-    i64::try_from(dt.unix_timestamp_nanos() / 1_000_000).ok()
+    parse_rfc3339_nanos(s).and_then(nanos_to_millis)
+}
+
+/// Parse an RFC 3339 timestamp into Unix nanoseconds, the precision it can carry.
+pub fn parse_rfc3339_nanos(s: &str) -> Option<i128> {
+    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(OffsetDateTime::unix_timestamp_nanos)
+}
+
+pub const NANOS_PER_MILLI: i128 = 1_000_000;
+
+/// The millisecond in which this instant lies.
+pub fn nanos_to_millis(nanos: i128) -> Option<i64> {
+    i64::try_from(nanos.div_euclid(NANOS_PER_MILLI)).ok()
 }
 
 /// Parse a `DD Mon YYYY` (English 3-letter month) or `YYYY-MM-DD` date string.

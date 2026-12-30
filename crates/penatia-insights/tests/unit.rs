@@ -3628,6 +3628,12 @@ fn pull_requests_are_seen_as_they_were_at_the_instant_of_the_report() {
             event(2, "merged", "merged_at", "2026-12-28T01:12:00.001Z"),
             event(3, "closed", "closed_at", "2026-12-28T09:12:00+08:00"),
             event(4, "closed", "closed_at", "2026-12-28T09:12:01+08:00"),
+            // Half a millisecond, and the smallest step, after the report.
+            event(5, "merged", "merged_at", "2026-12-28T01:12:00.000500Z"),
+            event(6, "closed", "closed_at", "2026-12-28T09:12:00.000500+08:00"),
+            event(7, "merged", "merged_at", "2026-12-28T01:12:00.000000001Z"),
+            event(8, "closed", "closed_at", "2026-12-28T01:11:59.999999999Z"),
+            event(9, "merged", "merged_at", "2026-12-28T01:12:00.000000000Z"),
         ],
         last_commit_by_repo: HashMap::new(),
     };
@@ -3655,6 +3661,21 @@ fn pull_requests_are_seen_as_they_were_at_the_instant_of_the_report() {
                 Some(today)
             ),
             (4, penatia_insights::types::PrState::Open, None, None),
+            (5, penatia_insights::types::PrState::Open, None, None),
+            (6, penatia_insights::types::PrState::Open, None, None),
+            (7, penatia_insights::types::PrState::Open, None, None),
+            (
+                8,
+                penatia_insights::types::PrState::Closed,
+                None,
+                Some(today)
+            ),
+            (
+                9,
+                penatia_insights::types::PrState::Merged,
+                Some(today),
+                None
+            ),
         ]
     );
 }

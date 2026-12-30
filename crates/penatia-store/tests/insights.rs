@@ -5560,6 +5560,8 @@ async fn review_round2_reads_compare_instants_and_ignore_later_records() {
         // At the instant of the report, and after it on the same day.
         ("2026-12-28T01:12:00Z", 1, 1),
         ("2026-12-27T20:12:00-05:00", 1, 1),
+        ("2026-12-28T01:12:00.000500Z", 0, 0),
+        ("2026-12-28T09:12:00.000500+08:00", 0, 0),
         ("2026-12-28T01:12:00.001Z", 0, 0),
         ("2026-12-28T01:13:00Z", 0, 0),
         ("2026-12-28T09:30:00+08:00", 0, 0),

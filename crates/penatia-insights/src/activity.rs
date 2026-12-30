@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 
-use crate::dates::{Day, parse_rfc3339_millis};
+use crate::dates::{
+    Day, NANOS_PER_MILLI, nanos_to_millis, parse_rfc3339_millis, parse_rfc3339_nanos,
+};
 use crate::money::{div_round_half_up, ratio_percent};
 use crate::status::{CoverageReason, CoverageRow, CoverageState, DayClassification, classify_day};
 use crate::types::{
@@ -265,38 +267,38 @@ impl<'a> GithubIndex<'a> {
                             return Err(format!("malformed PR state on event {}", ev.external_id));
                         }
                     };
+                    let instant = |field: &str| match ev.attrs.get(field) {
+                        None | Some(Value::Null) => Ok(None),
+                        Some(v) => v
+                            .as_str()
+                            .and_then(parse_rfc3339_nanos)
+                            .map(Some)
+                            .ok_or_else(|| {
+                                format!("malformed PR {field} on event {}", ev.external_id)
+                            }),
+                    };
                     let opened_at_ms = match ev.attrs.get("opened_at") {
                         Some(v) => v.as_str().and_then(parse_rfc3339_millis).ok_or_else(|| {
                             format!("malformed PR opened_at on event {}", ev.external_id)
                         })?,
                         None => ev.occurred_at,
                     };
-                    let merged_at_ms =
-                        match ev.attrs.get("merged_at") {
-                            None | Some(Value::Null) => None,
-                            Some(v) => Some(v.as_str().and_then(parse_rfc3339_millis).ok_or_else(
-                                || format!("malformed PR merged_at on event {}", ev.external_id),
-                            )?),
-                        };
-                    let closed_at_ms =
-                        match ev.attrs.get("closed_at") {
-                            None | Some(Value::Null) => None,
-                            Some(v) => Some(v.as_str().and_then(parse_rfc3339_millis).ok_or_else(
-                                || format!("malformed PR closed_at on event {}", ev.external_id),
-                            )?),
-                        };
-                    let known = |ms: &i64| *ms <= facts.as_of;
-                    let ended_at_ms = match recorded_state {
+                    let (merged_at, closed_at) = (instant("merged_at")?, instant("closed_at")?);
+                    // Compared as the provider sent it, before anything is cut off.
+                    let as_of = i128::from(facts.as_of) * NANOS_PER_MILLI;
+                    let known = |nanos: &i128| *nanos <= as_of;
+                    let ended_at = match recorded_state {
                         PrState::Open => None,
-                        PrState::Merged => merged_at_ms,
-                        PrState::Closed => closed_at_ms,
+                        PrState::Merged => merged_at,
+                        PrState::Closed => closed_at,
                     };
-                    let state = match ended_at_ms {
-                        Some(ms) if !known(&ms) => PrState::Open,
+                    let state = match ended_at {
+                        Some(nanos) if !known(&nanos) => PrState::Open,
                         _ => recorded_state,
                     };
-                    let merged_at_ms = merged_at_ms.filter(known);
-                    let closed_at_ms = closed_at_ms.filter(known);
+                    let known_ms = |at: Option<i128>| at.filter(known).and_then(nanos_to_millis);
+                    let merged_at_ms = known_ms(merged_at);
+                    let closed_at_ms = known_ms(closed_at);
                     let reviewed = match ev.attrs.get("reviewed") {
                         Some(v) => v.as_bool().ok_or_else(|| {
                             format!("malformed PR reviewed flag on event {}", ev.external_id)
