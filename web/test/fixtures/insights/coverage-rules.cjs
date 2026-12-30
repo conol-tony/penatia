@@ -46,7 +46,11 @@ function personalProblems(body) {
 
   // §2.3: months with rows or a verified period, plus the current one; newest first.
   if (!same(body.months, sorted(new Set([...body.months, current])).reverse())) out.push(`months [${body.months}] must be distinct, newest first and hold ${current}`);
-  const listed = month === current || transactions.length > 0 || ranges.length > 0;
+  // `ranges` holds only the days verified for every account, so with several accounts it can be empty although one of
+  // them has a period in the month. Such a period is proved by the account's own prefix, and possible otherwise.
+  const proved = month === current || transactions.length > 0 || ranges.length > 0 || accounts.some((a) => a.through !== null);
+  const possible = proved || (accounts.length > 1 && accounts.some((a) => !a.rows_only));
+  const listed = body.months.includes(month) ? possible : proved;
   if (body.months.includes(month) !== listed) out.push(`${month} is ${listed ? "missing from" : "in"} months, but has ${listed ? "" : "no "}rows, a verified period or today`);
   const known = sorted(new Set([...body.accounts, ...accounts.map((a) => a.account), ...transactions.map((t) => t.account)]));
   if (!same(body.accounts, known)) out.push(`accounts [${body.accounts}] must be [${known}]`);
@@ -98,7 +102,11 @@ function stateProblems({ sources, today, personal }) {
     }
     // The end of the coverage that holds the latest verified day; a month without a prefix can still have one.
     const latest = ranges.at(-1)?.to ?? sorted(accounts.map((a) => a.through).filter(Boolean)).at(-1);
-    if (latest ? ledger.covered_through !== latest : ledger.covered_through !== null && ledger.covered_through >= `${month}-01`) {
+    // With several verified accounts a body shows only the common days and the prefixes, so the latest day can be later.
+    const several = accounts.filter((a) => !a.rows_only).length > 1;
+    if (several) {
+      if (latest && !(ledger.covered_through >= latest)) out.push(`dbs_csv.covered_through is ${ledger.covered_through}, but ${latest} is verified`);
+    } else if (latest ? ledger.covered_through !== latest : ledger.covered_through !== null && ledger.covered_through >= `${month}-01`) {
       out.push(`dbs_csv.covered_through is ${ledger.covered_through}, the latest verified day is ${latest ?? "before this month or none"}`);
     }
   }

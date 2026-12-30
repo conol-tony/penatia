@@ -169,6 +169,19 @@ describe("coverage rules of the recorded ledger states (§§2.2-2.3)", () => {
     ]) {
       assert.match(broken(...state, change), message);
     }
+    // Two accounts without a common verified day (CONTRACT.md 2.3): DBS is verified in October, the other one only before.
+    const shared = loader.lookup({ overlay: "empty-month", method: "GET", path: PERSONAL, query: "month=2026-10" }).body;
+    const two = (through, months, other = { through: null, rows_only: false }) => personalProblems({
+      ...shared,
+      months,
+      accounts: ["dbs-savings", "ocbc-card"],
+      coverage: { ...shared.coverage, accounts: [{ account: "dbs-savings", through, rows_only: false }, { account: "ocbc-card", ...other }] },
+    });
+    const [WITH, WITHOUT] = [["2026-12", "2026-11", "2026-10"], ["2026-12", "2026-11"]];
+    assert.deepEqual(two("2026-10-31", WITH), []);
+    assert.match(two("2026-10-31", WITHOUT).join("; "), /2026-10 is missing from months/);
+    // Without a prefix the body does not say whether a period touches the month, so neither list is a contradiction.
+    assert.deepEqual([two(null, WITH), two(null, WITHOUT)], [[], []]);
     const october = loader.lookup({ overlay: "empty-month", method: "GET", path: PERSONAL, query: "month=2026-10" }).body;
     assert.match(personalProblems({ ...october, months: ["2026-12", "2026-11", "2026-10"] }).join("; "), /2026-10 is in months, but has no rows/);
   });
