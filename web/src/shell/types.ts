@@ -63,6 +63,8 @@ export type ShellModuleState = "pending" | "loaded" | "none" | "unavailable";
 export interface ShellModuleHandle {
   state: ShellModuleState;
   home: string | null;
+  /** Where an address without a hash leads; null when the module loaded by itself after a failed start. */
+  start: string | null;
   claims(hash: string): boolean;
   module: ShellModule | null;
   generation: number;

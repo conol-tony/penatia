@@ -193,9 +193,12 @@ export function useShellModule(token: string, onUnauthorized: () => void): Shell
     [failed, activeSnap.state, activeSnap.module],
   );
 
+  const home = activeSnap.state === "loaded" && activeSnap.module ? activeSnap.module.home : null;
   return {
     state: activeSnap.state,
-    home: activeSnap.state === "loaded" && activeSnap.module ? activeSnap.module.home : null,
+    home,
+    // After a failed start the person reads the shell's first page. An attempt nobody asked for must not replace it.
+    start: attempts > 0 && !attempt.asked ? null : home,
     claims,
     module: activeSnap.state === "loaded" ? activeSnap.module : null,
     generation: activeSnap.generation,

@@ -135,7 +135,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
   const shell = useShellModule(token, onUnauthorized);
   const moduleRoute = shell.claims(hash);
 
-  useEffect(() => { if (shell.home && (hash === "" || hash === "#")) location.replace(shell.home); }, [shell.home, hash]);
+  useEffect(() => { if (shell.start && (hash === "" || hash === "#")) location.replace(shell.start); }, [shell.start, hash]);
 
   useEffect(() => {
     clearLegacyOverviewPrefs(window.sessionStorage);
