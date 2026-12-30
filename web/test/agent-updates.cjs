@@ -349,6 +349,10 @@ async function run() {
       if (expectingConflict && text.includes("status of 409")) {
         return;
       }
+      // The shell asks once per page whether there is a module; a gateway without one answers its ordinary 404.
+      if (msg.location().url === `${origin}/api/v1/modules` && text.includes("status of 404")) {
+        return;
+      }
       consoleErrors.push(`console.error: ${text}`);
     }
   });
