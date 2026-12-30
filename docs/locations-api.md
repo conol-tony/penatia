@@ -376,23 +376,3 @@ Query parameters:
 - `after`: optional non-negative `seq` (strictly above; `after=0` requests the first page in extended form).
 
 When any of `place`, `before`, or `after` is supplied, the response includes `"next_before": <seq> | null` (the lowest `seq` in the page when older matching events exist). Filters are applied before `limit`.
-
----
-
-## For Integration
-
-### `migrations/README.md` row
-
-Add directly after the `0006_agent_updates.sql` row (or `0007_insights.sql` once integrated):
-
-```markdown
-| `0008_placement_history.sql` | `app`: placement interval history (`device_placements`), history-start metadata (`placement_history_start`), durable retirement times (`device_removals`) with `trg_devices_record_late_removal` (`app.record_late_device_removal()`), persisted reconciliation gaps (`placement_unknown`), audit backfill, and the bucket aggregate `app.place_series_buckets(…)`. `telemetry`: covering index `telemetry_series_value`, which replaces `telemetry_series` |
-```
-
-### `README.md` note
-
-Under the HTTP API / Locations summary:
-
-```markdown
-- **Location placement history & scoped telemetry**: `GET /api/v1/locations/placements`, `GET /api/v1/locations/telemetry` (bucket and point modes clipped to placement intervals), `GET /api/v1/devices/{id}/measurements`, atomic bulk moves via `POST /api/v1/locations` (`op: "place_many"`), and place-filtered paginated audit reads (`GET /api/v1/locations/audit?place=…&after=0`). See [`docs/locations-api.md`](docs/locations-api.md).
-```

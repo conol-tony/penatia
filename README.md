@@ -32,19 +32,24 @@ crates/
   penatia-store/        PostgreSQL storage: migrations, registry, grants, audit,
                         plugin kv, telemetry. An adapter, not core code.
   penatia-app-http/     first-party northbound app: the HTTP API (axum).
+  penatia-insights/     Insights: types, rules and reports. No database, no HTTP.
+  penatia-insights-collector/
+                        optional process that fetches activity, spending and
+                        prices from providers.
   penatia/              the `penatia` binary and CLI: serve, serial-bridge, run.
-web/                    React dashboard and Chrome fixture test.
+web/                    React dashboard, the private Insights pages and browser tests.
+docs/                   guides; start at docs/README.md.
 wit/plugin.wit          the plugin contract (RFC 0003).
 plugins/
   daikin-remote/        first device plugin: Daikin ARC466A41 IR remote emulator
                         over host.serial.
   host/                 read-only computer metrics over device sessions.
   test-fixture/         a misbehaving plugin the host tests load.
-migrations/             SQL for database `penatia`, schemas `app` and `telemetry`.
+migrations/             SQL for database `penatia`: `app`, `telemetry` and Insights.
 xtask/                  builds plugin crates into Wasm components.
 deploy/Dockerfile       the single image (binary + first-party plugin packages).
 deploy/penatia.toml     configuration for the compose stack.
-compose.yaml            PostgreSQL + the gateway.
+compose.yaml            PostgreSQL + the gateway + the optional collector.
 .github/workflows/      CI and release.
 ```
 
@@ -202,7 +207,11 @@ Use **Gateway → Sign out** to remove it.
   the reasons, then a tile for each device: its status, a one-line verdict
   and key readings with one-hour trends. Filter by site, room or unassigned
   devices, or choose **Group by location** to compare rooms.
-* **Locations** (`#/locations`) shows sites, their rooms and device placements.
+* **Locations** (`#/locations`) shows sites, their rooms and device placements,
+  the trends and peaks of a place, and every device's last reading at any
+  moment. Move one or several devices with **Undo**, and open Overview for one
+  place (`#/devices?at=<place>`). See the [pages](docs/locations-ui.md) and
+  the [API](docs/locations-api.md).
   Administrators can create, rename and delete empty locations, and use
   **View audit** to review recent changes. **Set location** here or on a
   device page can assign a site alone, a room within that site, or
@@ -228,7 +237,27 @@ Use **Gateway → Sign out** to remove it.
 
 The Docker build includes the UI. For local development with Node 22,
 run `npm ci` and `npm run dev` in `web/` to proxy API calls to Compose.
-Use `npm run build` there to type-check and build `web/dist/`.
+Use `npm run build` there to type-check and build `web/dist/` and
+`web/dist-private/`.
+
+### Insights (optional)
+
+Insights adds the pages **Today**, **Activity**, **Spending** and **Wealth** for
+one owner. It is off by default, and nobody else can see that it exists.
+
+* [Turn it on in the gateway](docs/insights.md#4-deployment--operational-guides): `[insights]` in
+  `deploy/penatia.toml` and `PENATIA_INSIGHTS_WEB_DB_PASSWORD` in `.env`.
+  The same guide describes the API, and how to withdraw the owner.
+* [Install the collector](docs/insights-collector.md#installation), which fetches
+  activity, spending and prices. The gateway must have been started once with
+  Insights enabled. `docker compose up -d` neither starts the collector nor
+  needs any of its variables.
+* [The pages](docs/insights-ui.md). `npm run build` writes them to
+  `web/dist-private/`, apart from the public `web/dist/`. The gateway reads them
+  from the directory beside the web root with `-private` added to its name; the
+  image contains both. Manual prices and balances are entered in the browser.
+
+Before you update an installation, read the [release notes](docs/release-notes.md).
 
 ### Check the dashboard
 
@@ -243,6 +272,9 @@ node --test web/test/locations.test.mjs
 npm --prefix web run build
 npm install --prefix web --no-save --package-lock=false playwright@1.63.0
 node web/test/locations.cjs
+# The Locations pages and the Insights pages, from the build and without a server
+node web/test/places.cjs
+node web/test/insights.cjs
 env -u PENATIA_OWNER_TOKEN node web/test/dashboard.cjs
 node --env-file=.env web/test/dashboard.cjs /tmp/penatia-dashboard-live
 ```

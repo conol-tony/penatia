@@ -18,10 +18,13 @@ done
 | `0004_pairings.sql` | Enrollment credentials, delivery packets and revocation tombstones |
 | `0005_locations.sql` | `app`: sites, rooms, nullable device placement columns, singleton `location_revision`, and append-only `location_audit` |
 | `0006_agent_updates.sql` | `app`: immutable signed `agent_releases`, external-storage `agent_release_artifacts`, per-enrollment `agent_update_status`, and append-only `agent_update_audit` |
+| `0007_insights.sql` | Roles `penatia_insights_owner` (never logs in), `insights_web`, `insights_config` and `insights_collector` (no login until the gateway sets a password), schemas `activity`, `ledger` and `wealth` with their functions, triggers and grants. See [`docs/insights.md`](../docs/insights.md) |
+| `0008_placement_history.sql` | `app`: placement intervals (`device_placements`), start of the history (`placement_history_start`), retirement times (`device_removals`), gaps (`placement_unknown`), audit backfill and the aggregate `app.place_series_buckets(…)`. `telemetry`: covering index `telemetry_series_value`, which replaces `telemetry_series`. See [`docs/locations-api.md`](../docs/locations-api.md) |
 
 `penatia serve --config …` applies these at start, as the database owner, and
 records each one in `public.penatia_migrations`; it then sets the passwords of
-the two roles from its environment and connects as them. Applying the files by
+the two roles from its environment and connects as them. With Insights enabled it
+also sets the passwords of the Insights roles. Applying the files by
 hand with `psql`, as above, also works (CI does both).
 
 ### Forward-only upgrades and recovery after `0005_locations.sql`

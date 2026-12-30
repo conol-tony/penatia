@@ -76,11 +76,25 @@ and is typed, the thing behind it does not.
 * **Web dashboard** (`web/`): registry overview, device pages, endpoint
   controls, telemetry and recent commands. See the [Chrome fixture and
   live check](../README.md#check-the-dashboard).
+* **Locations** (penatia#18, #21): placement history, readings of a place over
+  time or at a moment, bulk moves and a paged audit
+  ([API](locations-api.md)), and the pages under `#/locations`
+  ([UI](locations-ui.md)). Migration `0008_placement_history.sql`.
+* **Insights** (penatia#17, #20), off by default and for one owner: the domain
+  crate `crates/penatia-insights`, storage in `crates/penatia-store/src/insights.rs`,
+  the gated routes in `crates/penatia-app-http/src/insights.rs`
+  ([backend](insights.md)), and the pages in `web/src/insights/`, built as a
+  private module that the shell loads (`web/src/shell/`, [pages](insights-ui.md)).
+  Migration `0007_insights.sql`.
+* **Insights collector** (penatia#19): `crates/penatia-insights-collector`, a
+  separate process with a database login of its own
+  ([guide](insights-collector.md)). Its adapters are tested against recorded
+  answers; no run against a live provider has been made.
 * **`penatia serve --config`**: the service — database, configured plugins
   under the runner, HTTP API. **`penatia serial-bridge`**: a host serial port
   over TCP for a gateway in a container.
 * **Compose stack** (`compose.yaml`): `postgres:17` plus the image from
-  `deploy/Dockerfile`. See "In Docker" below.
+  `deploy/Dockerfile`, and the collector in the profile `insights`. See "In Docker" below.
 * **Migrations**: applied to PostgreSQL 17 with `migrations/smoke_test.sql`
   (CI does the same).
 
