@@ -574,7 +574,7 @@ struct BuiltWeb {
 }
 
 /// `web/dist` as it was built, or a build of a copy of `web/` when there is none:
-/// the Rust job of the CI does not build the web UI. There is no substitute, so a
+/// a fresh checkout has no build. There is no substitute, so a
 /// build that fails or lacks an asset its page names fails the test.
 fn built_web() -> BuiltWeb {
     fn copy(from: &Path, to: &Path) {
