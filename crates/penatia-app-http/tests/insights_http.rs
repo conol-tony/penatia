@@ -4419,6 +4419,137 @@ async fn review_round4_a_database_without_an_answer_is_unavailable_not_absent() 
     lock.release().await;
 }
 
+/// Without a database, only a request that a route supports is unavailable. A
+/// method without a handler, and an owner without a grant in memory, get the
+/// fallback before the database is asked.
+#[tokio::test]
+async fn review_round5_refusals_do_not_wait_for_the_database() {
+    use OwnerAnswer::{Broken, Live, Silent};
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let pdir = TempDir::new("mod_methods");
+    std::fs::write(pdir.path().join("module.js"), "export default {};").unwrap();
+    let mut h = Harness::build("r5_methods", true, None, None, None)
+        .await
+        .unwrap();
+    let port = Arc::new(ScriptedOwnerPort {
+        inner: Arc::new(h.store.clone()),
+        script: Mutex::new((Live, Live, Live)),
+        calls: AtomicU64::new(0),
+    });
+    let state = InsightsState::with_clock(
+        h.app.clone(),
+        port.clone(),
+        Arc::new(h.idb.clone()),
+        h.owner_id,
+        ORIGIN.to_owned(),
+        Some(pdir.path().to_path_buf()),
+        Arc::new(|| T_MS),
+    );
+    h.router =
+        penatia_app_http::router(h.app.clone()).merge(penatia_app_http::insights::router(state));
+
+    let fallback = h.send(h.owner_req(Method::GET, "/api/v1/nope")).await;
+    let (status, _, body) = h.send(h.owner_req(Method::GET, "/api/v1/modules")).await;
+    assert_eq!(status, StatusCode::OK);
+    let modules: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let script = modules["modules"][0]["script"].as_str().unwrap().to_owned();
+
+    let row = "/api/v1/insights/ledger/transactions/1";
+    let routes: Vec<(Method, String)> = [
+        (Method::GET, "/api/v1/modules"),
+        (Method::GET, script.as_str()),
+        (Method::GET, "/api/v1/insights/sources"),
+        (Method::GET, "/api/v1/insights/today"),
+        (Method::GET, "/api/v1/insights/activity"),
+        (Method::GET, "/api/v1/insights/activity/day"),
+        (Method::GET, "/api/v1/insights/activity/repo"),
+        (Method::GET, "/api/v1/insights/spending/work"),
+        (Method::GET, "/api/v1/insights/spending/personal"),
+        (Method::GET, "/api/v1/insights/ledger/rules/preview"),
+        (Method::POST, "/api/v1/insights/ledger/transactions"),
+        (Method::PATCH, row),
+        (Method::POST, &format!("{row}/category")),
+        (Method::POST, &format!("{row}/duplicate")),
+        (Method::PUT, "/api/v1/insights/ledger/subscriptions/SINGTEL"),
+        (Method::POST, "/api/v1/insights/ledger/imports/preview"),
+        (Method::POST, "/api/v1/insights/ledger/imports"),
+        (Method::GET, "/api/v1/insights/wealth"),
+        (Method::POST, "/api/v1/insights/wealth/balances"),
+        (Method::POST, "/api/v1/insights/wealth/prices"),
+    ]
+    .map(|(method, path)| (method, path.to_owned()))
+    .into();
+    let methods = [
+        Method::GET,
+        Method::HEAD,
+        Method::POST,
+        Method::PUT,
+        Method::PATCH,
+        Method::DELETE,
+        Method::OPTIONS,
+        Method::from_bytes(b"PURGE").unwrap(),
+    ];
+    // No refusal reads the body.
+    let polled = Arc::new(AtomicBool::new(false));
+    let request = |method: &Method, path: &str| {
+        let mut req = h.owner_req(method.clone(), path);
+        let polled = polled.clone();
+        let body = http_body_util::Full::new(axum::body::Bytes::from_static(b"{}"));
+        *req.body_mut() = Body::new(body.map_frame(move |f| {
+            polled.store(true, Ordering::SeqCst);
+            f
+        }));
+        req
+    };
+    for answer in [Broken, Silent, Live] {
+        for (supported, path) in &routes {
+            for method in methods.iter().filter(|m| *m != supported) {
+                port.set(answer, answer, answer);
+                let label = format!("{answer:?} {method} {path}");
+                let resp = h.send(request(method, path)).await;
+                let nope = h.send(request(method, "/api/v1/nope")).await;
+                assert_eq!(nope.0, StatusCode::NOT_FOUND);
+                assert_eq_fallback(&resp, &nope, &label);
+                assert_eq!(port.calls.load(Ordering::SeqCst), 0, "{label}");
+            }
+        }
+    }
+    for (method, path) in &routes {
+        port.set(Broken, Broken, Broken);
+        let resp = h.send(request(method, path)).await;
+        assert_unavailable(&resp, &format!("{method} {path}"));
+    }
+
+    // The grant in memory ends while the database is down: this is a refusal.
+    {
+        let mut core = h.app.core.lock().unwrap();
+        let owner = Principal::User(h.owner_id);
+        let held: Vec<_> = core.grants_mut().of(&owner).map(|g| g.id).collect();
+        assert!(!held.is_empty());
+        for id in held {
+            core.grants_mut().revoke(id);
+        }
+    }
+    for (method, path) in &routes {
+        port.set(Broken, Broken, Broken);
+        let resp = h.send(request(method, path)).await;
+        assert_eq_fallback(&resp, &fallback, &format!("no grant {method} {path}"));
+        assert_eq!(port.calls.load(Ordering::SeqCst), 0, "{method} {path}");
+    }
+    assert!(!polled.load(Ordering::SeqCst), "a body was read");
+
+    drop(port);
+    h.teardown().await;
+    lock.release().await;
+}
+
 // ============================================================================
 // 6. Days outside the calendar are refused by name; its last month is answered
 // ============================================================================

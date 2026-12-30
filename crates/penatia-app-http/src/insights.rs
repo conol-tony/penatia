@@ -16,10 +16,11 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::handler::Handler;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::any;
+use axum::routing::{MethodRouter, any};
 use penatia_core::model::Principal;
 use penatia_insights::ports::{CommitGate, InsightsError, InsightsStore, OwnerLivePort};
 use serde_json::json;
@@ -531,9 +532,9 @@ pub(crate) fn with_no_store(mut resp: Response) -> Response {
 }
 
 /// Gate middleware running in front of EVERY Insights and module route BEFORE
-/// any method check, query parse, or body read (§2.1).
+/// any query parse or body read (§2.1). It knows the method that the route supports.
 async fn gate_middleware(
-    State(state): State<InsightsState>,
+    State((state, supported)): State<(InsightsState, Method)>,
     mut req: Request,
     next: Next,
 ) -> Response {
@@ -601,6 +602,12 @@ async fn gate_middleware(
         return fallback_not_found();
     }
 
+    // Whoever they are, a method that the route does not support has no answer. This
+    // needs no database, so it holds without one.
+    if *req.method() != supported {
+        return fallback_not_found();
+    }
+
     // (e) Live grant in database (penatia_app pool), bounded by the single request deadline
     let live = tokio::time::timeout_at(
         verified.work_deadline(),
@@ -625,80 +632,103 @@ async fn gate_middleware(
     next.run(req).await
 }
 
+/// A route behind the gate that supports one method. The gate alone checks it.
+fn gated<H, T>(state: &InsightsState, method: Method, handler: H) -> MethodRouter<InsightsState>
+where
+    H: Handler<T, InsightsState>,
+    T: 'static,
+{
+    any(handler).layer(middleware::from_fn_with_state(
+        (state.clone(), method),
+        gate_middleware,
+    ))
+}
+
 /// Assemble the self-contained Insights + module router (Contract §2.4 & S2).
 ///
-/// Every path is registered for every HTTP method (`any(...)`) so unsupported
-/// methods still go through the gate and answer the fallback `404` (never `405`).
+/// Every path is registered for every HTTP method so that an unsupported one goes
+/// through the gate too and answers the fallback `404` (never `405`).
 pub fn router(state: InsightsState) -> Router {
     Router::new()
-        .route("/api/v1/modules", any(handlers::modules_descriptor))
+        .route(
+            "/api/v1/modules",
+            gated(&state, Method::GET, handlers::modules_descriptor),
+        )
         .route(
             "/api/v1/modules/a/{ticket}/{file}",
-            any(handlers::module_asset),
+            gated(&state, Method::GET, handlers::module_asset),
         )
-        .route("/api/v1/insights/sources", any(handlers::get_sources))
-        .route("/api/v1/insights/today", any(handlers::get_today))
-        .route("/api/v1/insights/activity", any(handlers::get_activity))
+        .route(
+            "/api/v1/insights/sources",
+            gated(&state, Method::GET, handlers::get_sources),
+        )
+        .route(
+            "/api/v1/insights/today",
+            gated(&state, Method::GET, handlers::get_today),
+        )
+        .route(
+            "/api/v1/insights/activity",
+            gated(&state, Method::GET, handlers::get_activity),
+        )
         .route(
             "/api/v1/insights/activity/day",
-            any(handlers::get_activity_day),
+            gated(&state, Method::GET, handlers::get_activity_day),
         )
         .route(
             "/api/v1/insights/activity/repo",
-            any(handlers::get_activity_repo),
+            gated(&state, Method::GET, handlers::get_activity_repo),
         )
         .route(
             "/api/v1/insights/spending/work",
-            any(handlers::get_spending_work),
+            gated(&state, Method::GET, handlers::get_spending_work),
         )
         .route(
             "/api/v1/insights/spending/personal",
-            any(handlers::get_spending_personal),
+            gated(&state, Method::GET, handlers::get_spending_personal),
         )
         .route(
             "/api/v1/insights/ledger/rules/preview",
-            any(handlers::get_rule_preview),
+            gated(&state, Method::GET, handlers::get_rule_preview),
         )
         .route(
             "/api/v1/insights/ledger/transactions",
-            any(handlers::post_transaction),
+            gated(&state, Method::POST, handlers::post_transaction),
         )
         .route(
             "/api/v1/insights/ledger/transactions/{id}",
-            any(handlers::patch_transaction),
+            gated(&state, Method::PATCH, handlers::patch_transaction),
         )
         .route(
             "/api/v1/insights/ledger/transactions/{id}/category",
-            any(handlers::post_transaction_category),
+            gated(&state, Method::POST, handlers::post_transaction_category),
         )
         .route(
             "/api/v1/insights/ledger/transactions/{id}/duplicate",
-            any(handlers::post_transaction_duplicate),
+            gated(&state, Method::POST, handlers::post_transaction_duplicate),
         )
         .route(
             "/api/v1/insights/ledger/subscriptions/{merchant_key}",
-            any(handlers::put_subscription),
+            gated(&state, Method::PUT, handlers::put_subscription),
         )
         .route(
             "/api/v1/insights/ledger/imports/preview",
-            any(handlers::post_import_preview),
+            gated(&state, Method::POST, handlers::post_import_preview),
         )
         .route(
             "/api/v1/insights/ledger/imports",
-            any(handlers::post_import_commit),
+            gated(&state, Method::POST, handlers::post_import_commit),
         )
-        .route("/api/v1/insights/wealth", any(handlers::get_wealth))
+        .route(
+            "/api/v1/insights/wealth",
+            gated(&state, Method::GET, handlers::get_wealth),
+        )
         .route(
             "/api/v1/insights/wealth/balances",
-            any(handlers::post_wealth_balance),
+            gated(&state, Method::POST, handlers::post_wealth_balance),
         )
         .route(
             "/api/v1/insights/wealth/prices",
-            any(handlers::post_wealth_price),
+            gated(&state, Method::POST, handlers::post_wealth_price),
         )
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            gate_middleware,
-        ))
         .with_state(state)
 }

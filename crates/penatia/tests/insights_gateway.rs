@@ -1210,6 +1210,73 @@ origin = "http://127.0.0.1:{PORT}"
 // 2b. The database stops while Insights is enabled
 // ============================================================================
 
+/// A test database that takes no session until this is dropped. A test that fails
+/// before that leaves no closed database behind: it is opened again and removed.
+struct ClosedDatabase {
+    admin_url: String,
+    name: String,
+}
+
+impl ClosedDatabase {
+    async fn close(db: &TestDb) -> Self {
+        let closed = Self {
+            admin_url: db.admin_url.clone(),
+            name: db.db_name.clone(),
+        };
+        closed.allow_connections(false).await;
+        let (admin, conn) = tokio_postgres::connect(&closed.admin_url, NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        admin
+            .execute(
+                "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
+                &[&closed.name],
+            )
+            .await
+            .unwrap();
+        closed
+    }
+
+    async fn allow_connections(&self, yes: bool) {
+        self.run(&format!(
+            "ALTER DATABASE \"{}\" WITH ALLOW_CONNECTIONS {yes}",
+            self.name
+        ))
+        .await;
+    }
+
+    async fn run(&self, sql: &str) {
+        let (admin, conn) = tokio_postgres::connect(&self.admin_url, NoTls)
+            .await
+            .unwrap();
+        tokio::spawn(conn);
+        admin.batch_execute(sql).await.unwrap();
+    }
+}
+
+impl Drop for ClosedDatabase {
+    fn drop(&mut self) {
+        let failed = std::thread::panicking();
+        // `drop` cannot wait, and the runtime of the test may be ending.
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(async {
+                        self.allow_connections(true).await;
+                        if failed {
+                            self.run(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.name))
+                                .await;
+                        }
+                    });
+            });
+        });
+    }
+}
+
 #[tokio::test]
 async fn gateway_enabled_answers_unavailable_while_the_database_is_down() {
     let Some(db) = TestDb::create("down").await else {
@@ -1259,22 +1326,7 @@ origin = "http://127.0.0.1:{PORT}"
     assert_eq!(get(&script, &[]).status, 200);
 
     // Take the database away: no new session, and the present ones end.
-    let (admin, conn) = tokio_postgres::connect(&db.admin_url, NoTls).await.unwrap();
-    tokio::spawn(conn);
-    let allow = |yes: bool| {
-        format!(
-            "ALTER DATABASE \"{}\" WITH ALLOW_CONNECTIONS {yes}",
-            db.db_name
-        )
-    };
-    admin.batch_execute(&allow(false)).await.unwrap();
-    admin
-        .execute(
-            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE datname = $1",
-            &[&db.db_name],
-        )
-        .await
-        .unwrap();
+    let closed = ClosedDatabase::close(&db).await;
 
     let expected = serde_json::json!({
         "error": "insights data temporarily unavailable",
@@ -1317,8 +1369,26 @@ origin = "http://127.0.0.1:{PORT}"
         }
     }
     check(&get(&script, &[]), "module file");
-    let unknown = script.replace(|c: char| c.is_ascii_digit(), "f");
+    let ticket = script
+        .strip_prefix("/api/v1/modules/a/")
+        .and_then(|rest| rest.strip_suffix("/module.js"))
+        .unwrap();
+    assert_eq!(ticket.len(), 64);
+    let other = if ticket.starts_with('0') { "1" } else { "0" };
+    let unknown = format!("/api/v1/modules/a/{other}{}/module.js", &ticket[1..]);
     assert_eq_fallback(&get(&unknown, &[]), &fallback, "unknown ticket");
+    // A method that a route does not support is no question for the database.
+    for (method, path) in [
+        ("DELETE", "/api/v1/insights/sources"),
+        ("POST", "/api/v1/insights/today"),
+        ("GET", "/api/v1/insights/ledger/transactions"),
+        ("PUT", "/api/v1/modules"),
+        ("POST", script.as_str()),
+    ] {
+        let headers = [owner[0], ("Origin", origin.as_str())];
+        let resp = http_request(port, method, path, &headers, b"{}");
+        assert_eq_fallback(&resp, &fallback, &format!("{method} {path}"));
+    }
     let write = http_request(
         port,
         "POST",
@@ -1333,7 +1403,7 @@ origin = "http://127.0.0.1:{PORT}"
     check(&write, "write");
 
     // The database returns: so do the pages, with the same ticket.
-    admin.batch_execute(&allow(true)).await.unwrap();
+    drop(closed);
     let until = Instant::now() + Duration::from_secs(20);
     while get("/api/v1/insights/sources", &owner).status != 200 {
         assert!(Instant::now() < until, "the pages did not come back");
@@ -1343,7 +1413,6 @@ origin = "http://127.0.0.1:{PORT}"
     assert_eq!(get(&script, &[]).status, 200, "the ticket still works");
 
     drop(gw);
-    drop(admin);
     lock.release().await;
     db.drop_db().await;
 }

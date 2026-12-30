@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use axum::Json;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
 use penatia_insights::dates::{Day, Month};
@@ -526,9 +526,6 @@ pub(crate) async fn modules_descriptor(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -612,9 +609,6 @@ pub(crate) async fn modules_descriptor(
 }
 
 pub(crate) async fn module_asset(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -671,9 +665,6 @@ pub(crate) async fn module_asset(State(state): State<InsightsState>, req: Reques
 // ============================================================================
 
 pub(crate) async fn get_sources(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -686,9 +677,6 @@ pub(crate) async fn get_sources(State(state): State<InsightsState>, req: Request
 }
 
 pub(crate) async fn get_today(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -701,9 +689,6 @@ pub(crate) async fn get_today(State(state): State<InsightsState>, req: Request) 
 }
 
 pub(crate) async fn get_activity(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -739,9 +724,6 @@ pub(crate) async fn get_activity(State(state): State<InsightsState>, req: Reques
 }
 
 pub(crate) async fn get_activity_day(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -779,9 +761,6 @@ pub(crate) async fn get_activity_repo(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -827,9 +806,6 @@ pub(crate) async fn get_spending_work(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -871,9 +847,6 @@ pub(crate) async fn get_spending_personal(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -900,9 +873,6 @@ pub(crate) async fn get_spending_personal(
 }
 
 pub(crate) async fn get_rule_preview(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -958,9 +928,6 @@ pub(crate) async fn get_rule_preview(State(state): State<InsightsState>, req: Re
 }
 
 pub(crate) async fn get_wealth(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::GET {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1015,9 +982,6 @@ pub(crate) async fn get_wealth(State(state): State<InsightsState>, req: Request)
 // ============================================================================
 
 pub(crate) async fn post_transaction(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1061,9 +1025,6 @@ pub(crate) async fn patch_transaction(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::PATCH {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1092,9 +1053,6 @@ pub(crate) async fn post_transaction_category(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1123,9 +1081,6 @@ pub(crate) async fn post_transaction_duplicate(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1151,9 +1106,6 @@ pub(crate) async fn post_transaction_duplicate(
 }
 
 pub(crate) async fn put_subscription(State(state): State<InsightsState>, req: Request) -> Response {
-    if req.method() != Method::PUT {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1246,9 +1198,6 @@ pub(crate) async fn post_import_preview(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1283,9 +1232,6 @@ pub(crate) async fn post_import_commit(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1367,9 +1313,6 @@ pub(crate) async fn post_wealth_balance(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
@@ -1394,9 +1337,6 @@ pub(crate) async fn post_wealth_price(
     State(state): State<InsightsState>,
     req: Request,
 ) -> Response {
-    if req.method() != Method::POST {
-        return fallback_not_found();
-    }
     let Some(owner) = extract_owner(&req) else {
         return fallback_not_found();
     };
