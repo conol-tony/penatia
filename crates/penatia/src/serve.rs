@@ -1540,7 +1540,9 @@ mod tests {
         let (_, rest) = guide.split_once("```bash\ndrain_queue() (").unwrap();
         let (block, _) = rest.split_once("```").unwrap();
         let block = format!("drain_queue() ({block}");
-        let row = r#"7 {"expected_version" : 3, "note" : "a \"b\""}"#;
+        // The gateway trims a note it is given and refuses one with a tab, so no note is sent.
+        assert!(!block.contains("note"));
+        let row = r#"7 {"expected_version" : 3}"#;
 
         // Queue lengths, the row to write to, answers, whether it succeeds, requests.
         for (compose, (what, queue, row, answers, ends_well, requests)) in [
@@ -1603,7 +1605,7 @@ mod tests {
             assert_eq!(log.lines().count(), requests, "{what}: {log}");
             for request in log.lines() {
                 assert!(
-                    request.contains(r#"{"expected_version" : 3, "note" : "a \"b\""}"#)
+                    request.contains(r#"--data-raw {"expected_version" : 3} http"#)
                         && request.ends_with(
                             "http://127.0.0.1:18080/api/v1/insights/ledger/transactions/7"
                         ),
