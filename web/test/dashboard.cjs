@@ -1610,6 +1610,36 @@ async function runTail(browser) {
   assert(!firstMain.caps.includes("x.host.memory-percent"), "main history must exclude HOST.memory");
   assert(firstMini && firstMini.buckets === 60 && firstMini.caps.includes("x.host.memory-percent"), "mini-trend must keep HOST.memory");
 
+  // The clock jumps, but replies take real time, and a poll that finds the last one unanswered is skipped.
+  const unanswered = new Set();
+  const isTelemetry = (r) => new URL(r.url()).pathname.endsWith("/telemetry");
+  page.on("request", (r) => isTelemetry(r) && unanswered.add(r));
+  for (const event of ["requestfinished", "requestfailed"]) page.on(event, (r) => unanswered.delete(r));
+  // Two turns of the page before and after: a request it has decided on is sent, and a reply it has read is shown.
+  const turns = async () => {
+    for (let i = 0; i < 2; i++) {
+      await page.evaluate(() => new Promise((done) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = done;
+        channel.port2.postMessage(0);
+      }));
+    }
+  };
+  const settled = async () => {
+    await turns();
+    while (unanswered.size + inFlightMain + inFlightMini > 0) await new Promise((r) => setTimeout(r, 5));
+    await turns();
+  };
+  const nextPoll = async () => {
+    await page.clock.runFor(10_000);
+    await settled();
+  };
+  const chooseRange = async (name) => {
+    await page.getByRole("button", { name }).click();
+    await page.clock.runFor(50);
+    await settled();
+  };
+
   // 2. 4 s live reading refresh + <= 12 s healthy tail refresh with observed openBoost value across 2+ boundaries on 1h.
   liveCpuValue = 61;
   await page.clock.runFor(4_000);
@@ -1620,7 +1650,7 @@ async function runTail(browser) {
   openBoost = 35; // 40 + 35 = 75% > baseline max 59%
   await page.clock.runFor(6_000); // reaches t=10s (<= 12s healthy refresh!)
   await page.locator("#chart-cpu").getByText(/max 75%/).waitFor();
-  for (let i = 0; i < 6; i++) await page.clock.runFor(10_000); // crosses 2+ 30s boundaries
+  for (let i = 0; i < 6; i++) await nextPoll(); // crosses 2+ 30s boundaries
   const tailSlice = calls.slice(beforeTails).filter((c) => c.stream === "main");
   assert(tailSlice.length >= 6 && tailSlice.every((c) => c.buckets === 2), `expected 2-bucket tails on 1h, got ${tailSlice.map((c) => c.buckets)}`);
   assert.equal(maxInFlightMain, 1, "no duplicate in-flight main requests");
@@ -1641,29 +1671,16 @@ async function runTail(browser) {
   // 4. Late historical correction reconciles at the 300s full resync!
   lateCorrection = true;
   const beforeResync = calls.length;
-  for (let i = 0; i < 20; i++) await page.clock.runFor(10_000);
+  for (let i = 0; i < 20; i++) await nextPoll();
   const resyncMains = calls.slice(beforeResync).filter((c) => c.stream === "main");
   assert(resyncMains.some((c) => c.buckets === 120), "expected 300s full resync on 1h");
   assert.match(await page.locator("#chart-cpu").innerText(), /max 88%/, "late historical correction must appear after 300s resync");
   lateCorrection = false;
 
   // 5. Two boundaries per range including 15m, 6h, and 24h (with observed openBoost on 6h)!
-  // The tails follow the full window of the new range, and its reply needs a moment of real time.
-  const chooseRange = async (name) => {
-    const full = page.waitForResponse((r) => {
-      if (!new URL(r.url()).pathname.endsWith("/telemetry")) return false;
-      const info = classify(r.url());
-      return info.stream === "main" && info.buckets !== 2;
-    });
-    await page.getByRole("button", { name }).click();
-    await page.clock.runFor(50);
-    await (await full).finished();
-    await page.locator("#chart-cpu .line").first().waitFor({ state: "attached" });
-  };
-  // 15m (10s buckets -> 30s crosses 2+ boundaries)
   await chooseRange("15 min");
   const before15m = calls.length;
-  for (let i = 0; i < 3; i++) await page.clock.runFor(10_000);
+  for (let i = 0; i < 3; i++) await nextPoll();
   const tails15m = calls.slice(before15m).filter((c) => c.stream === "main");
   assert(tails15m.length === 3 && tails15m.every((c) => c.buckets === 2 && c.bucketMs === 10_000), "15m must cross 2+ boundaries via 2-bucket tails");
 
@@ -1671,28 +1688,27 @@ async function runTail(browser) {
   await chooseRange("6 hours");
   const before6h = calls.length;
   openBoost = 38; // 78%
-  for (let i = 0; i < 25; i++) await page.clock.runFor(10_000);
+  for (let i = 0; i < 25; i++) await nextPoll();
   const tails6h = calls.slice(before6h).filter((c) => c.stream === "main");
   assert(tails6h.length === 25 && tails6h.every((c) => c.buckets === 2 && c.bucketMs === 120_000), "6h must cross 2+ boundaries via 2-bucket tails");
   assert.match(await page.locator("#chart-cpu").innerText(), /max 78%/, "6h must observe changed open value via tail");
   openBoost = 0;
 
   // 6. Pin a bucket near the left edge on 15m, advance window past it -> "Outside current window" with frozen values + hidden marker!
-  await page.getByRole("button", { name: "15 min" }).click();
-  await page.clock.runFor(50);
+  await chooseRange("15 min");
   const cpuHit = page.locator("#chart-cpu .chart svg .hit").first();
+  await settled();
   await cpuHit.scrollIntoViewIfNeeded();
   const cpuBox = await cpuHit.boundingBox();
   await page.mouse.click(cpuBox.x + cpuBox.width * 0.05, cpuBox.y + cpuBox.height / 2);
   await page.locator(".toolbar-inspect-desktop").waitFor();
-  for (let i = 0; i < 9; i++) await page.clock.runFor(10_000);
+  for (let i = 0; i < 9; i++) await nextPoll();
   const pinnedOutside = await page.locator(".toolbar-inspect-desktop").innerText();
   assert.match(pinnedOutside, /Outside current window/, `expected Outside current window, got: ${pinnedOutside}`);
   assert.equal(await page.locator("#chart-cpu .crosshair").count(), 0, "crosshair must hide when pin is outside window");
   await page.screenshot({ path: `${out}/tail-outside-window-1440.png`, animations: "disabled" });
   await page.locator(".toolbar-live.desktop-live").click();
-  await page.getByRole("button", { name: "1 hour" }).click();
-  await page.clock.runFor(50);
+  await chooseRange("1 hour");
 
   // 7. Pause + recovery + CPU independence: while main fails with 503, 5m CPU health poller keeps running!
   failMain = true;
@@ -1715,6 +1731,7 @@ async function runTail(browser) {
   // 8. Item 1 pin clearing tests:
   //    (a) Unchanged-schema frozen-pin control across visibility return -> pin preserved!
   const cpuHit2 = page.locator("#chart-cpu .chart svg .hit").first();
+  await settled();
   await cpuHit2.scrollIntoViewIfNeeded();
   const cpuBox2 = await cpuHit2.boundingBox();
   await page.mouse.click(cpuBox2.x + cpuBox2.width * 0.5, cpuBox2.y + cpuBox2.height / 2);
@@ -1768,12 +1785,14 @@ async function runTail(browser) {
 
   //    (c) Pinned series disappearing on registry change (membershipKey changes while resetCount stays 0) -> pin MUST clear!
   const diskHit = page.locator("#chart-disk .chart svg .hit").first();
+  await settled();
   await diskHit.scrollIntoViewIfNeeded();
   const diskBox = await diskHit.boundingBox();
   await page.mouse.click(diskBox.x + diskBox.width * 0.5, diskBox.y + diskBox.height / 2);
   await page.locator(".toolbar-inspect-desktop").waitFor();
   dropDiskFromRegistry = true;
   await page.clock.runFor(4_500); // registry poll updates membershipKey
+  await page.locator(".toolbar-inspect-desktop").waitFor({ state: "detached", timeout: 5_000 });
   assert.equal(await page.locator(".toolbar-inspect-desktop").count(), 0, "registry membership change must clear obsolete pin");
   assert.equal(await page.locator("#chart-cpu .crosshair").count(), 0, "registry membership change must clear crosshair");
   dropDiskFromRegistry = false;
@@ -1781,6 +1800,7 @@ async function runTail(browser) {
 
   // 9. Item 2 stale recovery in browser (pinned): stall tail > 30 s -> stale warning + recovery full while pinned!
   const cpuHit3 = page.locator("#chart-cpu .chart svg .hit").first();
+  await settled();
   await cpuHit3.scrollIntoViewIfNeeded();
   const cpuBox3 = await cpuHit3.boundingBox();
   await page.mouse.click(cpuBox3.x + cpuBox3.width * 0.5, cpuBox3.y + cpuBox3.height / 2);
@@ -1832,7 +1852,7 @@ async function runTail(browser) {
   await page.locator(".toolbar-coverage").getByText(/6 min averages/).waitFor();
   // Advance across 2+ 24h boundaries (2 * 360s = 720s, stepping 730s = 73 ticks -> scheduled fulls + 2-bucket tails).
   const before24h = calls.length;
-  for (let i = 0; i < 73; i++) await page.clock.runFor(10_000);
+  for (let i = 0; i < 73; i++) await nextPoll();
   const calls24h = calls.slice(before24h).filter((c) => c.stream === "main");
   assert(calls24h.some((c) => c.buckets === 2 && c.bucketMs === 360_000), "expected 2-bucket tails on 24h");
   assert(calls24h.some((c) => c.buckets === 240 && c.bucketMs === 360_000), "expected 300s full resyncs on 24h");
@@ -1850,6 +1870,7 @@ async function runTail(browser) {
   await page.getByRole("button", { name: "1 hour" }).click();
   await page.clock.runFor(50);
   const conolPanel = page.locator("#chart-conol");
+  await settled();
   await conolPanel.scrollIntoViewIfNeeded();
   const cHit = conolPanel.locator("svg .hit");
   const cBox = await cHit.boundingBox();
@@ -1879,6 +1900,7 @@ async function runTail(browser) {
   await tpage.evaluate((id) => (location.hash = `#/devices/${id}`), conolHost.id);
   await tpage.locator("#chart-cpu .line").first().waitFor();
   const pHit = tpage.locator("#chart-cpu .chart svg .hit").first();
+  await settled();
   await pHit.scrollIntoViewIfNeeded();
   const pb = await pHit.boundingBox();
   await tpage.touchscreen.tap(Math.round(pb.x + pb.width * 0.5), Math.round(pb.y + pb.height / 2));
