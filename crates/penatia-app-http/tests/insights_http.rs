@@ -4796,3 +4796,134 @@ async fn review_round6_an_unavailable_module_is_logged_without_file_names() {
     without_root.teardown().await;
     lock.release().await;
 }
+
+/// A bank row booked ahead leaves its entry alone until its day comes: nobody is asked
+/// about the pair, it cannot be decided, and a rule reaches exactly the previewed rows
+/// (Contract §2.3).
+#[tokio::test]
+async fn review_round7_a_rule_reaches_every_previewed_row() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let h = Harness::build("r7_ahead", true, None, None, None)
+        .await
+        .unwrap();
+    let ledger = "/api/v1/insights/ledger";
+    let call = |req: Request<Body>| {
+        let h = &h;
+        async move {
+            let (status, _, body) = h.send(req).await;
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            (status, body)
+        }
+    };
+    let post = |uri: String, body: Value| call(h.owner_json(Method::POST, &uri, &body));
+    let preview = || async {
+        let uri = format!("{ledger}/rules/preview?transaction_id=93&category=Dining");
+        let (status, body) = call(h.owner_req(Method::GET, &uri)).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let ids: Vec<String> = body["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                assert_eq!(t["counted"], true);
+                t["id"].as_str().unwrap().to_owned()
+            })
+            .collect();
+        (ids, body["preview"].as_str().unwrap().to_owned())
+    };
+
+    // The bank row is dated tomorrow, the entry today.
+    let csv =
+        b"Transaction Date,Reference,Debit Amount,Credit Amount\n2026-12-29,SQ *KIOSK 6666,4.45,\n";
+    let query = "account=dbs-savings&name=ahead.csv";
+    let uri = format!("{ledger}/imports/preview?{query}");
+    let (status, seen) = call(h.owner_csv(&uri, csv.to_vec())).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    let digest = |name: &str| seen[name].as_str().unwrap().to_owned();
+    let uri = format!(
+        "{ledger}/imports?{query}&sha256={}&preview={}",
+        digest("sha256"),
+        digest("preview")
+    );
+    let (status, body) = call(h.owner_csv(&uri, csv.to_vec())).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let entry = json!({
+        "client_id": "00000000-0000-4000-8000-000000000071", "merchant": "SQ *KIOSK 6666",
+        "amount": "4.45", "day": "2026-12-28", "flow": "spend", "category": null, "note": "",
+        "account": "dbs-savings",
+    });
+    let (status, made) = post(format!("{ledger}/transactions"), entry.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let id = made["tx"]["id"].as_str().unwrap().to_owned();
+    let owner = h.db.connect_owner().await;
+    let sql = "SELECT duplicate_of FROM ledger.transaction WHERE id = $1";
+    let bank: Option<i64> = owner
+        .query_one(sql, &[&id.parse::<i64>().unwrap()])
+        .await
+        .unwrap()
+        .get(0);
+    let bank = bank.expect("the pair is noted for the day of the bank row");
+
+    // The answers say what the pages say, and there is nothing to decide yet.
+    let (status, again) = post(format!("{ledger}/transactions"), entry).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let uri = format!("{ledger}/transactions/{id}");
+    let note = json!({"expected_version": made["tx"]["version"], "note": "cash"});
+    let (status, noted) = call(h.owner_json(Method::PATCH, &uri, &note)).await;
+    assert_eq!(status, StatusCode::OK, "{noted}");
+    let resolve = |resolution: &str| {
+        let body = json!({
+            "resolution": resolution, "original_expected_version": 1,
+            "expected_version": noted["tx"]["version"],
+        });
+        post(format!("{ledger}/transactions/{id}/duplicate"), body)
+    };
+    for resolution in ["same", "both"] {
+        let (status, body) = resolve(resolution).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{resolution}: {body}");
+        assert_eq!(body["code"], "conflict");
+    }
+    for answer in [&made, &again, &noted] {
+        assert_eq!(answer["possible_duplicate"], false, "{answer}");
+        assert_eq!(answer["tx"]["duplicate_of"], Value::Null);
+        assert_eq!(answer["tx"]["counted"], true);
+    }
+
+    let (matches, digest) = preview().await;
+    assert_eq!(matches, [id.as_str(), "114"]);
+    let uri = format!("{ledger}/transactions/93/category");
+    let rule =
+        json!({"category": "Dining", "rule": true, "expected_version": 1, "preview": digest});
+    let (status, done) = post(uri, rule).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["rule_applied_to"], 2);
+    assert_eq!(preview().await.0, Vec::<String>::new());
+
+    // On the day of the bank row the pair is there, and the owner can decide it.
+    h.clock.fetch_add(86_400_000, Ordering::SeqCst);
+    assert_eq!(preview().await.0, [bank.to_string()]);
+    let personal = "/api/v1/insights/spending/personal?month=2026-12";
+    let (status, page) = call(h.owner_req(Method::GET, personal)).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = page["transactions"].as_array().unwrap();
+    let row = rows.iter().find(|t| t["id"] == id.as_str()).unwrap();
+    assert_eq!(row["duplicate_of"], bank.to_string());
+    let decision = json!({
+        "resolution": "same", "expected_version": row["version"], "original_expected_version": 1,
+    });
+    let uri = format!("{ledger}/transactions/{id}/duplicate");
+    let (status, body) = post(uri, decision).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(preview().await.0, [bank.to_string()]);
+
+    drop(owner);
+    h.teardown().await;
+    lock.release().await;
+}

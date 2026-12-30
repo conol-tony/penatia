@@ -65,6 +65,34 @@ async fn load_tx_row<C: GenericClient>(tx: &C, id: i64) -> Result<Option<TxRow>,
     row.as_ref().map(decode_tx_row).transpose()
 }
 
+/// Whether the row was booked after `today`. Until its day comes, no report shows it.
+async fn is_booked_ahead<C: GenericClient>(
+    tx: &C,
+    id: i64,
+    today: Day,
+) -> Result<bool, InsightsError> {
+    Ok(load_tx_row(tx, id)
+        .await?
+        .is_some_and(|row| row.booked_on > today))
+}
+
+/// A row for the answer of a write, as the reports of `today` show it: an entry whose
+/// bank row is booked ahead stands alone until that day.
+async fn load_reported_row<C: GenericClient>(
+    tx: &C,
+    id: i64,
+    today: Day,
+) -> Result<Option<TxRow>, InsightsError> {
+    let mut row = load_tx_row(tx, id).await?;
+    if let Some(entry) = &mut row
+        && let Some(bank_id) = entry.duplicate_of
+        && is_booked_ahead(tx, bank_id, today).await?
+    {
+        entry.duplicate_of = None;
+    }
+    Ok(row)
+}
+
 /// Prepare the evidence for what this write changed (see [`super::evidence`])
 /// and count what waits for review, as the pages do: without rows booked after
 /// `today`.
@@ -247,7 +275,7 @@ pub(crate) async fn create_transaction(
         let target_id: i64 = existing
             .get::<_, Option<i64>>(2)
             .unwrap_or_else(|| existing.get(0));
-        let row = load_tx_row(&tx, target_id)
+        let row = load_reported_row(&tx, target_id, today.local)
             .await?
             .ok_or_else(|| InsightsError::Unavailable("missing existing row".to_owned()))?;
         let review_total = settle_and_count_review(&tx, today.local, started).await?;
@@ -347,7 +375,7 @@ pub(crate) async fn create_transaction(
     )
     .await?;
 
-    let row = load_tx_row(&tx, new_id)
+    let row = load_reported_row(&tx, new_id, today.local)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("inserted row missing".to_owned()))?;
     let review_total = settle_and_count_review(&tx, today.local, started).await?;
@@ -602,7 +630,7 @@ pub(crate) async fn patch_transaction(
         .await?;
     }
 
-    let updated = load_tx_row(&tx, id)
+    let updated = load_reported_row(&tx, id, today.local)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
     let review_total = settle_and_count_review(&tx, today.local, started).await?;
@@ -730,6 +758,12 @@ pub(crate) async fn set_transaction_category(
             )
             .await
             .map_err(map_pg_err)?;
+        // All of the previewed rows, or none (Contract §2.3).
+        if n != match_ids.len() as u64 {
+            return Err(InsightsError::PreviewChanged(
+                "the rule does not reach every previewed row".to_owned(),
+            ));
+        }
         rule_applied_to = n as i64;
     }
 
@@ -747,7 +781,7 @@ pub(crate) async fn set_transaction_category(
     .await
     .map_err(map_pg_err)?;
 
-    let updated = load_tx_row(&tx, id)
+    let updated = load_reported_row(&tx, id, today.local)
         .await?
         .ok_or_else(|| InsightsError::Unavailable("updated row missing".to_owned()))?;
     let review_total = settle_and_count_review(&tx, today.local, started).await?;
@@ -792,6 +826,14 @@ pub(crate) async fn resolve_duplicate(
         .await?
         .filter(|r| !r.is_superseded())
         .ok_or_else(|| InsightsError::Conflict("original transaction unavailable".to_owned()))?;
+
+    // The reports show the entry as a purchase of its own until then, and a rule may
+    // be about to apply to it.
+    if bank.booked_on > today.local {
+        return Err(InsightsError::Conflict(
+            "the bank row is booked ahead; decide on its day".to_owned(),
+        ));
+    }
 
     if manual.version != req.expected_version || bank.version != req.original_expected_version {
         return Err(InsightsError::Conflict(
