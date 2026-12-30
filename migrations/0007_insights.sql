@@ -117,9 +117,40 @@ CREATE INDEX IF NOT EXISTS activity_observation_last_commit
     ON activity.observation (entity, day DESC)
     WHERE source = 'github' AND metric = 'commits' AND value > 0;
 
-CREATE INDEX IF NOT EXISTS activity_observation_fx_fetched
-    ON activity.observation (fetched_at)
-    WHERE source = 'fx';
+-- Since when there is a rate for a day. The collector replaces the rate of a day by
+-- deleting and inserting it, so the row itself cannot tell. A replaced rate counts in
+-- every report that knew the day's rate; a rate for a day without one counts only from
+-- when it came.
+CREATE TABLE IF NOT EXISTS activity.rate_day (
+    entity      text NOT NULL,
+    day         date NOT NULL,
+    known_since timestamptz NOT NULL,
+    PRIMARY KEY (entity, day)
+);
+
+CREATE INDEX IF NOT EXISTS activity_rate_day_known
+    ON activity.rate_day (known_since);
+
+CREATE OR REPLACE FUNCTION activity.rate_recorded()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = activity, pg_temp
+AS $$
+BEGIN
+    INSERT INTO activity.rate_day AS r (entity, day, known_since)
+    VALUES (NEW.entity, NEW.day, NEW.fetched_at)
+    ON CONFLICT (entity, day) DO UPDATE
+        SET known_since = EXCLUDED.known_since
+        WHERE r.known_since > EXCLUDED.known_since;
+    RETURN NULL;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER observation_rate_recorded
+    AFTER INSERT OR UPDATE ON activity.observation
+    FOR EACH ROW WHEN (NEW.source = 'fx' AND NEW.metric = 'rate')
+    EXECUTE FUNCTION activity.rate_recorded();
 
 CREATE OR REPLACE FUNCTION activity.observation_fixed_guard()
 RETURNS trigger
@@ -1234,6 +1265,9 @@ CREATE TABLE IF NOT EXISTS wealth.valuation (
     source     text NOT NULL CHECK (source IN ('yahoo', 'coingecko', 'manual')),
     value      numeric NOT NULL,
     fetched_at timestamptz NOT NULL,
+    -- When a value for this key was first recorded; a trigger keeps it. A correction
+    -- replaces the value and counts in every report that knew the earlier one.
+    known_since timestamptz NOT NULL,
     PRIMARY KEY (subject, ccy, day, source),
     CHECK (
         (subject LIKE 'px:%' AND value > 0)
@@ -1244,8 +1278,26 @@ CREATE TABLE IF NOT EXISTS wealth.valuation (
 CREATE INDEX IF NOT EXISTS wealth_valuation_source_day
     ON wealth.valuation (subject, ccy, source, day DESC);
 
-CREATE INDEX IF NOT EXISTS wealth_valuation_fetched
-    ON wealth.valuation (fetched_at);
+CREATE INDEX IF NOT EXISTS wealth_valuation_known
+    ON wealth.valuation (known_since);
+
+CREATE OR REPLACE FUNCTION wealth.valuation_recorded()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = wealth, pg_temp
+AS $$
+BEGIN
+    NEW.known_since := NEW.fetched_at;
+    IF TG_OP = 'UPDATE' THEN
+        NEW.known_since := least(OLD.known_since, NEW.fetched_at);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE OR REPLACE TRIGGER wealth_valuation_recorded
+    BEFORE INSERT OR UPDATE ON wealth.valuation
+    FOR EACH ROW EXECUTE FUNCTION wealth.valuation_recorded();
 
 CREATE TABLE IF NOT EXISTS wealth.snapshot (
     day          date NOT NULL,
@@ -1674,7 +1726,7 @@ GRANT SELECT, INSERT, UPDATE ON activity.repo, activity.budget, activity.setting
 GRANT SELECT ON activity.bill TO insights_web, insights_collector;
 GRANT SELECT, INSERT, UPDATE, DELETE ON activity.bill TO insights_config;
 
-GRANT SELECT ON activity.observation, activity.coverage TO insights_web;
+GRANT SELECT ON activity.observation, activity.coverage, activity.rate_day TO insights_web;
 GRANT SELECT, INSERT, UPDATE, DELETE ON activity.observation, activity.coverage TO insights_collector;
 
 GRANT SELECT ON activity.event TO insights_web;

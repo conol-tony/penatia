@@ -20,12 +20,13 @@ use penatia_insights::ports::{
 use penatia_insights::rules::merchant_key;
 use penatia_insights::types::{
     Attention, BalanceOverdueReason, BudgetState, CategorySource, CiState, ConfigState,
-    CostPerPrReason, CreateTransactionRequest, DayState, DuplicateResolution, Flag, HoldingState,
-    ImportItemResult, ImportPreview, ImportWarning, PatchField, PatchTransactionRequest,
-    PersonalResponse, PersonalState, PostManualBalanceRequest, PostManualPriceRequest, PriceSource,
-    PutSubscriptionRequest, ResolveDuplicateRequest, RunResult, SeriesPointState,
-    SetCategoryRequest, Status, SubscriptionAction, SubscriptionsState,
-    TransactionMutationResponse, Tx, TxFlow, UsageKind, WealthCcy, WealthScope, WorstLevel,
+    CostPerPrReason, CreateTransactionRequest, DayState, DuplicateResolution, Flag, Holding,
+    HoldingState, ImportItemResult, ImportPreview, ImportWarning, PatchField,
+    PatchTransactionRequest, PersonalResponse, PersonalState, PostManualBalanceRequest,
+    PostManualPriceRequest, PriceSource, PutSubscriptionRequest, ResolveDuplicateRequest,
+    RunResult, SeriesPointState, SetCategoryRequest, Status, SubscriptionAction,
+    SubscriptionsState, TransactionMutationResponse, Tx, TxFlow, UsageKind, WealthCcy,
+    WealthResponse, WealthScope, WorstLevel,
 };
 use penatia_store::insights::{InsightsDb, InsightsDbConfig};
 use penatia_store::{DbConfig, MIGRATIONS, Store};
@@ -1453,6 +1454,7 @@ const TABLE_GRANTS: &[(&str, &str, &str, &str)] = &[
     ("activity.coverage", "S", "", "SIUD"),
     ("activity.event", "S", "", "SIU"),
     ("activity.observation", "S", "", "SIUD"),
+    ("activity.rate_day", "S", "", ""),
     ("activity.repo", "S", "SIU", "S"),
     ("activity.setting", "S", "SIU", "S"),
     ("activity.source", "S", "S", "S"),
@@ -8033,6 +8035,198 @@ async fn review_round6_writes_work_through_a_long_queue() {
     assert!(writes > 1, "one write judged everything");
 
     drop((owner, idb));
+    lock.release().await;
+    db.drop_db().await;
+}
+
+// ============================================================================
+// 17. Review Round 6: a correction replaces the earlier value
+// ============================================================================
+
+fn holdings_of(view: &WealthResponse) -> impl Iterator<Item = &Holding> {
+    view.accounts.iter().flat_map(|a| &a.holdings)
+}
+
+/// Every place of a wealth answer that a value reaches shows the same value.
+fn assert_one_moment(view: &WealthResponse, what: &str) {
+    let total = view.total.unwrap();
+    let parts = Money::checked_sum(holdings_of(view).filter_map(|h| h.value)).unwrap();
+    assert_eq!(parts, total, "{what}: the holdings and the total");
+    let series = view.series.as_ref().unwrap();
+    let last = series.values.last().copied().flatten();
+    assert_eq!(last, Some(total), "{what}: the series and the total");
+    let sgd = holdings_of(view).find(|h| h.id == "sgd").unwrap();
+    let recorded = &sgd.history.iter().max_by_key(|e| e.day).unwrap().value;
+    let shown = sgd.native_value.unwrap().to_wire();
+    assert_eq!(*recorded, shown, "{what}: the history and the value");
+    let mut offered = view.manual_holdings.iter();
+    let offered = offered.find(|h| h.holding_id == "sgd").unwrap();
+    let latest = offered.latest.as_ref().unwrap().amount.to_wire();
+    assert_eq!(latest, shown, "{what}: the form and the value");
+}
+
+/// The contract keeps one row per day (§2.3 `POST /wealth/balances`: "it replaces that
+/// day's value and rebuilds snapshots from `day` through today"; §3.3: the setters
+/// "upsert" the row of `(subject, ccy, day, source)`, and a complete run of the
+/// collector deletes "the source's observations and coverage for the day" and inserts
+/// the new rows). So a report for an earlier moment shows the latest correction,
+/// everywhere alike. A value for a day that had none was not known before it came.
+#[tokio::test]
+async fn review_round6_a_correction_replaces_the_value_in_every_report() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r6_repl").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+
+    const MINUTE: i64 = 60_000;
+    let total = |at: i64, what: String| {
+        let idb = &idb;
+        async move {
+            let view = idb
+                .get_wealth(at, "30d", WealthCcy::Sgd, WealthScope::All)
+                .await
+                .unwrap();
+            assert_one_moment(&view, &what);
+            let today = idb.get_today(at).await.unwrap();
+            let assets = serde_json::to_value(&today).unwrap()["assets"].clone();
+            let shown = view.total.unwrap().to_wire();
+            let trend = assets["trend"]["values"].as_array().unwrap();
+            assert_eq!(trend.last().unwrap(), shown.as_str(), "{what}: Today");
+            shown
+        }
+    };
+    let record = |what: &'static str, at: i64, value: &'static str| {
+        let (idb, db) = (&idb, &db);
+        async move {
+            let day = "2026-12-28".to_owned();
+            match what {
+                "balance" => {
+                    let req = PostManualBalanceRequest {
+                        holding_id: "sgd".to_owned(),
+                        amount: value.to_owned(),
+                        day,
+                    };
+                    let done = idb.set_manual_balance(at, req, allow_commit()).await;
+                    done.map(drop).unwrap();
+                }
+                "price" => {
+                    let req = PostManualPriceRequest {
+                        holding_id: "qqq".to_owned(),
+                        price: value.to_owned(),
+                        day,
+                    };
+                    let done = idb.set_manual_price(at, req, allow_commit()).await;
+                    done.map(drop).unwrap();
+                }
+                // As a run of the collector does it.
+                _ => {
+                    db.exec_owner(&format!(
+                        "BEGIN;
+                         DELETE FROM activity.observation WHERE source = 'fx' AND day = '2026-12-28';
+                         INSERT INTO activity.observation (source, metric, entity, day, value, unit, estimated, fetched_at)
+                         VALUES ('fx', 'rate', 'USD/SGD', '2026-12-28', {value}, 'SGD', false,
+                                 TIMESTAMPTZ '1970-01-01T00:00:00Z' + {at} * INTERVAL '1 millisecond');
+                         SELECT wealth.rebuild_snapshots(DATE '2026-12-28', DATE '2026-12-28');
+                         COMMIT;"
+                    ))
+                    .await;
+                }
+            }
+        }
+    };
+
+    let mut before = total(T_MS, "at first".to_owned()).await;
+    for (what, first, second) in [
+        ("balance", "100.00", "125.00"),
+        ("price", "700", "800"),
+        ("rate", "1.35", "1.55"),
+    ] {
+        record(what, T_MS - MINUTE, first).await;
+        let known = total(T_MS, format!("{what}: known at T")).await;
+        assert_ne!(known, before, "{what}: known at T");
+        // Before the first value of the day came, there was none.
+        let early = total(T_MS - 2 * MINUTE, format!("{what}: earlier")).await;
+        assert_ne!(early, known, "{what}: not known two minutes earlier");
+        record(what, T_MS + MINUTE, second).await;
+        let now = total(T_MS + MINUTE, format!("{what}: corrected")).await;
+        assert_ne!(now, known, "{what}: corrected");
+        let at_t = total(T_MS, format!("{what}: at T, corrected later")).await;
+        assert_eq!(at_t, now, "{what}: at T, corrected later");
+        let still = total(T_MS - 2 * MINUTE, format!("{what}: earlier")).await;
+        assert_eq!(still, early, "{what}: still not known two minutes earlier");
+        before = now;
+    }
+
+    drop(idb);
+    lock.release().await;
+    db.drop_db().await;
+}
+
+/// Reads whose clock is behind the corrections that are written meanwhile. The live
+/// check saw such a read fall back to the balance of an older day.
+#[tokio::test]
+async fn review_round6_reads_during_corrections_show_one_moment() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r6_live").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let idb = db.connect_insights().await;
+
+    let correct = |n: i64| {
+        let idb = &idb;
+        async move {
+            let req = PostManualBalanceRequest {
+                holding_id: "sgd".to_owned(),
+                amount: format!("{}.00", 5_000 + n),
+                day: "2026-12-28".to_owned(),
+            };
+            let done = idb.set_manual_balance(T_MS + n, req, allow_commit()).await;
+            done.map(drop).unwrap();
+        }
+    };
+    correct(0).await;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let write = async {
+        for n in 1..=60 {
+            correct(n).await;
+        }
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let read = async {
+        let (mut reads, mut last) = (0, 5_000);
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let view = idb
+                .get_wealth(T_MS, "30d", WealthCcy::Sgd, WealthScope::All)
+                .await
+                .unwrap();
+            assert_one_moment(&view, "during corrections");
+            let sgd = holdings_of(&view).find(|h| h.id == "sgd").unwrap();
+            let shown = sgd.native_value.unwrap().cents() / 100;
+            assert!((last..=5_060).contains(&shown), "{shown} after {last}");
+            (reads, last) = (reads + 1, shown);
+        }
+        (reads, last)
+    };
+    let ((), (reads, last)) = tokio::join!(write, read);
+    println!("{reads} reads during 60 corrections, the last one saw {last}");
+    assert!(reads > 5 && last > 5_000);
+
+    drop(idb);
     lock.release().await;
     db.drop_db().await;
 }

@@ -389,7 +389,7 @@ pub(crate) async fn load_manual_sources<C: GenericClient>(
                    AND val.ccy = h.ccy
                    AND val.source = 'manual'
                    AND val.day <= ($1::text)::date
-                   AND val.fetched_at <= ($2::text)::timestamptz
+                   AND val.known_since <= ($2::text)::timestamptz
                  ORDER BY val.day DESC
                  LIMIT 1
              ) v ON true
@@ -867,10 +867,11 @@ pub(crate) async fn load_work_facts<C: GenericClient>(
         .query_opt(
             "SELECT day::text, value::text
              FROM activity.observation
+             JOIN activity.rate_day k USING (entity, day)
              WHERE source = 'fx' AND metric = 'rate' AND entity = 'USD/SGD'
                AND day <= ($1::text)::date
                AND (($1::text)::date - day) <= 5
-               AND fetched_at <= ($2::text)::timestamptz
+               AND k.known_since <= ($2::text)::timestamptz
              ORDER BY day DESC
              LIMIT 1",
             &[&today_local_str, &as_of_str],
@@ -981,16 +982,17 @@ const SNAPSHOTS_AS_OF: &str = "
     ) pos ON true
     LEFT JOIN LATERAL (
         SELECT o.value, o.day FROM activity.observation o
+        JOIN activity.rate_day k USING (entity, day)
         WHERE o.source = 'fx' AND o.metric = 'rate' AND o.entity = 'USD/SGD'
           AND o.day <= d.day AND d.day - o.day <= 5
-          AND o.fetched_at <= ($2::text)::timestamptz
+          AND k.known_since <= ($2::text)::timestamptz
         ORDER BY o.day DESC LIMIT 1
     ) fx ON true
     LEFT JOIN LATERAL (
         SELECT v.value, v.day FROM wealth.valuation v
         WHERE h.kind = 'manual' AND v.subject = 'bal:' || h.id AND v.ccy = h.ccy
           AND v.source = 'manual' AND v.day <= d.day
-          AND v.fetched_at <= ($2::text)::timestamptz
+          AND v.known_since <= ($2::text)::timestamptz
         ORDER BY v.day DESC LIMIT 1
     ) bal ON true
     LEFT JOIN LATERAL (
@@ -998,7 +1000,7 @@ const SNAPSHOTS_AS_OF: &str = "
         WHERE h.kind = 'market' AND v.subject = 'px:' || h.symbol AND v.ccy = h.ccy
           AND v.day <= d.day AND d.day - v.day <= 5
           AND (v.source = 'manual' OR v.source = h.price_source)
-          AND v.fetched_at <= ($2::text)::timestamptz
+          AND v.known_since <= ($2::text)::timestamptz
         ORDER BY v.day DESC, (v.source = 'manual') DESC LIMIT 1
     ) px ON true
     WHERE (h.kind = 'manual' OR pos.quantity > 0)
@@ -1006,10 +1008,13 @@ const SNAPSHOTS_AS_OF: &str = "
 
 /// Snapshots of `days` as they stand at `as_of`.
 ///
-/// Stored snapshots carry no record time. When a price, balance or rate was
-/// recorded after `as_of`, the days it can have changed are computed from the
+/// Stored snapshots carry no record time. When the first price, balance or rate of a
+/// day was recorded after `as_of`, the days it can have changed are computed from the
 /// inputs known at `as_of` instead, so totals and quotes agree on one instant.
 /// A day that was never stored stays unknown either way.
+///
+/// A value recorded by `as_of` and corrected since is there as corrected: a key has one
+/// row (Contract §3.3), and every read of an answer takes the same one.
 async fn load_snapshots<C: GenericClient>(
     client: &C,
     days: &BTreeSet<Day>,
@@ -1019,10 +1024,9 @@ async fn load_snapshots<C: GenericClient>(
         .query_one(
             "SELECT least(
                  (SELECT min(day) FROM wealth.valuation
-                  WHERE fetched_at > ($1::text)::timestamptz),
-                 (SELECT min(day) FROM activity.observation
-                  WHERE source = 'fx' AND metric = 'rate' AND entity = 'USD/SGD'
-                    AND fetched_at > ($1::text)::timestamptz)
+                  WHERE known_since > ($1::text)::timestamptz),
+                 (SELECT min(day) FROM activity.rate_day
+                  WHERE entity = 'USD/SGD' AND known_since > ($1::text)::timestamptz)
              )::text",
             &[&as_of],
         )
@@ -1222,7 +1226,7 @@ pub(crate) async fn load_wealth_facts<C: GenericClient>(
                      FROM wealth.valuation
                      WHERE subject = s.subject AND ccy = c.ccy AND source = o.source
                        AND day <= ($2::text)::date
-                       AND fetched_at <= ($3::text)::timestamptz
+                       AND known_since <= ($3::text)::timestamptz
                      ORDER BY day DESC
                      LIMIT $4
                  ) v",
