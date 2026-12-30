@@ -7260,3 +7260,70 @@ async fn review_round4_writes_and_pages_agree_on_the_review_total() {
     lock.release().await;
     db.drop_db().await;
 }
+
+/// The tables take no day that the pages cannot show, at either end.
+#[tokio::test]
+async fn review_round5_tables_refuse_days_out_of_range() {
+    let Some(base_url) = std::env::var("PENATIA_TEST_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.is_empty())
+    else {
+        eprintln!("skipped: PENATIA_TEST_DATABASE_URL is not set");
+        return;
+    };
+    let lock = RoleLock::acquire(&base_url).await;
+    let db = TestDb::create("r5_dates").await.unwrap();
+    let (_store, _) = db.connect_store().await;
+    db.load_base().await;
+    let owner = db.connect_owner().await;
+
+    let statements = |n: usize, day: &str| {
+        [
+            format!(
+                "INSERT INTO wealth.holding (id, account_id, name, class, ccy, liquid, kind, sort, opened_on)
+                 SELECT 'edge-{n}', id, 'Edge', 'cash', 'SGD', true, 'manual', 99, '{day}' FROM wealth.account LIMIT 1"
+            ),
+            format!(
+                "INSERT INTO activity.bill (id, starts_on, name, amount, ccy, interval, day_of_month)
+                 VALUES ('edge-{n}', '{day}', 'Edge', 1, 'USD', 'monthly', 1)"
+            ),
+            format!(
+                "INSERT INTO ledger.transaction (account, booked_on, amount, description, merchant, origin, fingerprint, created_at, updated_at)
+                 VALUES ('dbs-savings', '{day}', -1, 'x', 'Edge', 'csv', 'edge-{n}', '2026-12-27Z', '2026-12-27Z')"
+            ),
+            format!(
+                "INSERT INTO ledger.import_batch (account, file_sha256, parser, file_name, period_from, period_to, rows_new, rows_duplicate, rows_rejected, imported_at)
+                 VALUES ('dbs-savings', sha256('edge-{n}'), 'dbs-v1', 'edge.csv', '{day}', '{day}', 0, 0, 0, '2026-12-27Z')"
+            ),
+            format!("UPDATE activity.source SET covered_through = '{day}' WHERE id = 'github'"),
+        ]
+    };
+    for (n, (day, accepted)) in [
+        ("1899-12-31", false),
+        ("1900-01-01", true),
+        ("9999-12-31", true),
+        ("10000-01-01", false),
+        ("infinity", false),
+        ("-infinity", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for sql in statements(n, day) {
+            let sql = format!("BEGIN; {sql}; ROLLBACK");
+            match owner.batch_execute(&sql).await {
+                Ok(()) => assert!(accepted, "{sql}"),
+                Err(e) => {
+                    owner.batch_execute("ROLLBACK").await.unwrap();
+                    let code = e.as_db_error().unwrap().code().code().to_owned();
+                    assert!(!accepted, "{sql}: {e:?}");
+                    assert_eq!(code, "23514", "{sql}");
+                }
+            }
+        }
+    }
+
+    drop(owner);
+    lock.release().await;
+    db.drop_db().await;
+}
