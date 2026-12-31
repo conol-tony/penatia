@@ -377,7 +377,7 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                     aria-current={device === selected ? "page" : undefined}
                   >
                     <span
-                      className={`link-dot rail-${failed ? "none" : railLevel(device, h)}`}
+                      className={`link-dot ${dotOf(device, !failed, h)}`}
                       role="img"
                       aria-label={desc}
                       title={desc}
@@ -447,20 +447,18 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                   <path d="m3 4.5 3 3 3-3" />
                 </svg>
               </summary>
-              <div className="switcher-list">
+              <div className="switcher-list switcher-devices">
                 {devices.map((device) => {
                   const h = healthOf(device);
+                  const desc = statusDescription(device, !failed, h);
                   return (
                     <a
                       key={device.id}
                       href={deviceHash(device.id, activeView, locationsPage)}
                       aria-current={device === selected ? "page" : undefined}
                     >
-                      <span className={`link-dot ${dotOf(device, !failed, h)}`} aria-hidden="true" />
-                      <span className="switcher-item-text">
-                        <span className="switcher-item-name">{device.name}</span>
-                        <span className="switcher-item-status quiet small">{statusDescription(device, !failed, h)}</span>
-                      </span>
+                      <span className={`link-dot ${dotOf(device, !failed, h)}`} role="img" aria-label={desc} title={desc} />
+                      <span className="switcher-item-name">{device.name}</span>
                     </a>
                   );
                 })}
@@ -668,20 +666,10 @@ function MobilePlaceTree({
   );
 }
 
+/** The dot of a device in the sidebar and in the menu of narrow screens: green online, or the worst level of a computer. */
 function dotOf(device: Device, connected: boolean, health?: HostHealth) {
-  if (!connected) return "unknown";
-  if (device.availability !== "available") return device.availability;
-  if (isHost(device)) {
-    const bad = offenders(health?.signals ?? []);
-    if (bad.length) return bad[0]!.level;
-    return health?.canClaimHealthy ? "available" : "pending";
-  }
-  return warnings(device).length ? "warn" : "available";
-}
-
-/** The device list in the rail: a host's worst level while it is online. Everything without a verdict is "none". */
-function railLevel(device: Device, health?: HostHealth): "ok" | "warn" | "crit" | "none" {
-  return isHost(device) && device.availability === "available" && health ? worst(health.signals) : "none";
+  if (!connected || device.availability !== "available") return "dot-none";
+  return `dot-${isHost(device) ? worst(health?.signals ?? []) : "ok"}`;
 }
 
 /** Connectivity plus severity in words so status never relies on dot colour alone. */

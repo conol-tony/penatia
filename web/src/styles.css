@@ -232,9 +232,6 @@ a { color: var(--accent); }
 .status { justify-content: flex-start; font-size: var(--fs-13); gap: 7px; flex-wrap: wrap; }
 .status .quiet { margin-left: 6px; }
 .link-dot.available { background: var(--ok); }
-.link-dot.pending { background: transparent; border: 1.5px solid var(--muted); }
-.link-dot.warn { background: var(--warn); }
-.link-dot.crit { background: var(--crit); }
 .link-dot.unavailable { background: var(--danger); }
 .alert-text { color: var(--warn); margin-top: 6px; font-size: var(--fs-13); }
 .workspace main > .notice { margin: 0 0 18px; }

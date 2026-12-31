@@ -232,11 +232,13 @@
   font-size: var(--fs-13);
   gap: 6px;
 }
-/* The dot is the only status in this list; the device page has the words. */
-.plc-rail-devices .rail-ok { background: var(--ok); }
-.plc-rail-devices .rail-warn { background: light-dark(oklch(0.62 0.16 55), oklch(0.78 0.16 62)); }
-.plc-rail-devices .rail-crit { background: var(--crit); }
-.plc-rail-devices .rail-none { background: var(--muted); }
+/* The dot is the only status in the lists of devices; the device page has the words. */
+.link-dot.dot-ok { background: var(--ok); }
+.link-dot.dot-warn { background: light-dark(oklch(0.62 0.16 55), oklch(0.78 0.16 62)); }
+.link-dot.dot-crit { background: var(--crit); }
+.link-dot.dot-none { background: var(--muted); }
+.switcher-list.switcher-devices a { align-items: center; }
+.switcher-list.switcher-devices .link-dot { margin-top: 0; }
 /* A long name breaks between words, and inside one only when the word alone is too wide. */
 .plc-rail-device-name {
   flex: 1;

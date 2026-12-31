@@ -1300,7 +1300,7 @@ async function run(browser) {
       await tpage.waitForTimeout(200);
     }
 
-    // R4-02: Phone device picker must never overlap device name with long status ("Online · CPU history unavailable") at 390px or 320px.
+    // R4-02, penatia#24: the phone device picker shows a dot and the name, never one over the other, at 390px or 320px.
     for (const width of [390, 320]) {
       await tpage.setViewportSize({ width, height: 844 });
       await tpage.evaluate(() => window.scrollTo(0, 0));
@@ -1309,14 +1309,12 @@ async function run(browser) {
       const overlaps = await tpage.locator(".switcher-list a").evaluateAll((links) =>
         links.filter((a) => {
           const name = a.querySelector(".switcher-item-name")?.getBoundingClientRect();
-          const status = a.querySelector(".switcher-item-status")?.getBoundingClientRect();
-          if (!name || !status) return true;
-          const horizOverlap = name.left < status.right && status.left < name.right;
-          const vertOverlap = name.top < status.bottom - 1 && status.top < name.bottom - 1;
-          return horizOverlap && vertOverlap;
+          const dot = a.querySelector(".link-dot")?.getBoundingClientRect();
+          if (!name || !dot || a.innerText.trim() !== a.querySelector(".switcher-item-name").innerText.trim()) return true;
+          return dot.right > name.left || name.right > a.getBoundingClientRect().right;
         }).length,
       );
-      assert.equal(overlaps, 0, `R4-02: phone picker overlapped name and status at ${width}px`);
+      assert.equal(overlaps, 0, `R4-02: phone picker shows more than a dot beside the name at ${width}px`);
       await tpage.locator(".switcher summary").tap();
     }
     await tpage.setViewportSize(phone);

@@ -948,7 +948,7 @@ async function runSuite() {
         // The rail has a grey dot for the offline computer; the time of its last report stands on the pages.
         await page.locator(".plc-rail-disclosure").click();
         const nasRow = page.locator(".plc-rail-devices a", { hasText: "NAS" });
-        await nasRow.locator('.link-dot.rail-none[aria-label="Offline"]').waitFor();
+        await nasRow.locator('.link-dot.dot-none[aria-label="Offline"]').waitFor();
         assert.equal((await nasRow.innerText()).trim(), "NAS");
 
         await page.getByRole("button", { name: "Compare readings" }).click();
@@ -2119,8 +2119,8 @@ async function runSuite() {
         await page.goto(`${FIXTURE_ORIGIN}/#/devices/4`);
         await page.getByRole("heading", { level: 1, name: "Mac mini" }).waitFor();
         await page.getByText("Under pressure").waitFor();
-        const rows = () =>
-          page.locator(".plc-rail-devices a").evaluateAll((all) =>
+        const rows = (list = ".plc-rail-devices") =>
+          page.locator(`${list} a`).evaluateAll((all) =>
             all.map((a) => {
               const dot = a.querySelector(".link-dot");
               const name = a.querySelector("span:nth-child(2)");
@@ -2134,7 +2134,7 @@ async function runSuite() {
               const hue = Math.round((max === r ? 60 * ((g - b) / d) : max === g ? 120 + 60 * ((b - r) / d) : 240 + 60 * ((r - g) / d)) + 360) % 360;
               return {
                 text: a.innerText.trim(),
-                level: [...dot.classList].find((c) => c.startsWith("rail-")),
+                level: [...dot.classList].find((c) => c.startsWith("dot-")),
                 label: dot.getAttribute("aria-label"),
                 colour: d / max < 0.2 ? "grey" : hue < 20 || hue > 340 ? "red" : hue < 45 ? "orange" : hue > 100 && hue < 170 ? "green" : `hue ${hue}`,
                 lines: new Set([...range.getClientRects()].map((x) => Math.round(x.top))).size,
@@ -2142,7 +2142,7 @@ async function runSuite() {
               };
             }),
           );
-        const row = (text, level, colour, label, lines = 1, selected = false) => ({ text, level: `rail-${level}`, label, colour, lines, selected });
+        const row = (text, level, colour, label, lines = 1, selected = false) => ({ text, level: `dot-${level}`, label, colour, lines, selected });
         const wanted = [
           row("tony-minipc", "ok", "green", "Online · Checking CPU"),
           row("A computer with a rather long name in the rack", "ok", "green", "Online · Checking CPU", 3),
@@ -2150,10 +2150,10 @@ async function runSuite() {
           row("Mac mini", "crit", "red", "Online · Critical", 1, true),
           row("NAS", "none", "grey", "Offline"),
           row("TONY-WIN-MINIPC", "none", "grey", "Unknown"),
-          row("Daikin remote", "none", "grey", "Online"),
+          row("Daikin remote", "ok", "green", "Online"),
         ];
         // The fixture holds a minute of CPU history: no warning, so green, although the page still checks the CPU.
-        await until(async () => (await rows()).filter((r) => ["green", "orange", "red"].includes(r.colour)).length === 4, "four coloured dots");
+        await until(async () => (await rows()).filter((r) => ["green", "orange", "red"].includes(r.colour)).length === 5, "five coloured dots");
         for (const width of [1440, 1161, 1024, 900]) {
           await page.setViewportSize({ width, height: 900 });
           if (!(await page.locator("nav.rail").isVisible())) continue;
@@ -2163,11 +2163,25 @@ async function runSuite() {
         assert.equal((await page.locator(".plc-rail-disclosure").innerText()).trim(), "Devices · 7");
         await page.locator("nav.rail").screenshot({ path: path.join(SHOTS_DIR, `rail-dots-${colorScheme}.png`) });
 
+        // The menu of narrow screens follows the same rule.
+        for (const width of [390, 768]) {
+          await page.setViewportSize({ width, height: 900 });
+          const menu = page.locator("details.switcher", { has: page.getByLabel("Choose a device") });
+          await menu.locator("summary").click();
+          await page.locator(".switcher-devices").waitFor();
+          assert.deepEqual(await rows(".switcher-devices"), wanted.map((r) => ({ ...r, lines: r.lines > 1 && width === 390 ? 2 : 1 })), `menu, ${colorScheme} ${width}`);
+          assert.equal((await menu.locator("summary").innerText()).trim(), "Mac mini");
+          assert.equal(await menu.locator("summary .link-dot.dot-crit").count(), 1);
+          if (width === 390) await page.screenshot({ path: path.join(SHOTS_DIR, `menu-dots-${colorScheme}.png`) });
+          await menu.locator("summary").click();
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+
         // While the gateway does not answer, nobody knows how the computers are.
         unreachable = true;
         await page.clock.fastForward(10_000);
         await page.getByText("The gateway is unreachable.").waitFor();
-        assert.deepEqual([...new Set((await rows()).map((r) => `${r.level} ${r.colour} ${r.label}`))], ["rail-none grey Unknown"]);
+        assert.deepEqual([...new Set((await rows()).map((r) => `${r.level} ${r.colour} ${r.label}`))], ["dot-none grey Unknown"]);
         assertClean(`p24-rail-status-dots ${colorScheme}`);
         await context.close();
       }
