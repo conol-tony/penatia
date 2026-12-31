@@ -15,7 +15,7 @@ import {
   type PlaceViewQuery,
 } from "./places/routes";
 import { allCatalogPlaces, resolvePlace } from "./places/placeModel";
-import { formatClock, PlaceIcon, plural, summarizeDevicePlaceStatus } from "./places/ui";
+import { PlaceIcon, plural, summarizeDevicePlaceStatus } from "./places/ui";
 import { DeviceSettings, Provisioning, discoveryActive, useProvisioning } from "./Provisioning";
 import { UpdatesPage } from "./Updates";
 import { describeAgentUpdate } from "./agentUpdates";
@@ -369,7 +369,6 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
             <div className="plc-rail-devices">
               {devices?.map((device) => {
                 const h = healthOf(device);
-                const st = summarizeDevicePlaceStatus(device, !failed, h, now);
                 const desc = statusDescription(device, !failed, h);
                 return (
                   <a
@@ -377,11 +376,13 @@ function Dashboard(props: { token: string; onForget: () => void; onUnauthorized:
                     href={deviceHash(device.id, activeView, locationsPage)}
                     aria-current={device === selected ? "page" : undefined}
                   >
-                    <span className={`link-dot ${dotOf(device, !failed, h)}`} title={desc} aria-hidden="true" />
-                    <span>{device.name}</span>
-                    <span className="plc-rail-device-status">
-                      {st.offline && st.reportAt ? `Offline · ${formatClock(st.reportAt)}` : st.label}
-                    </span>
+                    <span
+                      className={`link-dot rail-${failed ? "none" : railLevel(device, h)}`}
+                      role="img"
+                      aria-label={desc}
+                      title={desc}
+                    />
+                    <span className="plc-rail-device-name">{device.name}</span>
                   </a>
                 );
               })}
@@ -676,6 +677,11 @@ function dotOf(device: Device, connected: boolean, health?: HostHealth) {
     return health?.canClaimHealthy ? "available" : "pending";
   }
   return warnings(device).length ? "warn" : "available";
+}
+
+/** The device list in the rail: a host's worst level while it is online. Everything without a verdict is "none". */
+function railLevel(device: Device, health?: HostHealth): "ok" | "warn" | "crit" | "none" {
+  return isHost(device) && device.availability === "available" && health ? worst(health.signals) : "none";
 }
 
 /** Connectivity plus severity in words so status never relies on dot colour alone. */

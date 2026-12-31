@@ -945,9 +945,11 @@ async function runSuite() {
         const nasPopulated = await page.locator(".plc-host-history table tbody td").filter({ hasText: /Average during/ }).count();
         assert.equal(nasPopulated, 21, "offline-nas must have 21 populated buckets in 24h");
 
-        // Rail shows Offline · 06:42 (A10)
+        // The rail has a grey dot for the offline computer; the time of its last report stands on the pages.
         await page.locator(".plc-rail-disclosure").click();
-        await page.locator(".plc-rail-devices").getByText("Offline · 06:42").waitFor();
+        const nasRow = page.locator(".plc-rail-devices a", { hasText: "NAS" });
+        await nasRow.locator('.link-dot.rail-none[aria-label="Offline"]').waitFor();
+        assert.equal((await nasRow.innerText()).trim(), "NAS");
 
         await page.getByRole("button", { name: "Compare readings" }).click();
         const dlg = page.getByRole("dialog");
@@ -2091,6 +2093,84 @@ async function runSuite() {
         await context.close();
       }
       assert.deepEqual([...new Set(problems)], []);
+    });
+
+    // penatia#24: one dot per device in the rail, no words, and names that read normally.
+    await runCase("p24-rail-status-dots", async () => {
+      const set = (devices, id, capability, value) => {
+        devices.find((d) => d.id === id).endpoints[0].capabilities.find((c) => c.id === capability).value = value;
+      };
+      for (const colorScheme of ["dark", "light"]) {
+        let unreachable = false;
+        const h = makeDynamicHarness("offline-nas", "admin", {
+          allowFailurePaths: ["/api/v1/devices"],
+          onRequest: (rec, world) => {
+            if (rec.pathname !== "/api/v1/devices") return null;
+            if (unreachable) return { status: 503, json: { error: "unavailable" } };
+            const { devices } = JSON.parse(JSON.stringify(world.getDevices().json));
+            set(devices, 4, "x.host.memory-percent", 97); // Mac mini: critical
+            devices.find((d) => d.id === 6).availability = "unknown";
+            devices.find((d) => d.id === 2).name = "A computer with a rather long name in the rack";
+            return { status: 200, json: { devices } };
+          },
+        });
+        const { context, page, assertClean } = await openContext(browser, h, { width: 1440, colorScheme, runningClock: true });
+        // Mac mini is the selected row: it had the longest words beside its name.
+        await page.goto(`${FIXTURE_ORIGIN}/#/devices/4`);
+        await page.getByRole("heading", { level: 1, name: "Mac mini" }).waitFor();
+        await page.getByText("Under pressure").waitFor();
+        const rows = () =>
+          page.locator(".plc-rail-devices a").evaluateAll((all) =>
+            all.map((a) => {
+              const dot = a.querySelector(".link-dot");
+              const name = a.querySelector("span:nth-child(2)");
+              const range = document.createRange();
+              range.selectNodeContents(name);
+              const canvas = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+              canvas.fillStyle = getComputedStyle(dot).backgroundColor;
+              canvas.fillRect(0, 0, 1, 1);
+              const [r, g, b] = [...canvas.getImageData(0, 0, 1, 1).data].map((v) => v / 255);
+              const max = Math.max(r, g, b), d = max - Math.min(r, g, b);
+              const hue = Math.round((max === r ? 60 * ((g - b) / d) : max === g ? 120 + 60 * ((b - r) / d) : 240 + 60 * ((r - g) / d)) + 360) % 360;
+              return {
+                text: a.innerText.trim(),
+                level: [...dot.classList].find((c) => c.startsWith("rail-")),
+                label: dot.getAttribute("aria-label"),
+                colour: d / max < 0.2 ? "grey" : hue < 20 || hue > 340 ? "red" : hue < 45 ? "orange" : hue > 100 && hue < 170 ? "green" : `hue ${hue}`,
+                lines: new Set([...range.getClientRects()].map((x) => Math.round(x.top))).size,
+                selected: a.getAttribute("aria-current") === "page",
+              };
+            }),
+          );
+        const row = (text, level, colour, label, lines = 1, selected = false) => ({ text, level: `rail-${level}`, label, colour, lines, selected });
+        const wanted = [
+          row("tony-minipc", "ok", "green", "Online · Checking CPU"),
+          row("A computer with a rather long name in the rack", "ok", "green", "Online · Checking CPU", 3),
+          row("MacBook Pro", "warn", "orange", "Online · High"),
+          row("Mac mini", "crit", "red", "Online · Critical", 1, true),
+          row("NAS", "none", "grey", "Offline"),
+          row("TONY-WIN-MINIPC", "none", "grey", "Unknown"),
+          row("Daikin remote", "none", "grey", "Online"),
+        ];
+        // The fixture holds a minute of CPU history: no warning, so green, although the page still checks the CPU.
+        await until(async () => (await rows()).filter((r) => ["green", "orange", "red"].includes(r.colour)).length === 4, "four coloured dots");
+        for (const width of [1440, 1161, 1024, 900]) {
+          await page.setViewportSize({ width, height: 900 });
+          if (!(await page.locator("nav.rail").isVisible())) continue;
+          assert.deepEqual(await rows(), wanted, `${colorScheme} ${width}`);
+        }
+        await page.setViewportSize({ width: 1440, height: 900 });
+        assert.equal((await page.locator(".plc-rail-disclosure").innerText()).trim(), "Devices · 7");
+        await page.locator("nav.rail").screenshot({ path: path.join(SHOTS_DIR, `rail-dots-${colorScheme}.png`) });
+
+        // While the gateway does not answer, nobody knows how the computers are.
+        unreachable = true;
+        await page.clock.fastForward(10_000);
+        await page.getByText("The gateway is unreachable.").waitFor();
+        assert.deepEqual([...new Set((await rows()).map((r) => `${r.level} ${r.colour} ${r.label}`))], ["rail-none grey Unknown"]);
+        assertClean(`p24-rail-status-dots ${colorScheme}`);
+        await context.close();
+      }
     });
 
     // Round 3, M-b: when the open place disappears, focus goes to the heading that says so, not to the document.

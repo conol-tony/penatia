@@ -218,6 +218,10 @@ Use **Gateway → Sign out** to remove it.
   **Unassigned**. When another editor changes the catalog, review the
   refreshed list before resubmitting. Readers see only their visible locations.
 * **Device** (`#/devices/<id>`) opens from a tile or the device list.
+  In the sidebar a dot is the only status in that list: green for a computer
+  without a warning, orange for a warning, red for critical, grey when it is
+  offline or unknown and for devices without a health verdict. The device page
+  has the words.
   The Daikin page separates measured room climate from the AC settings
   the remote last sent. Infrared is one-way. A successful command confirms
   transmission only. A computer opens with a verdict that lists any

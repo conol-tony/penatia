@@ -230,8 +230,18 @@
 .plc-rail-devices a {
   padding: 7px 8px;
   font-size: var(--fs-13);
-  justify-content: space-between;
   gap: 6px;
+}
+/* The dot is the only status in this list; the device page has the words. */
+.plc-rail-devices .rail-ok { background: var(--ok); }
+.plc-rail-devices .rail-warn { background: light-dark(oklch(0.62 0.16 55), oklch(0.78 0.16 62)); }
+.plc-rail-devices .rail-crit { background: var(--crit); }
+.plc-rail-devices .rail-none { background: var(--muted); }
+/* A long name breaks between words, and inside one only when the word alone is too wide. */
+.plc-rail-device-name {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: break-word;
 }
 
 /* Breadcrumbs */
@@ -733,13 +743,6 @@
 }
 .plc-roster-sub { display: block; font-size: var(--fs-12); line-height: 1.25; }
 .plc-hybrid-climate { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; }
-.plc-rail-device-status {
-  margin-left: auto;
-  font-size: var(--fs-12);
-  color: var(--muted);
-  white-space: nowrap;
-}
-
 /* Moment comparison inspector */
 .plc-scrub {
   margin: 12px 0;
