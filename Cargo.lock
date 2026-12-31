@@ -1526,7 +1526,7 @@ dependencies = [
 
 [[package]]
 name = "penatia"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "clap",
@@ -1553,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-agent"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -1575,7 +1575,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-app-http"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "ed25519-dalek",
@@ -1597,7 +1597,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-core"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "rand",
  "serde",
@@ -1608,7 +1608,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-insights"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "hex",
  "serde",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-insights-collector"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "axum",
  "clap",
@@ -1644,7 +1644,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-daikin-remote"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-host"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -1672,7 +1672,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-host-monitor"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "proptest",
  "serde",
@@ -1682,14 +1682,14 @@ dependencies = [
 
 [[package]]
 name = "penatia-plugin-test-fixture"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "wit-bindgen 0.64.1",
 ]
 
 [[package]]
 name = "penatia-store"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "deadpool-postgres",
  "ed25519-dalek",
@@ -1709,7 +1709,7 @@ dependencies = [
 
 [[package]]
 name = "penatia-wire"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "base64 0.23.1",
  "ed25519-dalek",
@@ -3691,7 +3691,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xtask"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "anyhow",
  "hex",

@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.2.2: device status as a dot (penatia#24)
+
+- The device lists in the sidebar and in the menu of narrow screens show status as a dot only: green for online, orange for a computer with a warning, red for a critical one, grey for offline or unknown. The device page has the words.
+- Device names in the sidebar read normally again. The words beside the selected device had squeezed its name into a column one letter wide.
+- No new migration. Insights stays off unless you enable it.
+
+## 0.2.1
+
 0.2.1 is the first release with the agent release signing key embedded (key id `394a536d8315b75d`).
 
 ## Locations and Insights (penatia#22)
